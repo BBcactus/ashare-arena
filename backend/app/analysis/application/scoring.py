@@ -112,8 +112,9 @@ class RefreshCandidates:
         }
 
 
-#: 20:30 重评分的晚到补扫窗口：最近 N 个**已发布**（存在 primary 行）的 LHB 交易日
-#: （不含当天）。只有非 primary 行的日期不占窗口位（评分侧也不认它「已发布」）。
+#: 20:30 重评分的晚到补扫窗口：最近 N 个**已发布**（存在 primary 行、且无未收口
+#: lhb partial 缺口行，与评分 `lhb_published` 同判据，C 路线评审 F1）的 LHB 交易日
+#: （不含当天）。只有非 primary 行或半页落库未收口的日期不占窗口位（评分侧也不认它「已发布」）。
 #: 为什么是 3：实测晚到最深为次一交易日（2026-12-01 的榜 12-02 12:46 才落库），
 #: 窗口 3 覆盖「隔一个交易日才发现」与连续几天进程停机的补算；更晚到的（超出窗口）
 #: 不在任务里兜底，走人工 `python -m scripts.backfill_candidates_ratio`。
@@ -139,14 +140,17 @@ class LhbBackfillPort(Protocol):
     """
 
     async def recent_lhb_dates(self, *, before: date, limit: int) -> list[date]:
-        """最近 limit 个**已发布**（存在 primary 行）的 LHB 交易日，严格早于 before、倒序。"""
+        """最近 limit 个**已发布**（存在 primary 行、无未收口 lhb partial 缺口行）
+        的 LHB 交易日，严格早于 before、倒序。"""
         ...
 
     async def lhb_primary_published_at(self, trade_date: date) -> datetime | None:
         """该日榜单发布时刻 = primary 记录 max(ingested_at)；None = 未发布（无 primary 行）。
 
-        与评分侧 ``lhb_published``（存在 primary 行）同一判据：只有非 primary 行的
-        日子视为**未发布**——不能拿「任意行 landed」过门禁后按未发布态重写并记成功。
+        与评分侧 ``lhb_published`` 同一判据（存在 primary 行**且**无未收口的
+        ``market_data_gap`` lhb partial 行，C 路线评审 F1）：只有非 primary 行、或
+        半页落库缺口未收口的日子视为**未发布**——不能拿「任意行 landed」过门禁后
+        按未发布态重写并记成功。
         """
         ...
 
@@ -233,7 +237,8 @@ async def rescore_candidates_after_lhb(
     为什么补扫：LHB 采集窗口 17:00–20:00，但个别交易日会晚到（2026-12-01 的榜
     12-02 12:46 才落库）。旧实现只看当天、skip 即记当日完成，晚到日的候选永久停在
     15:35 的「未发布态」0 分。现在每次运行都补扫最近 ``LHB_BACKFILL_WINDOW_DAYS`` 个
-    已发布 LHB 交易日（严格早于今天）：该日有 primary 行、且候选 ``scored_at`` 早于
+    已发布 LHB 交易日（严格早于今天）：该日有 primary 行且无未收口 partial 缺口、
+    且候选 ``scored_at`` 早于
     该日 primary 的 ``max(ingested_at)``（= 15:35 首评时榜单还没纳入）才覆盖重算；
     已经纳入过的（``scored_at`` 不早于发布时刻）保持不动——不做无谓 delete+insert。
 
@@ -253,8 +258,9 @@ async def rescore_candidates_after_lhb(
     历史候选行（含非概念维的整体口径），超出晚到兜底职责；补建走 `system.data_repair` /
     人工 `scripts.backfill_candidates_ratio`。
 
-    「已发布」判据统一为**存在 primary 行**（与评分侧 ``lhb_published`` 一致）：
-    某日只剩非 primary 行时视为未发布、不重写，结果里记 ``reason="unpublished"``，
+    「已发布」判据统一为**存在 primary 行、且无未收口 lhb partial 缺口行**
+    （与评分侧 ``lhb_published`` 一致，C 路线评审 F1/第 3 轮 P3 同步措辞）：
+    某日只剩非 primary 行、或半页落库未收口时视为未发布、不重写，记 ``reason="unpublished"``，
     不再出现「landed=True 却按未发布态重写」的假成功。
 
     **按日隔离（F2）**：今天的重算与每个补扫日各自 ``try/except``——单日异常记

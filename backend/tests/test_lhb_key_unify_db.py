@@ -405,6 +405,59 @@ async def test_seat_totals_do_not_bleed_across_reused_trade_ids():
         await _cleanup()
 
 
+def _norm_seat(day: date, code: str, net: int) -> orm.LhbSeat:
+    """同席位（SEATMIX）、同侧买、混写 code 的行桩——喂 seat_stats 的聚合形态断言。"""
+    return orm.LhbSeat(
+        trade_date=day,
+        trade_id=f"MX{net}",
+        code=code,
+        side="buy",
+        rank=1,
+        seat_name="游资测试席位",
+        seat_code="SEATMIX",
+        seat_type="normal",
+        buy=Decimal(net),
+        sell=Decimal(0),
+        net=Decimal(net),
+        ingested_at=NOW,
+    )
+
+
+async def test_seat_stats_cell_count_stable_under_mixed_codes():
+    """第 3 轮评审 P3（G-2 补强）：混写日席位 cell 一格，n_buy/buy_sum 不重复计。
+
+    G-2 用例只钉了「事件 code 已归一」；这里钉到聚合形态——cells 键是
+    `(trade_date, event.code)`，撤掉读侧 `normalize_code` 时 `sh600000`/`600000`
+    拆成同日双 cell：n_buy 1→2、buy_sum 500→800。两种插入序结果必须一致。
+    """
+    from app.marketdata.application.lhb_stats import seat_stats
+
+    await _require_db()
+    for first, second in (("sh600000", "600000"), ("600000", "sh600000")):
+        await _cleanup()
+        await _seed(
+            _norm_seat(D5, first, 500),
+            _norm_seat(D5, second, 300),
+        )
+        try:
+            async with session_scope() as session:
+                events = await SqlSyncRepository(session).lhb_seat_events(
+                    as_of=D5, window_days=0
+                )
+        finally:
+            await _cleanup()
+        rows = seat_stats(events, as_of=D5, window_days=0, min_buy=0)
+        row = next((r for r in rows if r.seat_code == "SEATMIX"), None)
+        assert row is not None, "探针席位没进统计"
+        assert row.n_buy == 1, (
+            f"混写拆双 cell、席位重复计数：n_buy={row.n_buy}"
+            "（撤掉读侧 normalize_code 注入时此断言红）"
+        )
+        assert row.buy_sum == Decimal(500), (
+            f"cell 折叠金额漂移：buy_sum={row.buy_sum}（应为同格取 max=500）"
+        )
+
+
 async def test_seat_events_codes_normalized():
     """G-2（第 2 轮）：席位画像读侧 lhb_seat_events 的 code 统一归一再出仓。
 

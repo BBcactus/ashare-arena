@@ -1686,7 +1686,7 @@ class EastmoneyAdapter:
             {
                 "reportName": "RPT_DAILYBILLBOARD_DETAILSNEW",
                 "columns": (
-                    "SECURITY_CODE,SECURITY_NAME_ABBR,TRADE_DATE,"
+                    "TRADE_ID,SECURITY_CODE,SECURITY_NAME_ABBR,TRADE_DATE,"
                     "BILLBOARD_NET_AMT,BILLBOARD_BUY_AMT,BILLBOARD_SELL_AMT,"
                     "EXPLANATION,CLOSE_PRICE,CHANGE_RATE"
                 ),
@@ -1710,15 +1710,19 @@ class EastmoneyAdapter:
         merged: dict[str, list[tuple[str, DragonTiger]]] = {}
         for row in rows:
             item = self.parse_dragon_tiger(row, trade_date=trade_date, as_of=as_of, ingested_at=ingested)
-            merged.setdefault(item.code, []).append(
-                (str(row.get("TRADE_ID") or "").strip(), item)
-            )
-        # 补单#4：同票多榜记录折叠走共享选择器（|净额| 降序 + trade_id 升序），
+            tid = str(row.get("TRADE_ID") or "").strip()
+            # 第 3 轮评审 P2：columns 现在带 TRADE_ID，但字段仍可能缺（上游改版/
+            # 空值）。候选键不能退化成空串——同票多榜 |净额| 相等时选择器只剩
+            # 「按输入序」，正是补单#4 要消灭的漂移。缺失时用
+            # `code+EXPLANATION+净额` 的可排序兜底键，行内容不同键必不同，两序一致。
+            candidate_id = tid or f"#{item.code}:{item.reason}:{item.net_buy}"
+            merged.setdefault(item.code, []).append((candidate_id, item))
+        # 补单#4：同票多榜记录折叠走共享选择器（|净额| 降序 + 候选键升序），
         # 不再「严格 abs > 后到者赢」——等绝对净额时旧写法取决于上游返回序。
         out: list[DragonTiger] = []
         for group in merged.values():
-            chosen = select_primary_trade_id((tid, it.net_buy) for tid, it in group)
-            out.append(next(it for tid, it in group if tid == chosen))
+            chosen = select_primary_trade_id((cid, it.net_buy) for cid, it in group)
+            out.append(next(it for cid, it in group if cid == chosen))
         return out
 
     async def get_lhb_detail(self, trade_date: date) -> list[LhbDetail]:
@@ -1726,8 +1730,18 @@ class EastmoneyAdapter:
 
         读侧兼容入口：只返回明细列表，**不带完整性元数据**。需要判定「本批是否
         三报表取尽」的采集链路（`SyncLhb`）必须用 `get_lhb_batch`。
+        第 3 轮评审 R2：本入口遇 partial 返回的是**少行结果**，必须 warning 点名
+        未取尽报表——`GetLhbDetail` 用例与回填脚本都从这条出口消费，不能让它成为
+        补单#3 防的「少行无提示」在另一条出口的复发点。
         """
         batch = await self.get_lhb_batch(trade_date)
+        if not batch.complete:
+            logger.warning(
+                "lhb 列表入口 %s 未取尽（partial_reports=%s），返回少行结果；"
+                "采集链路请走 get_lhb_batch 记 partial 缺口，别把本入口当完整批次",
+                trade_date,
+                "、".join(batch.partial_reports) or "（未点名）",
+            )
         return list(batch.details)
 
     async def get_lhb_batch(self, trade_date: date) -> LhbBatch:
@@ -1883,6 +1897,10 @@ class EastmoneyAdapter:
         # 一只股票可能因多个原因各上一条榜，标主记录走共享确定性选择器
         # （|净额| 降序 + trade_id 升序，补单#4）——旧 `abs >` 后到者赢，等绝对
         # 净额时结果取决于批内顺序，与派生/评分/画像可能选不同一条。
+        # 分组键用 `item.code`（上游原码，本适配器 parse 后已归一）——不变量（第 3
+        # 轮评审 R3 成文）：适配器出口的 code 必须已是 `_norm_code` 幂等的归一分区
+        # 形态，混码只可能来自导入/回放；roadmap 三·六 11③ 配了只读查询复核该假设，
+        # 若出现未归一分区，这里会退化成同票双组、primary 各标一条。
         grouped_items: dict[str, list[LhbDetail]] = {}
         for item in items:
             grouped_items.setdefault(item.code, []).append(item)

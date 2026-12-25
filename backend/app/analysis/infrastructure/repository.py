@@ -12,8 +12,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.analysis.application.scoring import LHB_BACKFILL_ANCHOR_TIME, CandidateSource
 from app.analysis.domain.scoring import is_scoring_concept
 from app.analysis.infrastructure.models import CandidateRow
-from app.marketdata.application.lhb_stats import select_primary_trade_id
 from app.marketdata.domain.gap import LHB_DATA_POINT, PARTIAL_GAP_CODE
+
+# 选主判据取 domain 纯函数（第 3 轮评审 P2：infra 读侧 import 另一域的
+# application 转口是反向依赖，转口只留给 application 调用方）。
+from app.marketdata.domain.lhb_primary import select_primary_trade_id
 from app.shared.infra.columns import AMOUNT, RATIO, TEXT, TZ
 from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.time import combine_cn, to_cn

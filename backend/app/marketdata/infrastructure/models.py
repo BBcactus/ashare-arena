@@ -175,7 +175,9 @@ class IndexKline(Base):
 
 
 class QuoteTick(Base):
-    """3 秒行情快照。`ts` 是 as_of；`etl_error` 标记采集异常（缺数据不当 0）。
+    """盘中行情快照 tick（30s collector 为主写方；开启 `QUOTE_STREAM_ENABLED` 时另有 3s 流）。
+
+    `ts` 是 as_of；`etl_error` 标记采集异常（缺数据不当 0）。
 
     写入量最大的一张表。容量口径唯一定义在 `docs/collection-schedule.md`「盘中行情快照
     采集」（评审 F8，本注释只引用）：30s 快照 **collector-only** 配置上限

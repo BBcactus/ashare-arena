@@ -640,6 +640,11 @@ class SyncSectorFlowHistory:
             # `ToolResult.ok = gap is None` 语义不变 → sync_runner 零写轮守卫仍记
             # `(sector-flow)` 结构化缺口行；fact.skipped="fetch_failed" → 调度器按
             # 作业时窗（15:40–17:00，每 5 分钟）续跑，窗口关自然收敛，不会 20s 死循环。
+            # 已知语义（第 3 轮评审 R1 登记，roadmap 三·六 11）：窗口内每个零写轮都会
+            # 走 record_failure，同一 dedupe_key 把 `(sector-flow,"")` 缺口行的
+            # attempts 每轮 +1（最多 +16）——attempts 语义是「失败轮数」而非「采集
+            # 次数」，在用于告警阈值前不必改。人工补跑不受时窗限制（scheduler.
+            # run_now 只做并发/周更闸门，过窗后仍可拉回，评审 R5 实测确认）。
             return ToolResult(
                 fact={
                     "boards": len(codes),

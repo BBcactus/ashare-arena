@@ -12,6 +12,18 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
 
+### ✅ 已落地：C 路线第 3 轮复评修复——收尾轮终态、TRADE_ID 兜底、读侧 import 分层、列表入口点名与 P3 清账（PR #472 第 3 轮，2026-12-25）
+
+- **P2-1 窗口收尾轮「全失败仍记 ok=True」**：`_run` 只认 `fact["failure"]`，而 `fetch_failed`/`budget` 属可续跑态，sector-flow（17:00 关窗）/lhb（20:00 关窗）整窗失败时 `task_run` 最后一条记「成功」，运维自动判据假绿。修：`tick` 把「当前时点已过 `until` 的放行轮」标成 `window_closing` 传入 `_run`，收尾轮仍未完成 → `ok=False` + error 带最后一轮 skipped/stopped 可定位，`_done` 照旧不置位、缺口行照记、过窗不重排；窗口内中间轮维持 ok（续跑不靠 error 驱动）。用例 `test_window_closing_round_incomplete_records_error_terminal`（注入 `and False` 退回旧行为即红）+ 对照 `test_window_job_midway_success_keeps_ok_and_stops_polling`（注入撤 done 记账 → 收尾轮重复爬上游即红）。
+- **P2-2 dragon-tiger 读侧 TRADE_ID 缺失退化**：`EastmoneyAdapter.get_dragon_tiger` 的 columns 本就没请求 `TRADE_ID`，候选键恒为空串——共享选择器在这条出口只剩输入序。修：columns 加 `TRADE_ID`，且缺失时用可排序兜底键 `#code:EXPLANATION:净额`（行内容不同键必不同），同票多榜等 |净额| 两输入序结果一致。用例 `test_dragon_tiger_requests_trade_id_and_folds_deterministically`（`_Stub` 记录请求 params；分别注入旧 columns、空键还原红）。顺带登记：该方法仍是单页 pageSize=500 形态，翻页缺口与 F1 同形、不在本轮范围。
+- **P2-3 analysis 读侧 import 反向依赖收正**：`analysis/infrastructure/repository.py` 与 `screen_repository.py` 从 `marketdata.application.lhb_stats` 转口改 import `marketdata.domain.lhb_primary` 纯函数（门禁本就放行、属依赖方向修正）；`lhb_stats` 转口只留 application 调用方。`check-layering.py` 与 `test_layering_application_imports.py` 复跑绿。
+- **P2-4 `docs/mcp-tools.md` landed 口径跟上代码**：早退判据从「库里任意 `lhb_record` 行」改写为「有行**且**无未收口 `market_data_gap`（data_point=lhb, code=partial）行」并写明 resolve 后恢复（F1 落地语义，对外审计字段不再误导「部分落库=已采集」）。
+- **P3 清账**：`analysis/application/scoring.py` 四处「已发布=存在 primary 行」措辞补齐「且无未收口 partial」；`test_lhb_key_unify_db.py` 补强 `test_seat_stats_cell_count_stable_under_mixed_codes`（同席位混写双行 → cell 一格、n_buy=1、buy_sum 取 max，注入读侧退回 raw 即红——旧 G-2 用例同轮也红，两案都真守）；`test_profile_lhb_primary.py` 单行用例改为显式断言「非 primary 有『非主榜口径』note、primary 无」（G-6 行为此前只有 docstring 过期），文件头同步；roadmap「留第一条」四处更新为共享选择器规则；R5 回归用例 `test_run_now_bypasses_closed_window_after_hours`（第 3 轮 TASK：过窗手动真跑 + 自动 tick 仍被窗口挡，注入 run_now 早退块即红）。
+- **登记**：roadmap 三·六 11 条新增④（sector-flow 窗口轮 attempts 每轮 +1 的虚增语义与「何时要改」）与 11③(c)（`lhb_seat`/`lhb_record` raw code 归一幂等不变量的上线只读复核查询）；`eastmoney._fetch_lhb_batch` 分组键与 `sync_repository._lhb_record_key` 两处写明依赖该不变量的注释；G-7 映射表送审 F2 格补「= develop 存量 item 82（记录段纯 upsert 轮），非本片编号」。
+- **文档同步**：`collection-schedule.md` 续跑例外段补收尾轮终态与「人工补跑不受时窗限制」两条语义；`docs/mcp-tools.md` landed 段。
+- **验证**：容器隔离库 arena_histc7f3c2：`test_scheduler.py` 77 passed、`test_lhb_pagination.py` 8 passed、`test_profile_lhb_primary.py` + seat/g2 用例绿；全部注入红证与还原绿各留日志；门禁台账见 worker 报告。
+
+
 ### ✅ 已落地：C 路线第 2 轮补单——静默合并点名、全失败窗口续跑、明细异常转 partial、快照选主统一、容量口径限定（PR #472 补单#1~#6，2026-12-25）
 
 - **补单#1（新 P1）读侧归一键折叠确定性与点名（`analysis/infrastructure/repository.py`）**：`SqlCandidateSource.load` 的 flows/themes/lhbs 三处 `{_norm_code(row.code): row for ...}` 静默覆盖改为共享 `_fold_by_norm`——查询显式 `order_by(<表>.c.code.asc())`、同归一键保留 raw code 字典序最小首行（确定、可复现），冲突键计数并 `logger.warning` 点名（最多列 10 个键）；`screen_repository._load_lhb` 折叠同步补冲突计数 warning。旧形态无 order_by 时「最后读到的那条」赢，评分/筛选可日间漂移且全程静默——「miss 后静默 0」不能换成「静默合并」。用例 `test_flows_fold_deterministic_and_warned`：同票 `600000`/`sh600000` 双行不同净额两种插入序各跑一遍，断言折叠恒取 "600000" 行且 warning 点名；注入回旧 dict 推导即红。

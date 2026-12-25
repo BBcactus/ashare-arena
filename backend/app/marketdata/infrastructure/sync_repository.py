@@ -255,6 +255,10 @@ def _lhb_record_key(detail) -> str:
 
     去重、写入、精确删除三处必须用同一个口径——「按 `(trade_date, trade_id)` 精确删」
     一旦和写入键算得不一样，就会删不到要替换的那行、转头撞主键。
+    退化键里的 `detail.code` 是上游原码（第 3 轮 R3 成文不变量）：适配器出口的 code
+    必须已是 `_norm_code` 幂等的归一分区形态，否则同票 `600000`/`sh600000` 会算出两个
+    退化键、拆成两行互删不到——与 eastmoney 分组键同一假设，一并按 roadmap
+    三·六 11③ 的只读统计复核。
     """
     return detail.trade_id or f"{detail.code}:{detail.reason}"
 

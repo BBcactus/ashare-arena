@@ -1,9 +1,11 @@
 """龙虎榜 primary 记录的共享确定性选择器（纯领域，零框架依赖）。
 
-放在 domain 而不是 application，是因为消费方横跨两层：派生/评分/展示走
-`lhb_stats`（application 转口），适配器与本地快照读侧（infrastructure）也必须
-用同一判据——否则「等绝对净额」的异常 primary 日会按各自代码的遍历序选出不同
-一条（C 片第 2 轮补单#4）。依赖方向 infra/domain → domain 合法。
+放在 domain 而不是 application，是因为消费方横跨两层：派生/评分/展示经
+`lhb_stats` 转口（application 调用方专用，第 3 轮评审 P2-3 起 infrastructure
+读侧一律直接 import 本模块——跨域 import 对端 application 是反向依赖），
+适配器与本地快照读侧（infrastructure）也必须用同一判据——否则「等绝对净额」的
+异常 primary 日会按各自代码的遍历序选出不同一条（C 片第 2 轮补单#4、第 3 轮
+TRADE_ID 兜底）。依赖方向 infra/domain → domain 合法。
 """
 
 from __future__ import annotations

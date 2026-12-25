@@ -841,6 +841,14 @@ class DataScheduler:
                     continue
             if not self._window_due(job, day, time_of_day):
                 continue
+            # 收尾轮标记：`_window_due` 已放行且当前时点过 `until`——这是该窗口
+            # 当天最后一次自动尝试，跑完即封闭。收尾仍未完成时要按终态记 error
+            # （第 3 轮评审 P2：整窗全失败的最后一条 task_run 不能再记 ok=True）。
+            window_closing = (
+                job.every is not None
+                and job.until is not None
+                and time_of_day >= job.until
+            )
             if job.name in self._running:  # 窗口冷却不 await，这里只是防御
                 continue
             if job.weekly:
@@ -850,7 +858,10 @@ class DataScheduler:
                 self._weekly_failures.setdefault(job.name, []).append(moment)
             self._running.add(job.name)
             asyncio.create_task(
-                self._run(job, day, started_at=moment), name=f"market-job:{job.name}"
+                self._run(
+                    job, day, started_at=moment, window_closing=window_closing
+                ),
+                name=f"market-job:{job.name}",
             )
             started.append(job.name)
         return started
@@ -861,8 +872,10 @@ class DataScheduler:
         非窗口任务恒 True。窗口任务（`Job.every` 非空）：
         - 上一次尝试距今不足 `every` 秒 → 跳过；
         - 已到 `until` → 这是收尾尝试，跑完记进 `_window_closed`，当天不再触发。
-          收尾那次仍拿不到数据也只是「尚未发布」（不抛错、不重试），数据健康页按
-          `publish_after=20:00` 转异常。
+          收尾轮仍未完成（`_needs_another_round` 为真）时 `task_run` 按终态记
+          error（第 3 轮评审 P2：不再「全失败仍记 ok=True」）；库仍没数据时
+          数据健康页按 `publish_after=20:00` 转异常。人工补跑不走本判定
+          （见 `run_now`，评审 R5：上游当天晚恢复仍可手动拉回）。
         """
         if job.every is None:
             return True
@@ -927,6 +940,7 @@ class DataScheduler:
         *,
         trigger: str = TRIGGER_SCHEDULE,
         started_at: datetime | None = None,
+        window_closing: bool = False,
     ) -> dict[str, Any]:
         await self._record_start(job.name, trigger=trigger, started_at=started_at)
         try:
@@ -956,6 +970,26 @@ class DataScheduler:
                 if job.weekly:
                     self._week_done[job.name] = _week_start(day)
             failure = _terminal_failure(inner)
+            if failure is None and incomplete and window_closing:
+                # 第 3 轮评审 P2：窗口收尾轮（当天最后一次自动尝试）仍未完成——
+                # 旧行为每轮全失败都记 ok=True，整窗失败时任务历史/健康页最后一条
+                # 是「成功」，运维的自动判据假绿（缺口行在另一张表，不在同页）。
+                # 落显式终态：ok=False + 带续跑态原因的 error，可定位；`_done`
+                # 照旧不置位，缺口行由采集侧守卫照记，过窗后 tick 不再重排。
+                if not isinstance(inner, dict):
+                    detail = f"fact={inner!r}"
+                else:
+                    parts = [
+                        f"{key}={inner.get(key)}"
+                        for key in ("skipped", "stopped")
+                        if inner.get(key)
+                    ]
+                    detail = " ".join(parts) or "incomplete"
+                failure = (
+                    f"窗口收尾轮仍未完成（until={job.until:%H:%M}，当天不再自动"
+                    f"续跑）：{detail}"
+                )
+                logger.error("窗口收尾仍不完整 %s：%s", job.name, failure)
             if failure is not None:
                 logger.error("采集确定性失败 %s：%s", job.name, failure)
                 return await self._record_end(
@@ -981,6 +1015,12 @@ class DataScheduler:
 
         与定时触发走同一条 `_run` / `_run_interval`：同样的并发闸门、同样的幂等采集用例、
         同样记健康。日任务跑完记入 `_done`，当天不会再被定时器重复触发。
+
+        **手动不受窗口收敛限制**（第 3 轮评审 R5 实测钉住，用例见
+        `tests/test_scheduler.py::test_run_now_bypasses_closed_window_after_hours`）：
+        `_window_closed` / 冷却只在 `tick` 的 `_window_due` 一处消费，`run_now` 不查它。
+        这正是人工恢复要的语义——上游 18 点才恢复，运维当天仍能手动补跑 sector-flow
+        （窗口 17:00 关）/ lhb（窗口 20:00 关）；自动 tick 依旧过窗不重排。
         """
         job = next((item for item in self._jobs if item.name == name), None)
         interval_job = next((item for item in self._interval_jobs if item.name == name), None)

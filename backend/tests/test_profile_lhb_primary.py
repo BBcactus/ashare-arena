@@ -8,7 +8,8 @@
 本文件锁：
 - 同 code 多行且存在 `is_primary=True` → 取主榜（旧实现红）；
 - 同 code 多行但没有 primary（数据异常）→ 回退首条并在 `notes` 标注（旧实现无标注，红）；
-- 单行行为不变（带不带 `is_primary` 字段都一样返回唯一行、不标注）；
+- 单行照返回唯一行，标注与 G-6 口径一致：非 primary 单行点名「非主榜口径」、
+  primary 单行不加该标注（C 片第 2 轮 G-6 后的显式断言）；
 - payload 没有 `is_primary` 字段的用例（涨停池 / 涨停原因）保持「首条」语义不受影响。
 """
 from __future__ import annotations
@@ -119,11 +120,19 @@ def test_no_primary_falls_back_to_first_and_notes():
 
 
 @pytest.mark.parametrize("is_primary", [True, False])
-def test_single_row_unchanged(is_primary: bool):
-    """单行行为不变：唯一一行直接返回，不因 is_primary 缺省而多加标注。"""
+def test_single_row_shown_and_note_matches_published_semantics(is_primary: bool):
+    """单行照展示唯一行；标注与 G-6 口径一致（第 3 轮评审 P3 显式化）。
+
+    单条 `is_primary=False` 也要点名（「记录非主榜口径……评分/筛选不将其计入
+    已发布」），单条 primary 不加该标注——展示与 null 并存必须有解释，不再靠
+    旧 docstring 的「单行行为不变/不标注」描述。
+    """
     result = _run([_other_row(is_primary=is_primary)])
     assert result.fact["lhb"]["trade_id"] == "OTHER"
-    assert not any(NO_PRIMARY_MARK in note for note in result.fact["notes"])
+    marked = any("非主榜口径" in note for note in result.fact["notes"])
+    assert marked is (not is_primary), (
+        f"is_primary={is_primary} 的标注口径漂移（撤掉 G-6 note 分支时非 primary 半红）"
+    )
 
 
 def test_rows_without_is_primary_key_keep_first_match():

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from datetime import date
+from decimal import Decimal
 from typing import Any
 
 import httpx
@@ -71,6 +72,8 @@ class _Stub:
         self.pages: dict[tuple[str, int], list[dict] | None] = {}
         self.counts: dict[str, int] = {}
         self.calls: list[tuple[str, int]] = []
+        # 第 3 轮评审 P2：断言请求参数本身（columns 是否带 TRADE_ID）要看 params。
+        self.params: dict[tuple[str, int], dict[str, str]] = {}
 
     def serve(self, report: str, page: int, rows: list[dict] | None) -> None:
         self.pages[(report, page)] = rows
@@ -87,6 +90,7 @@ class _Stub:
             report = params["reportName"]
             page = int(params["pageNumber"])
             self.calls.append((report, page))
+            self.params[(report, page)] = dict(params)
             rows = self.pages.get((report, page), [])
             if rows is None:
                 raise DataUnavailable(f"stub fail {report} page {page}")
@@ -197,6 +201,86 @@ async def test_detail_report_second_page_exception_marks_partial() -> None:
     assert len(batch.details) == 1  # 已取到的第 1 页保留
     assert batch.partial_reports == (DETAIL_REPORT,)
     assert not batch.complete
+
+
+def _dt_row(trade_id: str | None, code: str, net: str, reason: str) -> dict[str, Any]:
+    """`get_dragon_tiger` 行桩：`trade_id=None` 模拟上游缺 TRADE_ID 字段。"""
+    row: dict[str, Any] = {
+        "SECURITY_CODE": code,
+        "SECURITY_NAME_ABBR": "探针股",
+        "BILLBOARD_NET_AMT": net,
+        "EXPLANATION": reason,
+    }
+    if trade_id is not None:
+        row["TRADE_ID"] = trade_id
+    return row
+
+
+async def test_dragon_tiger_requests_trade_id_and_folds_deterministically() -> None:
+    """第 3 轮评审 P2：dragon-tiger 读侧 columns 必须带 TRADE_ID；缺字段时兜底键确定。
+
+    旧形态 columns 没有 TRADE_ID，候选键恒为空串——同票多榜、|净额| 相等时共享
+    选择器只剩输入序，随上游返回序漂移（补单#4 的确定性在这条出口失效）。
+    """
+    # (a) 请求带 TRADE_ID；有值时 tie 按 trade_id 升序（T-100 的 -500 行胜）。
+    stub = _Stub()
+    stub.serve(
+        DETAIL_REPORT,
+        1,
+        [
+            _dt_row("T-200", "600000", "500", "理由甲"),
+            _dt_row("T-100", "600000", "-500", "理由乙"),
+        ],
+    )
+    rows = await stub.adapter().get_dragon_tiger(TRADE_DATE)
+    assert "TRADE_ID" in stub.params[(DETAIL_REPORT, 1)]["columns"], (
+        "columns 丢了 TRADE_ID（回退旧 columns 时此断言红）"
+    )
+    assert len(rows) == 1
+    assert rows[0].net_buy == Decimal(-500)
+
+    # (b) TRADE_ID 整体缺失：兜底键 = code+reason+净额，等 |净额| 两输入序结果一致。
+    row_a = _dt_row(None, "600000", "500", "理由甲")
+    row_b = _dt_row(None, "600000", "-500", "理由乙")
+    picks: list[Decimal] = []
+    for order in ([row_a, row_b], [row_b, row_a]):
+        stub2 = _Stub()
+        stub2.serve(DETAIL_REPORT, 1, list(order))
+        rows2 = await stub2.adapter().get_dragon_tiger(TRADE_DATE)
+        assert len(rows2) == 1
+        picks.append(rows2[0].net_buy)
+    # 兜底键 "#600000:理由甲:500" vs "#600000:理由乙:-500"：乙(U+4E59) < 甲(U+7532)，
+    # 恒选「理由乙」的 -500 行——关键是两输入序一致，不随上游返回序漂移。
+    assert picks[0] == picks[1] == Decimal("-500.0"), (
+        f"缺 TRADE_ID 时折叠随输入序漂移：{picks}"
+    )
+
+
+async def test_list_entry_get_lhb_detail_warns_on_partial(caplog) -> None:
+    """第 3 轮评审 R2：`get_lhb_detail` 列表入口少行必须点名，不得复发「少行无提示」。
+
+    `GetLhbDetail` 用例与回填脚本消费的是列表出口；partial 元数据只进
+    `get_lhb_batch`，出口若沉默，第 2 页异常就又变成「拿到几行算几行」。
+    """
+    import logging
+
+    stub = _Stub()
+    stub.serve(DETAIL_REPORT, 1, [_detail_row(1)])
+    stub.total(DETAIL_REPORT, 2)
+    stub.serve(DETAIL_REPORT, 2, None)  # 明细第 2 页异常 → partial
+    stub.serve(BUY_REPORT, 1, [_seat_row("T1", "买一席位")])
+    stub.total(BUY_REPORT, 1)
+    stub.serve(SELL_REPORT, 1, [_seat_row("T1", "卖一席位")])
+    stub.total(SELL_REPORT, 1)
+
+    with caplog.at_level(logging.WARNING, logger="app.marketdata.infrastructure.eastmoney"):
+        details = await stub.adapter().get_lhb_detail(TRADE_DATE)
+
+    assert len(details) == 1  # 少行结果照给（兼容入口不改返回结构）
+    assert any(
+        "列表入口" in rec.getMessage() and DETAIL_REPORT in rec.getMessage()
+        for rec in caplog.records
+    ), "partial 未从列表入口点名（撤掉 R2 warning 注入时此断言红）"
 
 
 async def test_unpublished_day_still_raises_and_list_entry_preserved() -> None:

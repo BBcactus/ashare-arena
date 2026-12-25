@@ -47,13 +47,16 @@ from app.analysis.domain.screen_fields import (
 )
 from app.analysis.infrastructure.indicator_table import FACT_INDICATOR as _FACT_INDICATOR
 from app.analysis.infrastructure.repository import lhb_partial_open_exists
-from app.marketdata.application.lhb_stats import select_primary_trade_id
 from app.marketdata.application.sector_flow_local import (
     WATER_HISTORY_DAYS,
     aggregate_sector_flow,
     live_capture_usable,
     share_ratio,
 )
+
+# 选主判据取 domain 纯函数（第 3 轮评审 P2：infra 读侧 import 另一域的
+# application 转口是反向依赖，转口只留给 application 调用方）。
+from app.marketdata.domain.lhb_primary import select_primary_trade_id
 from app.marketdata.domain.models import FlowTick
 from app.shared.infra.columns import AMOUNT, ID, PRICE, RATIO, TEXT, TZ
 from app.shared.kernel.errors import InvalidArgument

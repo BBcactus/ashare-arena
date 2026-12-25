@@ -1044,10 +1044,13 @@ playbook_key 不存在报 `replay.invalid_request`。
   保留）。**它是本批写入标记，不是库内存在性**。
   **口径变更**：P7 之前 `market` 是「营业部/席位行数」（与 `orgs` 同为计数，取自 `replace_lhb_derived` 返回值第二项），
   现改为 0/1 标记——无调用方读该字段，属对外审计口径的显式披露，由 `tests/test_lhb_sync_window.py::test_sync_lhb_fact_*` 锁住。
-- `landed`（仅 `skip_if_landed=True` 且库里该目标日已有 `lhb_record` 行时的早退分支）：
-  直接返回 `{"trade_date", "landed": true}`，**不爬上游、不写库、不派生**。它读的是
-  **库里**该目标日是否已有任意榜单行（跨批次：手动补跑 / 历史回补也算），不是本批写入
-  标记；该分支没有 `records` / `stats` 等其它字段。
+- `landed`（仅 `skip_if_landed=True` 且该目标日**已落库且未收口缺口清空**时的早退分支）：
+  直接返回 `{"trade_date", "landed": true}`，**不爬上游、不写库、不派生**。判据是
+  `lhb_landed`：库里该目标日**有 `lhb_record` 行，且没有未收口的 partial 缺口行**
+  （`market_data_gap` 中 `data_point=lhb, code=partial, resolved_at IS NULL`；C 路线
+  评审 F1 把「任意行即 landed」改成此口径——半页落库不算已采集，窗口轮询要继续补，
+  缺口行 resolve 后才恢复早退）。它读的是**库里**存在性（跨批次：手动补跑 / 历史回补
+  也算），不是本批写入标记；该分支没有 `records` / `stats` 等其它字段。
 - `primary_anomalies`（P9 新增）：**目标日** `is_primary` 条数不为 1 的股票 → 条数映射。
   键是**归一化 code**（`normalize_code`，与 `replace_lhb_derived` 的去重键一致——
   `sh600000` / `600000` 算同一票）：`{"600000": 0}` = 该票 0 条主记录、`{"600000": 2}` = 2 条。
