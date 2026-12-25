@@ -1,6 +1,6 @@
 """用户会话撤销真库回归（item 224，`docs/security.md` §一「会话撤销与刷新族」）。
 
-二十一条用例（第 17 条按三种撤销原因参数化，收集到 23 个用例）逐条对应「先红后绿」判据
+二十四条用例（第 17 条按三种撤销原因参数化，收集到 26 个用例）逐条对应「先红后绿」判据
 （摘除点见各用例 docstring）：
 
 1. 登出后旧 access 立即 401；
@@ -27,10 +27,16 @@
 18. refresh 的每条失败响应（无 Cookie / 未知票 / 重用）都带清 Cookie 的 `Set-Cookie`，
     属性与签发一致（N3：`raise` 路径上注入的 `Response` 头不会进最终响应）；
 19. refresh 连续失败按来源 IP 节流到上限后回 429 + `Retry-After`（P3-4，复用既有
-    `auth_throttle`，不新增表与配置项）；
+    `auth_throttle`、独立预算 `USER_REFRESH_IP_*`，不新增表）；
 20. 管理员重置路由：审计写失败 → 口令、`token_version`、`credential_version`、会话撤销
     **全部回滚**（N1：提交点上移到路由，撤销与审计同事务）；
-21. 管理员停用路由同口径：状态、会话撤销、审计一起回滚（N1）。
+21. 管理员停用路由同口径：状态、会话撤销、审计一起回滚（N1）；
+22. 同一张 `rotated` 票被三路并发重放 → 盗用审计**恰好一条**且 `detail.revoked_rows >= 1`，
+    重复重放按普通 401 收，族仍整体死透（第 3 轮评审 P3-1）；
+23. 节流锁定期内**有效票照常轮换 200**，锁定之后再拿坏票来仍回 429（第 3 轮评审 P3-2：
+    429 预检排在票据判定之后，NAT 出口不再连坐静默续期）；
+24. 重用路径上节流清扫不得提前提交：注入计数写入失败 → 撤销与审计一起回滚，refresh
+    路径不触发清扫（第 3 轮评审 P3-3：`defer_cleanup=True`）。
 
 迁移 `upgrade/downgrade` 往返与「存量不回填」按 `tests/test_migrations.py` 的既有口径
 在真库手工实测（命令与结果见 PR 描述），本文件用已升好头的库跑。
@@ -389,8 +395,12 @@ async def test_ops_revoked_reasons_are_not_reuse(
 
 @module_loop
 async def test_refresh_failure_clears_refresh_cookie(api_client: AsyncClient) -> None:
-    """摘除点：把失败路径改回「先 `response.delete_cookie()` 再 raise」→ 本用例红：
+    """摘除点①：把失败路径改回「先 `response.delete_cookie()` 再 raise」→ 本用例红：
     401 响应里没有那条清除头（FastAPI 只在**正常返回**时合并注入 `Response` 的头）。
+    摘除点②（P3-4）：给缺 Cookie 的分支换成别的错误码 → 本用例红：错误码不再是
+    `auth.token_invalid`。这条断言同时钉住 `docs/security.md` §一 的现行口径——
+    refresh 缺 / 无效 / 过期 Cookie 一律 401 `auth.token_invalid`；`auth.missing_token`
+    只出现在 `/auth/logout`（两条凭证都缺）。
 
     留着废票的后果与 N2 连着：客户端下一轮原样重放同一张已撤票，把一次正常撤销放大成
     反复失败（若分流也做错，就是反复伪盗用告警）。
@@ -411,6 +421,9 @@ async def test_refresh_failure_clears_refresh_cookie(api_client: AsyncClient) ->
     for label, headers in cases.items():
         resp = await api_client.post("/api/v1/auth/refresh", headers=headers)
         assert resp.status_code == 401, (label, resp.text)
+        assert resp.json()["data"]["code"] == "auth.token_invalid", (
+            f"{label}：refresh 失败一律回 auth.token_invalid（P3-4 文档口径的落点）"
+        )
         cleared = [
             v
             for v in resp.headers.get_list("set-cookie")
@@ -432,17 +445,18 @@ async def test_refresh_failure_clears_refresh_cookie(api_client: AsyncClient) ->
 async def test_refresh_failures_are_throttled_per_ip(
     api_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """摘除点：去掉 `record_failure` / 锁定预检 → 本用例红（无限次 401，永不 429）。
+    """摘除点：去掉 `record_failure` / 锁定检查 → 本用例红（无限次 401，永不 429）。
 
-    节流复用既有 `auth_throttle` 设施与登录的单 IP 预算（`_user_refresh_policy()`），
-    只换 key 命名空间，不新增表、不新增配置项。
+    节流复用既有 `auth_throttle` 设施，独立单 IP 预算（`_user_refresh_policy()` 读
+    `USER_REFRESH_IP_*`，P3-2 起不再蹭登录数值）；只换 key 命名空间，不新增表。
+    锁定预检在票据判定之后：第 3 次失败把 `locked_until` 落上，第 4 次坏票回 429。
     """
     from app.core.config import settings as app_settings
 
     name = _tag()
     await _seed_user(api_client, name)
-    # `_user_refresh_policy()` 每次请求现读，所以这里只改这 3 项、不改代码默认值。
-    monkeypatch.setattr(app_settings, "user_login_ip_max_attempts", 3, raising=False)
+    # `_user_refresh_policy()` 每次请求现读，所以这里只改这 1 项、不改代码默认值。
+    monkeypatch.setattr(app_settings, "user_refresh_ip_max_attempts", 3, raising=False)
     async with session_scope() as session:  # 干净起点：本 IP 的刷新计数归零
         await session.execute(text("DELETE FROM auth_throttle WHERE key LIKE 'user-refresh:ip:%'"))
 
@@ -461,7 +475,218 @@ async def test_refresh_failures_are_throttled_per_ip(
         await session.execute(text("DELETE FROM auth_throttle WHERE key LIKE 'user-refresh:ip:%'"))
 
 
-# ------------------------------------------------------------------ 2a 会话行缺失的守卫
+# --------------------------------------------- 5d 重放告警只落一条（P3-1，第 3 轮复评）
+
+
+@module_loop
+async def test_repeated_replay_of_rotated_ticket_alerts_only_once(
+    api_client: AsyncClient,
+) -> None:
+    """同一张已换发（`rotated`）的票被重复出示，只该落**一条**盗用审计（P3-1）。
+
+    场景：正常轮换（R1→R2，R1 行 `revoke_reason=rotated`、R2 是活链）之后，同一张 R1
+    被三路并发重放。先撤到族的那一笔负责告警（`detail.revoked_rows >= 1`）；族已被撤干净
+    之后的重放（并发落败方、以及纯粹的顺序重试）本次 `revoke_family` 撤到 0 行——按普通
+    401 收，不再各记一条 `auth.session.reuse_detected`。否则一次盗用在按条数的告警阈值里
+    被计成 N 条（其中 N-1 条什么都没撤），`docs/deployment.md` §五「应接近 0、突增是盗用
+    信号」的取证口径就被自己的重复告警污染。
+
+    「重复」不只发生在并发下：撤完族之后旧行仍是 `rotated`，顺序重试同样每次都会命中
+    重用分支——所以本用例断言的是「恰好一条」，三路 gather 只是把两种形态都覆盖到。
+
+    摘除点：`RefreshUserSession.execute` 的两个重用分支去掉 `revoked == 0` 判 →
+    本用例红：审计 3 条、其中两条 `revoked_rows=0`。
+    """
+    name = _tag()
+    user_id = await _seed_user(api_client, name)
+    _access, old_refresh = await _login(api_client, name)
+    rotated = await api_client.post("/api/v1/auth/refresh")
+    assert rotated.status_code == 200, rotated.text
+    new_refresh = _refresh_from_headers(rotated.headers)
+
+    before = await _reuse_audit_count(user_id)
+    headers = {"Cookie": f"{REFRESH_COOKIE}={old_refresh}"}
+    responses = await asyncio.gather(
+        *(api_client.post("/api/v1/auth/refresh", headers=headers) for _ in range(3))
+    )
+    assert [r.status_code for r in responses] == [401, 401, 401], [
+        r.status_code for r in responses
+    ]
+    assert await _reuse_audit_count(user_id) == before + 1, (
+        "同一张 rotated 票被重复重放，只该落一条盗用审计（N-1 条不撤行的不算）"
+    )
+    async with session_scope() as session:
+        detail = (
+            await session.execute(
+                text(
+                    "SELECT detail->>'revoked_rows' FROM audit_log"
+                    " WHERE action='auth.session.reuse_detected'"
+                    " AND subject_id IN (SELECT DISTINCT family_id::text FROM user_session"
+                    " WHERE user_id = :uid)"
+                    " ORDER BY id DESC LIMIT 1"
+                ),
+                {"uid": str(user_id)},
+            )
+        ).scalar_one()
+    assert int(detail) >= 1, f"留下的那条告警必须是真撤到族的那笔：revoked_rows={detail}"
+    # 族仍整体死透（告警属于先撤那笔，不因为后两笔改走普通 401 而漏撤）。
+    dead = await api_client.post(
+        "/api/v1/auth/refresh", headers={"Cookie": f"{REFRESH_COOKIE}={new_refresh}"}
+    )
+    assert dead.status_code == 401, dead.text
+    rows = await _session_rows(user_id)
+    assert rows and all(row.revoked_at is not None for row in rows)
+
+
+# --------------------------------------------- 5e 锁定只拦失败尝试，不连坐有效票（P3-2）
+
+
+@module_loop
+async def test_valid_refresh_rotates_while_ip_locked(
+    api_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """节流锁定期只拦**无效 / 重放**尝试，手里的有效票照常轮换（P3-2）。
+
+    同一出口 IP（办公网 NAT / CGNAT）上别人乱试把计数攒满后，锁定期内持有合法 refresh
+    的用户原来也一律 429（`locked_until` 预检排在票据判定之前）。前端 `refreshOnce()`
+    把非 2xx 当失败（`if (!resp.ok) return null`），原请求那条 401 随即走
+    `clearLocal()`——于是这个 IP 上**所有**用户 15 分钟内掉登录态。
+    现在 429 只在「这次尝试本身就失败」时给：先判票，票有效就正常轮换与签发。
+
+    摘除点：把 `locked_until` 预检挪回 `uc.execute()` 之前 → 本用例红：有效票拿 429。
+    """
+    from app.core.config import settings as app_settings
+
+    name = _tag()
+    await _seed_user(api_client, name)
+    _access, refresh = await _login(api_client, name)
+    # 两个预算名都压到 2：P3-2 之前 `_user_refresh_policy()` 读的是 user_login_ip_*，
+    # 之后读独立的 user_refresh_ip_*——这样无论跑在修复前还是修复后，锁定都造得出来。
+    monkeypatch.setattr(app_settings, "user_refresh_ip_max_attempts", 2, raising=False)
+    monkeypatch.setattr(app_settings, "user_login_ip_max_attempts", 2, raising=False)
+    async with session_scope() as session:  # 干净起点
+        await session.execute(
+            text("DELETE FROM auth_throttle WHERE key LIKE 'user-refresh:ip:%'")
+        )
+
+    for _ in range(2):  # 两张坏票把该 IP 的刷新计数打满 → 进入锁定
+        bad = await api_client.post(
+            "/api/v1/auth/refresh",
+            headers={"Cookie": f"{REFRESH_COOKIE}=not-a-real-token"},
+        )
+        assert bad.status_code == 401, bad.text
+
+    ok = await api_client.post(
+        "/api/v1/auth/refresh", headers={"Cookie": f"{REFRESH_COOKIE}={refresh}"}
+    )
+    assert ok.status_code == 200, (
+        f"锁定期内有效票必须照常轮换，实得 {ok.status_code}：{ok.text}"
+    )
+    _refresh_from_headers(ok.headers)
+
+    # 锁定仍在：锁定之后再拿坏票来 → 429（不是 401）。
+    still_bad = await api_client.post(
+        "/api/v1/auth/refresh",
+        headers={"Cookie": f"{REFRESH_COOKIE}=not-a-real-token"},
+    )
+    assert still_bad.status_code == 429, still_bad.text
+    assert still_bad.json()["data"]["code"] == "auth.rate_limited"
+
+    async with session_scope() as session:
+        await session.execute(
+            text("DELETE FROM auth_throttle WHERE key LIKE 'user-refresh:ip:%'")
+        )
+
+
+# ------------------------------- 5f 节流清扫不得撕裂重用事务（P3-3，第 3 轮复评）
+
+
+@module_loop
+async def test_reuse_transaction_not_split_by_throttle_cleanup(
+    api_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`record_failure` 不得在业务写入之后触发清扫提交（P3-3）。
+
+    构造：重用路径上（`revoke_family` → `audit_record` 之后）计数时，正好赶上节流清扫
+    到期（`auth_throttle_cleanup_interval_seconds=0`，且预置一条过期行让清扫真的有行可删
+    ——有行才会走到 `commit()`）。若 `record_failure` 此时触发清扫，会把「撤销 + 审计」
+    这半截业务事务一起提交掉、计数落进另一笔：计数写入一旦失败（本用例注入），就留下
+    「告警在、计数丢、预算被重置」的分裂态——`docs/security.md` §一「撤销与审计同一事务」
+    被一处隐式调用顺序破坏，后人对调两行还会再造出 P1-1 那个形态。
+
+    现在 refresh 失败路径用 `SqlAuthThrottle(..., defer_cleanup=True)`：机会式清扫让给
+    login / register 那些「尚未有业务写入」的调用点，本路径整笔只在 `session_scope()`
+    退出时提交一次——计数写入失败则撤销与审计**一起回滚**（一笔都不落）。
+
+    摘除点：去掉 `defer_cleanup`（让 record_failure 照旧清扫）→ 本用例红：撤销与审计
+    已被清扫的 `commit()` 提前落库，注入的计数失败之后它们仍在。
+    """
+    from app.core.config import settings as app_settings
+    from app.identity.infrastructure import throttle as throttle_infra
+
+    name = _tag()
+    user_id = await _seed_user(api_client, name)
+    _access, refresh = await _login(api_client, name)
+    rotated = await api_client.post("/api/v1/auth/refresh")
+    assert rotated.status_code == 200, rotated.text
+
+    monkeypatch.setattr(
+        app_settings, "auth_throttle_cleanup_interval_seconds", 0.0, raising=False
+    )
+    async with session_scope() as session:
+        await session.execute(
+            text("DELETE FROM auth_throttle WHERE key LIKE 'user-refresh:ip:%'")
+        )
+        await session.execute(
+            text(
+                "INSERT INTO auth_throttle"
+                " (key, failures, window_started_at, locked_until, updated_at)"
+                " VALUES ('user-refresh:ip:expired-for-p33', 1,"
+                " now() - interval '3 days', NULL, now() - interval '3 days')"
+            )
+        )
+
+    async def _boom(self, key: str, *, now):
+        raise RuntimeError("throttle failure write failed (injected)")
+
+    monkeypatch.setattr(throttle_infra.SqlAuthThrottle, "_locked_row", _boom)
+    before = await _reuse_audit_count(user_id)
+    # 注入的 RuntimeError 可能被应用的兜底 500 处理器吞成响应，也可能被
+    # ASGITransport(raise_app_exceptions=True) 原样抛回——两种形态都按「路由 500」认定，
+    # 但只接这一种异常，换成别的抛出说明用例前提变了，必须让它继续冒出来。
+    try:
+        resp = await api_client.post(
+            "/api/v1/auth/refresh",
+            headers={"Cookie": f"{REFRESH_COOKIE}={refresh}"},
+        )
+        status = resp.status_code
+    except RuntimeError:
+        status = 500
+    monkeypatch.undo()
+    assert status == 500, f"注入的计数写入失败应冒成 500，实得 {status}"
+
+    assert await _reuse_audit_count(user_id) == before, (
+        "计数写入失败必须把撤销与审计一起回滚——不能留「有账没数 / 撤了没账」的半截"
+    )
+    rows = await _session_rows(user_id)
+    assert all(r.revoke_reason != "reuse_detected" for r in rows), (
+        "撤销必须随审计一起回滚："
+        f"{[(r.revoke_reason, str(r.revoked_at)) for r in rows]}"
+    )
+    async with session_scope() as session:
+        left = (
+            await session.execute(
+                text(
+                    "SELECT key FROM auth_throttle"
+                    " WHERE key = 'user-refresh:ip:expired-for-p33'"
+                )
+            )
+        ).fetchall()
+        await session.execute(
+            text("DELETE FROM auth_throttle WHERE key LIKE 'user-refresh:ip:%'")
+        )
+    assert left, "defer_cleanup=True 时 refresh 路径不该触发清扫（登录/注册路径仍会清）"
+
 
 
 @module_loop

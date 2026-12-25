@@ -187,6 +187,13 @@ class RefreshUserSession:
                 revoked = await self.sessions.revoke_family(
                     row.family_id, reason=SessionRevokeReason.REUSE_DETECTED, now=now
                 )
+                if revoked == 0:
+                    # 族已被此前某笔撤销（含同一轮并发的胜者、或对同一张票的上一次重放）
+                    # 撤干净：这次什么都没撤掉，盗用信号已经**记过一次**了。再抛重用事件
+                    # 会让每次重放各写一条审计——按条数起阈值的告警把一次盗用计成 N 条。
+                    # 按普通 401 收；真正撤到族的第一笔仍走下面的事件分支（判据：首次撤
+                    # 族必告警，见 test_repeated_replay_of_rotated_ticket_alerts_only_once）。
+                    raise TokenError(REFRESH_FAILED_MESSAGE)
                 await self.sessions.mark_used(row.id, now=now)
                 raise RefreshReuseDetected(
                     user_id=row.user_id, family_id=row.family_id, revoked_rows=revoked
@@ -222,6 +229,10 @@ class RefreshUserSession:
                 revoked = await self.sessions.revoke_family(
                     row.family_id, reason=SessionRevokeReason.REUSE_DETECTED, now=now
                 )
+                if revoked == 0:
+                    # 同上：并发落败方看到的族已被胜者撤空，本笔什么都没撤，按普通
+                    # 401 收，不再重复告警；胜者那一笔照常 `revoked_rows >= 1` 落审计。
+                    raise TokenError(REFRESH_FAILED_MESSAGE)
                 await self.sessions.mark_used(row.id, now=now)
                 raise RefreshReuseDetected(
                     user_id=row.user_id, family_id=row.family_id, revoked_rows=revoked

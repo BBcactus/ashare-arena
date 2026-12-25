@@ -570,6 +570,12 @@ class Settings(BaseSettings):
     user_login_lock_minutes: float = Field(default=15.0, gt=0)
     user_register_ip_max_requests: int = Field(default=5, ge=1)
     user_register_window_minutes: float = Field(default=15.0, gt=0)
+    # 刷新失败节流（docs/security.md §一）：独立于登录预算的**单 IP** 固定窗口。
+    # 同出口 IP（NAT/CGNAT）共享这份计数——攒满只锁「无效/重放尝试」的响应形态
+    # （429 而非 401），持有效票的静默续期不受影响（429 预检在票据判定之后）。
+    user_refresh_ip_max_attempts: int = Field(default=20, ge=1)
+    user_refresh_ip_window_minutes: float = Field(default=15.0, gt=0)
+    user_refresh_ip_lock_minutes: float = Field(default=15.0, gt=0)
     pairing_exchange_ip_max_requests: int = Field(default=20, ge=1)
     pairing_exchange_window_minutes: float = Field(default=15.0, gt=0)
     #: 节流行保留期 / 机会式清扫间隔（见 SqlAuthThrottle.cleanup_expired）。

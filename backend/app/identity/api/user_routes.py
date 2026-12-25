@@ -186,13 +186,16 @@ class RegisterBody(BaseModel):
     invite_code: str | None = Field(None, max_length=128)
 
 
-def _auth_throttle(session: AsyncSession) -> SqlAuthThrottle:
+def _auth_throttle(
+    session: AsyncSession, *, defer_cleanup: bool = False
+) -> SqlAuthThrottle:
     return SqlAuthThrottle(
         session,
         retention_hours=settings.auth_throttle_retention_hours,
         cleanup_interval_seconds=settings.auth_throttle_cleanup_interval_seconds,
         cleanup_batch_size=settings.auth_throttle_cleanup_batch_size,
         cleanup_max_batches=settings.auth_throttle_cleanup_max_batches,
+        defer_cleanup=defer_cleanup,
     )
 
 
@@ -212,17 +215,18 @@ def _user_login_policy() -> LoginThrottlePolicy:
 
 
 def _user_refresh_policy() -> AttemptPolicy:
-    """刷新失败的锁定预算：直接复用登录的**单 IP** 那组数值，不新增配置项。
+    """刷新失败的锁定预算：独立配置项（`USER_REFRESH_IP_*`），不再蹭登录的单 IP 数值。
 
-    理由：两者检测的是同一件事——同一来源反复出示无效凭证。刷新没有账号维度可分
-    （未知票拿不到 user），只有 IP；计数 key 用 `user-refresh:ip:*` 独立命名空间，
-    所以刷失败不会锁掉登录、登录失败也不会把刷新一起锁掉（反之亦然，见
-    `domain/throttle.user_refresh_ip_key`）。
+    计数 key 用 `user-refresh:ip:*` 独立命名空间，刷失败不会锁掉登录、登录失败也不会
+    把刷新一起锁掉（反之亦然，见 `domain/throttle.user_refresh_ip_key`）。默认值与登录
+    相同（20 次 / 15 分钟窗口 / 锁 15 分钟），但运维可单独收紧刷新而不动登录。
+    同出口 IP（NAT / CGNAT）共享这份计数；锁定期内**有效票照常轮换**——429 预检排在
+    票据判定之后，只拦无效 / 重放尝试（`docs/security.md` §一）。
     """
     return AttemptPolicy(
-        max_attempts=settings.user_login_ip_max_attempts,
-        window_minutes=settings.user_login_window_minutes,
-        lock_minutes=settings.user_login_lock_minutes,
+        max_attempts=settings.user_refresh_ip_max_attempts,
+        window_minutes=settings.user_refresh_ip_window_minutes,
+        lock_minutes=settings.user_refresh_ip_lock_minutes,
     )
 
 
@@ -412,12 +416,19 @@ async def refresh(request: Request, response: Response):
       不能撤了没账。
     - **只有 `rotated` 再出示算盗用**（分流在 `user_sessions._is_rotated_reuse`）：登出 /
       退出所有设备 / 改口令 / 停用之后的旧票只是凭证过期，回普通 401，不写疑似盗用审计。
+      族已被撤干净后的重复重放（`revoke_family` 撤到 0 行）同样回普通 401——一次盗用
+      只告警一次，按条数起阈值的告警才不被重复项污染。
     - **每个失败响应都清 Cookie**：靠 `RefreshRejected.response_headers()` 带上清除头。
       在 `raise` 路径上，注入的 `response` 对象不会进最终响应（FastAPI 只在正常返回时
       合并它的头），所以必须挂在异常上，否则废票留在浏览器里被反复重放。
-    - **失败按来源 IP 节流**：复用 `auth_throttle` 既有设施与登录的单 IP 预算
-      （`_user_refresh_policy()`），超限回 429 + `Retry-After`。没带 Cookie 的空手请求
-      不计数——那是「不曾登录」的形态，计入只会让 NAT 出口把自己人的刷新锁掉。
+    - **失败按来源 IP 节流**：`auth_throttle` 独立预算（`_user_refresh_policy()`，
+      `USER_REFRESH_IP_*`），超限回 429 + `Retry-After`。预检排在**票据判定之后**：
+      锁定只拦无效 / 重放尝试，同出口 IP（NAT / CGNAT）上别人乱试不会让持有效票的
+      用户静默续期失败（那会让前端把所有人踢回登录页）。没带 Cookie 的空手请求不计数。
+      重用分支的撤销与审计不管是否锁定都照常落库——锁定期内 attacker 的族照撤。
+    - **计数用 `defer_cleanup=True`**：走到 `record_failure` 时本 session 已有业务写入
+      （撤销 / 审计），此时触发节流清扫会把半截事务 `commit()` 掉；清扫让给 login /
+      register 那些「进路由尚无业务写入」的调用点（见 `SqlAuthThrottle`）。
     """
     plain = request.cookies.get(REFRESH_COOKIE_NAME, "").strip()
     if not plain:
@@ -431,15 +442,10 @@ async def refresh(request: Request, response: Response):
     ip_token = opaque_ip(ip, secret=settings.auth_throttle_ip_secret)
     throttle_key = user_refresh_ip_key(ip_token)
     now = now_utc()
-    rejected: TokenError | None = None
+    rejected: Exception | None = None
     cause: BaseException | None = None
     async with session_scope() as session:
-        throttle = _auth_throttle(session)
-        locked = await throttle.locked_until(throttle_key, now=now)
-        if locked is not None:
-            raise rate_limited_error(
-                "刷新过于频繁，请稍后再试", seconds_until(locked, now)
-            )
+        throttle = _auth_throttle(session, defer_cleanup=True)
         uc = RefreshUserSession(
             SqlUserSession(session),
             SqlIdentityRepository(session),
@@ -466,15 +472,27 @@ async def refresh(request: Request, response: Response):
                     },
                 ),
             )
-            await throttle.record_failure(
-                throttle_key, policy=_user_refresh_policy(), now=now
-            )
-            rejected, cause = RefreshRejected(REFRESH_FAILED_MESSAGE), ev
+            locked = await throttle.locked_until(throttle_key, now=now)
+            if locked is not None:
+                rejected, cause = rate_limited_error(
+                    "刷新过于频繁，请稍后再试", seconds_until(locked, now)
+                ), ev
+            else:
+                await throttle.record_failure(
+                    throttle_key, policy=_user_refresh_policy(), now=now
+                )
+                rejected, cause = RefreshRejected(REFRESH_FAILED_MESSAGE), ev
         except TokenError as exc:
-            await throttle.record_failure(
-                throttle_key, policy=_user_refresh_policy(), now=now
-            )
-            rejected, cause = RefreshRejected(exc.message, detail=exc.detail), exc
+            locked = await throttle.locked_until(throttle_key, now=now)
+            if locked is not None:
+                rejected, cause = rate_limited_error(
+                    "刷新过于频繁，请稍后再试", seconds_until(locked, now)
+                ), exc
+            else:
+                await throttle.record_failure(
+                    throttle_key, policy=_user_refresh_policy(), now=now
+                )
+                rejected, cause = RefreshRejected(exc.message, detail=exc.detail), exc
     # 故意不在成功时 `clear(throttle_key)`：登录会清（成功证明这是本人），刷新不清——
     # 浏览器每 15 分钟自动刷一次，若刷成功就清零，同一 IP 上的攻击计数几乎永远攒不到
     # 上限，节流形同虚设。窗口自然过期即可（`auth_throttle_retention_hours` 负责清扫）。
