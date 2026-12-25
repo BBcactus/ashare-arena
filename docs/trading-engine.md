@@ -2,7 +2,7 @@
 title: 撮合引擎
 aliases: [Trading Engine, 撮合]
 status: stable
-updated: 2026-12-25
+updated: 2026-12-26
 tags: [doc/reference, domain/trading]
 code_anchor: [backend/app/trading]
 ---
@@ -350,6 +350,7 @@ T+1 解锁是日初作业，不再与连续竞价共用同一道时段闸：09:1
 09:25:10 的日任务把 09:15–09:25 竞价池里的委托按**真实开盘价**（auction_daily 优先、live quote 兜底，缺价写 gap 不自算）一次性撮合，账务复用 `settle_fills`（`match_type=open_auction`）。事务形态（A1 评审 F1）：
 
 - **一 code 一事务**：同一只票的本轮成交、台账行与事件在同一事务提交；单与单之间只 `flush()`（让后一单的账户/持仓列读看到前一单的写入），批次末尾一次 commit。异常整批回滚（`execute` 按 code 捕获、记 `auction.settle_failed:batch` 缺口、继续下一 code），库里不会出现「trade 已落、结算台账缺失」的半成品。
+- **汇总只报已提交的批次（A1 第 4 轮 P2-C）**：`AuctionSettleSummary` 的 `filled_orders/filled_qty/skipped/gaps/prices` 按 code 先写**批次暂存**，只有该 code 的事务 `commit()` 成功才合并进对外汇总（`_merge_settle_summary`）。回滚的批次零落库，就必须在汇总里也不存在——否则返回给 admin 任务/日志的计数与 `oms_trade` 对不上（台账都没落，汇总却报 2 笔成交），且 `prices`/`gaps` 会替一轮根本没生效的结算说话。该 code 的失败由 `except` 补一条 `auction.settle_failed:batch` 缺口如实反映。用例 `tests/test_trading_auction_settlement_retry_db.py::test_auction_record_failure_reports_no_uncommitted_counts`（注入 `upsert_auction_settlement` 抛错，落在「成交已 flush、批次未 commit」之后）。
 - **台账状态机**：`oms_auction_settlement.status` 三态——`settled`（本轮无待重试缺口）/ `partial`（本轮有 `auction.account_busy` / `auction.settle_failed` / `auction.settle_no_fill` 待重试缺口）/ `gap`（拿不到开盘价）。**只有 `settled` 短路重跑**；partial/gap 的 code 重跑（任务补跑 / admin 触发）会继续结剩余委托，`filled_orders/filled_qty` 跨轮累计、与真实 trade 对齐。`auction.settle_terminated`（R1）是**非重试注记**：委托在 `settle_fills` 内被试验预算守卫（item 635）或策略执行守卫（item 641）终止时，`cancel_open_buy_orders` 复用结算手上的同一领域对象走 `enter_terminal(CANCELLED)`，`auction_pending` 已按不变式清零——结算侧**不得回写** pending（终态行不在 `clear_auction_pending` 清理范围，回写即永久污染竞价池索引、回执自相矛盾），该缺口只进台账 `gap` 文案、不阻断 `settled`。
 - **重试幂等**：已成交委托 `auction_pending` 只在 `settle_fills` 真产生 fill 时清除（零成交回滚标记、订单留在竞价池），重跑由 pending 列表天然排除 + `oms_trade (order_id) WHERE match_type='open_auction'` 唯一索引兜底，不会二次成交。
 - **事件**：`trading.auction_settled` 每轮按账户发，dedupe 带 `status` 与**内容版本** `settle_revision`（`auction_settled:{date}:{code}:{account}:{status}:{revision}`，R2/P3-1）——revision 由回执可观察内容（status、定盘价、**竞价量额与来源**、code 级累计计数、本账户本轮成交、gap 集合）取 sha1 摘要：**累计计数 / gap 集合 / 账户结果 / 量额来源任一真的变化才换版本**（partial→partial 补进账、`auction_daily` 原地重采改量额都再叫醒一次），内容零变化的重跑同 key、被事件中枢 `on_conflict_do_nothing` 幂等吞掉，不刷屏。用内容摘要而非进程内轮次计数：计数器重启归零会破「同内容重放」幂等，持久化列又要迁移。
@@ -647,6 +648,23 @@ sequenceDiagram
    语义自相矛盾）；`new_remaining > 0` 仍完整过版本闸（fail-closed 不变）。这是对
    #473 策略闸与 F4 交互回归的必要适配，用例
    `tests/test_trading_replace_strategy_close_db.py`。
+   **试验预算闸同口径（A1 第 4 轮 P2-A）**：`_authorize_trial`（item 635）对
+   `new_remaining=0` 也走零敞口旁路——不进预算暂停/耗尽/限额判定、不让守卫代撤在途买单
+   （收口的撤单与解冻由本函数下方分支自己做），试验归属三列随单透传；否则预算一暂停，
+   收口请求先被守卫撤单再抛 Conflict，F4 路径在试验单上直接不可用。
+   **旁路只豁免「新增买入敞口」校验，归属完整性闸保留（A1 第 4 轮 P2-B）**：策略归属三列
+   `strategy_rule_id/strategy_version_id/strategy_signal_id` 在 `oms_order` 与迁移里都可空、
+   仓储直映射也不校验，所以零剩余旁路仍要求**要么全空**（存量/手工无归因单，透传不改变行为）
+   **要么全齐**，只缺若干列按 `strategy.guard_unavailable` 拒（与 `_authorize_strategy`
+   同码同口径）——旁路不是把脏归属续到下一张单的口子。
+   **守卫撤单范围（A1 第 4 轮 P2-A）**：`SqlTrialBudgetGuard.authorize_order` 在
+   `budget.status != "active"` 分支只撤「本次请求对应的那条在途买单」（改单经
+   `current_order` 传入原单；下单路径尚无订单，一条都不撤），不再按 `trial_budget_id`
+   批量撤同预算其它在途买单（此前一次被拒的改单会连带撤掉兄弟单，并把撤销与
+   `replace_order rejected` 审计一起提交，属跨单副作用）；预算整体撤单仍由状态迁移入口
+   负责（手动 pause/retire、`_stop_budget`、`expire_if_due`、`allow_buy_settlement`，
+   见 `docs/trial-budget.md` §3/§8）。用例
+   `tests/test_trading_replace_trial_close_db.py`（暂停/耗尽两态参数化 + `>0` 反例）。
 2. 新单 `filled_qty/filled_amount` **继承旧单**（累计成交不丢、最低佣金不重复收），
    `origin="replace"`、`replaces_order_id=旧单`、`submitted_at=now`，队列字段全空
    （**失去时间优先**，只改量不改价也一样）。新单不发 `submitted` 事件。
