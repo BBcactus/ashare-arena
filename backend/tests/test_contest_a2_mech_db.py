@@ -34,6 +34,7 @@ from sqlalchemy import select, text
 from app.competition.application.audit import AuditRegistrar
 from app.competition.application.contest_autonomy import ContestSessionClose
 from app.competition.application.contests import (
+    ApproveEntry,
     CancelContest,
     GetLeaderboard,
     RejectEntry,
@@ -68,6 +69,8 @@ from tests.test_contest_batch_jobs_db import (
     _SpyDirectory,
     _SpyTrading,
 )
+from tests.test_contest_entry_fee_pool import FEE
+from tests.test_contest_entry_fee_pool import _create_contest as _create_fee_contest
 from tests.test_contest_settlement_db import (
     INITIAL,
     _create_running_contest,
@@ -664,7 +667,7 @@ async def test_leaderboard_gives_a_rank_to_the_flat_entry() -> None:
 # ---------------------------------------------------------------- F5
 
 
-async def _insert_pending_entry(contest_id: int) -> int:
+async def _insert_pending_entry(contest_id: int, agent_id=PENDING_AGENT) -> int:
     async with session_scope() as session:
         entry_id = (
             await session.execute(
@@ -672,7 +675,7 @@ async def _insert_pending_entry(contest_id: int) -> int:
                     "INSERT INTO contest_entry (contest_id, agent_id, status) "
                     "VALUES (:cid, :aid, 'pending') RETURNING id"
                 ),
-                {"cid": contest_id, "aid": PENDING_AGENT},
+                {"cid": contest_id, "aid": agent_id},
             )
         ).scalar_one()
         await session.commit()
@@ -970,3 +973,52 @@ async def test_reject_entry_audit_rolls_back_with_status() -> None:
         assert await _event_count("contest.entry_rejected", contest_id) == 0
     finally:
         await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+async def test_approve_entry_audit_rolls_back_contest_side() -> None:
+    """N2 红→绿（同族三处补全）：审批审计写失败 → 赛事侧账态整体回滚。
+
+    资金前置链用 `test_contest_entry_fee_pool` 的现成真夹具搭（真 agent + 本金池
+    `INITIAL+FEE` + `applying` 未开赛赛 + pending 报名行 + 真 `TradingAccountAdapter`），
+    不 fake、不跳步。断言钉赛事侧（与审计同一个事务）：报名仍 pending、`account_id` 仍空、
+    奖金池未加、`contest.entry_approved` 事件零条、审计零行。
+
+    **边界（与 F1 结算侧同型，即 roadmap P1-1 登记的那条）**：扣报名费与建户注资发生在
+    adapter 自己的 `trading_repo_scope()` 独立事务里，赛事侧回滚时它们已提交；重试审批
+    按业务键净额收敛（`ensure_pool_funds` 的 P2-D 补差 + fee/capital dedupe），本用例
+    不假装两侧原子，也不对资金侧下断言。
+
+    注入（红点）：摘除 `ApproveEntry` 的审计块（退回「路由在 commit 后另提」的旧形态）
+    → 赛事侧照常提交，用例红在 `entry_status == "pending"`。
+    """
+    seeded = await _seed_agent(pool_available=INITIAL + FEE)
+    contest_id = 0
+    try:
+        # `started=False`：`phase()==applying` 才过审批闸门（开赛后审批 409）。
+        contest_id = await _create_fee_contest(started=False)
+        entry_id = await _insert_pending_entry(contest_id, seeded.agent_id)
+        with pytest.raises(RuntimeError, match="simulated audit write failure"):
+            async with session_scope() as session:
+                await ApproveEntry(
+                    _FailAudit(session),
+                    SqlAgentDirectory(),
+                    _trading(),
+                    _registrar("admin.contest.entry_approve", contest_id),
+                ).execute(contest_id=contest_id, entry_id=entry_id)
+        assert await _entry_status(contest_id, seeded.agent_id) == "pending", (
+            "审计写失败时审批必须整体回滚，不能留下无审计的 active + 入池"
+        )
+        async with session_scope() as session:
+            account_id = (
+                await session.execute(
+                    text("SELECT account_id FROM contest_entry WHERE id = :e"),
+                    {"e": entry_id},
+                )
+            ).scalar_one()
+        assert account_id is None, "回滚后报名不能绑上比赛账户"
+        _status, pool = await _contest_status_and_pool(contest_id)
+        assert pool == Decimal("0.00"), "奖金池累加必须随赛事侧一起回滚"
+        assert await _event_count("contest.entry_approved", contest_id) == 0
+        assert await _audit_details("admin.contest.entry_approve", contest_id) == []
+    finally:
+        await _drop([contest_id], seeded)
