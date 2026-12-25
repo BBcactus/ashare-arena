@@ -1936,18 +1936,31 @@ async def replace_order(
             now=now,
             account=account,
         )
-        strategy_attribution = await _authorize_strategy(
-            strategy_guard,
-            account_id=account.id,
-            agent_id=order.agent_id,
-            side=side,
-            code=code,
-            strategy_rule_id=order.strategy_rule_id,
-            strategy_version_id=order.strategy_version_id,
-            strategy_signal_id=order.strategy_signal_id,
-            now=now,
-            account=account,
-        )
+        # 策略版本闸门（item 641 S3）：只拦「新增买入敞口」。A1 第 3 轮 P2：
+        # `new_remaining == 0`（改量到已成交量）= 「只取消剩余敞口」的收口动作，
+        # 与上方 F4 对 `_buy_risk_gates` 的例外同一口径（docs/trading-engine.md
+        # §9.4）——零剩余没有可被版本闸门约束的「新买的部分」，版本 paused/retired
+        # 也放行，归属三列随单透传；`new_remaining > 0` 仍完整过版本闸门
+        # （fail-closed 语义不变，见 `tests/test_trading_replace_strategy_close_db.py`）。
+        if new_remaining == 0:
+            strategy_attribution = {
+                "strategy_rule_id": order.strategy_rule_id,
+                "strategy_version_id": order.strategy_version_id,
+                "strategy_signal_id": order.strategy_signal_id,
+            }
+        else:
+            strategy_attribution = await _authorize_strategy(
+                strategy_guard,
+                account_id=account.id,
+                agent_id=order.agent_id,
+                side=side,
+                code=code,
+                strategy_rule_id=order.strategy_rule_id,
+                strategy_version_id=order.strategy_version_id,
+                strategy_signal_id=order.strategy_signal_id,
+                now=now,
+                account=account,
+            )
 
         if order.filled_qty == qty:
             new_status = OrderStatus.FILLED

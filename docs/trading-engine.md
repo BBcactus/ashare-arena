@@ -640,6 +640,12 @@ sequenceDiagram
    拦它只会逼用户改走撤单。`new_remaining > 0` 仍全量过闸。
    改卖单不经过买入 `_buy_risk_gates`，仅在锁内可卖/申报校验后过
    `min_sell_amount`（按改后剩余量 × 新限价；剩余 0 不判），拒单不持久化新单、旧单不变。
+   **策略版本闸门同口径（A1 第 3 轮 P2）**：`_authorize_strategy`（item 641 S3）同样
+   只拦「新增买入敞口」——`new_remaining=0` 的零剩余收口跳过版本闸、策略归属三列
+   随单透传（版本 paused/retired 也放行；否则 F4 的收口路径被策略闸拦死，与撤单
+   语义自相矛盾）；`new_remaining > 0` 仍完整过版本闸（fail-closed 不变）。这是对
+   #473 策略闸与 F4 交互回归的必要适配，用例
+   `tests/test_trading_replace_strategy_close_db.py`。
 2. 新单 `filled_qty/filled_amount` **继承旧单**（累计成交不丢、最低佣金不重复收），
    `origin="replace"`、`replaces_order_id=旧单`、`submitted_at=now`，队列字段全空
    （**失去时间优先**，只改量不改价也一样）。新单不发 `submitted` 事件。

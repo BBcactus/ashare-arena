@@ -467,6 +467,9 @@ owner 拍板接通成**真总开关**：关着时**平台触发的下单全部�
   改买单同理（A1 评审 F4）：`new_remaining=0` 的改量等于「只取消剩余敞口」，是收口而不是新增
   买入敞口，不进入 `min_order_amount` / `buy_time_window` 等新增敞口闸门，直接按 FILLED 收口；
   `new_remaining > 0` 仍按 `新限价 × 剩余量` 全量过闸（见 `docs/trading-engine.md` §9.4）。
+  策略版本闸门（item 641 S3）同口径（A1 第 3 轮 P2）：`new_remaining=0` 的零剩余收口
+  跳过 `_authorize_strategy`、归属三列随单透传，`new_remaining > 0` 仍完整过版本闸门；
+  这是对 #473 策略闸顺序的必要适配，否则收口路径与撤单语义自相矛盾。
 - **买入时间窗口径（item 582）**：`start`/`end` 严格 `HH:MM`（两位小时两位分钟，北京时间
   00:00–23:59），必填且 `start < end`，不支持跨午夜；非法 422 `rule.invalid_params`。
   判定取 `RuleContext.now`（应用层传 `now`，缺省 `now_cn()`），转北京时间后截断到分钟比较
