@@ -75,13 +75,37 @@ class RefreshReuseDetected(Exception):
 
     抛出时整族撤销已在当前事务内 flush（未提交）：调用方必须**先写审计再一起
     commit**，然后按 401 处理；审计写失败让撤销一起回滚（宁可没撤成，不能撤了没账）。
+
+    `live_rows` 是补撤确认轮触顶后族内仍剩的活行数（正常恒为 0）。非 0 意味着有
+    请求在持续并发插入新链——把残量带进审计供值守判读，而不是静默当已撤干净。
     """
 
-    def __init__(self, *, user_id: UUID, family_id: UUID, revoked_rows: int) -> None:
+    def __init__(
+        self,
+        *,
+        user_id: UUID,
+        family_id: UUID,
+        revoked_rows: int,
+        live_rows: int = 0,
+    ) -> None:
         self.user_id = user_id
         self.family_id = family_id
         self.revoked_rows = revoked_rows
+        self.live_rows = live_rows
         super().__init__(f"refresh reuse detected (family={family_id})")
+
+
+@dataclass(frozen=True, slots=True)
+class FamilyRevoke:
+    """一次「撤族 + 确认」的结果：累计撤销行数、确认后族内仍活的行数。"""
+
+    revoked: int
+    live_rows: int
+
+
+#: 整族撤销的确认轮上限。每轮 = 一条新语句 = 一个新快照，能看见上一轮快照之后
+#: 并发提交的行；正常 1~2 轮收敛（评审 P1 的交错只需第 2 轮），触顶即异常竞争。
+_FAMILY_REVOKE_PASSES = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +193,29 @@ class RefreshUserSession:
     access_ttl_minutes: float
     refresh_ttl_days: float
 
+    async def _revoke_family_confirmed(
+        self, family_id: UUID, *, now: datetime
+    ) -> FamilyRevoke:
+        """整族撤销并**确认**族内确实没有活链；返回累计撤销行数与残留活行。
+
+        为什么不能只信一次 `revoke_family` 的返回行数：READ COMMITTED 下每条语句
+        只看自己的快照，并发事务在本快照之后插入并提交的后代对这行 `UPDATE` 不可见
+        （评审 P1 实机复现：事务 A 换发出 R3 未提交，事务 B 重放旧票被行锁阻塞，
+        A 提交后 B 的撤族返回 0 行、R3 保持 active）。也不能改用
+        `SELECT ... FOR UPDATE`——行锁只能锁**已存在**的行，锁不住尚未可见的未来
+        INSERT；唯一收口办法是 0 行之后拿**新快照**再数一遍、有活行就补撤。
+        """
+        total = 0
+        live = 0
+        for _ in range(_FAMILY_REVOKE_PASSES):
+            total += await self.sessions.revoke_family(
+                family_id, reason=SessionRevokeReason.REUSE_DETECTED, now=now
+            )
+            live = await self.sessions.count_active_in_family(family_id, now=now)
+            if live == 0:
+                break
+        return FamilyRevoke(revoked=total, live_rows=live)
+
     async def execute(
         self, *, refresh_token: str, now: datetime | None = None
     ) -> IssuedSession:
@@ -184,19 +231,21 @@ class RefreshUserSession:
                 # 换发是正常轮换，换完再拿旧票来刷，说明票被复制了，整族撤销（含此刻
                 # 还活着的那条新链）并抛错交路由写审计。并发双花也落这条：两只请求重叠
                 # 时由下面 `revoke_by_id` 的返回值判出，那时重新读到的原因同样是 rotated。
-                revoked = await self.sessions.revoke_family(
-                    row.family_id, reason=SessionRevokeReason.REUSE_DETECTED, now=now
-                )
-                if revoked == 0:
+                outcome = await self._revoke_family_confirmed(row.family_id, now=now)
+                if outcome.revoked == 0 and outcome.live_rows == 0:
                     # 族已被此前某笔撤销（含同一轮并发的胜者、或对同一张票的上一次重放）
-                    # 撤干净：这次什么都没撤掉，盗用信号已经**记过一次**了。再抛重用事件
-                    # 会让每次重放各写一条审计——按条数起阈值的告警把一次盗用计成 N 条。
-                    # 按普通 401 收；真正撤到族的第一笔仍走下面的事件分支（判据：首次撤
-                    # 族必告警，见 test_repeated_replay_of_rotated_ticket_alerts_only_once）。
+                    # 撤干净，且确认轮没有看见任何并发新插入的活链：这次什么都没撤掉，
+                    # 盗用信号已经**记过一次**了。再抛重用事件会让每次重放各写一条审计
+                    # ——按条数起阈值的告警把一次盗用计成 N 条。按普通 401 收；真正撤到
+                    # 族的第一笔仍走下面的事件分支（判据：首次撤族必告警，见
+                    # test_repeated_replay_of_rotated_ticket_alerts_only_once）。
                     raise TokenError(REFRESH_FAILED_MESSAGE)
                 await self.sessions.mark_used(row.id, now=now)
                 raise RefreshReuseDetected(
-                    user_id=row.user_id, family_id=row.family_id, revoked_rows=revoked
+                    user_id=row.user_id,
+                    family_id=row.family_id,
+                    revoked_rows=outcome.revoked,
+                    live_rows=outcome.live_rows,
                 )
             # 族早已因**正常操作**整体撤销（登出 / 退出所有设备 / 改口令 / 管理员停用，
             # 或此前的重用检测）：那个设备只是凭证过期了，不是盗用信号——普通 401，
@@ -226,16 +275,18 @@ class RefreshUserSession:
             # 信号，正常撤销原因只是普通 401。无论哪种都绝不签发新票。
             current = await self.sessions.get_by_refresh_hash(digest)
             if current is not None and _is_rotated_reuse(current):
-                revoked = await self.sessions.revoke_family(
-                    row.family_id, reason=SessionRevokeReason.REUSE_DETECTED, now=now
-                )
-                if revoked == 0:
-                    # 同上：并发落败方看到的族已被胜者撤空，本笔什么都没撤，按普通
-                    # 401 收，不再重复告警；胜者那一笔照常 `revoked_rows >= 1` 落审计。
+                outcome = await self._revoke_family_confirmed(row.family_id, now=now)
+                if outcome.revoked == 0 and outcome.live_rows == 0:
+                    # 同上：并发落败方看到的族已被胜者撤空、确认轮也没有新的活链，
+                    # 本笔什么都没撤，按普通 401 收，不再重复告警；胜者那一笔照常
+                    # `revoked_rows >= 1` 落审计。
                     raise TokenError(REFRESH_FAILED_MESSAGE)
                 await self.sessions.mark_used(row.id, now=now)
                 raise RefreshReuseDetected(
-                    user_id=row.user_id, family_id=row.family_id, revoked_rows=revoked
+                    user_id=row.user_id,
+                    family_id=row.family_id,
+                    revoked_rows=outcome.revoked,
+                    live_rows=outcome.live_rows,
                 )
             raise TokenError(REFRESH_FAILED_MESSAGE)
         await self.sessions.mark_used(row.id, now=now)

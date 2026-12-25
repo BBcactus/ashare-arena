@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.identity.domain.session import SessionRevokeReason, UserSession
@@ -117,6 +117,19 @@ class SqlUserSession:
             .values(revoked_at=now, revoke_reason=reason.value)
         )
         return int(result.rowcount or 0)
+
+    async def count_active_in_family(self, family_id: UUID, *, now: datetime) -> int:
+        """族内活行数，口径与 `UserSession.active_at` 一致：未撤销且 refresh 未过期。"""
+        result = await self._session.execute(
+            select(func.count())
+            .select_from(UserSessionRow)
+            .where(
+                UserSessionRow.family_id == family_id,
+                UserSessionRow.revoked_at.is_(None),
+                UserSessionRow.expires_at > now,
+            )
+        )
+        return int(result.scalar_one())
 
     async def revoke_all_for_user(
         self, user_id: UUID, *, reason: SessionRevokeReason, now: datetime

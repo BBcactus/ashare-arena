@@ -157,7 +157,12 @@ from app.shared.kernel.capabilities import (
     effective_capabilities,
 )
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.errors import InvalidArgument, NotFound, Unauthorized
+from app.shared.kernel.errors import (
+    InvalidArgument,
+    NotFound,
+    RateLimited,
+    Unauthorized,
+)
 from app.shared.kernel.jwt import TokenError, decode_token
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
 from app.shared.kernel.proxy_trust import trusts_forwarded_headers
@@ -307,6 +312,37 @@ class RefreshRejected(TokenError):
         return {"Set-Cookie": _refresh_clear_cookie_header()}
 
 
+class RefreshRateLimited(RateLimited):
+    """`/auth/refresh` 锁定期内被节流（429）：除 `Retry-After` 外同样清掉浏览器里那张 refresh Cookie。
+
+    此前两个锁定分支直接回 `rate_limited_error(...)` 的裸 `RateLimited`，而它的
+    `response_headers()` 只有 `Retry-After`——「每个失败响应都清 Cookie」在 429 分支
+    漏了：旧票留在浏览器里，锁定期过后又被自动重放，继续喂重用检测的误报放大器。
+    子类只加清除头，不改 429 状态码、`auth.rate_limited` 错误码与 `Retry-After`，
+    前端契约不动（`auth.rate_limited` 不在 `SESSION_INVALID_CODES`，429 不触发登出跳转）。
+    """
+
+    def response_headers(self) -> dict[str, str]:
+        headers = super().response_headers()
+        headers["Set-Cookie"] = _refresh_clear_cookie_header()
+        return headers
+
+
+def refresh_rate_limited_error(message: str, retry_after_seconds: int) -> RefreshRateLimited:
+    """与 `auth_guard.rate_limited_error` 同字段（code/detail/retry_after），只换返回类型。
+
+    不复用那个工厂再「给 RateLimited 挂头」：那会把 refresh 专属的 Cookie 口径
+    泄进共享内核的错误类，其它 429（注册 / MCP 配对）没有这张 Cookie，头就成了空头承诺。
+    """
+    seconds = max(1, int(retry_after_seconds))
+    return RefreshRateLimited(
+        message,
+        code="auth.rate_limited",
+        detail={"retry_after_seconds": seconds},
+        retry_after=seconds,
+    )
+
+
 class MyAgentBody(BaseModel):
     name: str = Field(..., min_length=1, max_length=64)
     role: str = Field(..., min_length=1, max_length=64)
@@ -409,23 +445,27 @@ async def login(request: Request, response: Response, body: LoginBody):
 async def refresh(request: Request, response: Response):
     """refresh 轮换（同族继承）；已换发票被再次出示 → 整族撤销 + 审计（盗用信号）。
 
-    四条口径写在一起，改一条要一起看：
+    五条口径写在一起，改一条要一起看：
 
     - **审计与撤销同一事务**：`RefreshReuseDetected` 抛出时撤销已 flush 未提交，这里补
       审计（和失败计数）后随本事务一起 commit；审计写失败则撤销一起回滚——宁可没撤成，
       不能撤了没账。
     - **只有 `rotated` 再出示算盗用**（分流在 `user_sessions._is_rotated_reuse`）：登出 /
       退出所有设备 / 改口令 / 停用之后的旧票只是凭证过期，回普通 401，不写疑似盗用审计。
-      族已被撤干净后的重复重放（`revoke_family` 撤到 0 行）同样回普通 401——一次盗用
-      只告警一次，按条数起阈值的告警才不被重复项污染。
-    - **每个失败响应都清 Cookie**：靠 `RefreshRejected.response_headers()` 带上清除头。
-      在 `raise` 路径上，注入的 `response` 对象不会进最终响应（FastAPI 只在正常返回时
-      合并它的头），所以必须挂在异常上，否则废票留在浏览器里被反复重放。
+      族已被撤干净后的重复重放同样回普通 401——但「撤干净」由 `_revoke_family_confirmed`
+      的确认轮判定（`revoke_family` 单次撤到 0 行且新快照下族内确无活链），一次盗用只告警
+      一次，按条数起阈值的告警才不被重复项污染；若确认轮发现并发插入的活后代，则视为首次
+      重用、补撤并告警（评审 P1）。
+    - **每个失败响应都清 Cookie**：靠 `RefreshRejected` / `RefreshRateLimited` 的
+      `response_headers()` 带上清除头。在 `raise` 路径上，注入的 `response` 对象不会进
+      最终响应（FastAPI 只在正常返回时合并它的头），所以必须挂在异常上，否则废票留在
+      浏览器里被反复重放。
     - **失败按来源 IP 节流**：`auth_throttle` 独立预算（`_user_refresh_policy()`，
-      `USER_REFRESH_IP_*`），超限回 429 + `Retry-After`。预检排在**票据判定之后**：
-      锁定只拦无效 / 重放尝试，同出口 IP（NAT / CGNAT）上别人乱试不会让持有效票的
-      用户静默续期失败（那会让前端把所有人踢回登录页）。没带 Cookie 的空手请求不计数。
-      重用分支的撤销与审计不管是否锁定都照常落库——锁定期内 attacker 的族照撤。
+      `USER_REFRESH_IP_*`），超限回 429 + `Retry-After`（`RefreshRateLimited` 同样带清除头）。
+      预检排在**票据判定之后**：锁定只拦无效 / 重放尝试，同出口 IP（NAT / CGNAT）上别人
+      乱试不会让持有效票的用户静默续期失败（那会让前端把所有人踢回登录页）。没带 Cookie
+      的空手请求不计数。重用分支的撤销与审计不管是否锁定都照常落库——锁定期内 attacker
+      的族照撤。
     - **计数用 `defer_cleanup=True`**：走到 `record_failure` 时本 session 已有业务写入
       （撤销 / 审计），此时触发节流清扫会把半截事务 `commit()` 掉；清扫让给 login /
       register 那些「进路由尚无业务写入」的调用点（见 `SqlAuthThrottle`）。
@@ -468,13 +508,14 @@ async def refresh(request: Request, response: Response):
                     detail={
                         "family_id": str(ev.family_id),
                         "revoked_rows": ev.revoked_rows,
+                        "live_rows": ev.live_rows,
                         "ip_token": ip_token,
                     },
                 ),
             )
             locked = await throttle.locked_until(throttle_key, now=now)
             if locked is not None:
-                rejected, cause = rate_limited_error(
+                rejected, cause = refresh_rate_limited_error(
                     "刷新过于频繁，请稍后再试", seconds_until(locked, now)
                 ), ev
             else:
@@ -485,7 +526,7 @@ async def refresh(request: Request, response: Response):
         except TokenError as exc:
             locked = await throttle.locked_until(throttle_key, now=now)
             if locked is not None:
-                rejected, cause = rate_limited_error(
+                rejected, cause = refresh_rate_limited_error(
                     "刷新过于频繁，请稍后再试", seconds_until(locked, now)
                 ), exc
             else:

@@ -129,6 +129,14 @@ class UserSessionPort(Protocol):
         """撤销整族（登出 all / 重用检测 / 改口令）；返回撤销行数。"""
         ...
 
+    async def count_active_in_family(self, family_id: UUID, *, now: datetime) -> int:
+        """族内仍可换新票的行数（未撤销且 refresh 未过期）。
+
+        给「撤族返回 0 行」的判定做二次确认：READ COMMITTED 下一条 `UPDATE` 只看
+        自己的语句快照，并发事务随后插入并提交的后代不在这次的可见范围里。
+        """
+        ...
+
     async def revoke_all_for_user(
         self, user_id: UUID, *, reason: SessionRevokeReason, now: datetime
     ) -> int:
