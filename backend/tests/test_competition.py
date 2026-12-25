@@ -1639,6 +1639,32 @@ async def test_update_contest_locks_end_date_after_settling() -> None:
     assert renamed["end_date"] == end.isoformat()
 
 
+async def test_update_contest_locks_end_date_when_cancelled() -> None:
+    """CANCELLED 也是终态：改 end_date → 422（F-A12）；名称等其余字段照常可改。
+
+    已取消赛事的榜单按 `trade_date <= end_date` 读冻结快照，终态后改 end_date
+    等于改写「定格榜单能看到哪些快照」，与 F6 锁 SETTLING/FINISHED/ARCHIVED 同源。
+    """
+    repo = FakeContestRepo()
+    created = await _make_contest(repo)
+    cid = created["id"]
+    end = previous_trading_day(_today_cn())
+    repo.contests[cid].start_date = end - timedelta(days=10)
+    repo.contests[cid].end_date = end
+    repo.contests[cid].status = ContestStatus.CANCELLED
+
+    with pytest.raises(InvalidArgument) as caught:
+        await UpdateContest(repo).execute(
+            contest_id=cid, end_date=end + timedelta(days=1)
+        )
+    assert caught.value.code == "contest.end_date_locked"
+    assert caught.value.detail["phase"] == "cancelled"
+
+    renamed = await UpdateContest(repo).execute(contest_id=cid, name="取消后改名")
+    assert renamed["name"] == "取消后改名"
+    assert renamed["end_date"] == end.isoformat()
+
+
 async def test_update_contest_can_still_change_end_date_while_running() -> None:
     repo = FakeContestRepo()
     created = await _make_contest(repo)
