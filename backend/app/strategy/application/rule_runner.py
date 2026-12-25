@@ -33,19 +33,19 @@ from app.shared.kernel.time import is_continuous_trading, to_cn
 from app.strategy.domain.rule import StrategyRule, StrategyRuleVersion
 from app.strategy.domain.rule_condition import condition_outcome
 from app.strategy.domain.rule_features import (
-    FEATURE_CATALOG_VERSION,
     FeatureFrame,
     compute_features,
     feature_frame_from_ring_entry,
 )
 from app.strategy.domain.rule_gate import (
     SHADOW_SIGNAL_LEG,
+    build_market_ctx,
     build_shadow_snapshot,
     gate_is_active,
     signal_idempotency_key,
     truncate_skip_sample,
 )
-from app.strategy.domain.rule_spec import DSL_VERSION, in_entry_window
+from app.strategy.domain.rule_spec import in_entry_window
 
 logger = logging.getLogger(__name__)
 
@@ -189,6 +189,9 @@ class TickStats:
     skipped_reasons: dict[str, int] = field(default_factory=dict)
     deferred_versions: int = 0
     invariant_errors: int = 0
+    placed: int = 0
+    rejected: int = 0
+    auto_stopped: int = 0
 
     def skip(self, reason: str, count: int = 1) -> None:
         self.skipped_reasons[reason] = self.skipped_reasons.get(reason, 0) + count
@@ -296,8 +299,10 @@ class StrategyRuleRunner:
         facts_factory: Callable[[Any], ShadowFactsPort] | None = None,
         monotonic: Callable[[], float] | None = None,
         temperature_provider: Callable[..., Any] | None = None,
+        live_executor: Any | None = None,
     ) -> None:
         self._session_scope = session_scope
+        self._live_executor = live_executor
         self._ring_provider = ring_provider
         self._settings = settings or app_settings
         self._clock = clock or (lambda: datetime.now(UTC))
@@ -306,6 +311,16 @@ class StrategyRuleRunner:
         self._monotonic = monotonic or time.monotonic
         self._temperature_provider = temperature_provider
         self._last_skip_log_at: dict[tuple[int, str], float] = {}
+        self._runtime: dict[str, Any] = {
+            "ring_available": None,
+            "last_tick_at": None,
+            "last_tick_ms": None,
+            "last_status": None,
+        }
+
+    def runtime_snapshot(self) -> dict[str, Any]:
+        """最近一拍运行态（供 #17 strategy-health 只读展示）。"""
+        return dict(self._runtime)
 
     def _make_repo(self, session: Any) -> ShadowRepoPort:
         if self._repo_factory is not None:
@@ -393,8 +408,11 @@ class StrategyRuleRunner:
 
     async def run_tick(self) -> dict[str, Any]:
         if not self._settings.strategy_rules_enabled:
+            self._runtime["last_status"] = "feature_disabled"
             return {"status": "feature_disabled"}
         if not self._settings.quote_stream_enabled:
+            self._runtime["last_status"] = "quote_stream_disabled"
+            self._runtime["ring_available"] = False
             logger.warning(
                 "strategy_rule_runner.quote_stream_disabled strategy_rules_enabled=true but "
                 "quote_stream_enabled=false — 影子评估跳过（只保留门槛接口）"
@@ -404,24 +422,38 @@ class StrategyRuleRunner:
         if not is_trading_day(to_cn(now).date()) or not is_continuous_trading(now):
             # 设计 §6.5：非交易日/非连续竞价（09:30–11:30、13:00–14:57 之外）
             # ring 无新帧，runner 直接结束一拍，不评估不写信号。
+            self._runtime["last_status"] = "ring_unavailable"
+            self._runtime["ring_available"] = False
             return {"status": "ring_unavailable"}
         ring = self._ring()
         if ring is None:
+            self._runtime["last_status"] = "ring_unavailable"
+            self._runtime["ring_available"] = False
             return {"status": "ring_unavailable"}
         last_frame = getattr(ring, "last_frame", None)
         if callable(last_frame):
             last_frame = last_frame()
         if last_frame is None:
+            self._runtime["last_status"] = "ring_unavailable"
+            self._runtime["ring_available"] = False
             return {"status": "ring_unavailable"}
 
         async with self._session_scope() as session:
             try:
                 if not await self._try_lock(session):
+                    self._runtime["last_status"] = "advisory_skipped"
                     return {"status": "advisory_skipped"}
+                started = time.perf_counter()
                 stats = await self._evaluate(session, ring)
                 commit = getattr(session, "commit", None)
                 if callable(commit):
                     await commit()
+                self._runtime["ring_available"] = True
+                self._runtime["last_status"] = "ok"
+                self._runtime["last_tick_at"] = to_cn(now).isoformat()
+                self._runtime["last_tick_ms"] = int(
+                    max(0.0, time.perf_counter() - started) * 1000
+                )
                 return {
                     "status": "ok",
                     "versions": stats.versions,
@@ -431,6 +463,9 @@ class StrategyRuleRunner:
                     "skipped": stats.skipped_reasons,
                     "deferred_versions": stats.deferred_versions,
                     "invariant_errors": stats.invariant_errors,
+                    "placed": stats.placed,
+                    "rejected": stats.rejected,
+                    "auto_stopped": stats.auto_stopped,
                 }
             except Exception:
                 rollback = getattr(session, "rollback", None)
@@ -452,8 +487,11 @@ class StrategyRuleRunner:
         trade_date = to_cn(now).date()
         deadline = self._monotonic() + float(settings.strategy_rule_runner_tick_budget_seconds)
         versions = await repo.list_shadow_versions()
-        stats.versions = len(versions)
-        if not versions:
+        active_versions: list[tuple[StrategyRule, StrategyRuleVersion]] = []
+        if self._live_executor is not None and hasattr(repo, "list_active_versions"):
+            active_versions = await repo.list_active_versions()
+        stats.versions = len(versions) + len(active_versions)
+        if not versions and not active_versions:
             return stats
         kill_switch = await facts.kill_switch_enabled()
         account_switch_cache: dict[Any, bool] = {}
@@ -465,11 +503,30 @@ class StrategyRuleRunner:
         all_codes = sorted(
             {
                 str(code)
-                for _rule, version in versions
+                for _rule, version in [*versions, *active_versions]
                 for code in (((version.spec or {}).get("universe") or {}).get("codes") or ())
             }
         )
         temperature, temperature_gaps = await self._resolve_temperature(now, all_codes)
+
+        if active_versions:
+            await self._evaluate_live(
+                session=session,
+                repo=repo,
+                facts=facts,
+                stats=stats,
+                active_versions=active_versions,
+                ring=ring,
+                now=now,
+                trade_date=trade_date,
+                kill_switch=kill_switch,
+                account_switch_cache=account_switch_cache,
+                temperature=temperature,
+                temperature_gaps=temperature_gaps,
+                lookback=lookback,
+                quote_max_age=quote_max_age,
+                deadline=deadline,
+            )
 
         for rule, version in versions:
             if self._monotonic() > deadline:
@@ -508,6 +565,95 @@ class StrategyRuleRunner:
                     repo, rule=rule, version=version, now=now
                 )
         return stats
+
+    async def _evaluate_live(
+        self,
+        *,
+        session: Any,
+        repo: Any,
+        facts: Any,
+        stats: TickStats,
+        active_versions: list[tuple[StrategyRule, StrategyRuleVersion]],
+        ring: Any,
+        now: datetime,
+        trade_date: date,
+        kill_switch: bool,
+        account_switch_cache: dict[Any, bool],
+        temperature: Mapping[str, Any] | None,
+        temperature_gaps: list[str],
+        lookback: int,
+        quote_max_age: float,
+        deadline: float,
+    ) -> None:
+        """`active` 版本实盘路径（S3）：委托注入的 `StrategyRuleLiveExecutor`。
+
+        逐版本 SAVEPOINT 隔离（§6.1）：一版本 DB 异常只回滚该版本、计入
+        `invariant_errors`，同拍其它版本与 S2 影子评估仍可提交；每拍实时回写
+        `strategy_daily_state.duration_ms_*`。本方法不直接引用任何交易用例。
+        """
+        executor = self._live_executor
+        if executor is None:
+            return
+        settings = self._settings
+        begin_nested = getattr(session, "begin_nested", None)
+        for rule, version in active_versions:
+            if self._monotonic() > deadline:
+                stats.deferred_versions += 1
+                continue
+            try:
+                if callable(begin_nested):
+                    async with begin_nested():
+                        live = await executor.evaluate_version(
+                            repo=repo,
+                            facts=facts,
+                            rule=rule,
+                            version=version,
+                            ring=ring,
+                            now=now,
+                            trade_date=trade_date,
+                            kill_switch=kill_switch,
+                            account_switch_cache=account_switch_cache,
+                            settings=settings,
+                            temperature=temperature,
+                            temperature_gaps=temperature_gaps,
+                            lookback=lookback,
+                            quote_max_age=quote_max_age,
+                            stats=stats,
+                            deadline=deadline,
+                            monotonic=self._monotonic,
+                        )
+                else:
+                    live = await executor.evaluate_version(
+                        repo=repo,
+                        facts=facts,
+                        rule=rule,
+                        version=version,
+                        ring=ring,
+                        now=now,
+                        trade_date=trade_date,
+                        kill_switch=kill_switch,
+                        account_switch_cache=account_switch_cache,
+                        settings=settings,
+                        temperature=temperature,
+                        temperature_gaps=temperature_gaps,
+                        lookback=lookback,
+                        quote_max_age=quote_max_age,
+                        stats=stats,
+                        deadline=deadline,
+                        monotonic=self._monotonic,
+                    )
+                for reason, count in (getattr(live, "skipped", None) or {}).items():
+                    stats.skip(reason, count)
+            except Exception:
+                stats.invariant_errors += 1
+                await self._record_invariant_error(
+                    repo, rule=rule, version=version, now=now
+                )
+                logger.exception(
+                    "strategy_rule_runner.live_version_failed rule_id=%s version=%s",
+                    rule.id,
+                    version.version,
+                )
 
     async def _record_invariant_error(
         self,
@@ -801,39 +947,13 @@ class StrategyRuleRunner:
                 fire_seq=fire_seq,
                 leg=trigger_leg,
             )
-            market_value = (
-                _score_for(temperature.get("market_temperature_score"), code_str)
-                if temperature is not None
-                else None
+            market_ctx = build_market_ctx(
+                temperature=temperature,
+                code=code_str,
+                features=features,
+                temperature_gaps=temperature_gaps,
+                frame_lookback_seconds=float(settings.strategy_frame_lookback_seconds),
             )
-            sector_value = (
-                _score_for(temperature.get("sector_temperature_score"), code_str)
-                if temperature is not None
-                else None
-            )
-            stock_value = (
-                _score_for(temperature.get("stock_microstructure_score"), code_str)
-                if temperature is not None
-                else None
-            )
-            if stock_value is None:
-                # 无 633 provider 时个股微观分仍由回放/实时同源的可见帧纯函数算出
-                stock_value = features.get("stock_microstructure_score")
-                if isinstance(stock_value, Decimal):
-                    stock_value = str(stock_value)
-            market_ctx: dict[str, Any] = {
-                "market_temperature_score": market_value,
-                "sector_temperature_score": sector_value,
-                "stock_microstructure_score": stock_value,
-                "feature_catalog_version": FEATURE_CATALOG_VERSION,
-                "dsl_version": DSL_VERSION,
-                "frame_lookback_seconds": float(settings.strategy_frame_lookback_seconds),
-                "temperature_source": (
-                    (temperature.get("source") if isinstance(temperature, Mapping) else None)
-                    or ("unavailable" if temperature is None else "633")
-                ),
-                "temperature_gaps": list(temperature_gaps),
-            }
             snapshot = build_shadow_snapshot(
                 quote=_quote_snapshot(latest),
                 features=features,

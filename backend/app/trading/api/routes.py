@@ -398,6 +398,7 @@ async def replace_order(
             limit_up_history=container.limit_up_history,
             scene_memory=container.scene_memory,
             trial_guard=getattr(repo, "trial_guard", None),
+            strategy_guard=getattr(repo, "strategy_guard", None),
         )
     return api_ok(result.to_dict())
 
@@ -461,6 +462,7 @@ async def place_order(request: Request, body: PlaceOrderBody, identity: AgentIde
             limit_up_history=container.limit_up_history,
             scene_memory=container.scene_memory,
             trial_guard=getattr(repo, "trial_guard", None),
+            strategy_guard=getattr(repo, "strategy_guard", None),
         )
     return api_ok(result.to_dict())
 
