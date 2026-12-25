@@ -64,7 +64,6 @@ seed / cleanup / 行情假源复用 `tests/test_competition_audit_p2b2_db.py` �
 from __future__ import annotations
 
 import uuid
-from tests.calendar_fixtures import close_round_gate
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
@@ -80,6 +79,7 @@ from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.core.config import settings
 from app.shared.infra.db import session_scope
 from app.shared.kernel.time import CN_TZ
+from tests.calendar_fixtures import close_round_gate
 from tests.test_competition_audit_p2b2_db import (
     _cleanup,
     _count_selects,

@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import uuid
-from tests.calendar_fixtures import close_round_gate
 from collections.abc import AsyncIterator
 from datetime import date, timedelta
 from decimal import Decimal
@@ -43,6 +42,7 @@ from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.core.config import settings
 from app.shared.infra.db import session_scope
 from app.shared.kernel.time import now_cn, trade_date_of
+from tests.calendar_fixtures import close_round_gate
 
 LOOP_SCOPE = "session"
 pytestmark = pytest.mark.asyncio(loop_scope=LOOP_SCOPE)

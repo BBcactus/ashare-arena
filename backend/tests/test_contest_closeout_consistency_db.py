@@ -19,7 +19,6 @@ seed/cleanup 复用 `test_contest_entry_fee_pool` 与 `test_contest_settlement_d
 from __future__ import annotations
 
 import uuid
-from tests.calendar_fixtures import close_round_gate
 from decimal import Decimal
 
 import pytest
@@ -36,6 +35,7 @@ from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.core.config import settings
 from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import Conflict, DataUnavailable
+from tests.calendar_fixtures import close_round_gate
 from tests.test_contest_entry_fee_pool import (
     FEE,
     INITIAL,

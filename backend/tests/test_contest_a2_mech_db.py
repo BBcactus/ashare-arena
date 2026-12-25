@@ -1543,7 +1543,6 @@ async def _money_route_rolls_back_when_audit_write_fails(
     **赛事侧**整体回滚 + 审计零行，钱侧自愈由既有净额幂等/重试路径负责，
     不在本片扩大。
     """
-    tag = f"fa6{route}-{uuid.uuid4().hex[:6]}"
     joiner = await _seed_agent(pool_available=INITIAL + FEE)
     contest_id = 0
     try:
