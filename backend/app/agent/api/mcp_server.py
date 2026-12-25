@@ -385,6 +385,8 @@ CODE_HINT: dict[str, str] = {
     "strategy.state_conflict": "当前状态或前置条件不满足：看 error.detail.unmet 列出未满足项（门槛/影子资格/预算/版本上限）并按提示补齐",
     "strategy.switch_blocked": "总闸拦截（kill_switch / 账户策略开关 / agent autoexec）：先解除对应开关再启用",
     "strategy.signal.invalid_filter": "signals 过滤参数非法：status 取 claimed/shadow/placed/rejected/error，mode 取 live/shadow，trade_date 为 YYYY-MM-DD",
+    "strategy.signal_not_found": "策略信号不存在或不属于该规则版本；先 strategy_rule_signals 查该版本的信号 id（跨版本/跨规则一律 404）",
+    "strategy.stats.invalid_filter": "统计区间参数非法：start_date/end_date 为 YYYY-MM-DD、start_date ≤ end_date、区间最宽 366 天",
     "strategy.gate.invalid_request": "start_date/end_date 需为 YYYY-MM-DD 且 start ≤ end",
     "strategy.gate.invalid_range": "回放区间非法：起始日晚于结束日",
     "strategy.gate.no_trading_days": "回放区间内没有交易日：换 start_date/end_date 或核对交易日历",
@@ -6009,6 +6011,115 @@ async def strategy_rule_retire(
 async def strategy_rule_health() -> dict[str, Any]:
     try:
         return await _request("GET", "/api/v1/strategy/strategy-health")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+MAX_SIGNAL_TOOL_LIMIT = 50
+
+
+async def _resolve_rule_version(rule_id: int, version: int | None) -> int:
+    """`version` 省略时取规则当前版本号（读 `GET /rules/{id}` 的 `fact.current_version`）。"""
+    if version is not None:
+        return version
+    detail = await _request("GET", f"/api/v1/strategy/rules/{rule_id}")
+    fact = detail.get("fact") if isinstance(detail, dict) else None
+    current = fact.get("current_version") if isinstance(fact, dict) else None
+    if current is None:
+        raise ArenaError(
+            f"策略规则 {rule_id} 暂无当前版本",
+            code="strategy.rule_version_not_found",
+        )
+    return int(current)
+
+
+@server.tool(
+    description="列出某条策略规则某版本的信号（只读，按 id 倒序）；影子/实盘触发、下单、拒单都落在这里。"
+    "何时用：盘后复盘策略为何没下单（看 rejected + reject_code）、看影子触发、找 signal_id 查详情。"
+    "参数：rule_id 必填；version 缺省取当前版本；status 可选（claimed/shadow/placed/rejected/error）；"
+    "mode 可选（live/shadow）；code 可选（证券代码）；trade_date 可选（YYYY-MM-DD）；"
+    "limit 默认 50（超过 50 按 50 截断，返回 fact.truncated=true）；offset 默认 0。"
+    "返回：fact.rule_id、fact.version、fact.items[]（含 features/snapshot/reject_code/as_of/order_id 等）、"
+    "fact.total、fact.limit、fact.offset、fact.truncated；无信号时 items 为空数组。"
+    "失败：strategy.rule_not_found / strategy.rule_version_not_found、strategy.signal.invalid_filter 按提示改正。"
+)
+async def strategy_rule_signals(
+    rule_id: Annotated[int, Field(description="策略规则 id", ge=1)],
+    version: Annotated[
+        int | None, Field(description="规则版本号；缺省取当前版本", ge=1)
+    ] = None,
+    status: Annotated[
+        str | None, Field(description="按状态过滤：claimed/shadow/placed/rejected/error")
+    ] = None,
+    mode: Annotated[str | None, Field(description="按模式过滤：live/shadow")] = None,
+    code: Annotated[str | None, Field(description="按证券代码过滤")] = None,
+    trade_date: Annotated[str | None, Field(description="按交易日过滤 YYYY-MM-DD")] = None,
+    limit: Annotated[
+        int,
+        Field(description="每页条数（默认 50；超过 50 按 50 截断并置 fact.truncated=true）", ge=1, le=200),
+    ] = MAX_SIGNAL_TOOL_LIMIT,
+    offset: Annotated[int, Field(description="分页偏移（≥0）", ge=0)] = 0,
+) -> dict[str, Any]:
+    try:
+        resolved = await _resolve_rule_version(rule_id, version)
+        capped = min(limit, MAX_SIGNAL_TOOL_LIMIT)
+        params: dict[str, Any] = {"limit": capped, "offset": offset}
+        if status is not None:
+            params["status"] = status
+        if mode is not None:
+            params["mode"] = mode
+        if code is not None:
+            params["code"] = code
+        if trade_date is not None:
+            params["trade_date"] = trade_date
+        data = await _request(
+            "GET",
+            f"/api/v1/strategy/rules/{rule_id}/versions/{resolved}/signals",
+            params=params,
+        )
+        fact = data.get("fact") if isinstance(data, dict) else None
+        if isinstance(fact, dict):
+            fact["version"] = resolved
+            shown = len(fact.get("items") or [])
+            total = int(fact.get("total") or 0)
+            fact["truncated"] = limit > MAX_SIGNAL_TOOL_LIMIT or (offset + shown) < total
+        return data
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="按交易日聚合某条策略规则某版本的运行统计（只读）：信号/发单/拒单/成交/退出/影子/覆盖率/未触发原因。"
+    "何时用：看策略某天评估了多少、为什么没触发（skips 原因计数）、成交与已实现盈亏、影子进度。"
+    "参数：rule_id 必填；version 缺省取当前版本；start_date/end_date 可选（严格 YYYY-MM-DD，含端点，区间最宽 366 天含首尾；只传一侧时另一侧按该版本数据覆盖边界补齐后仍受 366 天上限）。"
+    "返回：fact.days[]（按交易日升序：signals（live/shadow/placed_legs/reject_codes）、fills、exits、stats（覆盖率与影子）、"
+    "skips[]）、fact.totals、fact.day_count；缺数据的来源保持 null 不补 0；区间内无记录时 fact.days=[] 且 gap 说明原因。"
+    "失败：strategy.rule_not_found / strategy.rule_version_not_found、strategy.stats.invalid_filter 按提示改正。"
+)
+async def strategy_rule_stats(
+    rule_id: Annotated[int, Field(description="策略规则 id", ge=1)],
+    version: Annotated[
+        int | None, Field(description="规则版本号；缺省取当前版本", ge=1)
+    ] = None,
+    start_date: Annotated[
+        str | None, Field(description="统计开始日，严格 YYYY-MM-DD（含）；只传一侧时结束日取数据覆盖边界")
+    ] = None,
+    end_date: Annotated[
+        str | None, Field(description="统计结束日，严格 YYYY-MM-DD（含）；只传一侧时开始日取数据覆盖边界")
+    ] = None,
+) -> dict[str, Any]:
+    try:
+        resolved = await _resolve_rule_version(rule_id, version)
+        params: dict[str, Any] = {}
+        if start_date is not None:
+            params["start_date"] = start_date
+        if end_date is not None:
+            params["end_date"] = end_date
+        return await _request(
+            "GET",
+            f"/api/v1/strategy/rules/{rule_id}/versions/{resolved}/stats",
+            params=params,
+        )
     except ArenaError as exc:
         return _gap(exc)
 
