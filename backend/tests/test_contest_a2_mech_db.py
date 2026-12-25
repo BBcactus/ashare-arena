@@ -1404,15 +1404,23 @@ async def test_prize_split_sum_over_one_rejected_at_boundary() -> None:
     旧实现按 float 和比 `1.0001` 容差，这类「校验能过、逐档量化后超发」的比例能落库
     （池 100.00 发 33.34×3=100.02，真金超发）。入口（新建）从此不留容差；
     存量容差行的发钱兜底见下一条硬闸用例。
+
+    `finally` 的清理不是摆设：红相取证要摘掉 `contests.py:238` 的校验重跑，那时这里会
+    真的建出一场 running 赛事，留在共享测试库里就会顶红 `test_competition_audit_p2b_db`
+    对 running 全集的精确相等断言（全量首轮那条红就是这么来的）。
     """
-    async with session_scope() as session:
-        with pytest.raises(InvalidArgument) as exc:
-            await CreateContest(SqlContestRepository(session)).execute(
-                name=f"faovp-{uuid.uuid4().hex[:6]}",
-                start_date=now_cn().date(),
-                prize_split=[0.33336, 0.33336, 0.33336],
-            )
-    assert exc.value.code == "contest.prize_split_sum_exceeds_one"
+    tag = f"faovp-{uuid.uuid4().hex[:6]}"
+    try:
+        async with session_scope() as session:
+            with pytest.raises(InvalidArgument) as exc:
+                await CreateContest(SqlContestRepository(session)).execute(
+                    name=tag,
+                    start_date=now_cn().date(),
+                    prize_split=[0.33336, 0.33336, 0.33336],
+                )
+        assert exc.value.code == "contest.prize_split_sum_exceeds_one"
+    finally:
+        await _cleanup(tag, [])
 
 
 async def test_settlement_blocks_quantized_overpay_before_any_credit() -> None:
