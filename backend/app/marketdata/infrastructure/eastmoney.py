@@ -1681,41 +1681,60 @@ class EastmoneyAdapter:
         )
 
     async def _fetch_dragon_tiger(self, trade_date: date) -> list[DragonTiger]:
-        payload = await self._get_json(
-            f"{self._datacenter}/api/data/v1/get",
-            {
-                "reportName": "RPT_DAILYBILLBOARD_DETAILSNEW",
-                "columns": (
-                    "TRADE_ID,SECURITY_CODE,SECURITY_NAME_ABBR,TRADE_DATE,"
-                    "BILLBOARD_NET_AMT,BILLBOARD_BUY_AMT,BILLBOARD_SELL_AMT,"
-                    "EXPLANATION,CLOSE_PRICE,CHANGE_RATE"
-                ),
-                "filter": f"(TRADE_DATE='{trade_date.isoformat()}')",
-                "pageNumber": "1",
-                "pageSize": "500",
-                "sortColumns": "BILLBOARD_NET_AMT",
-                "sortTypes": "-1",
-                "source": "WEB",
-                "client": "WEB",
-            },
-            endpoint="datacenter/RPT_DAILYBILLBOARD_DETAILSNEW",
+        # 第 4 轮评审 P2：旧实现写死 `pageNumber="1"`、`pageSize="500"`，首屏之后
+        # 的行被静默当不存在——与 F1 同一条「把部分当全部」缺陷（东财对该榜没有
+        # ≤500 行的上限承诺），不是分页参数增强。改为复用 `_lhb_rows` 的
+        # 「count + 短页」翻页取尽；首页异常仍保持「未公布」语义抛穿，第 2 页起
+        # 异常/触顶 = 未取尽，除该函数自身 warning 外本入口再点名一次——
+        # `DragonTiger` 列表出口带不了元数据，至少要日志可查，别让调用方拿到
+        # 「看起来完整」的列表。旧请求的 sortColumns=BILLBOARD_NET_AMT 去掉：
+        # 折叠判据已是共享选择器（|净额| 降序 + 候选键升序），与服务端排序无关。
+        rows, exhausted = await self._lhb_rows(
+            "RPT_DAILYBILLBOARD_DETAILSNEW",
+            trade_date,
+            (
+                "TRADE_ID,SECURITY_CODE,SECURITY_NAME_ABBR,TRADE_DATE,"
+                "BILLBOARD_NET_AMT,BILLBOARD_BUY_AMT,BILLBOARD_SELL_AMT,"
+                "EXPLANATION,CLOSE_PRICE,CHANGE_RATE"
+            ),
         )
-        result = (payload or {}).get("result")
-        if result is None:
-            # success=false 或当日未公布
+        if not rows:
+            # success=false / 当日未公布（`_lhb_rows` 首页空 result 返回 ([], True)）。
             raise DataUnavailable(f"{trade_date} 龙虎榜尚未公布或无数据")
-        rows = result.get("data") or []
+        if not exhausted:
+            logger.warning(
+                "dragon-tiger 读侧 %s 未取尽（后续页失败或触翻页上限），"
+                "以下仅为首屏 %s 行折叠结果，不能当完整榜单使用",
+                trade_date,
+                len(rows),
+            )
         as_of = snapshot_as_of(trade_date, dt_time(16, 0))
         ingested = now_utc()
         merged: dict[str, list[tuple[str, DragonTiger]]] = {}
         for row in rows:
             item = self.parse_dragon_tiger(row, trade_date=trade_date, as_of=as_of, ingested_at=ingested)
             tid = str(row.get("TRADE_ID") or "").strip()
-            # 第 3 轮评审 P2：columns 现在带 TRADE_ID，但字段仍可能缺（上游改版/
-            # 空值）。候选键不能退化成空串——同票多榜 |净额| 相等时选择器只剩
-            # 「按输入序」，正是补单#4 要消灭的漂移。缺失时用
-            # `code+EXPLANATION+净额` 的可排序兜底键，行内容不同键必不同，两序一致。
-            candidate_id = tid or f"#{item.code}:{item.reason}:{item.net_buy}"
+            # 第 4 轮评审 P2：兜底键必须是**行内容指纹**。第 3 轮版只用
+            # `code:reason:net_buy`，但 reason 缺→空串、净额缺→Decimal(0)，
+            # 两条同票行都缺 TRADE_ID 且 reason/净额同缺时键完全相同，tie 又退回
+            # 输入序——「行内容不同键必不同」当时并不成立。现指纹纳入
+            # `name / reason / net_buy / buy / sell / close / change`（取本入口
+            # columns 的全部业务列，缺失值统一成空串占位、全 str 无 None 混排）：
+            # 指纹相同 = 这些列全部字段等价，选中哪条在 DragonTiger 上不可分辨，
+            # 结果仍确定；指纹不同 = 键不同，按 trade_id 位升序择一，与输入序无关。
+            candidate_id = tid or "#dt:" + ":".join(
+                str(row.get(key) if row.get(key) is not None else "").strip()
+                for key in (
+                    "SECURITY_CODE",
+                    "SECURITY_NAME_ABBR",
+                    "EXPLANATION",
+                    "BILLBOARD_NET_AMT",
+                    "BILLBOARD_BUY_AMT",
+                    "BILLBOARD_SELL_AMT",
+                    "CLOSE_PRICE",
+                    "CHANGE_RATE",
+                )
+            )
             merged.setdefault(item.code, []).append((candidate_id, item))
         # 补单#4：同票多榜记录折叠走共享选择器（|净额| 降序 + 候选键升序），
         # 不再「严格 abs > 后到者赢」——等绝对净额时旧写法取决于上游返回序。

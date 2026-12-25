@@ -12,6 +12,16 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
 
+### ✅ 已落地：C 路线第 4 轮复评修复——dragon-tiger 读侧翻页取尽与行内容指纹、已发布口径文档扫尾（PR #472 第 4 轮，2026-12-25）
+
+- **P2-1 `get_dragon_tiger` 静默截断（评审改判，从「登记」升「缺陷」）**：`EastmoneyAdapter._fetch_dragon_tiger` 旧写死 `pageNumber=1/pageSize=500`，count>500 时首屏之后的榜单行静默消失——与 F1 同一条「把部分当全部」。修：复用 `_lhb_rows` 的 count+短页翻页取尽（首页异常保持「未公布」抛穿、第 2 页起异常/触顶=未取尽），未取尽时本入口再 `logger.warning` 点名（列表出口带不了元数据，至少日志可查）；旧 `sortColumns=BILLBOARD_NET_AMT` 去除（折叠判据已是共享选择器，与服务端排序无关）。用例 `test_dragon_tiger_entry_paginates_until_count` + `test_dragon_tiger_truncation_is_visible_not_silent`（换回第 3 轮整方法注入双双红；绿：test_lhb_pagination 11 passed）。
+- **P2-2 兜底候选键碰撞**：第 3 轮键 `#code:reason:net` 在 reason→空串、净额→Decimal(0) 的缺失行对上仍然相同，tie 退回输入序（注释「行内容不同键必不同」不成立）。修：兜底键改**行内容指纹**——纳入本入口 columns 全部业务列（code/name/reason/net/buy/sell/close/change），缺失统一空串占位、全 str 无 None 混排；注释改为真话（指纹相同=列全等价=选中不可分辨，仍确定）。用例 `test_dragon_tiger_fallback_key_survives_all_missing_columns`（两行同票、tid/reason/net 全缺、name/close 不同，两输入序断言同名选中；旧键注入实测漂移 `['NAME-A','NAME-B']` 红）。
+- **P2-3 已发布口径文档扫尾**：`docs/data-model.md`「20:30 candidate-rescore 以存在 primary 行为已发布判据」补「且无未收口 `market_data_gap(lhb, partial)`」；`docs/collection-schedule.md` 补扫窗口括注「只数有 primary 行的日期」改「已发布日=有 primary 行且无未收口 partial」；全文再核 `api-reference.md`/`mcp-tools.md` 无同类残留。
+- **P3 `scoring.lhb_primary_published_at` 首句自相矛盾**：`None = 未发布（无 primary 行）` 改「无 primary 行，或存在未收口的 lhb partial 缺口行」，与同段及实现对齐。
+- **登记**：roadmap 三·六 11⑤——dragon-tiger 列表出口修后仍存的边界（真实日榜行数/触顶未对真上游核实、指纹列依赖上游回传、list 出口 partial 仅日志可见、与 batch 出口缓存键不同致双入口同日双爬、合并缓存属后续口径）。
+- **验证**：桩用例三条注入红/还原绿各留痕；定向套件与门禁台账见 worker 报告（容器门禁按主机负载闸门执行）。
+
+
 ### ✅ 已落地：C 路线第 3 轮复评修复——收尾轮终态、TRADE_ID 兜底、读侧 import 分层、列表入口点名与 P3 清账（PR #472 第 3 轮，2026-12-25）
 
 - **P2-1 窗口收尾轮「全失败仍记 ok=True」**：`_run` 只认 `fact["failure"]`，而 `fetch_failed`/`budget` 属可续跑态，sector-flow（17:00 关窗）/lhb（20:00 关窗）整窗失败时 `task_run` 最后一条记「成功」，运维自动判据假绿。修：`tick` 把「当前时点已过 `until` 的放行轮」标成 `window_closing` 传入 `_run`，收尾轮仍未完成 → `ok=False` + error 带最后一轮 skipped/stopped 可定位，`_done` 照旧不置位、缺口行照记、过窗不重排；窗口内中间轮维持 ok（续跑不靠 error 驱动）。用例 `test_window_closing_round_incomplete_records_error_terminal`（注入 `and False` 退回旧行为即红）+ 对照 `test_window_job_midway_success_keeps_ok_and_stops_polling`（注入撤 done 记账 → 收尾轮重复爬上游即红）。

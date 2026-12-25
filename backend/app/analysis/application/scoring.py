@@ -145,7 +145,8 @@ class LhbBackfillPort(Protocol):
         ...
 
     async def lhb_primary_published_at(self, trade_date: date) -> datetime | None:
-        """该日榜单发布时刻 = primary 记录 max(ingested_at)；None = 未发布（无 primary 行）。
+        """该日榜单发布时刻 = primary 记录 max(ingested_at)；None = 未发布（无
+        primary 行，或存在未收口的 lhb partial 缺口行）。
 
         与评分侧 ``lhb_published`` 同一判据（存在 primary 行**且**无未收口的
         ``market_data_gap`` lhb partial 行，C 路线评审 F1）：只有非 primary 行、或

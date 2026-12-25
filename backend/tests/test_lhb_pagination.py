@@ -216,6 +216,84 @@ def _dt_row(trade_id: str | None, code: str, net: str, reason: str) -> dict[str,
     return row
 
 
+async def test_dragon_tiger_entry_paginates_until_count() -> None:
+    """第 4 轮评审 P2：`get_dragon_tiger` 复用 count+短页翻页取尽，不再首屏当完整榜。
+
+    旧形态写死 pageNumber=1/pageSize=500：count=500+23 时后 23 行静默消失。
+    （退回旧实现注入时本用例红：calls 缺第 2 页、行数 23 缺失。）
+    """
+    stub = _Stub()
+    page1 = [_dt_row(f"D{i:04d}", f"{600000 + i}", str(100 + i), "理由") for i in range(LHB_PAGE_SIZE)]
+    page2 = [
+        _dt_row(f"D{LHB_PAGE_SIZE + i:04d}", f"{600000 + LHB_PAGE_SIZE + i}", str(i + 1), "理由")
+        for i in range(23)
+    ]
+    stub.serve(DETAIL_REPORT, 1, page1)
+    stub.serve(DETAIL_REPORT, 2, page2)
+    stub.total(DETAIL_REPORT, LHB_PAGE_SIZE + 23)
+
+    rows = await stub.adapter().get_dragon_tiger(TRADE_DATE)
+
+    assert (DETAIL_REPORT, 1) in stub.calls and (DETAIL_REPORT, 2) in stub.calls
+    assert len(rows) == LHB_PAGE_SIZE + 23
+
+
+async def test_dragon_tiger_truncation_is_visible_not_silent(caplog) -> None:
+    """第 4 轮评审 P2：第 2 页失败 = 未取尽——保留首屏行但 warning 点名「未取尽」。
+
+    列表出口带不了 partial 元数据，至少要日志可查，不能给调用方一个
+    「看起来完整」的列表。（注入撤掉 exhausted 分支的 warning 时第二条断言红。）
+    """
+    import logging
+
+    stub = _Stub()
+    stub.serve(DETAIL_REPORT, 1, [_dt_row("T-1", "600000", "500", "理由甲")])
+    stub.total(DETAIL_REPORT, 600)
+    stub.serve(DETAIL_REPORT, 2, None)  # 第 2 页请求异常
+
+    with caplog.at_level(logging.WARNING, logger="app.marketdata.infrastructure.eastmoney"):
+        rows = await stub.adapter().get_dragon_tiger(TRADE_DATE)
+
+    assert len(rows) == 1  # 首屏行保留（不是整报失败）
+    assert any(
+        "未取尽" in rec.getMessage() and str(TRADE_DATE) in rec.getMessage()
+        for rec in caplog.records
+    ), "dragon-tiger 入口未对未取尽点名（静默截断复发）"
+
+
+async def test_dragon_tiger_fallback_key_survives_all_missing_columns() -> None:
+    """第 4 轮评审 P2：TRADE_ID/reason/净额同缺时兜底键必须仍按行内容区分。
+
+    第 3 轮键 `#code:reason:net` 在这种行对上完全相同（reason→空串、净额→0），
+    tie 又退回输入序。现键取本入口 columns 全部业务列指纹（含 name/close/change），
+    两条都在缺 tid 时选同一行——旧键注入 `#code` 时本用例红（两序结果互反）。
+    """
+    row_a = {
+        "SECURITY_CODE": "600000",
+        "SECURITY_NAME_ABBR": "NAME-A",
+        "CLOSE_PRICE": "10.0",
+        "CHANGE_RATE": "0.0100",
+    }
+    row_b = {
+        "SECURITY_CODE": "600000",
+        "SECURITY_NAME_ABBR": "NAME-B",
+        "CLOSE_PRICE": "10.5",
+        "CHANGE_RATE": "0.0200",
+    }
+    names: list[str] = []
+    for order in ([row_a, row_b], [row_b, row_a]):
+        stub = _Stub()
+        stub.serve(DETAIL_REPORT, 1, list(order))
+        stub.total(DETAIL_REPORT, 2)
+        rows = await stub.adapter().get_dragon_tiger(TRADE_DATE)
+        assert len(rows) == 1
+        names.append(rows[0].name)
+    # 指纹同为空 reason/净额下的 name/close 串：NAME-A 行键更小（A<B）→ 恒选它。
+    assert names[0] == names[1] == "NAME-A", (
+        f"全缺列兜底键碰撞退回输入序：{names}"
+    )
+
+
 async def test_dragon_tiger_requests_trade_id_and_folds_deterministically() -> None:
     """第 3 轮评审 P2：dragon-tiger 读侧 columns 必须带 TRADE_ID；缺字段时兜底键确定。
 
