@@ -26,7 +26,7 @@ import asyncio
 import contextlib
 import json
 import uuid
-from datetime import time, timedelta
+from datetime import date, time, timedelta
 from decimal import Decimal
 
 import pytest
@@ -64,6 +64,7 @@ from app.competition.infrastructure.adapters import SqlAgentDirectory
 from app.competition.infrastructure.models import Contest as ContestRow
 from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.core.config import settings
+from app.marketdata.domain.trading_days import is_trading_day as offline_is_trading_day
 from app.marketdata.domain.trading_days import previous_trading_day
 from app.shared.infra.db import session_scope
 from app.shared.infra.models import AuditLog
@@ -1392,6 +1393,104 @@ async def test_intraday_close_rejected_and_auto_round_still_writes_close() -> No
         assert second["snapshots"] == 1, "闸门没吃掉当天轮次：收盘时刻照常落库"
         rows = await _snapshot_rows(contest_id)
         assert len(rows) == 1 and rows[0]["rank"] == 1
+        assert await _event_count("contest.session_close", contest_id) == 1
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+async def test_registered_session_close_wiring_blocks_intraday_and_lands_close_round(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """七轮 P2（F-A5 接线守卫）：main.py 注册进调度器的就是走闸门的那份 callable。
+
+    上一轮的三条 F-A5 用例各自手工装配 `Job(..., _close_like)`——测试自备替身 callable，
+    所以哪怕把 `main.py` 的注册换成不判闸门的包装、或干脆绕过 `ContestSessionClose`
+    直调落库，全量测试照样绿。守卫缺口在**接线层**，本用例钉接线：调度器里的
+    `contest-session-close` 取自 `app.main.register_contest_session_jobs`（七轮把
+    lifespan 内联注册抽成模块级函数，沿用 `register_t1_roll_job` 的先例），测试调用
+    的就是注册进去的同一 callable，不在测试里复制等价实现。契约两段：
+    1) 盘中（锚定交易日 10:30）`run_now` → `before_reflect_window` 拒绝、快照零行、
+       `contest.session_close` 事件零条、`_done` 不含该 job（被拒轮不得顶掉自动轮）；
+    2) 15:10 对同一调度器走一次 `tick` → 真实收盘快照恰一行（rank=1）、事件恰一条、
+       当天记 done。
+
+    时钟经 `contest_autonomy.now_cn` 注入（注册后的 callable 不带参调 `execute()`，
+    闸门按真实墙钟+离线休市表生效）。锚定日取**今日之后第一个交易日**：既让默认
+    `offline_is_trading_day` 构造性放行（不注开放行参数，闸门连默认路径一起被验），
+    又与手动轮的当日重试账本（记在真实今日）天然隔离，15:10 的自动轮不会被
+    「刚跑过一次」的冷却误拦。赛事窗口起于 date.today()-1、历时 30 天，锚定日必在窗内。
+
+    红证（七轮 §1，取证后已还原）：把 `register_contest_session_jobs` 里收盘注册换成
+    不判闸门的包装（如直调落库或去掉 `before_reflect_window` 早退）→ 本用例第一段
+    先见脏行/缺 skipped 变红；把注册改名或不注册 → `KeyError: contest-session-close` 红。
+    """
+    from types import SimpleNamespace
+
+    import app.competition.application.contest_autonomy as ca
+    from app.main import register_contest_session_jobs
+
+    day = date.today() + timedelta(days=1)
+    while not offline_is_trading_day(day):
+        day += timedelta(days=1)
+
+    tag = f"fa5wire-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    clock = {"moment": combine_cn(day, time(10, 30))}
+    monkeypatch.setattr(ca, "now_cn", lambda: clock["moment"])
+    try:
+        seeded = await _seed_agents(tag, 1)
+        contest_id = await _create_fee_contest(started=True)
+        await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+
+        class _NoQuotes:
+            """空行情替身：本造数每账户一股持仓，返回 {} 走「整批不可用→降级 last_price」，
+            收盘轮仍应恰好落一行——行情缺失不是闸门的豁免，也不该吃掉自动轮。"""
+
+            async def quotes(self, codes):
+                return {}
+
+        scheduler = DataScheduler(settings, _Market(True))  # type: ignore[arg-type]
+        # 只保留赛事事件源两条：内置采集任务与本次守卫无关（照 `_scheduler()` 清默认表的先例）。
+        scheduler._jobs = [
+            job for job in scheduler._jobs if job.name.startswith("contest-session-")
+        ]
+        register_contest_session_jobs(
+            scheduler, SimpleNamespace(market=_NoQuotes()), settings
+        )
+        jobs = {job.name: job for job in scheduler._jobs}
+        assert jobs["contest-session-open"].at == time(9, 15)
+        assert jobs["contest-session-close"].at == time(15, 10)
+        assert jobs["contest-session-close"].daily_retry_backoff, (
+            "续排预算随注册一并接上（A2 三轮 P3-i 口径），不能被接线弄丢"
+        )
+
+        entry = await scheduler.run_now("contest-session-close")
+        fact = entry["result"]
+        assert await _snapshot_rows(contest_id) == [], (
+            "盘中拒绝必须零写入——这条对替身 callable 也成立，对注册的实现才证明接线没绕门"
+        )
+        assert await _event_count("contest.session_close", contest_id) == 0
+        assert fact.get("skipped") == SKIP_BEFORE_REFLECT, (
+            "注册进调度器的 callable 必须自带盘中闸门：拒绝形态缺席=注册被换成了无闸门包装"
+        )
+        assert "contest-session-close" not in scheduler._done
+
+        # 自动轮只看收盘：盘前那条共享装配，其 09:15 轮次不在本用例范围，标记为当天已完成。
+        scheduler._done["contest-session-open"] = day
+        clock["moment"] = combine_cn(day, time(15, 10))
+        started = await scheduler.tick(now=combine_cn(day, time(15, 10)))
+        assert started == ["contest-session-close"]
+
+        for _ in range(2000):
+            await asyncio.sleep(0.01)
+            if not scheduler._running:
+                break
+        assert not scheduler._running, "收盘轮未在预期内结束"
+        assert scheduler._done.get("contest-session-close") == day
+        rows = await _snapshot_rows(contest_id)
+        assert len(rows) == 1 and rows[0]["rank"] == 1, (
+            "闸门没吃掉当天轮次：15:10 的自动轮照常写真收盘值"
+        )
         assert await _event_count("contest.session_close", contest_id) == 1
     finally:
         await _cleanup(tag, [contest_id] if contest_id else [])
