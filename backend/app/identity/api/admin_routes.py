@@ -181,7 +181,13 @@ async def login(body: LoginBody, request: Request, response: Response):
                     ),
                     action="admin.login.failed",
                     result="rejected",
-                    detail={"username": body.username, "reason": exc.code, **exc.detail},
+                    detail={
+                        "username": body.username,
+                        # `audit_reason` 是用例内部属性（如停用账号的 "disabled"），
+                        # 只进审计；HTTP 响应用户看不到（对外统一 401 文案，BF2）。
+                        "reason": getattr(exc, "audit_reason", None) or exc.code,
+                        **exc.detail,
+                    },
                 ),
             )
             await session.commit()

@@ -60,6 +60,46 @@ S2_ACTIONS: dict[str, tuple[str, str]] = {
     "activate": ("shadow", "active"),
 }
 
+#: S3 执行层状态转换（设计 §5.2 #8–#11）：暂停 / 恢复 / 退役 / 自动停用 / 降级 standby。
+S3_TRANSITIONS: frozenset[tuple[str, str]] = S2_TRANSITIONS | frozenset(
+    {
+        ("active", "paused"),
+        ("standby", "paused"),
+        ("paused", "active"),
+        ("standby", "active"),
+        ("auto_stopped", "active"),
+        ("active", "auto_stopped"),
+        ("active", "standby"),
+        ("validated", "retired"),
+        ("replay_checked", "retired"),
+        ("shadow", "retired"),
+        ("active", "retired"),
+        ("paused", "retired"),
+        ("standby", "retired"),
+        ("auto_stopped", "retired"),
+        ("draft", "retired"),
+    }
+)
+
+#: S3 动作 → (from, to)；`pause` 同时允许 active/standby，`resume` 允许 paused/standby/auto_stopped。
+S3_ACTIONS: dict[str, tuple[str, str]] = {
+    **S2_ACTIONS,
+    "pause": ("active", "paused"),
+    "resume": ("paused", "active"),
+    "standby": ("active", "standby"),
+    "auto_stop": ("active", "auto_stopped"),
+    "retire": ("active", "retired"),
+}
+
+#: 各动作允许的来源状态集合（一个动作对多个起点时以此为准）。
+S3_ACTION_SOURCES: dict[str, frozenset[str]] = {
+    "pause": frozenset({"active", "standby"}),
+    "resume": frozenset({"paused", "standby", "auto_stopped"}),
+    "standby": frozenset({"active"}),
+    "auto_stop": frozenset({"active"}),
+    "retire": frozenset(STATUSES) - {TERMINAL_STATUS},
+}
+
 #: 启用动作（§5.2 #7）允许的来源状态：shadow/standby/auto_stopped/paused → active。
 ACTIVATE_SOURCES: frozenset[str] = frozenset({"shadow", "standby", "auto_stopped", "paused"})
 
@@ -113,6 +153,14 @@ def next_status(current: str, action: str) -> str:
                 detail={"action": action, "from": current, "to": "active"},
             )
         return "active"
+    if action in S3_ACTION_SOURCES:
+        sources = S3_ACTION_SOURCES[action]
+        if current not in sources:
+            raise RuleStateInvalidTransition(
+                f"当前状态 {current} 不允许动作 {action}",
+                detail={"action": action, "from": current, "to": S3_ACTIONS[action][1]},
+            )
+        return S3_ACTIONS[action][1]
     transition = S2_ACTIONS.get(action)
     if transition is None:
         raise RuleStateInvalidTransition(
@@ -147,6 +195,9 @@ __all__ = [
     "S1_TRANSITIONS",
     "S2_ACTIONS",
     "S2_TRANSITIONS",
+    "S3_ACTIONS",
+    "S3_ACTION_SOURCES",
+    "S3_TRANSITIONS",
     "STATUSES",
     "TERMINAL_STATUS",
     "RuleStateInvalidTransition",

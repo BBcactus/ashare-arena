@@ -237,6 +237,7 @@ from app.shared.kernel.time import is_continuous_trading, is_open_auction, now_c
 from app.shared.net.loop_errors import install_loop_exception_handler
 from app.strategy.api.routes import router as strategy_router
 from app.strategy.api.rule_routes import router as strategy_rule_router
+from app.strategy.application.rule_live import StrategyRuleLiveExecutor
 from app.strategy.application.rule_runner import StrategyRuleRunner
 from app.strategy.infrastructure.seed import seed_presets
 from app.system.api.admin_audit_routes import router as admin_audit_router
@@ -1186,11 +1187,21 @@ async def lifespan(app: FastAPI):
             if marketdata.strategy_temperature_provider is not None
             else None
         )
+        live_executor = StrategyRuleLiveExecutor(
+            session_scope=session_scope,
+            trading_scope=trading.repo_scope,
+            market=trading.market,
+            settings=settings,
+            protection_health=trading.trigger_engine.health,
+            limit_up_history=trading.limit_up_history,
+            scene_memory=trading.scene_memory,
+        )
         rule_runner = StrategyRuleRunner(
             session_scope,
             ring_provider=lambda: getattr(app.state, "quote_stream_ring", None),
             settings=settings,
             temperature_provider=temperature_provider,
+            live_executor=live_executor,
         )
         app.state.strategy_rule_runner = rule_runner
         scheduler.add_interval_job(

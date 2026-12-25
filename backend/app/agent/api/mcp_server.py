@@ -5917,6 +5917,102 @@ async def strategy_rule_activate(
         return _gap(exc)
 
 
+@server.tool(
+    description="暂停策略规则版本（写）：该版本与同规则 active/standby 一起 active/standby → paused；"
+    "停新开仓，默认 drain-only（已在途 BUY 可成交、退出/OCO 照常），cancel_open_buys=true 才追加"
+    "best-effort 撤未成交 BUY。admin 允许紧急暂停（不做只读 403）。"
+    "何时用：需要临时停新开仓但保留在途单与退出保护时；要永久停用改用 strategy_rule_retire。"
+    "参数：rule_id 必填；version 必填；cancel_open_buys 可选默认 false；reason 可选（≤500 字）。"
+    "返回：fact.status=paused、fact.paused_versions、fact.cancelled_orders（按版本号计撤单数）。"
+    "失败：strategy.feature_disabled 503、strategy.rule_not_found / strategy.rule_version_not_found、"
+    "state.invalid_transition（非 active/standby）、strategy.rule_invalid_key。"
+)
+async def strategy_rule_pause(
+    rule_id: Annotated[int, Field(description="策略规则 id", ge=1)],
+    version: Annotated[int, Field(description="版本号（须为 active/standby）", ge=1)],
+    cancel_open_buys: Annotated[
+        bool, Field(description="是否追加撤该版本未成交 BUY（默认 false=保留在途）")
+    ] = False,
+    reason: Annotated[str | None, Field(description="暂停原因（≤500 字）")] = None,
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "POST",
+            f"/api/v1/strategy/rules/{rule_id}/versions/{version}/pause",
+            json={"cancel_open_buys": cancel_open_buys, "reason": reason},
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="恢复策略规则版本（写）：paused/standby/auto_stopped → active；"
+    "重新校验回放门槛仍有效且未过期、五层总闸（kill_switch/账户开关/agent active+autoexec/预算）"
+    "与全局上限 200；同规则已有其它 active 时本版本回 standby。admin 只读 403。"
+    "何时用：暂停排查后恢复自动执行，或自动停用修复原因后恢复。"
+    "参数：rule_id 必填；version 必填；reason 可选（≤500 字）。"
+    "返回：fact.status（active 或 standby）、fact.activated_at、fact.gate_expires_at、fact.standby。"
+    "失败：strategy.feature_disabled 503、strategy.admin_readonly、state.invalid_transition、"
+    "strategy.gate_expired、strategy.switch_blocked（detail.blocked）、"
+    "strategy.state_conflict（门槛未通过/预算不可用/超上限，detail.unmet）。"
+)
+async def strategy_rule_resume(
+    rule_id: Annotated[int, Field(description="策略规则 id", ge=1)],
+    version: Annotated[int, Field(description="版本号（paused/standby/auto_stopped）", ge=1)],
+    reason: Annotated[str | None, Field(description="恢复原因（≤500 字）")] = None,
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "POST",
+            f"/api/v1/strategy/rules/{rule_id}/versions/{version}/resume",
+            json={"reason": reason},
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="退役策略规则或单个版本（写，不可逆）：任意非 retired → retired；"
+    "单版本传 version，整规则不传；同 auto_stop 撤离（best-effort 撤未成交 BUY + 成交前守卫拒 BUY，"
+    "退出/OCO 保留）。admin 允许紧急退役。"
+    "何时用：策略不再使用、需要终态关闭时；临时停用请用 strategy_rule_pause。"
+    "参数：rule_id 必填；version 可选（缺省整规则）；confirm 必须 true；reason 可选（≤500 字）。"
+    "返回：fact.rule_status、fact.scope、fact.retired_versions、fact.cancelled_orders。"
+    "失败：strategy.feature_disabled 503、strategy.rule.confirm_required 422、strategy.rule_not_found / "
+    "strategy.rule_version_not_found、state.invalid_transition（已 retired）。"
+)
+async def strategy_rule_retire(
+    rule_id: Annotated[int, Field(description="策略规则 id", ge=1)],
+    confirm: Annotated[bool, Field(description="必须显式 true（不可逆终态）")],
+    version: Annotated[int | None, Field(description="仅退役该版本号；缺省整规则", ge=1)] = None,
+    reason: Annotated[str | None, Field(description="退役原因（≤500 字）")] = None,
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "POST",
+            f"/api/v1/strategy/rules/{rule_id}/retire",
+            json={"version": version, "confirm": confirm, "reason": reason},
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="策略执行健康快照（读）：返回总开关、行情环可用性、最近一拍时点/耗时、active/shadow 版本数、"
+    "超时 claimed 信号数、24h 自动停用数、过期门槛数、kill_switch、账户开关开启数、孤儿持仓数与特征目录版本；"
+    "gap 列出配置不一致与 runner 未运行。owner/admin 看全局计数，agent 仅自己可见版本。"
+    "何时用：排查策略为何没有下单/自动停用/是否卡住时。"
+    "参数：无。"
+    "返回：fact 13 字段 + gap + as_of；不写库、不唤醒模型、不新增事件。"
+    "失败：认证/权限失败（401/403）。"
+)
+async def strategy_rule_health() -> dict[str, Any]:
+    try:
+        return await _request("GET", "/api/v1/strategy/strategy-health")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
 def main(argv: list[str] | None = None) -> None:
     """stdio 启动（本机调试；Claude Code / Codex CLI 用的是远程 HTTP 传输）。
 

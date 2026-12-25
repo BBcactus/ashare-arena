@@ -282,10 +282,14 @@ class ActivateRule:
         require_rule_viewer(viewer)
         _ensure_feature_enabled(self._settings)
         now = utcnow()
-        rule = await self._repo.fetch_rule(rule_id)
+        # 锁序 rule 行 FOR UPDATE → 全局 active 上限 advisory lock → version 行
+        rule = await self._repo.fetch_rule(rule_id, for_update=True)
         if rule is None:
             raise RuleNotFound(f"策略规则 {rule_id} 不存在")
         await _WriteAuth(self._facts).check(rule, viewer)
+        acquire_limit = getattr(self._repo, "acquire_active_limit_lock", None)
+        if callable(acquire_limit):
+            await acquire_limit()
         version_row = await self._repo.fetch_version(rule_id, version, for_update=True)
         if version_row is None:
             raise RuleVersionNotFound(f"策略规则 {rule_id} 版本 {version} 不存在")

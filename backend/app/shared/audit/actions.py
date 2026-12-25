@@ -240,6 +240,10 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "strategy.rule.gate_recorded": "记录策略回放门槛",
     "strategy.rule.shadow_entered": "策略版本进入影子观察",
     "strategy.rule.activated": "启用策略规则版本",
+    "strategy.rule.paused": "暂停策略规则版本",
+    "strategy.rule.resumed": "恢复策略规则版本",
+    "strategy.rule.retired": "退役策略规则版本",
+    "strategy.rule.auto_stopped": "策略规则版本自动停用",
     "strategy.account_switch.set": "设置账户策略开关",
     # ---- 选股（一句话请求 → agent 结构化回传，设计 §6）----
     "screen.request.create": "发起一句话选股请求",
