@@ -23,6 +23,7 @@ F2 / F3 用 `test_contest_batch_jobs_db` 的批量作业壳与 `test_competition
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import uuid
 from datetime import time
@@ -36,9 +37,12 @@ from app.competition.application.contest_autonomy import ContestSessionClose
 from app.competition.application.contests import (
     ApproveEntry,
     CancelContest,
+    JoinContest,
     GetLeaderboard,
+    PushContestAnnouncement,
     RejectEntry,
     ScanContestBusts,
+    SetContestPrompt,
     SettleContest,
     TransitionContest,
     _live_rank_key,
@@ -91,6 +95,10 @@ pytestmark = pytest.mark.asyncio(loop_scope="session")
 
 #: 待审批报名用的合成 agent：避开真库里真实 agent，且它不参与估值与发奖。
 PENDING_AGENT = agent_uuid(9_990_201)
+
+#: F-A2 竞态编排：红版资金方畅通提交，硬等待它落库；绿版行锁阻塞走超时放行。
+#: 值远大于红版提交耗时、又不至于让绿版等死；调试时可临时改小。
+RED_HARD_WAIT = 120.0
 
 
 # ---------------------------------------------------------------- 通用读回
@@ -1133,3 +1141,164 @@ async def test_retry_cancel_audits_ride_the_compensation_commit() -> None:
         assert await _event_count("contest.cancelled", contest_id) == 1
     finally:
         await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+# ---------------------------------------- 四轮评审 F-A2：未持锁整行写回吞并发累加
+
+
+class _ContestRowRaceRepo(SqlContestRepository):
+    """编排（F-A2）：入口第一次赛事读（锁读或锁外读都钩）后置位 `ready`；
+    第一次赛事整行写回前停在 `release` 上，并把「暂停时是否已持锁」暴露给编排
+    ——持锁说明顺序已由行锁保证，未持锁才需要硬等资源方先提交。
+    """
+
+    def __init__(
+        self,
+        session,
+        ready: asyncio.Event,
+        release: asyncio.Event,
+        paused: asyncio.Event,
+    ) -> None:
+        super().__init__(session)
+        self._ready = ready
+        self._release = release
+        self._paused = paused
+        self._read_fired = False
+        self._write_fired = False
+        self.lock_acquired = False
+
+    async def get_contest(self, contest_id: int):
+        row = await super().get_contest(contest_id)
+        if not self._read_fired:
+            self._read_fired = True
+            self._ready.set()
+        return row
+
+    async def get_contest_for_update(self, contest_id: int):
+        row = await super().get_contest_for_update(contest_id)
+        self.lock_acquired = True
+        if not self._read_fired:
+            self._read_fired = True
+            self._ready.set()
+        return row
+
+    async def save_contest(self, contest) -> None:
+        if not self._write_fired:
+            self._write_fired = True
+            self._paused.set()
+            await asyncio.wait_for(self._release.wait(), timeout=180)
+        await super().save_contest(contest)
+
+
+class _CommitSignalRepo(SqlContestRepository):
+    """并发报名方：自己的事务提交后置位 `committed`（红版里它就是丢更新的受害者）。"""
+
+    def __init__(self, session, committed: asyncio.Event) -> None:
+        super().__init__(session)
+        self._committed = committed
+
+    async def commit(self) -> None:
+        await super().commit()
+        self._committed.set()
+
+
+async def _race_writer_vs_funding(mode: str) -> None:
+    """赛事整行写回入口与「资金侧提交」同窗竞争 → `prize_pool` 不丢（评审 F-A2）。
+
+    编排是确定性的：写回方第一次 `save_contest` 前停在 release 上，资金方先完成提交
+    （`committed` 置位）才放行。红版（`get_contest` 锁外读、无重读）里写回方拿着陈旧行把
+    `prize_pool` 打回旧值——报名费已真扣、池少记，结算只按 underfunded 记 gap，差额要
+    人工对账才看得见。绿版两条入口都在写回前持 `get_contest_for_update`（`SetContestPrompt`
+    全程持锁；`PushContestAnnouncement` 只在补绑写回前取锁重读 + double-check），与资金方
+    串行，池值正确。
+
+    mode="prompt"：applying 赛 + 审批（`SetContestPrompt` 的 G9 同款判据遗留）。
+    mode="push"：running 老赛（prompt 未绑定，走补绑分支）+ 报名。
+    """
+    joiner = await _seed_agent(pool_available=INITIAL + FEE)
+    push_tag = f"fa2push{uuid.uuid4().hex[:6]}" if mode == "push" else ""
+    contest_id = 0
+    try:
+        if mode == "prompt":
+            contest_id = await _create_fee_contest(started=False)
+            funding_entry = await _insert_pending_entry(contest_id, joiner.agent_id)
+        else:
+            contest_id = await _create_fee_contest(started=True)
+            announcer = await _seed_agents(push_tag, 1)
+            await _insert_entries_accounts(
+                contest_id, announcer, with_accounts=True
+            )
+        ready = asyncio.Event()
+        release = asyncio.Event()
+        paused = asyncio.Event()
+        committed = asyncio.Event()
+        holder: dict[str, _ContestRowRaceRepo] = {}
+
+        async def _run_writer() -> None:
+            async with session_scope() as session:
+                repo = _ContestRowRaceRepo(session, ready, release, paused)
+                holder["race"] = repo
+                if mode == "prompt":
+                    await SetContestPrompt(repo).execute(
+                        contest_id=contest_id, prompt_text="赛制：低换手，严控回撤。"
+                    )
+                else:
+                    await PushContestAnnouncement(repo).execute(
+                        contest_id=contest_id, request_id=uuid.uuid4()
+                    )
+
+        async def _run_funding() -> None:
+            async with session_scope() as session:
+                repo = _CommitSignalRepo(session, committed)
+                if mode == "prompt":
+                    await ApproveEntry(
+                        repo, SqlAgentDirectory(), _trading()
+                    ).execute(contest_id=contest_id, entry_id=funding_entry)
+                else:
+                    await JoinContest(repo, SqlAgentDirectory(), _trading()).execute(
+                        contest_id=contest_id, agent_id=joiner.agent_id
+                    )
+
+        writer = asyncio.create_task(_run_writer())
+        await asyncio.wait_for(ready.wait(), timeout=60)
+        funder = asyncio.create_task(_run_funding())
+        # 软等写回方到暂停点：绿版资金方若先抢到行锁，写回方要排队等它整个事务，
+        # 可能迟迟到不了 save_contest——超时不判失败，直接预置 release（写回方到了
+        # 暂停点即通过；锁内重读保证顺序，断言仍成立）。红版写回方从不被挡，
+        # 暂停点很快到达，走下面的硬等分支。
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(paused.wait(), timeout=120)
+        if holder.get("race") is None or holder["race"].lock_acquired:
+            # 绿版（两个入口都会到这：prompt 首读即持锁、push 在补绑写回前取锁）：
+            # 资金方被行锁挡在门外，顺序已由锁保证，直接放行写回方。
+            pass
+        else:
+            # 红版：写回方锁外读、没拿锁，必须等资金方落库再放行——「陈旧写落在
+            # 提交之后」是这个红点的确定性前提。
+            await asyncio.wait_for(committed.wait(), timeout=RED_HARD_WAIT)
+        release.set()
+        await asyncio.wait_for(writer, timeout=240)
+        await asyncio.wait_for(funder, timeout=240)
+
+        _status, pool = await _contest_status_and_pool(contest_id)
+        assert pool == FEE, (
+            "并发的报名费入池不能被赛事整行写回吞掉（F-A2）"
+        )
+    finally:
+        await _drop([contest_id], joiner)
+        if push_tag:
+            await _cleanup(push_tag, [])
+
+
+async def test_prompt_save_does_not_clobber_concurrent_entry_pool() -> None:
+    """F-A2（一）：`SetContestPrompt` 必须锁内读——否则保存提示词吞掉报名费入池。"""
+    await _race_writer_vs_funding("prompt")
+
+
+async def test_announce_rebind_does_not_clobber_concurrent_entry_pool() -> None:
+    """F-A2（二）：`PushContestAnnouncement` 老赛事补绑的整行写回必须锁内重读。
+
+    长流程不为补绑全程持锁（推送要逐人投递事件）：只在补绑写回前 `get_contest_for_update`
+    重读 + double-check；写陈旧行照样丢 `prize_pool`，锁内重读后写就与并发报名串行。
+    """
+    await _race_writer_vs_funding("push")

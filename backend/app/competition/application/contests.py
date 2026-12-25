@@ -1342,7 +1342,10 @@ class SetContestPrompt:
         self.repo = repo
 
     async def execute(self, *, contest_id: int, prompt_text: str) -> dict:
-        contest = await self.repo.get_contest(contest_id)
+        # 锁内读再整行写回（评审 F-A2，同 G9 判据）：本用例末尾的 `save_contest` 是整行
+        # 更新，锁外读到的旧行会把并发报名/审批刚提交的 `prize_pool` 累加吞掉——报名费
+        # 已真扣、池却少记，结算只按 underfunded 记 gap，差额要人工对账才看得见。
+        contest = await self.repo.get_contest_for_update(contest_id)
         if contest is None:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
         _ensure_prompt_editable(contest)
@@ -1403,9 +1406,17 @@ class AnnounceContest:
         # 老赛事（本字段上线前创建）首次开赛才补绑；只要正文或版本已存在就视为
         # 已绑定（含管理员自定义的提示词），绝不拿模板覆盖用户写的文本。
         if contest.prompt_text is None and contest.prompt_version is None:
-            contest.prompt_version = CONTEST_PROMPT_VERSION
-            contest.prompt_text = render_contest_prompt(contest)
-            await self.repo.save_contest(contest)
+            # 补绑是这条长流程里唯一的赛事整行写（评审 F-A2）：只在写回前取行锁并重读
+            # （double-check），常规路径（已绑定）继续无锁——整段持锁会让推送期间的
+            # 报名/审批排队等一次逐人事件投递。重读后仍为空才写；期间被别的入口绑定过
+            # 就放弃补绑，改用已提交的行继续渲染，保证事件载荷与库内一致。
+            locked = await self.repo.get_contest_for_update(contest_id)
+            if locked is not None:
+                contest = locked
+            if contest.prompt_text is None and contest.prompt_version is None:
+                contest.prompt_version = CONTEST_PROMPT_VERSION
+                contest.prompt_text = render_contest_prompt(contest)
+                await self.repo.save_contest(contest)
 
         rules = rules_summary(contest)
         announced = []
