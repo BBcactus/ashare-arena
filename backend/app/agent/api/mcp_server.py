@@ -376,10 +376,21 @@ CODE_HINT: dict[str, str] = {
     "strategy.rule.version_limit": "该规则版本数已达上限 20：不能再建新版本",
     "strategy.rule.validation_failed": "校验未通过：看 fact.errors 的 code/path/message 逐项修改草稿后再 strategy_rule_validate",
     "strategy.rule.forbidden": "调用者身份不完整，无法访问策略规则",
-    "state.invalid_transition": "状态迁移不允许：S1 仅 draft 可存草稿/校验；validated 及以上不能改草稿",
+    "state.invalid_transition": "状态迁移不允许：draft 才可存草稿/校验、validated 及以上不能改草稿；回放门槛仅允许 validated/replay_checked/shadow/paused/auto_stopped 重跑（draft/retired/active 拒绝）",
     "binding.agent_not_bound": "所选 agent 不存在、已删除或未绑定到该账户：先绑定或换账户/agent",
     "strategy.account_switch_forbidden": "agent 不能修改账户策略开关；由 owner 或管理员设置",
     "strategy.account_switch.invalid_reason": "reason 需为不超过 500 字的文本",
+    "strategy.feature_disabled": "策略规则功能未启用（strategy_rules_enabled=false）：联系管理员开启总闸后再试",
+    "strategy.gate_expired": "回放门槛已过期（超过 30 天）：对当前版本重新跑 strategy_rule_run_gate",
+    "strategy.state_conflict": "当前状态或前置条件不满足：看 error.detail.unmet 列出未满足项（门槛/影子资格/预算/版本上限）并按提示补齐",
+    "strategy.switch_blocked": "总闸拦截（kill_switch / 账户策略开关 / agent autoexec）：先解除对应开关再启用",
+    "strategy.signal.invalid_filter": "signals 过滤参数非法：status 取 claimed/shadow/placed/rejected/error，mode 取 live/shadow，trade_date 为 YYYY-MM-DD",
+    "strategy.gate.invalid_request": "start_date/end_date 需为 YYYY-MM-DD 且 start ≤ end",
+    "strategy.gate.invalid_range": "回放区间非法：起始日晚于结束日",
+    "strategy.gate.no_trading_days": "回放区间内没有交易日：换 start_date/end_date 或核对交易日历",
+    "strategy.gate.spec_hash_mismatch": "rule_spec 与版本 spec_hash 不一致：先重新校验并保存草稿，再重跑回放门槛",
+    "strategy.gate.range_too_wide": "回放区间超过 36 个自然日：缩小 start_date/end_date（缺省为最近 20 个交易日）",
+    "strategy.gate.invalid_config": "门槛参数由服务端按 §5.3 固定（codes/let_ratio/queue_enabled/max_book_age_seconds/max_quote_age_seconds/max_orders/account_rules 不可由调用方覆盖）：config 请留空或省略",
 }
 
 
@@ -5651,7 +5662,7 @@ async def intraday_replay(
     "agent_id 仅 owner 可传（须已绑定账户），agent 凭证下恒取自身。"
     "返回：fact.rule（id/rule_key/name/account_id/agent_id/user_id/current_version/status=...）、"
     "fact.version（v1 草稿）、fact.versions（摘要列表）、fact.current_version、fact.auto_stop_reason、"
-    "fact.replay_gate / fact.shadow（S1 恒为 null，S2 落表）。"
+    "fact.replay_gate / fact.shadow（当前版本最新门槛与影子观察进度，未产生时为 null）。"
     "失败：strategy.admin_readonly（管理员对规则只读）、strategy.rule.account_forbidden（账户不是自己的）、"
     "strategy.account_not_found、strategy.rule_key_conflict（rule_key 已被占用）、"
     "strategy.rule.invalid_name / strategy.rule.invalid_key / binding.agent_not_bound。"
@@ -5759,7 +5770,7 @@ async def strategy_rule_validate(
     "最近自动停用原因。何时用：核对某条规则当前状态/校验结果/绑定预算版本。"
     "参数：rule_id 必填。"
     "返回：fact.rule、fact.version（当前版本完整 spec 与 validate_report）、fact.versions（各版本摘要）、"
-    "fact.current_version、fact.auto_stop_reason、fact.replay_gate / fact.shadow（S1 恒为 null）。"
+    "fact.current_version、fact.auto_stop_reason、fact.replay_gate / fact.shadow（当前版本最新门槛与影子观察进度，未产生时为 null）。"
     "失败：strategy.rule_not_found（不存在或不在你的可见范围内，不泄露存在性）。"
 )
 async def strategy_rule_get(
@@ -5800,6 +5811,108 @@ async def strategy_rule_list(
             params[key] = value
     try:
         return await _request("GET", "/api/v1/strategy/rules", params=params or None)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+# --------------------------------------------------------------------- 策略规则（item 640 S2）
+
+
+@server.tool(
+    description="对策略规则版本跑 636 盘中回放门槛（写）：三条件判定 + 30 天有效期；"
+    "通过则 validated → replay_checked，失败留 validated 并在 fact.reason_code 给出原因。"
+    "何时用：版本 validated 后、进影子（strategy_rule_shadow）之前必须跑；改过 spec 需重跑。"
+    "参数：rule_id 必填；version 必填（须为 validated）；start_date/end_date 可选 YYYY-MM-DD"
+    "（缺省最近 20 个交易日，跨度 ≤36 自然日）；config 可选（636 回放 config 覆盖项白名单）。"
+    "返回：fact.conclusion_allowed（是否通过）、fact.reason_code（gate.not_allowed / "
+    "gate.insufficient_trades / gate.engine_mismatch / gate.spec_hash_mismatch / gate.missing_fingerprint）、"
+    "fact.status（通过 replay_checked / 失败 validated）、fact.replay_gate（门槛记录）、"
+    "fact.summary（636 回放 summary 原结果）、fact.input / fact.warnings / fact.data_fingerprint。"
+    "失败：strategy.feature_disabled（总闸未开 503）、strategy.rule_not_found / "
+    "strategy.rule_version_not_found、strategy.admin_readonly、state.invalid_transition（非 validated）、"
+    "strategy.gate.range_too_wide / strategy.gate.invalid_config 等 422。"
+)
+async def strategy_rule_run_gate(
+    rule_id: Annotated[int, Field(description="策略规则 id", ge=1)],
+    version: Annotated[int, Field(description="版本号（须为 validated）", ge=1)],
+    start_date: Annotated[
+        str | None,
+        Field(description="回放开始日 YYYY-MM-DD；缺省最近 20 个交易日（与 end_date 跨度 ≤36 自然日）"),
+    ] = None,
+    end_date: Annotated[
+        str | None, Field(description="回放结束日 YYYY-MM-DD；缺省今日")
+    ] = None,
+    config: Annotated[
+        dict[str, Any] | None,
+        Field(description="636 回放 config 覆盖项（白名单键；不接受 account_rules）"),
+    ] = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {}
+    for key, value in (
+        ("start_date", start_date),
+        ("end_date", end_date),
+        ("config", config),
+    ):
+        if value is not None:
+            body[key] = value
+    try:
+        return await _request(
+            "POST",
+            f"/api/v1/strategy/rules/{rule_id}/versions/{version}/replay-gate",
+            json=body or None,
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="让已过回放门槛的规则版本进入影子观察（写）：replay_checked → shadow，重置影子观测起点；"
+    "影子只评估条件并写影子信号，不下单、不冻结、不进预算。"
+    "何时用：strategy_rule_run_gate 通过且门槛未过期后调用；影子资格达标（1800 秒 / 20 次评估 / "
+    "0 不变量错误）后再 strategy_rule_activate。"
+    "参数：rule_id 必填；version 必填（须为 replay_checked）。"
+    "返回：fact.status=shadow、fact.shadow_reset=true、fact.observation（资格进度与阈值）。"
+    "失败：strategy.feature_disabled 503、strategy.rule_not_found / strategy.rule_version_not_found、"
+    "strategy.admin_readonly、state.invalid_transition（非 replay_checked）、strategy.gate_expired、"
+    "strategy.state_conflict（门槛未通过或缺失，看 detail.unmet）。"
+)
+async def strategy_rule_shadow(
+    rule_id: Annotated[int, Field(description="策略规则 id", ge=1)],
+    version: Annotated[int, Field(description="版本号（须为 replay_checked）", ge=1)],
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "POST",
+            f"/api/v1/strategy/rules/{rule_id}/versions/{version}/shadow",
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="启用规则版本（写）：接受 shadow / standby / auto_stopped / paused → active；"
+    "要求门槛最新一条有效且未过期（过期 409 strategy.gate_expired）+ 总闸未拦截（kill_switch / 账户开关 / "
+    "agent 存在且 active 且 autoexec_enabled）+ 预算 active 且 account/agent/打法绑定一致 + 未超启用上限 200。"
+    "仅 shadow 来源校验影子资格（covered_seconds≥1800、evaluations≥20、invariant_errors=0）；"
+    "standby/paused/auto_stopped 恢复按设计不要求影子资格。"
+    "同规则其它 active 版本自动降级为 standby（S2 只改状态，不撤单不产生真实下单，撤在途留给 S3）。"
+    "何时用：shadow 资格达标后，或恢复 standby/paused/auto_stopped 版本时。"
+    "参数：rule_id 必填；version 必填（须为 shadow/standby/auto_stopped/paused）。"
+    "返回：fact.status=active、fact.activated_at、fact.gate_expires_at、fact.shadow（影子资格进度）。"
+    "失败：strategy.feature_disabled 503、strategy.admin_readonly、state.invalid_transition、"
+    "strategy.gate_expired、strategy.switch_blocked（总闸，detail.blocked 含 kill_switch/account_switch/"
+    "agent_missing/agent_deleted/agent_inactive/autoexec_disabled）、"
+    "strategy.state_conflict（影子资格未达/预算不可用/绑定不一致/超上限，detail.unmet 列出未满足项）。"
+)
+async def strategy_rule_activate(
+    rule_id: Annotated[int, Field(description="策略规则 id", ge=1)],
+    version: Annotated[int, Field(description="版本号（须为 shadow/standby/auto_stopped/paused）", ge=1)],
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "POST",
+            f"/api/v1/strategy/rules/{rule_id}/versions/{version}/activate",
+        )
     except ArenaError as exc:
         return _gap(exc)
 
