@@ -1408,8 +1408,10 @@ async def test_prize_split_sum_over_one_rejected_at_boundary() -> None:
     存量容差行的发钱兜底见下一条硬闸用例。
 
     `finally` 的清理不是摆设：红相取证要摘掉 `contests.py:238` 的校验重跑，那时这里会
-    真的建出一场 running 赛事，留在共享测试库里就会顶红 `test_competition_audit_p2b_db`
-    对 running 全集的精确相等断言（全量首轮那条红就是这么来的）。
+    真的建出一场 running 赛事。六轮 P2-1 已把 `test_competition_audit_p2b_db` 的窗口用例
+    改成按本次 id 断言（全量首轮那种「别人残留顶红精确相等」不会再发生），但残留场仍会
+    进入同库其它按 status 取全集/跑全局作业的用例的数据面（如推进、爆仓扫描这类整表
+    作业）——清库责任还在每个写库用例自己身上（全量首轮那条红就是这么来的）。
     """
     tag = f"faovp-{uuid.uuid4().hex[:6]}"
     try:
