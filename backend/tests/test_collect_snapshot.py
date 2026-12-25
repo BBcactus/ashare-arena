@@ -443,6 +443,20 @@ class _FakeExecuteResult:
 class _RecordingSession:
     def __init__(self) -> None:
         self.statements: list[str] = []
+        self.savepoints = 0
+
+    def begin_nested(self):
+        session = self
+
+        class _Nested:
+            async def __aenter__(self):
+                session.savepoints += 1
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        return _Nested()
 
     async def execute(self, stmt, params=None):
         self.statements.append(str(stmt.compile(dialect=postgresql.dialect())))
@@ -467,6 +481,7 @@ def test_repository_is_append_only_via_on_conflict_do_nothing():
     assert "pg_inherits" in session.statements[2]
     assert "ON CONFLICT (code, ts) DO NOTHING" in session.statements[3]
     assert "INSERT INTO quote_book" in session.statements[3]
+    assert session.savepoints == 2  # 每次写各自包在 SAVEPOINT 内
 
 
 # ---------------------------------------------------------------- 腾讯批量五档

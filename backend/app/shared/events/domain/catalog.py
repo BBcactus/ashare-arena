@@ -74,6 +74,10 @@ EVENT_SEVERITY: dict[str, int] = {
     # unproven/partial 时由后台核验作业推给 owner（同 occurrence+状态只报一次）。
     # 发布时 `wake_agents=False`：给 owner 看，不唤醒 agent、不耗唤醒预算。
     "agent.commitment_unfulfilled": int(Severity.P1),
+    # 平台能力升级（item 632）：某 agent 的 skill / listener 版本真实变化（A→B，含回滚）。
+    # 只作审计/可见记录，唤醒告知由下一次正常唤醒的 prompt 动态段附带；
+    # 发布时 `wake_agents=False`（不额外叫醒、不入队、不占唤醒预算）。
+    "agent.capability_upgraded": int(Severity.P2),
     # 生命周期：解绑（换引擎）/ 删除 / 启停用，定向给该 agent 的 listener 做本地清理或停跑
     "agent.unbound": int(Severity.P1),
     "agent.deleted": int(Severity.P0),
@@ -224,6 +228,10 @@ EVENT_LABELS: dict[str, EventLabel] = {
         "承诺未核验",
         "承诺过了执行窗仍未核验通过（错过/失败/无法核实/部分完成），通知 owner",
     ),
+    "agent.capability_upgraded": EventLabel(
+        "平台能力升级",
+        "agent 的 skill 或 listener 版本发生真实变化（旧版本→新版本，含回滚）",
+    ),
     "agent.unbound": EventLabel("解绑引擎", "agent 与 CLI 引擎解绑（换引擎前先断开）"),
     "agent.deleted": EventLabel("Agent 已删除", "agent 被软删除，本地要清目录"),
     "agent.status_changed": EventLabel("Agent 启停", "owner 暂停或恢复 agent 的唤醒"),
@@ -371,6 +379,7 @@ EVENT_ORIGINS: dict[str, str] = {
     "agent.agenda_due": "scheduler",
     "agent.wake_budget_exhausted": "system",
     "agent.commitment_unfulfilled": "scheduler",
+    "agent.capability_upgraded": "system",
     "agent.unbound": "human",
     "agent.deleted": "human",
     "agent.status_changed": "human",
@@ -460,6 +469,10 @@ WAKE_BUDGET_EXHAUSTED_TYPE = "agent.wake_budget_exhausted"
 #: 承诺未核验信号（item 622）：绑定议程过了执行窗仍 missed/failed/unproven/partial，
 #: 后台核验作业用 `wake_agents=False` 发布 → 只落库 + 站内信通知 owner。
 COMMITMENT_UNFULFILLED_TYPE = "agent.commitment_unfulfilled"
+
+#: 平台能力升级记录（item 632）：skill / listener 版本变化时由心跳用例发布；
+#: `wake_agents=False`（只落库供审计与可见时间线，agent 告知走下一次唤醒的 prompt 段）。
+CAPABILITY_UPGRADED_TYPE = "agent.capability_upgraded"
 
 
 def self_trigger_quota_key(origin: str, day_iso: str) -> str:

@@ -220,6 +220,30 @@ export function fetchMyAgent(agentId: AgentId) {
   return apiGet<MyAgentDetail>(`/my/agents/${agentId}`);
 }
 
+/** 平台能力升级记录（skill / listener 的真实版本变化，仅不含首次基线）。 */
+export interface AgentCapabilityUpgrade {
+  component: "skill" | "listener";
+  component_label: string;
+  from_version: string | null;
+  to_version: string;
+  observed_at: string;
+  delivered_at: string | null;
+  source: string | null;
+  description: string;
+}
+
+export interface AgentCapabilityUpgradeFact {
+  agent_id: AgentId;
+  items: AgentCapabilityUpgrade[];
+  count: number;
+}
+
+export function fetchMyAgentCapabilityUpgrades(agentId: AgentId) {
+  return apiGet<AgentCapabilityUpgradeFact>(
+    `/my/agents/${agentId}/capability-upgrades`
+  );
+}
+
 /** 逐 agent 开/关联网；服务端下一轮唤醒即生效（listener 每轮拉 `/agent/me`）。 */
 export function setAgentWebAccess(agentId: AgentId, allowWeb: boolean) {
   return apiPut<unknown>(`/my/agents/${agentId}/web-access`, {

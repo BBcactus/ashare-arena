@@ -34,6 +34,11 @@ from app.marketdata.application.get_auction_process import GetAuctionProcess
 from app.marketdata.application.get_index_minute import GetIndexMinuteBars
 from app.marketdata.application.get_indexes import ListIndexes
 from app.marketdata.application.get_live_screen_quotes import GetLiveScreenQuotes
+from app.marketdata.application.get_market_temperature import (
+    GetMarketTemperature,
+    GetSectorTemperature,
+    GetStockTemperature,
+)
 from app.marketdata.application.get_minute import GetMinuteBars
 from app.marketdata.application.get_overseas import GetOverseas
 from app.marketdata.application.get_profile import GetStockProfile
@@ -228,6 +233,14 @@ class MarketDataContainer:
         self.depth_port: Any | None = None
         # 批量五档是可选能力：选中的源没有 get_depths 时为 None，快照只落 tick
         self.depth_batch_port: Any | None = None
+        # 3 秒行情流（M1）：腾讯单响应批量 tick+五档，与上面适配器共享同一 client
+        # （同一个 HostRateLimiter/熔断器），不新增外部行情源。
+        self.quote_stream_source: Any | None = None
+        # 3 秒流 ring 由 main.py 创建后回填；默认关闭时为 None，微观结构用例自动回退本地库
+        self.quote_stream_ring: Any | None = None
+        self.get_market_temperature: GetMarketTemperature | None = None
+        self.get_stock_temperature: GetStockTemperature | None = None
+        self.get_sector_temperature: GetSectorTemperature | None = None
         self.sina: Any | None = None
         self.sina_kline: Any | None = None
         # 资讯源按 settings 顺序装配；同题归并时第一个是主源
@@ -534,6 +547,8 @@ class MarketDataContainer:
             if registry.supports(self.depth_port, "get_depths")
             else None
         )
+        # 3 秒行情流复用腾讯适配器（独立实例、共享同一 client/限速/熔断）
+        self.quote_stream_source = self._source("tencent", plugins)
 
         # 板块资金流备源 / 指数 K 线备源
         self.sina = self._source("sina", plugins)
@@ -854,6 +869,27 @@ class MarketDataContainer:
         )
         self.get_relative_strength = GetRelativeStrength(relative_strength_port)
         self.get_relative_strength_ranking = GetRelativeStrengthRanking(relative_strength_port)
+        # 盘中市场温度/情绪/微观结构特征快照（item 633）：只读聚合既有行情/情绪/封单/板块
+        # 用例；ring 由 main.py 在创建 quote_stream 后回填到 self.quote_stream_ring，未启用时
+        # 个股微观结构自动回退本地 quote_tick/quote_book。
+        self.get_market_temperature = GetMarketTemperature(
+            emotion=self.get_emotion,
+            zt_pool=self.get_zt_pool,
+            seal_day=self.get_seal_day,
+            sector_board=self.get_sector_board,
+            repo_scope=market_repo_scope,
+            calendar=self.calendar,
+        )
+        self.get_stock_temperature = GetStockTemperature(
+            repo_scope=market_repo_scope,
+            ring=lambda: self.quote_stream_ring,
+            relative_strength=self.get_relative_strength,
+        )
+        self.get_sector_temperature = GetSectorTemperature(
+            repo_scope=market_repo_scope,
+            emotion=self.get_emotion,
+            sector_board=self.get_sector_board,
+        )
         # 指数分时：只读上游、不落库；外盘走同一入口返回 gap。
         self.get_index_minute = GetIndexMinuteBars(
             self.primary, self.kline_port, market_repo_scope, self.calendar

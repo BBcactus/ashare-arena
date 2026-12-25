@@ -139,6 +139,13 @@ class OmsOrder(Base):
         # 执行链（§4.2）：matcher 排序索引 + 子单回指触发单
         Index("ix_oms_order_queue_order", "status", "priority", "submitted_at", "id"),
         Index("ix_oms_order_parent_trigger", "parent_trigger_id"),
+        Index("ix_oms_order_trial_budget_id", "trial_budget_id"),
+        Index(
+            "ix_oms_order_account_trial_status",
+            "account_id",
+            "trial_budget_id",
+            "status",
+        ),
         # 开盘竞价待结算单：09:25 结算与 09:30 兜底清理都按这个部分索引扫。
         # 索引列对齐库（迁移 20261279 建的是 `(submitted_at) WHERE auction_pending`）：
         # 查询按 `submitted_at` 区间过滤并按其排序，布尔列本身做索引列没有选择性；
@@ -217,6 +224,10 @@ class OmsOrder(Base):
     auction_pending: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("false")
     )
+    # 试验归属（item 635）：只为现有下单/风控/撮合链路提供口径，不建外键、不改资金。
+    trial_budget_id: Mapped[int | None] = mapped_column(BigInteger)
+    playbook_key: Mapped[str | None] = mapped_column(TEXT)
+    playbook_version: Mapped[int | None] = mapped_column(Integer)
 
 
 class OmsOrderTrigger(Base):
@@ -377,6 +388,11 @@ class OmsTrade(Base):
     #: continuous（五档吃单）/ open_auction（09:25 开盘价一次性撮合）
     match_type: Mapped[str] = mapped_column(
         TEXT, nullable=False, server_default=text("'continuous'")
+    )
+    # 卖出成交的已实现盈亏（含费用；买入为 0）。预算/评价按成交不可变流水重算，
+    # 部分成交、撤单、重启与重放都不会重复扣预算。
+    realized_pnl: Mapped[Decimal] = mapped_column(
+        AMOUNT, nullable=False, server_default=text("0"), default=Decimal("0.00")
     )
 
 

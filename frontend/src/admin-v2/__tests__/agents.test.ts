@@ -161,6 +161,7 @@ export const adminMeQueryOptions = {
 };
 export const listAdminAgentPage = (...args) => log("listAdminAgentPage", args);
 export const getAdminAgent = (...args) => log("getAdminAgent", args);
+export const getAdminAgentCapabilityUpgrades = (...args) => log("getAdminAgentCapabilityUpgrades", args);
 export const updateAdminAgent = (...args) => log("updateAdminAgent", args);
 export const updateAdminAgentStatus = (...args) => log("updateAdminAgentStatus", args);
 export const updateAdminAgentMandate = (...args) => log("updateAdminAgentMandate", args);
@@ -1520,6 +1521,8 @@ function renderDetail(
   const hasMe = queries.some(
     ([key]) => JSON.stringify(key) === JSON.stringify(["admin", "me"]),
   );
+  const capKey = JSON.stringify(["admin", "agent", A1, "capability-upgrades"]);
+  const hasCap = queries.some(([key]) => JSON.stringify(key) === capKey);
   const html = renderSsr(
     createElement(
       Routes,
@@ -1531,7 +1534,13 @@ function renderDetail(
     ),
     {
       initialEntries: [entry],
-      queries: hasMe ? queries : [[["admin", "me"], query(me)], ...queries],
+      queries: [
+        ...(hasMe ? [] : [[["admin", "me"], query(me)]]),
+        ...(hasCap
+          ? []
+          : [[["admin", "agent", A1, "capability-upgrades"], query({ agent_id: A1, items: [], count: 0 })]]),
+        ...queries,
+      ] as Array<readonly [unknown, unknown]>,
     },
   );
   return { html, sink };
@@ -1542,6 +1551,7 @@ function detailQueries(
 ): Array<readonly [unknown, unknown]> {
   return [
     [qk.agents.detail(A1), query(baseDetail(overrides))],
+    [["admin", "agent", A1, "capability-upgrades"], query({ agent_id: A1, items: [], count: 0 })],
     [qk.strategy.roles(), query(ROLES_PAYLOAD)],
     [qk.strategy.playbooks(), query(PLAYBOOKS_PAYLOAD)],
   ];
@@ -2020,6 +2030,7 @@ test("OverviewTab：未绑定账户走空态；不显示权限档位时用 —",
   });
   const html = renderSsr(createElement(OverviewTab, { detail }), {
     queries: [
+      [["admin", "agent", A1, "capability-upgrades"], query({ agent_id: A1, items: [], count: 0 })],
       [qk.strategy.roles(), query(ROLES_PAYLOAD)],
       [qk.strategy.playbooks(), query(PLAYBOOKS_PAYLOAD)],
     ],
@@ -2042,6 +2053,7 @@ test("OverviewTab：展示 listener 上报的本机自建工具、记忆冲突�
   });
   const html = renderSsr(createElement(OverviewTab, { detail }), {
     queries: [
+      [["admin", "agent", A1, "capability-upgrades"], query({ agent_id: A1, items: [], count: 0 })],
       [qk.strategy.roles(), query(ROLES_PAYLOAD)],
       [qk.strategy.playbooks(), query(PLAYBOOKS_PAYLOAD)],
     ],

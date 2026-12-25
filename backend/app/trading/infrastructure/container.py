@@ -13,6 +13,7 @@ from app.core.config import Settings
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.shared.infra.db import session_scope
 from app.shared.kernel.task_run import TaskRunWriterPort
+from app.strategy.infrastructure.trial_budget_guard import SqlTrialBudgetGuard
 from app.trading.application.matching import OrderMatcher
 from app.trading.application.trigger_engine import TriggerEngine
 from app.trading.infrastructure.identity_adapter import SqlAgentProfileAdapter
@@ -25,8 +26,14 @@ from app.trading.infrastructure.quote_identity import (
 from app.trading.infrastructure.scene_memory import SqlSceneMemorySessionReader
 from app.trading.infrastructure.sql_repository import (
     SqlTradingRepository,
-    trading_repo_scope,
 )
+
+
+@asynccontextmanager
+async def _guarded_repo_scope() -> AsyncIterator[SqlTradingRepository]:
+    """一个独立事务 + 试验预算守卫的仓储（下单/撮合/保护触发共用）。"""
+    async with session_scope() as session:
+        yield SqlTradingRepository(session, trial_guard=SqlTrialBudgetGuard(session))
 
 
 @dataclass
@@ -66,13 +73,13 @@ class TradingContainer:
             quote_guard=quote_guard,
         )
         trigger_engine = TriggerEngine(
-            trading_repo_scope,
+            _guarded_repo_scope,
             market,
             settings,
             calendar=marketdata.calendar,
         )
         matcher = OrderMatcher(
-            repo_scope=trading_repo_scope,
+            repo_scope=_guarded_repo_scope,
             market=market,
             settings=settings,
             calendar=marketdata.calendar,
@@ -92,7 +99,7 @@ class TradingContainer:
 
     @asynccontextmanager
     async def repo_scope(self) -> AsyncIterator[SqlTradingRepository]:
-        async with trading_repo_scope() as repo:
+        async with _guarded_repo_scope() as repo:
             yield repo
 
     async def start(self) -> None:

@@ -376,6 +376,21 @@ export const qk = {
     playbooks: () => [ADMIN_V2_QUERY_ROOT, "strategy", "playbooks"] as const,
     playbook: (key: string) =>
       [ADMIN_V2_QUERY_ROOT, "strategy", "playbooks", "detail", key] as const,
+    journal: () => [ADMIN_V2_QUERY_ROOT, "strategy", "journal"] as const,
+    journalStats: () =>
+      [ADMIN_V2_QUERY_ROOT, "strategy", "journal", "stats"] as const,
+    journalDetail: (journalId: number) =>
+      [ADMIN_V2_QUERY_ROOT, "strategy", "journal", "detail", journalId] as const,
+    trialBudgets: () =>
+      [ADMIN_V2_QUERY_ROOT, "strategy", "trial-budgets"] as const,
+    trialBudgetDetail: (budgetId: number) =>
+      [
+        ADMIN_V2_QUERY_ROOT,
+        "strategy",
+        "trial-budgets",
+        "detail",
+        budgetId,
+      ] as const,
   },
 
   tasks: {

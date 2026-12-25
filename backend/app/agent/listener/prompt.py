@@ -649,6 +649,11 @@ class WakeContext:
     #: 开关关闭或取数失败，此时 situation 段一个字都不多，prompt 与改造前逐字节一致。
     #: 结构见 `app/analysis/domain/wake_snapshot.py` 的 `WakeSnapshot.to_payload()`。
     quote_snapshot: dict[str, Any] | None = None
+    #: 唤醒行情流入口摘要（item 630）：服务端在认领回执里预置的有界快照（≤800 字、
+    #: 最多 5 只重点、含来源/as_of/新鲜度/缺口），只是入口不是查询上限——agent 可以
+    #: 用 `stream_read` 查更多标的、更长窗口或原始短窗。`None` = 服务端未附带 /
+    #: 老 listener 兼容，此时不渲染任何摘要行，prompt 与改造前逐字节一致。
+    stream_summary: dict[str, Any] | None = None
     #: 静默期资讯摘要（owner 2026-11-30）：服务端在**认领回执**里预置——静默窗口结束后
     #: 第一次唤醒才有值，同一窗口每个 agent 只附一次。`None` = 没有待补资讯（prompt 一个字
     #: 都不加，与改造前逐字节一致）。结构见
@@ -659,6 +664,10 @@ class WakeContext:
     #: 普通事件（prompt 一个字都不加）。结构见 `domain/quiet_backlog.py` 的
     #: `QuietBacklog.to_payload()`。
     quiet_backlog: dict[str, Any] | None = None
+    #: 平台能力升级告知（item 632）：服务端在认领回执里预置，只记录本 agent 的 skill /
+    #: listener 真实版本变化（旧→新，含回滚）；同一告知只在接下来一轮正常唤醒出现一次，
+    #: 成功送达后不重放、失败/取消/超时下次再告知。空 = 没有待告知（prompt 一个字都不加）。
+    capability_upgrades: list[dict[str, Any]] = field(default_factory=list)
     #: 环境快照（item 273 S1，`GET /agent/environment`）：owner / 账户数 / 本金池 / 比赛 /
     #: 订阅 / 玩法配置。只在**组装 system** 时取（daemon 按 `rebuild_key` 缓存，配置类
     #: 变更不重建就继续用旧快照，由 S2a 的 `config_delta` 通知纠正）。老服务端不回这些键
@@ -751,6 +760,9 @@ def wake_context(
         allowed_boards=[str(x) for x in (me.get("allowed_boards") or [])],
         prompt_profile=me.get("prompt_profile") or {},
         quote_snapshot=item.get("quote_snapshot"),
+        stream_summary=(
+            item.get("stream_summary") if isinstance(item.get("stream_summary"), dict) else None
+        ),
         quiet_news_digest=(
             item.get("quiet_news_digest")
             if isinstance(item.get("quiet_news_digest"), dict)
@@ -761,6 +773,11 @@ def wake_context(
             if isinstance(item.get("quiet_backlog"), dict)
             else None
         ),
+        capability_upgrades=[
+            row
+            for row in (item.get("capability_upgrades") or [])
+            if isinstance(row, dict)
+        ],
         owner_user_id=me.get("owner_user_id"),
         owner_name=str(owner.get("display_name") or ""),
         owner_is_platform=owner.get("is_platform") is True,
@@ -1973,10 +1990,14 @@ def _event_hint(delta: EventDelta | None) -> str:
 #: 行情流增量段的标题（item 273-S3）。这一段的**口径是「自上次唤醒以来的行情流条目」**
 #: （指数 / 自选命中 / 持仓异动 / 板块 / 缺口），不是全市场快照——每轮重发也不会撑爆 prompt。
 MARKET_STREAM_TITLE = "## 本轮行情流（增量）"
-
 #: 行情流段的字符上限。超了说明有人往这里塞全市场——这一段的目标是「几百 token」，
 #: 到 1KB 就该回去砍字段，而不是让 prompt 变胖（需求 2）。
 QUOTE_SNAPSHOT_MAX_CHARS = 1024
+#: 唤醒行情流摘要（item 630）默认上限：只是入口快照，不是 agent 看市场的边界
+#: （更多标的/更长窗口/原始短窗走 `stream_read`）。服务端可按配置放宽，但 listener
+#: 侧设硬上限防止畸形回执把 prompt 撑爆。
+QUOTE_STREAM_SUMMARY_MAX_CHARS = 800
+QUOTE_STREAM_SUMMARY_HARD_MAX_CHARS = 2000
 
 #: 自选命中的触发来源中文标签（与 `app/shared/events/domain/render.py` 同义）
 WATCH_TRIGGER_LABELS: dict[str, str] = {
@@ -2180,6 +2201,50 @@ def _quiet_backlog_text(ctx: WakeContext) -> str:
             "筛出 `quiet_hours`（其它 reason 是同期的合并或冷却，不属于本次补看）；"
             "需要完整 payload 时再用 `event_list(since=..., types=...)` 按类型核对。"
         )
+    return "\n".join(lines)
+
+
+#: 平台能力升级告知（item 632）：只在有待告知行时出现；没有时 `_capability_upgrades_text`
+#: 返回空串，prompt 与改造前逐字节一致，不多花一个 token。
+CAPABILITY_UPGRADE_TITLE = "## 平台能力升级告知（仅此一次）"
+CAPABILITY_UPGRADE_SUMMARY_MAX_CHARS = 200
+CAPABILITY_UPGRADE_COMPONENT_LABELS = {"skill": "skill 技能包", "listener": "listener 执行端"}
+
+
+def _capability_upgrades_text(ctx: WakeContext) -> str:
+    """平台能力升级告知段（skill / listener 版本变化）。
+
+    只陈述服务端给的真实版本变化与时间，不生成能力承诺；「怎么用」以当前工具/说明
+    文档为准。这不是指令，也不进批次成员。
+    """
+    rows = [row for row in (ctx.capability_upgrades or []) if isinstance(row, dict)]
+    if not rows:
+        return ""
+    lines = [CAPABILITY_UPGRADE_TITLE, ""]
+    for row in rows:
+        component = str(row.get("component") or "").strip()
+        label = (
+            str(row.get("component_label") or "").strip()
+            or CAPABILITY_UPGRADE_COMPONENT_LABELS.get(component, "")
+            or component
+            or "组件"
+        )
+        from_version = str(row.get("from_version") or "").strip() or "（基线）"
+        to_version = str(row.get("to_version") or "").strip() or "（未知）"
+        clock = f"{_fmt_day(row.get('observed_at'))} {_fmt_clock(row.get('observed_at'))}".strip()
+        change = f"{from_version} → {to_version}"
+        lines.append(
+            f"- {label}（{component or 'unknown'}）{change}" + (f" · {clock}" if clock else "")
+        )
+        summary = str(row.get("summary") or "").strip()
+        if summary:
+            if len(summary) > CAPABILITY_UPGRADE_SUMMARY_MAX_CHARS:
+                summary = summary[: CAPABILITY_UPGRADE_SUMMARY_MAX_CHARS - 1] + "…"
+            lines.append(f"  {summary}")
+    lines.append(
+        "- 这是平台版本变化的记录，**不是新的交易指令**；具体变更以当前工具/说明文档与"
+        "仓库 docs/changelog.md 为准，不要据版本号推测未写明的能力。"
+    )
     return "\n".join(lines)
 
 
@@ -2669,9 +2734,54 @@ def _event_delta_text(delta: EventDelta | None) -> str:
     return f"{EVENT_DELTA_TITLE}\n\n{hint}"
 
 
+def _stream_summary_lines(ctx: WakeContext) -> list[str]:
+    """唤醒行情流入口摘要（item 630）：服务端已裁剪好，listener 只做渲染与保底限长。
+
+    `None` / 非 dict / 无 lines = 老服务端或未附带摘要 → 返回空列表，与改造前逐字节一致。
+    有值时必须显式带「来源 / as_of / 新鲜度 / 缺口 / 空原因」——这些都在服务端 lines 里；
+    这里只保证 listener 侧总长不超过配置值（缺省 800、硬顶 2000）并明说截断。
+    """
+    summary = ctx.stream_summary
+    if not isinstance(summary, dict):
+        return []
+    raw = summary.get("lines")
+    lines = [
+        str(line).strip()
+        for line in (raw if isinstance(raw, list) else [])
+        if isinstance(line, str) and line.strip()
+    ]
+    if not lines:
+        status = str(summary.get("status") or "unavailable")
+        reason = str(summary.get("reason") or status)
+        lines = [f"- 行情流：{reason}（无摘要数据，非 0）"]
+    try:
+        configured = int(summary.get("max_chars") or 0)
+    except (TypeError, ValueError):
+        configured = 0
+    cap = configured if configured > 0 else QUOTE_STREAM_SUMMARY_MAX_CHARS
+    cap = max(160, min(cap, QUOTE_STREAM_SUMMARY_HARD_MAX_CHARS))
+    text = "\n".join(lines)
+    if len(text) <= cap:
+        return lines
+    logger.warning("行情流摘要超长（%d 字，上限 %d），已截断", len(text), cap)
+    kept: list[str] = []
+    used = 0
+    for line in lines:
+        add = len(line) + (1 if kept else 0)
+        if used + add <= cap - 1:
+            kept.append(line)
+            used += add
+        else:
+            break
+    if not kept:
+        return [text[: cap - 1] + "…"]
+    kept[-1] = kept[-1] + "…"
+    return kept
+
+
 def _market_stream_text(ctx: WakeContext) -> str:
-    """行情流增量段正文（item 273-S3）：快照为空时整段不出现（不写「无行情流」占行）。"""
-    lines = _quote_snapshot_lines(ctx)
+    """行情流增量段正文（item 273-S3 / 630）：快照与摘要都为空时整段不出现。"""
+    lines = _quote_snapshot_lines(ctx) + _stream_summary_lines(ctx)
     if not lines:
         return ""
     return f"{MARKET_STREAM_TITLE}\n\n" + "\n".join(lines)
@@ -3324,6 +3434,9 @@ _TOOL_GROUPS: tuple[tuple[str, frozenset[str]], ...] = (
                 "sector_flow_history_get",
                 "seal_snapshot_get",
                 "candidate_get",
+                "market_temperature_get",
+                "stock_temperature_get",
+                "sector_temperature_get",
             }
         ),
     ),
@@ -3626,6 +3739,18 @@ def build_resume_sections(
                 title=QUIET_BACKLOG_TITLE,
                 source="wake.claim",
                 text=quiet_backlog_text,
+            )
+        )
+    # 平台能力升级告知（item 632）：续用轮同样要补（只发动态段，不带上一轮历史）；
+    # 没有待告知时整段不出现。
+    capability_upgrades_text = _capability_upgrades_text(ctx)
+    if capability_upgrades_text:
+        sections.append(
+            PromptSection(
+                key="capability_upgrades",
+                title=CAPABILITY_UPGRADE_TITLE,
+                source="wake.claim",
+                text=capability_upgrades_text,
             )
         )
     # 场景记忆（自动肌肉记忆）：续用轮同样要补——上一轮会话里没有本轮场景的有效习惯正文，
@@ -3937,6 +4062,16 @@ def build_prompt_sections(
                 QUIET_BACKLOG_TITLE,
                 "wake.claim",
                 quiet_backlog_text,
+            )
+        )
+    capability_upgrades_text = _capability_upgrades_text(ctx)
+    if capability_upgrades_text:
+        sections.append(
+            PromptSection(
+                "capability_upgrades",
+                CAPABILITY_UPGRADE_TITLE,
+                "wake.claim",
+                capability_upgrades_text,
             )
         )
     sections.append(_session_memory(ctx, memory_index))

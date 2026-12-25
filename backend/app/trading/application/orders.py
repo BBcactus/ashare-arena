@@ -124,6 +124,71 @@ class PlaceOrderCommand:
     parent_trigger_id: int | None = None
     #: OCO 绑定参数（仅在 `origin == "agent"` 的 BUY 上生效，§5.2）
     protect: dict | None = None
+    #: 策略试验预算归属（item 635）：可选取值。预算只做额外约束，不改变任何既有风控。
+    trial_budget_id: int | None = None
+    playbook_key: str | None = None
+    playbook_version: int | None = None
+
+
+async def _authorize_trial(
+    trial_guard: object | None,
+    *,
+    account_id: UUID | None,
+    agent_id: UUID | None,
+    side: Side,
+    code: str,
+    amount: Decimal,
+    est_fee: Decimal,
+    trial_budget_id: int | None,
+    playbook_key: str | None,
+    playbook_version: int | None,
+    now: datetime,
+    account: object | None = None,
+) -> dict:
+    """调用试验预算守卫解析订单归属（在已有硬风控之后；未装配时按无预算透传）。"""
+    if account_id is None:
+        if trial_budget_id is not None:
+            raise InvalidArgument(
+                "账户缺少持久化标识，不能挂用试验预算",
+                code="strategy.trial_budget.account_mismatch",
+                detail={"trial_budget_id": trial_budget_id},
+            )
+        return {
+            "trial_budget_id": None,
+            "playbook_key": playbook_key,
+            "playbook_version": playbook_version,
+        }
+    if trial_guard is None:
+        if trial_budget_id is not None:
+            raise InvalidArgument(
+                "试验预算校验未装配，不能挂用试验预算",
+                code="strategy.trial_budget.guard_unavailable",
+                detail={"trial_budget_id": trial_budget_id},
+            )
+        return {
+            "trial_budget_id": None,
+            "playbook_key": playbook_key,
+            "playbook_version": playbook_version,
+        }
+    authorize = getattr(trial_guard, "authorize_order", None)
+    if authorize is None:
+        raise InvalidArgument(
+            "试验预算守卫缺少 authorize_order",
+            code="strategy.trial_budget.guard_unavailable",
+        )
+    return await authorize(
+        account_id=account_id,
+        agent_id=agent_id,
+        side=side,
+        code=code,
+        amount=amount,
+        est_fee=est_fee,
+        trial_budget_id=trial_budget_id,
+        playbook_key=playbook_key,
+        playbook_version=playbook_version,
+        now=now,
+        account=account,
+    )
 
 
 def is_held(cmd: PlaceOrderCommand) -> bool:
@@ -765,6 +830,7 @@ async def place_order(
     protection_health: Callable[[], dict] | None = None,
     limit_up_history: LimitUpHistoryPort | None = None,
     scene_memory: SceneMemoryPort | None = None,
+    trial_guard: object | None = None,
 ) -> ToolResult:
     now = now or now_cn()
     side = parse_side(cmd.side)
@@ -1055,6 +1121,23 @@ async def place_order(
                     },
                 )
 
+        # 试验预算边界（item 635）：叠加在已有硬风控之后，仅约束挂用预算的单；
+        # 拒单走下面统一 DomainError 路径（拒单事件 + 审计 + 回滚），不削弱原风控。
+        trial_attribution = await _authorize_trial(
+            trial_guard,
+            account_id=account.id,
+            agent_id=cmd.agent_id,
+            side=side,
+            code=code,
+            amount=amount,
+            est_fee=est_fee,
+            trial_budget_id=cmd.trial_budget_id,
+            playbook_key=cmd.playbook_key,
+            playbook_version=cmd.playbook_version,
+            now=now,
+            account=account,
+        )
+
         # ---- 入队 + 冻结（冻结按限价算，成交按实际价算） ----
         order = Order(
             account_id=account.id,
@@ -1073,6 +1156,9 @@ async def place_order(
             # 09:15–09:30 的普通委托先进竞价池，09:25 统一按开盘价撮合，
             # 未成交余量 09:30 转连续竞价（D1=B 平台暂存口径）。
             auction_pending=auction,
+            trial_budget_id=trial_attribution.get("trial_budget_id"),
+            playbook_key=trial_attribution.get("playbook_key"),
+            playbook_version=trial_attribution.get("playbook_version"),
         )
         try:
             order = await repo.add_order(order)
@@ -1382,6 +1468,7 @@ async def replace_order(
     now: datetime | None = None,
     limit_up_history: LimitUpHistoryPort | None = None,
     scene_memory: SceneMemoryPort | None = None,
+    trial_guard: object | None = None,
 ) -> ToolResult:
     """改单：单事务原子「撤旧 + 建新」（执行链 §7.1）。
 
@@ -1747,6 +1834,23 @@ async def replace_order(
                     violation.message, code=violation.code, detail=violation.to_detail()
                 )
 
+        # 改单继承原单的试验归属并重新过预算边界（与新单同口径：超限整笔回滚，
+        # 不产生半成品）。卖出改单仅校验归属，不因暂停/停用被拦。
+        trial_attribution = await _authorize_trial(
+            trial_guard,
+            account_id=account.id,
+            agent_id=order.agent_id,
+            side=side,
+            code=code,
+            amount=money(price_dec * new_remaining),
+            est_fee=new_est_fee,
+            trial_budget_id=order.trial_budget_id,
+            playbook_key=order.playbook_key,
+            playbook_version=order.playbook_version,
+            now=now,
+            account=account,
+        )
+
         if order.filled_qty == qty:
             new_status = OrderStatus.FILLED
         elif order.filled_qty > 0:
@@ -1773,6 +1877,9 @@ async def replace_order(
             replaces_order_id=order.id,
             priority=100,
             auction_pending=(auction and new_status.is_open),
+            trial_budget_id=trial_attribution.get("trial_budget_id"),
+            playbook_key=trial_attribution.get("playbook_key"),
+            playbook_version=trial_attribution.get("playbook_version"),
         )
         if new_status is OrderStatus.FILLED:
             new_order.filled_at = order.filled_at or now

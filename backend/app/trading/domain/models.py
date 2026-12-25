@@ -292,6 +292,11 @@ class Order:
     # 开盘集合竞价挂单（09:15–09:30 下的 full 单）：09:25 由 `SettleOpenAuction`
     # 按真实开盘价一次性撮合；09:30 后必须清标记，连续竞价不再看它。
     auction_pending: bool = False
+    # 策略试验预算归属（item 635）：由试验预算约束下单时写入，随单不可变；
+    # 账户主打法/普通单为 None。执行端只做约束校验与成交归属，不改变账务。
+    trial_budget_id: int | None = None
+    playbook_key: str | None = None
+    playbook_version: int | None = None
 
     @property
     def remaining_qty(self) -> int:
@@ -404,6 +409,9 @@ class Order:
             "replaced_by_order_id": self.replaced_by_order_id,
             "priority": self.priority,
             "auction_pending": self.auction_pending,
+            "trial_budget_id": self.trial_budget_id,
+            "playbook_key": self.playbook_key,
+            "playbook_version": self.playbook_version,
         }
 
 
@@ -513,6 +521,8 @@ class Trade:
     #: `continuous`（连续竞价五档吃单）/ `open_auction`（09:25 开盘价一次性撮合）。
     #: 开盘竞价成交同一订单只允许一笔（唯一索引 `uq_oms_trade_open_auction_order`）。
     match_type: str = "continuous"
+    #: 卖出成交相对成本的已实现盈亏（费用已扣；由撮合结算按成本价计算，item 635 试验预算用）。
+    realized_pnl: Decimal = ZERO
 
     def to_payload(self) -> dict:
         return {
@@ -529,6 +539,7 @@ class Trade:
             "transfer_fee": self.fee.transfer_fee,
             "traded_at": self.traded_at,
             "match_type": self.match_type,
+            "realized_pnl": self.realized_pnl,
         }
 
 

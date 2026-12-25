@@ -82,6 +82,10 @@ from app.identity.application.agents import (
     UpdateAgentProfile,
 )
 from app.identity.application.auth_guard import rate_limited_error
+from app.identity.application.capability_upgrade import (
+    ListCapabilityUpgrades,
+    RecordCapabilityUpgrades,
+)
 from app.identity.application.clients import client_mcp_config, client_meta
 from app.identity.application.config_requests import (
     ApproveAgentConfigRequest,
@@ -117,6 +121,9 @@ from app.identity.domain.throttle import (
     register_ip_key,
 )
 from app.identity.infrastructure.account_rules import SqlAgentAccountRules
+from app.identity.infrastructure.capability_upgrade_repository import (
+    SqlCapabilityUpgradeRepository,
+)
 from app.identity.infrastructure.config_request_repository import (
     SqlAgentConfigRequestRepository,
 )
@@ -128,6 +135,7 @@ from app.shared.audit.context import rate_limit_client_ip
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import list_audit
 from app.shared.audit.store import record as audit_record
+from app.shared.events.application.publish import PublishEvent
 from app.shared.events.infrastructure.heartbeat import SqlRunHeartbeat
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
@@ -305,6 +313,18 @@ async def agent_heartbeat(request: Request, identity: AgentIdentityDep) -> dict:
     async with session_scope() as session:
         touched = await SqlRunHeartbeat(session).touch_runs(
             agent_id=identity.agent.id, run_ids=run_ids, now=now, tokens=tokens
+        )
+        # item 632：能力升级记录与心跳同事务（commit 由下面 `heartbeat()` 的 repo.commit
+        # 一并提交）：首次只建基线、重复同版本幂等、A→B（含回滚）才写一条并发
+        # `agent.capability_upgraded`（wake_agents=False，不额外唤醒/不占预算）。
+        await RecordCapabilityUpgrades(
+            SqlCapabilityUpgradeRepository(session),
+            PublishEvent(SqlEventStore(session)),
+        ).execute(
+            agent_id=identity.agent.id,
+            listener_version=str(body.get("version") or ""),
+            skill_version=str(body.get("skill_version") or ""),
+            observed_at=now,
         )
         payload = await heartbeat(
             SqlIdentityRepository(session),
@@ -485,6 +505,21 @@ async def get_my_agent(user: UserDep, agent_id: UUID):
         "latest_at": to_beijing_iso(summary.latest_at) if summary.latest_at is not None else None,
     }
     return api_ok(payload)
+
+
+@router.get("/my/agents/{agent_id}/capability-upgrades")
+async def my_agent_capability_upgrades(user: UserDep, agent_id: UUID):
+    """该 agent 的平台能力升级记录（skill / listener 版本变化，只读；不含首次基线）。
+
+    归属校验在 SQL 里：不是自己的 id 直接 404，不泄露存在性；不返回路径/环境变量/密钥。
+    """
+    async with session_scope() as session:
+        repo = SqlIdentityRepository(session)
+        agent = await GetMyAgent(repo).execute(user.user.id, agent_id, include_deleted=True)
+        items = await ListCapabilityUpgrades(
+            SqlCapabilityUpgradeRepository(session)
+        ).execute(agent_id=agent.id)
+    return api_ok({"agent_id": str(agent.id), "items": items, "count": len(items)})
 
 
 @router.get("/my/agents/{agent_id}/tools")
