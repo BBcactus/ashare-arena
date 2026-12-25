@@ -250,10 +250,20 @@ def test_multiple_primaries_pick_deterministic_row_and_note():
         _other_row(),
     ]
     result = _run(rows)
-    assert result.fact["lhb"]["trade_id"] == "T-A"
+    # 补单#4：选主改走共享 select_primary_trade_id——|净额| 降序优先，T-B(2) > T-A(1)。
+    assert result.fact["lhb"]["trade_id"] == "T-B"
     assert any("同 code 多条 primary（数据异常）" in note for note in result.fact["notes"])
 
     # 行序反转结果一致（不再依赖 DB 返回顺序）。
     reversed_result = _run(list(reversed(rows)))
-    assert reversed_result.fact["lhb"]["trade_id"] == "T-A"
+    assert reversed_result.fact["lhb"]["trade_id"] == "T-B"
     assert any("同 code 多条 primary（数据异常）" in note for note in reversed_result.fact["notes"])
+
+    # 等 |净额| tie：并列取 trade_id 升序（T-A），两序一致——与派生/评分/快照同判据。
+    tied = [
+        _primary_row(trade_id="T-B", net_buy="5"),
+        _primary_row(trade_id="T-A", net_buy="-5"),
+    ]
+    for order in (tied, list(reversed(tied))):
+        tied_result = _run(order)
+        assert tied_result.fact["lhb"]["trade_id"] == "T-A"
