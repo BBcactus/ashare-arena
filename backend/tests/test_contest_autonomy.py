@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import uuid
+from tests.calendar_fixtures import close_round_gate
 from collections.abc import AsyncIterator
 from datetime import date, timedelta
 from decimal import Decimal
@@ -412,7 +413,7 @@ async def _run_close(contest_id: int) -> dict:
     async with session_scope() as session:
         return await ContestSessionClose(
             SqlContestRepository(session), SqlAgentDirectory(), _trading()
-        ).execute()
+        ).execute(**close_round_gate())
 
 
 # ---------------------------------------------------- 1. 盘前首日：无基线

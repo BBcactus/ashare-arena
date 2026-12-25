@@ -64,6 +64,7 @@ seed / cleanup / 行情假源复用 `tests/test_competition_audit_p2b2_db.py` �
 from __future__ import annotations
 
 import uuid
+from tests.calendar_fixtures import close_round_gate
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
@@ -356,7 +357,7 @@ async def test_session_close_takes_quotes_and_identity_in_one_batch_per_contest(
             async with session_scope() as session:
                 await ContestSessionClose(
                     _ScopedContestRepository(session, [contest_id]), directory, trading
-                ).execute()
+                ).execute(**close_round_gate())
             # 取净值只走批量：逐账户 `snapshot()` 一次都不该被调。
             assert trading.snapshot_calls == [], (
                 f"收盘作业仍逐账户取快照：{len(trading.snapshot_calls)} 次 snapshot()"
@@ -496,7 +497,7 @@ async def test_bulk_snapshots_match_per_account_path_and_persist_to_ranks() -> N
         async with session_scope() as session:
             summary = await ContestSessionClose(
                 _ScopedContestRepository(session, [contest_id]), directory, trading
-            ).execute()
+            ).execute(**close_round_gate())
         assert trading.snapshot_calls == [], "收盘作业仍逐账户取快照（批量路径未生效）"
         rows = {row["agent_id"]: row for row in await _snapshot_rows(contest_id)}
         assert set(rows) == {r["agent_id"] for r in seeded}, f"名次快照人数不对：{sorted(rows)}"
@@ -554,7 +555,7 @@ async def test_quote_batch_failure_degrades_only_the_failing_account() -> None:
         async with session_scope() as session:
             summary = await ContestSessionClose(
                 _ScopedContestRepository(session, [contest_id]), _SpyDirectory(), trading
-            ).execute()
+            ).execute(**close_round_gate())
         assert trading.snapshot_calls == []
         mine = [call for call in trading.bulk_calls if set(call) & set(accounts.values())]
         assert len(mine) == 1 and set(mine[0]) >= set(accounts.values()), (
@@ -698,7 +699,7 @@ async def test_batch_related_half_drop_does_not_change_money_paths() -> None:
         async with session_scope() as session:
             summary = await ContestSessionClose(
                 _ScopedContestRepository(session, [contest_id]), _SpyDirectory(), close_trading
-            ).execute()
+            ).execute(**close_round_gate())
         assert close_trading.snapshot_calls == []
         # 调用量：1 次整批 + 1 轮补查即恢复（4 码 → 缺 2 码 → 补回）＝ 2 次。
         assert len(close_market.calls) == 1 + 1, (
@@ -984,7 +985,7 @@ async def test_refetch_exhausted_falls_back_per_account_at_scale() -> None:
         async with session_scope() as session:
             summary = await ContestSessionClose(
                 _ScopedContestRepository(session, [contest_id]), _SpyDirectory(), close_trading
-            ).execute()
+            ).execute(**close_round_gate())
         assert close_trading.snapshot_calls == []
         rows = {row["agent_id"]: row for row in await _snapshot_rows(contest_id)}
         assert set(rows) == my_agents
@@ -1103,7 +1104,7 @@ async def test_archived_bust_and_suspended_semantics_survive_batching() -> None:
         async with session_scope() as session:
             summary = await ContestSessionClose(
                 _ScopedContestRepository(session, [contest_id]), _SpyDirectory(), close_trading
-            ).execute()
+            ).execute(**close_round_gate())
         assert close_trading.snapshot_calls == []
         assert f"agent:{agent_of[1]}.account.archived" in summary["gaps"]
         assert f"agent:{agent_of[5]}.account.missing" in summary["gaps"]
@@ -1145,7 +1146,7 @@ async def test_batches_are_cut_per_contest_not_merged_across_contests() -> None:
         async with session_scope() as session:
             summary = await ContestSessionClose(
                 _ScopedContestRepository(session, ids), directory, trading
-            ).execute()
+            ).execute(**close_round_gate())
         assert trading.snapshot_calls == []
         per_call = [set(call) & mine for call in trading.bulk_calls if set(call) & mine]
         assert len(per_call) == 2, f"两场应各得一次批量，实际 {len(per_call)} 次：{per_call}"
@@ -1334,7 +1335,7 @@ async def test_close_skips_entry_without_identity_and_keeps_it_out_of_quote_batc
         async with session_scope() as session:
             summary = await ContestSessionClose(
                 _ScopedContestRepository(session, [contest_id]), directory, trading
-            ).execute()
+            ).execute(**close_round_gate())
         assert f"agent:{ghost_agent}.missing" in summary["gaps"]
         stored = await _snapshot_rows(contest_id)
         assert ghost_agent not in {row["agent_id"] for row in stored}, "无身份者不该有名次快照"

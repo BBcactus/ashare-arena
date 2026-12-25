@@ -54,7 +54,12 @@ ERROR_TEXT_LIMIT = 500
 #: 本轮抓到的全是脏行（`invalid_rows`，竞价窗口内下一轮可能就正常了）。
 #: 窗口外（`outside_auction_window`）与节假日（`non_trading_day`）是确定性的，
 #: 重试只会空转，不算没干完。
-RETRYABLE_SKIPS = frozenset({"empty", "fetch_failed", "invalid_rows"})
+#: `before_reflect_window`（评审 F-A5）：收盘唤醒被时点闸门挡下——早于收盘口径的
+#: 执行**没做过任何写**，当天 15:10 后的自动轮仍是「待跑」；若把它记成干完，
+#: 盘中一次手动 run_now 就把当天唯一的自动轮顶掉，名次快照永远缺一天。
+RETRYABLE_SKIPS = frozenset(
+    {"empty", "fetch_failed", "invalid_rows", "before_reflect_window"}
+)
 
 #: 孤儿 running 行的兜底扫描间隔。启动时已经不看年龄全收一遍，这里的周期扫描只对付
 #: 「进程没死、任务却被静默取消（没走收尾）」的行——那种行只有年龄阈值能判出来。

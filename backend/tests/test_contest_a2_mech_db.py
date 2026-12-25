@@ -33,12 +33,16 @@ import pytest
 from sqlalchemy import select, text
 
 from app.competition.application.audit import AuditRegistrar
-from app.competition.application.contest_autonomy import ContestSessionClose
+from app.competition.application.contest_autonomy import (
+    SKIP_BEFORE_REFLECT,
+    SKIP_NON_TRADING_DAY,
+    ContestSessionClose,
+)
 from app.competition.application.contests import (
     ApproveEntry,
     CancelContest,
-    JoinContest,
     GetLeaderboard,
+    JoinContest,
     PushContestAnnouncement,
     RejectEntry,
     ScanContestBusts,
@@ -55,9 +59,9 @@ from app.marketdata.domain.trading_days import previous_trading_day
 from app.shared.infra.db import session_scope
 from app.shared.infra.models import AuditLog
 from app.shared.kernel.errors import Conflict
-from app.shared.kernel.time import now_cn
+from app.shared.kernel.time import combine_cn, now_cn, trade_date_of
 from app.system.application.scheduler import DataScheduler, Job
-from tests.calendar_fixtures import FakeCalendarPort
+from tests.calendar_fixtures import FakeCalendarPort, close_round_gate
 from tests.identity_fixtures import agent_uuid
 from tests.test_competition_audit_p2b2_db import (
     _cleanup,
@@ -589,7 +593,7 @@ async def test_session_close_isolates_a_failing_contest() -> None:
                 _FailAfterSnapshotWrite(session, contest_ids),
                 _SpyDirectory(),
                 _SpyTrading(_SparseQuotes(set())),
-            ).execute()
+            ).execute(**close_round_gate())
         assert [row["contest_id"] for row in result["failed"]] == [broken]
         assert result["failed"][0]["error"] == "RuntimeError"
         assert result["contests"] == 2, "失败场次的计数必须退回进入点"
@@ -1302,3 +1306,82 @@ async def test_announce_rebind_does_not_clobber_concurrent_entry_pool() -> None:
     重读 + double-check；写陈旧行照样丢 `prize_pool`，锁内重读后写就与并发报名串行。
     """
     await _race_writer_vs_funding("push")
+
+# ---------------------------------------- 四轮评审 F-A5：收盘闸门（休市日/盘中）
+
+
+async def test_non_trading_day_close_writes_no_facts() -> None:
+    """F-A5（一）：休市日的 run_now 必须在任何取数/发事件/写行之前被挡下。
+
+    危害形态（评审原文）：休市日手动触发收盘作业，快照行 trade_date 落在休市日
+    ——晚于真正的最后交易日、又不晚于 end_date——结算撞上
+    `settlement.calendar_behind_end_date` 409 且没有 waiver 出口；名次与冻结榜
+    就此被一个「假收盘」永久写歪（事实失真且覆写不回）。
+    """
+    tag = f"fa5shut-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        seeded = await _seed_agents(tag, 1)
+        contest_id = await _create_fee_contest(started=True)
+        await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        async with session_scope() as session:
+            summary = await ContestSessionClose(
+                SqlContestRepository(session),
+                _SpyDirectory(),
+                _SpyTrading(_SparseQuotes(set())),
+            ).execute(is_trading_day=lambda day: False)
+        # 先断言「没写脏事实」（闸门失效时这里的红最直接），再断言拒绝形态。
+        assert await _snapshot_rows(contest_id) == [], (
+            "休市日一条名次快照都不能写：首写即定格，写了就把休市状态固化成结算事实"
+        )
+        assert await _event_count("contest.session_close", contest_id) == 0, (
+            "休市日也不得向 agent 投「收盘复盘」事件（盘中净值冒充收盘名次）"
+        )
+        assert summary["skipped"] == SKIP_NON_TRADING_DAY
+        assert "非交易日" in summary["reason"], "拒绝必须带人话原因，不能只回一个码"
+        assert summary["snapshots"] == 0 and summary["contests"] == 0
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+async def test_intraday_close_rejected_and_auto_round_still_writes_close() -> None:
+    """F-A5（二）：盘中触发被闸门挡下且**不占坑**——15:10 的轮仍能写真收盘值。
+
+    快照「首写即定格」（`save_rank_snapshots` 的 ON CONFLICT DO NOTHING）：盘中写行
+    后自动轮永远覆不回来。所以闸门的验收口径不是「稍后重试能成功」，而是「拒绝必须
+    零写入」：先盘中触发断言零行、零事件，再按收盘口径触发断言写真值并记 1 行。
+    """
+    tag = f"fa5intra-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        seeded = await _seed_agents(tag, 1)
+        contest_id = await _create_fee_contest(started=True)
+        await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        today = trade_date_of(now_cn())
+        midday = combine_cn(today, time(10, 30))
+        async with session_scope() as session:
+            first = await ContestSessionClose(
+                SqlContestRepository(session),
+                _SpyDirectory(),
+                _SpyTrading(_SparseQuotes(set())),
+            ).execute(moment=midday, is_trading_day=lambda day: True)
+        assert await _snapshot_rows(contest_id) == [], "盘中拒绝必须零写入，坑位留给收盘轮"
+        assert await _event_count("contest.session_close", contest_id) == 0
+        assert first["skipped"] == SKIP_BEFORE_REFLECT
+        assert "10:30" in first["reason"] and "15:10" in first["reason"], (
+            "拒绝原因要点名当前时点与收盘口径，运维才看得懂为什么手动触发没生效"
+        )
+
+        async with session_scope() as session:
+            second = await ContestSessionClose(
+                SqlContestRepository(session),
+                _SpyDirectory(),
+                _SpyTrading(_SparseQuotes(set())),
+            ).execute(**close_round_gate())
+        assert second.get("skipped") is None
+        assert second["snapshots"] == 1, "闸门没吃掉当天轮次：收盘时刻照常落库"
+        rows = await _snapshot_rows(contest_id)
+        assert len(rows) == 1 and rows[0]["rank"] == 1
+        assert await _event_count("contest.session_close", contest_id) == 1
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])

@@ -14,7 +14,8 @@
 from __future__ import annotations
 
 import logging
-from datetime import date
+from collections.abc import Callable
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
@@ -38,8 +39,11 @@ from app.competition.domain.ports import (
     TradingAccountPort,
 )
 from app.competition.domain.ranking import contest_rank_key
+from app.marketdata.domain.trading_days import (
+    is_trading_day as offline_is_trading_day,
+)
 from app.shared.events.domain.models import NewEvent
-from app.shared.kernel.time import now_cn, trade_date_of
+from app.shared.kernel.time import REFLECT_AT, now_cn, trade_date_of
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +52,17 @@ MAX_RIVAL_ACTIONS_PER_AGENT = 3
 
 #: 名次差距展示的量化位（与收益率 0.000001 同档，例如 0.011 = 1.1 个百分点）。
 GAP_STEP = Decimal("0.000001")
+
+#: 收盘作业闸门（评审 F-A5）拒绝码——快照落库是「首写即定格」（`save_rank_snapshots`
+#: 的 ON CONFLICT DO NOTHING），写进去的净值就是当天名次、结算与冻结榜的事实源，
+#: 错误时点写一次就永久失真，所以拒绝必须发生在任何取数/发事件/写行之前。
+#: - `non_trading_day`：休市日无「当日收盘」，终局跳过（与采集作业同一跳过码；
+#:   当天定时器本就不跑，不记 `_done` 也无轮可顶）；
+#: - `before_reflect_window`：时点早于收盘口径 `REFLECT_AT`，当日收盘后的自动轮仍可
+#:   补上，按可重试跳过返回——调度器据此**不记** `_done`（`RETRYABLE_SKIPS`），
+#:   否则盘中一次手动 `run_now` 会把当天唯一的自动轮也顶掉。
+SKIP_NON_TRADING_DAY = "non_trading_day"
+SKIP_BEFORE_REFLECT = "before_reflect_window"
 
 
 def _return_pct(contest: Contest, equity: Decimal, base: Decimal) -> Decimal:
@@ -275,8 +290,34 @@ class ContestSessionClose:
         self.directory = directory
         self.trading = trading
 
-    async def execute(self, *, commit: bool = True) -> dict:
-        today = trade_date_of(now_cn())
+    async def execute(
+        self,
+        *,
+        commit: bool = True,
+        moment: datetime | None = None,
+        is_trading_day: Callable[[date], bool] = offline_is_trading_day,
+    ) -> dict:
+        # 闸门参数只服务测试与未来口径变化：生产路径（main.py 的 15:10 定时作业与
+        # 后台「立即执行」经调度器的 run_now）都走默认——真实墙钟 + 离线休市表，
+        # 与 `contests.SettleContest` 等处同一交易日判据。
+        now = moment or now_cn()
+        today = trade_date_of(now)
+        if not is_trading_day(today):
+            return self._gated_summary(
+                today,
+                SKIP_NON_TRADING_DAY,
+                f"{today.isoformat()} 非交易日：休市日的行情不是「当日收盘」，"
+                "名次快照首写即定格，写下去会把休市状态固化成结算与冻结榜的事实，跳过",
+            )
+        if now.time() < REFLECT_AT:
+            return self._gated_summary(
+                today,
+                SKIP_BEFORE_REFLECT,
+                f"当前时点 {now.strftime('%H:%M')} 早于收盘口径 "
+                f"{REFLECT_AT.strftime('%H:%M')}：盘中净值会被首写定格成收盘事实、"
+                "当天 15:10 的自动轮再也覆不回来（评审 F-A5），拒绝本次执行；"
+                "当日收盘后的自动轮/手动重试照常可跑",
+            )
         summary: dict[str, Any] = {
             "trade_date": today.isoformat(),
             "contests": 0,
@@ -318,6 +359,26 @@ class ContestSessionClose:
         summary["gaps"] = list(dict.fromkeys(summary["gaps"]))
         # 同盘前作业（评审返工 N1）：有失败场就要让调度器当天重试，整批失败再记 error。
         return mark_contest_job_failures(summary, len(running))
+
+    @staticmethod
+    def _gated_summary(today: date, skipped: str, reason: str) -> dict:
+        """闸门拒绝的回执：计数全零 + `skipped` 码 + 人话原因（进 task_run 结果，
+        数据健康页与 worker 报告都读得到）。不发事件、不写快照、不 commit。"""
+        return {
+            "trade_date": today.isoformat(),
+            "contests": 0,
+            "entries": 0,
+            "session_close": 0,
+            "rank_moved": 0,
+            "rival_action": 0,
+            "snapshots": 0,
+            "running_total": 0,
+            "unsettled_total": 0,
+            "gaps": [],
+            "failed": [],
+            "skipped": skipped,
+            "reason": reason,
+        }
 
     async def _close_one(self, contest: Contest, today: date, summary: dict) -> None:
         entries = _active_entries(await self.repo.list_entries(contest.id))

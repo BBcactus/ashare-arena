@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import date, datetime, time, timedelta
 
+from app.competition.application.contest_autonomy import SKIP_BEFORE_REFLECT
 from app.core.config import settings
 from app.shared.kernel.time import CN_TZ, now_cn
 from app.system.application.scheduler import DataScheduler, Job, _needs_another_round
@@ -2042,3 +2043,60 @@ def test_daily_retry_budget_backs_off_and_caps_same_day(caplog) -> None:
     capped = [r for r in caplog.records if "重试预算已用完" in r.getMessage()]
     assert len(capped) == 1, "超限必须留一条可见记录，且当天只警告一次"
     assert "仍有 3 场未收口" in capped[0].getMessage()
+
+
+def test_session_close_reflect_gate_keeps_auto_round_and_never_spins():
+    """评审 F-A5：收盘闸门的盘中 skip 既不顶掉当天自动轮，也不自我重排。
+
+    一个场景钉住四条契约（任何一条被未来改动破坏都会红）：
+    1) 盘中手动 run_now 返回 `skipped=before_reflect_window`——平铺 fact 顶层键
+        必须被 `_needs_another_round` 读到（若这条作业日后被包装成
+        `{label: {"fact": …}}`，顶层丢键、判据恒 False、当天误记 done，这里就红）；
+    2) 15:10 之前的 tick 一律不启动该 job：`time_of_day < effective_at` 是收敛的
+        结构依据——能产出该 skip 的入口只有手动 run_now，定时器从不自我重排；
+        若有人日后挪走这道门、或把该 skip 改成收盘前可排的路径，`calls==1` 断言变红；
+    3) 15:10 起定时器照常执行并记 done；
+    4) done 之后当天不再重跑。
+    """
+    calls: list[int] = []
+    gate_open = {"v": False}
+
+    async def _close_like() -> dict:
+        calls.append(1)
+        if not gate_open["v"]:
+            return {"skipped": SKIP_BEFORE_REFLECT, "reason": "早于收盘口径"}
+        return {"trade_date": "2026-11-20", "snapshots": 1}
+
+    scheduler = _scheduler()
+    scheduler._jobs = [Job("contest-session-close", time(15, 10), _close_like)]
+
+    async def _settle() -> None:
+        for _ in range(100):
+            await asyncio.sleep(0)
+            if not scheduler._running:
+                return
+        raise AssertionError("任务未在预期内结束")
+
+    async def scenario() -> None:
+        # run_now 返回的是 `_record_end` 的健康条目；作业的平铺 fact 原样进
+        # entry["result"]（`_needs_another_round` 与恢复路径 `_fact_of` 读的都是它）。
+        entry = await scheduler.run_now("contest-session-close")
+        fact = entry["result"]
+        assert fact["skipped"] == SKIP_BEFORE_REFLECT
+        assert _needs_another_round(fact), (
+            "before_reflect_window 必须在 RETRYABLE_SKIPS：被闸门拒绝的一轮不等于跑完"
+        )
+        assert "contest-session-close" not in scheduler._done, (
+            "被拒的一轮若记了当天 done，15:10 自动轮就被顶掉——F-A5 的核心断言"
+        )
+        assert await scheduler.tick(now=_at(10, 30)) == []
+        assert await scheduler.tick(now=_at(14, 59)) == []
+        assert len(calls) == 1, "唯一一次执行是手动 run_now；收盘前定时器不得自我重排"
+        gate_open["v"] = True
+        assert await scheduler.tick(now=_at(15, 10)) == ["contest-session-close"]
+        await _settle()
+        assert scheduler._done.get("contest-session-close") == _at(15, 10).date()
+        assert len(calls) == 2
+        assert await scheduler.tick(now=_at(15, 20)) == [], "done 之后当天不再重跑"
+
+    asyncio.run(scenario())

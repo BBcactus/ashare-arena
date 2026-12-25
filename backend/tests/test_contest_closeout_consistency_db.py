@@ -19,6 +19,7 @@ seed/cleanup 复用 `test_contest_entry_fee_pool` 与 `test_contest_settlement_d
 from __future__ import annotations
 
 import uuid
+from tests.calendar_fixtures import close_round_gate
 from decimal import Decimal
 
 import pytest
@@ -356,7 +357,7 @@ async def test_archived_active_entry_not_written_into_rank_snapshot() -> None:
         async with session_scope() as session:
             result = await ContestSessionClose(
                 SqlContestRepository(session), SqlAgentDirectory(), _trading()
-            ).execute()
+            ).execute(**close_round_gate())
         assert any(
             gap == f"agent:{seeded.agent_id}.account.archived" for gap in result["gaps"]
         )

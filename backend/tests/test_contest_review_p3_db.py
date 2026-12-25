@@ -20,7 +20,7 @@ from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.marketdata.domain.trading_days import previous_trading_day
 from app.shared.infra.db import session_scope
 from app.shared.kernel.time import now_cn
-from tests.calendar_fixtures import FakeCalendarPort
+from tests.calendar_fixtures import FakeCalendarPort, close_round_gate
 from tests.test_competition_audit_p2b2_db import (
     _cleanup,
     _create_contest,
@@ -135,7 +135,7 @@ async def test_session_close_event_carries_stale_marker_and_summary_dedupes() ->
                 SqlContestRepository(session),
                 SqlAgentDirectory(),
                 _trading(_SparseQuotes({code})),
-            ).execute()
+            ).execute(**close_round_gate())
         counts = Counter(summary["gaps"])
         assert counts[f"{code}:quote.missing"] == 1, f"收盘 gaps 重复：{summary['gaps']}"
         events = await _events(contest_id, CONTEST_SESSION_CLOSE_EVENT)
@@ -282,7 +282,7 @@ async def test_rank_moved_event_carries_stale_marker() -> None:
                 SqlContestRepository(session),
                 SqlAgentDirectory(),
                 _trading(_SparseQuotes({code})),
-            ).execute()
+            ).execute(**close_round_gate())
         events = await _events(contest_id, "contest.rank_moved")
         assert events, "用例前提：应有 rank_moved 事件"
         by_agent = {str(item["agent_id"]): item for item in events}
