@@ -2,7 +2,7 @@
 title: 管理后台
 aliases: [Admin Console, 后台管理]
 status: stable
-updated: 2026-12-25
+updated: 2026-12-26
 tags: [doc/spec, domain/system, domain/frontend]
 code_anchor: []
 ---
@@ -488,7 +488,7 @@ POST /api/v1/admin/auth/login  {username, password}
 - **暂停不打断在跑的一轮**：只停后续触发；task_run 历史不删不改。恢复后节律任务从此刻重新冷却一个完整间隔（不补跑暂停期间欠下的轮次），daily 任务回到时点触发。
 - **历史写失败不拖垮任务**：`SqlTaskRunRecorder` 自吞异常只记日志，调度循环照跑。
 - **matcher 只在交易时段跑**：非时段不写 task_run（否则每 3 秒一行空账）；手动「立即执行」随时可触发，在跑返回 **409**。
-- **手动「立即执行」与定时共用当日重试预算**（A2 四轮补单 P2）：启用 `daily_retry_backoff` 的任务（三条赛事作业）被手动触发时也过同一个 `_daily_retry_can`——退避未到 → **409 `daily_retry_backoff`**、当天已达上限（6 次含首跑）→ **409 `daily_retry_cap`**，`detail` 带 `attempts_today` 与建议等待秒数；被预算拒时不写重试台账、不跑任务、不落一条假成功的 `task_run`。预算台账在调度器进程内，重启当天重新起算（已知边界）。收盘作业另有业务闸门：非交易日终局跳过 `non_trading_day`、早于 15:10 可重试跳过 `before_reflect_window`（见 `docs/collection-schedule.md`）。
+- **手动「立即执行」与定时共用当日重试预算**（A2 四轮补单 P2，六轮 P3 补齐机器码）：启用 `daily_retry_backoff` 的任务（三条赛事作业）被手动触发时也过同一个 `_daily_retry_can`——退避未到 → **409 `system.daily_retry_backoff`**、当天已达上限（6 次含首跑）→ **409 `system.daily_retry_cap`**（稳定码进 `data.code`，与 `detail.reason` 同名段），`detail` 带 `attempts_today` 与 `retry_after_seconds`（冷却=下一档退避秒数；封顶=距自然日重置秒数——预算按 CN 自然日计，等完退避档不放行）；两条的建议秒数与 message 同源、只算一遍。被预算拒时不写重试台账、不跑任务、不落一条假成功的 `task_run`。预算台账在调度器进程内，重启当天重新起算（已知边界）。收盘作业另有业务闸门：非交易日终局跳过 `non_trading_day`、早于 15:10 可重试跳过 `before_reflect_window`（见 `docs/collection-schedule.md`）。
 
 ### 3.9 管理员账号（仅 super_admin）
 

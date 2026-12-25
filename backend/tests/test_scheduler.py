@@ -2157,3 +2157,63 @@ def test_run_now_respects_daily_retry_budget_with_visible_rejection():
         assert len(calls) == 2, "超上限同样不得执行"
 
     asyncio.run(scenario())
+
+
+def test_run_now_daily_retry_rejection_carries_stable_code_and_retry_after() -> None:
+    """六轮 P3：两条当日预算 409 带稳定机器码与结构化等待时长。
+
+    `docs/admin-console.md` 承诺按码分流（调用方判 `data.code`），旧实现只回默认
+    `conflict`、建议秒数埋在 message 文本里——文档口径先于能力。修复后：
+    - 冷却中 → `system.daily_retry_backoff`，`retry_after_seconds` = 下一档退避；
+    - 当日封顶 → `system.daily_retry_cap`，`retry_after_seconds` = 距自然日重置
+      （封顶后等完退避档仍会被拒，报档位秒数会误导无谓重试）；
+    两条的 detail 秒数与 message 同源（断言其出现在 message 文本里）。
+    """
+    import pytest as _pytest
+
+    from app.shared.kernel.errors import Conflict as _Conflict
+
+    calls: list[int] = []
+
+    async def _ok() -> dict:
+        calls.append(1)
+        return {}
+
+    scheduler = _scheduler()
+    scheduler._jobs = [
+        Job(
+            "contest_bust",
+            time(15, 35),
+            _ok,
+            daily_retry_backoff=DAILY_RETRY_BACKOFF_SECONDS,
+        )
+    ]
+
+    async def scenario() -> None:
+        await scheduler.run_now("contest_bust")
+        with _pytest.raises(_Conflict) as exc:
+            await scheduler.run_now("contest_bust")
+        assert exc.value.code == "system.daily_retry_backoff"
+        assert exc.value.to_payload()["code"] == "system.daily_retry_backoff"
+        detail = exc.value.detail
+        assert detail["reason"] == "daily_retry_backoff"
+        assert detail["attempts_today"] == 1
+        assert detail["retry_after_seconds"] > 0
+        assert str(detail["retry_after_seconds"]) in exc.value.message, (
+            "detail 秒数必须与 message 同源，不允许两处各算一遍"
+        )
+
+        scheduler._daily_retries["contest_bust"] = [
+            now_cn() for _ in range(DAILY_RETRY_MAX_ATTEMPTS_PER_DAY)
+        ]
+        with _pytest.raises(_Conflict) as exc2:
+            await scheduler.run_now("contest_bust")
+        assert exc2.value.code == "system.daily_retry_cap"
+        assert exc2.value.to_payload()["code"] == "system.daily_retry_cap"
+        detail2 = exc2.value.detail
+        assert detail2["reason"] == "daily_retry_cap"
+        assert detail2["retry_after_seconds"] > 0
+        assert str(detail2["retry_after_seconds"]) in exc2.value.message
+        assert len(calls) == 1, "两条被拒路径都不得真正执行任务"
+
+    asyncio.run(scenario())

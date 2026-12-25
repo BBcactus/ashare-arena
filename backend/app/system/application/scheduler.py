@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import time as time_module
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -1111,20 +1112,39 @@ class DataScheduler:
                     if not self._daily_retry_can(job, started_at):
                         todays = self._daily_retry_on(name, started_at.date())
                         capped = len(todays) >= DAILY_RETRY_MAX_ATTEMPTS_PER_DAY
-                        wait = int(
-                            daily_retry_backoff(
-                                len(todays), job.daily_retry_backoff or ()
+                        if capped:
+                            # 封顶按自然日计（`_daily_retry_on` 按 CN 日期过滤）：等完
+                            # 末档退避也不会放行，须跨日重置——报档位秒数会误导无谓重试。
+                            next_reset = datetime.combine(
+                                started_at.date() + timedelta(days=1),
+                                time(0, 0),
+                                tzinfo=CN_TZ,
                             )
-                        )
+                            retry_after = max(
+                                1, math.ceil((next_reset - started_at).total_seconds())
+                            )
+                        else:
+                            # 冷却中：建议等待 = 下一档退避。与 message 同源，只算一遍。
+                            retry_after = int(
+                                daily_retry_backoff(
+                                    len(todays), job.daily_retry_backoff or ()
+                                )
+                            )
                         raise Conflict(
                             (
                                 f"任务 {name} 今天已尝试 {len(todays)} 次"
-                                f"（上限 {DAILY_RETRY_MAX_ATTEMPTS_PER_DAY}），拒绝手动触发"
+                                f"（上限 {DAILY_RETRY_MAX_ATTEMPTS_PER_DAY}），"
+                                f"约 {retry_after}s 后当日预算按自然日重置，拒绝手动触发"
                             )
                             if capped
                             else (
-                                f"任务 {name} 处于当日重试冷却（距上次尝试需 ≥{wait}s），"
-                                "请稍后再手动触发"
+                                f"任务 {name} 处于当日重试冷却"
+                                f"（距上次尝试需 ≥{retry_after}s），请稍后再手动触发"
+                            ),
+                            code=(
+                                "system.daily_retry_cap"
+                                if capped
+                                else "system.daily_retry_backoff"
                             ),
                             detail={
                                 "name": name,
@@ -1132,6 +1152,7 @@ class DataScheduler:
                                     "daily_retry_cap" if capped else "daily_retry_backoff"
                                 ),
                                 "attempts_today": len(todays),
+                                "retry_after_seconds": retry_after,
                             },
                         )
                     # 真正开跑才记账（与 tick 同一口径，见其注释）。
