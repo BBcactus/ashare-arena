@@ -178,4 +178,12 @@ class GetStockProfile:
             elif len(matches) > 1:
                 # 多行但没有 primary 也是异常：回退首条并在 notes 点名，不静默。
                 notes.append(f"{code} {label}无 primary 记录，展示首条（数据异常）")
+            else:
+                # 单条且非 primary：旧版采集残留 / 导入数据会出现。评分与筛选对
+                # 非 primary-only 的日子按「未发布/未采集」给 null，这里照展示但
+                # 必须点名，否则详情页与派生口径分歧且无提示（C 片第 2 轮 G-6）。
+                notes.append(
+                    f"{code} {label}记录非主榜口径（is_primary=false），展示首条；"
+                    "评分/筛选不将其计入已发布"
+                )
         return {**chosen, "trade_date": fact.get("trade_date")}

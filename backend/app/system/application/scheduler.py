@@ -932,7 +932,13 @@ class DataScheduler:
         try:
             async with self._gate:
                 fact = await job.run()
-            incomplete = _needs_another_round(fact)
+            # `run_sync` 系作业返回 `{label: ToolResult.to_dict()}` 包装，判据只读顶层
+            # 键——必须与启动恢复 `_completed_in_history`（:172）同口径先解包再判，
+            # 否则包装层里的 `skipped="fetch_failed"` / `stopped="budget"` / `failure`
+            # 全部不可见，首轮直接记 `_done`，窗口轮询/续跑名存实亡（C 片第 2 轮 G-0）。
+            # `task_run.result` 仍存原包装（`_completed_in_history` 按包装恢复），不动。
+            inner = _fact_of(fact, job.name)
+            incomplete = _needs_another_round(inner)
             if job.weekly and (
                 _weekly_missing(fact, job.name) or _weekly_partial(fact, job.name)
             ):
@@ -949,7 +955,7 @@ class DataScheduler:
                 self._done[job.name] = day
                 if job.weekly:
                     self._week_done[job.name] = _week_start(day)
-            failure = _terminal_failure(fact)
+            failure = _terminal_failure(inner)
             if failure is not None:
                 logger.error("采集确定性失败 %s：%s", job.name, failure)
                 return await self._record_end(

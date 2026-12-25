@@ -10,7 +10,9 @@
 - F5 跨日复用 TRADE_ID：`primary_ids`/席位挂接键为复合 (trade_date, trade_id)，
   两条不同日期同 trade_id 的记录，席位净额不串日、不互染；
 - F6 collected 只看 primary：某日只剩非 primary 行 → 不算已采集、缺口窗口触发、
-  筛选字段给 null 而不是 0/计数。
+  筛选字段给 null 而不是 0/计数；
+- G-1（第 2 轮）collected 与评分同读 partial 缺口行：某日有未收口 partial 缺口 →
+  不判已采集，resolve 后恢复。
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from app.marketdata.application.lhb_stats import derive_lhb
 from app.marketdata.domain.models import LhbDetail
 from app.marketdata.infrastructure import models as orm
 from app.marketdata.infrastructure.db_snapshot import DbSnapshotAdapter
+from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
 from app.shared.infra.db import session_scope
 from app.shared.kernel.result import ok
 
@@ -130,6 +133,7 @@ async def _cleanup() -> None:
             orm.LhbMarketStat,
             orm.EmotionDaily,
             orm.ZtPool,
+            orm.MarketDataGap,
         ):
             await session.execute(
                 delete(model).where(model.trade_date.in_(PROBE_DAYS))
@@ -235,6 +239,27 @@ def test_profile_matches_mixed_forms_and_selects_same_primary():
     assert lhb is not None, "混写形态下 profile 精确匹配 miss（注入撤掉归一时红）"
     assert lhb["trade_id"] == "C"  # |净额| 900 > 200，与派生/评分同一判据
 
+    # G-6（第 2 轮）：单条非 primary 行照展示，但必须落 note 点名口径分歧——
+    # 注入撤掉该 note 分支时此断言红。
+    single_non_primary = [
+        {
+            "code": "600000",
+            "name": "探针股",
+            "is_primary": False,
+            "trade_id": "Z",
+            "net_buy": "150",
+        },
+    ]
+    profile2 = GetStockProfile(
+        _Quotes(), None, None, _LhbRows(single_non_primary), None, None
+    )
+    result2 = asyncio.run(profile2.execute("600000", now=NOW))
+    assert result2.fact["lhb"] is not None  # 不撤展示，只补点名
+    assert any("非主榜口径" in note for note in result2.fact.get("notes") or []), (
+        "单条非 primary 行未记 note，与评分/筛选「非 primary-only 不算已发布」口径"
+        "分歧且无提示（C 片第 2 轮 G-6）"
+    )
+
 
 # ------------------------------------------------------------------ F4 三处同一选择
 
@@ -316,6 +341,88 @@ async def test_seat_totals_do_not_bleed_across_reused_trade_ids():
         await _cleanup()
 
 
+async def test_seat_events_codes_normalized():
+    """G-2（第 2 轮）：席位画像读侧 lhb_seat_events 的 code 统一归一再出仓。
+
+    下游 lhb_stats cells 键与 kline_closes bars 键都按归一 code 建，混写日裸 code
+    会让同一票拆双 cell（n_buy/n_sell 重复计）、ret1/ret3 与连板静默缺。注入撤掉
+    读侧 normalize_code 时本用例红。
+    """
+    await _require_db()
+    await _cleanup()
+    await _seed(
+        _seat(D5, "M1", "sh600000", 500),
+        _seat(D5, "M2", "600000", 300),
+    )
+    try:
+        async with session_scope() as session:
+            events = await SqlSyncRepository(session).lhb_seat_events(
+                as_of=D5, window_days=0
+            )
+    finally:
+        await _cleanup()
+    assert events, "探针日期没取到席位行（窗口条件破坏）"
+    assert {event.code for event in events} == {"600000"}
+
+
+async def test_collected_excludes_day_with_open_partial_gap():
+    """G-1（C 片第 2 轮）：某日有未收口 lhb partial 缺口行 → 筛选不判「已采集」。
+
+    明细未取尽 + 窗口耗尽（20:00 轮询收尾仍未补齐）正是这种盘上状态：primary 行在、
+    partial 行未 resolve。collected 必须与评分侧 `lhb_published`、重评
+    `recent_lhb_dates` 读同一批缺口行——同一事实两套口径就是本轮评审的 G-1。
+    """
+    await _require_db()
+    await _cleanup()
+    await _seed(
+        _record(D5, "X9", "600888", 100),
+        _record(D4, "X9", "600888", 200),
+        _record(X3, "T3", "600111", 1),
+        _record(X2, "T2", "600111", 1),
+        _record(X1, "T1", "600111", 1),
+        orm.MarketDataGap(
+            trade_date=D5,
+            data_point="lhb",
+            code="partial",
+            source="",
+            error_type="insufficient_rows",
+            attempts=1,
+            first_seen_at=NOW,
+            last_seen_at=NOW,
+            detail={"partial_reports": ["detail"]},
+        ),
+    )
+    try:
+        dates = [D5, D4, X3, X2, X1]
+        existing = {"lhb_record", "lhb_seat", "lhb_seat_stats"}
+        async with session_scope() as session:
+            aggregate, _availability = await _load_lhb(session, dates, existing)
+        assert D5 not in aggregate._collected
+        values = aggregate.values("600888")
+        for field in ("lhb_net_amt_5d", "lhb_inst_net_5d", "lhb_on_board_days_5"):
+            assert values[field] is None, (
+                f"{field} 在有未收口 partial 缺口的日子仍判已采集——注入撤掉 collected 的"
+                " partial 排除时此断言红"
+            )
+        # 采集补齐（partial 行 resolve）后恢复「已采集」，不是永久拉黑。
+        async with session_scope() as session:
+            gap_row = (
+                await session.execute(
+                    select(orm.MarketDataGap).where(
+                        orm.MarketDataGap.trade_date == D5,
+                        orm.MarketDataGap.data_point == "lhb",
+                        orm.MarketDataGap.code == "partial",
+                    )
+                )
+            ).scalar_one()
+            gap_row.resolved_at = NOW
+            await session.commit()
+        async with session_scope() as session:
+            aggregate2, _ = await _load_lhb(session, dates, existing)
+        assert D5 in aggregate2._collected
+        assert aggregate2.values("600888")["lhb_on_board_days_5"] == 2
+    finally:
+        await _cleanup()
 async def test_non_primary_only_day_is_not_collected():
     """某日只剩非 primary 行：不算已采集，5 日窗全 null（不把缺口落成 0/计数）。"""
     await _require_db()

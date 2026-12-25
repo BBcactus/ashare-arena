@@ -101,18 +101,22 @@ _MARKET_DATA_GAP = table(
 )
 
 
-def _lhb_partial_open_exists():
-    """相关 EXISTS：`_LHB_RECORD` 所在行当日有未收口的 lhb partial 缺口行。"""
+def lhb_partial_open_exists(record_table):
+    """相关 EXISTS：`record_table` 所在行当日有未收口的 lhb partial 缺口行。
+
+    评分侧 `recent_lhb_dates` 与筛选侧 collected 共用（C 片第 2 轮 G-1）——
+    「当日龙虎榜是否完整」只看 `SyncLhb` 写的同一批 partial 行，一套事实一个口径。
+    """
     return (
         select(literal_column("1"))
         .select_from(_MARKET_DATA_GAP)
         .where(
-            _MARKET_DATA_GAP.c.trade_date == _LHB_RECORD.c.trade_date,
+            _MARKET_DATA_GAP.c.trade_date == record_table.c.trade_date,
             _MARKET_DATA_GAP.c.data_point == LHB_DATA_POINT,
             _MARKET_DATA_GAP.c.code == PARTIAL_GAP_CODE,
             _MARKET_DATA_GAP.c.resolved_at.is_(None),
         )
-        .correlate(_LHB_RECORD)
+        .correlate(record_table)
         .exists()
     )
 
@@ -463,7 +467,7 @@ class SqlLhbBackfillRepository:
             .where(
                 _LHB_RECORD.c.trade_date < before,
                 _LHB_RECORD.c.is_primary.is_(True),
-                ~_lhb_partial_open_exists(),
+                ~lhb_partial_open_exists(_LHB_RECORD),
             )
             .distinct()
             .order_by(_LHB_RECORD.c.trade_date.desc())

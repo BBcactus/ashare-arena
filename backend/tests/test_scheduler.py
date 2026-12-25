@@ -370,6 +370,79 @@ def test_window_job_stops_once_data_landed():
     assert calls == ["lhb"]
 
 
+def test_wrapped_lhb_partial_round_keeps_polling_window_open():
+    """G-0（C 片第 2 轮，P1）：`run_sync` 包装返回必须解包后再喂续跑判据。
+
+    `_lhb`（scheduler.py :1111-1114）在 fact 为真时原样返回
+    `{"lhb": ToolResult.to_dict()}`；`_needs_another_round` 只读顶层
+    `stopped`/`skipped`，包装层的 `fetch_failed` 不可见 → 首轮就记 `_done`，
+    17:00–20:00 窗口轮询名存实亡（C 片 F1 的 partial 续跑正靠它）。启动恢复
+    `_completed_in_history` 早已用 `_fact_of` 解包，`_run` 实时链路要同口径。
+    """
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("lhb")
+        return {
+            "lhb": {
+                "fact": {
+                    "skipped": "fetch_failed",
+                    "partial_reports": ["detail"],
+                    "trade_date": "2026-11-20",
+                },
+                "gap": "三报表未全部翻页取尽",
+                "evidence": "东财 datacenter",
+                "as_of": None,
+            }
+        }
+
+    scheduler = _scheduler()
+    scheduler._jobs = [Job("lhb", time(17, 0), _run, every=300.0, until=time(20, 0))]
+
+    async def scenario() -> None:
+        assert await scheduler.tick(now=_at(17, 0)) == ["lhb"]
+        await asyncio.sleep(0.01)
+        assert scheduler._done.get("lhb") is None
+        scheduler._last_run.pop("lhb", None)
+        assert await scheduler.tick(now=_at(17, 5)) == ["lhb"]
+        await asyncio.sleep(0.01)
+
+    asyncio.run(scenario())
+    assert calls == ["lhb", "lhb"]
+
+
+def test_wrapped_sector_flow_budget_round_resumes_next_tick():
+    """G-0 同一条路：`{"sector-flow": {"fact": {"stopped": "budget", "inserted": 3}}}`。
+
+    C 片 F7 让 `SyncSectorFlowHistory` 部分失败回 budget 形态，`_sync` 原样返回
+    `run_sync` 的 `{label: to_dict()}` 包装；解包前首轮就记 done、当天不再补，
+    解包后：budget+进展 → 下一 tick 续跑，取尽（stopped=None）→ 当天记 done。
+    """
+    phases = [
+        {"sector-flow": {"fact": {"stopped": "budget", "inserted": 3, "gap_count": 2}}},
+        {"sector-flow": {"fact": {"stopped": None, "inserted": 1, "gap_count": 0}}},
+    ]
+    calls: list[int] = []
+
+    async def _run() -> dict:
+        calls.append(len(calls))
+        return phases[min(len(calls) - 1, len(phases) - 1)]
+
+    scheduler = _scheduler()
+    scheduler._jobs = [Job("sector-flow", time(15, 40), _run)]
+
+    async def scenario() -> None:
+        assert await scheduler.tick(now=_at(15, 40)) == ["sector-flow"]
+        await asyncio.sleep(0.01)
+        assert scheduler._done.get("sector-flow") is None
+        assert await scheduler.tick(now=_at(15, 41)) == ["sector-flow"]
+        await asyncio.sleep(0.01)
+        assert await scheduler.tick(now=_at(15, 42)) == []
+
+    asyncio.run(scenario())
+    assert calls == [0, 1]
+
+
 def test_window_job_skipped_on_non_trading_day():
     """非交易日整条调度链都不跑，窗口也不例外。"""
 

@@ -2975,20 +2975,31 @@ class SqlSyncRepository:
                 .order_by(LhbSeatRow.trade_date, LhbSeatRow.code)
             )
         ).all()
-        return [
-            LhbSeatEvent(
-                trade_date=row[0],
-                code=row[1],
-                seat_code=row[2],
-                seat_name=row[3] or "",
-                side=row[4],
-                buy=row[5],
-                sell=row[6],
-                net=row[7],
-                seat_type=row[8],
+        # 席位画像链路的读侧归一（C 片第 2 轮 G-2）：`lhb_seat.code` 是 raw 列，下游
+        # `lhb_stats` 的 cells 键与 `kline_closes` 的 bars 键都按 `normalize_code` 建
+        # （:1749/:1755 与 lhb_stats 侧），混写日（sh600000 / 600000）裸 code 会让同一
+        # 票拆双 cell、n_buy/n_sell 重复计、ret1/ret3 与连板静默缺。脏码保持原样交给
+        # 下游既有防御，不在这里抛。
+        out: list[LhbSeatEvent] = []
+        for row in rows:
+            try:
+                code = normalize_code(str(row[1]))
+            except InvalidArgument:
+                code = str(row[1])
+            out.append(
+                LhbSeatEvent(
+                    trade_date=row[0],
+                    code=code,
+                    seat_code=row[2],
+                    seat_name=row[3] or "",
+                    side=row[4],
+                    buy=row[5],
+                    sell=row[6],
+                    net=row[7],
+                    seat_type=row[8],
+                )
             )
-            for row in rows
-        ]
+        return out
 
     async def kline_closes(
         self, *, codes: Sequence[str], start: date, end: date

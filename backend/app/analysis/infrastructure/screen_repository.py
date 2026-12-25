@@ -29,6 +29,7 @@ from sqlalchemy import Boolean, Date, Integer, column, func, select, table, tupl
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analysis.application.screen_query import ScreenUniverse, SectorScope
+from app.analysis.infrastructure.repository import lhb_partial_open_exists
 from app.analysis.domain.indicators import (
     INDICATOR_BY_NAME,
     MATERIALIZED_SPECS,
@@ -1261,7 +1262,8 @@ def _lhb_primary_conditions(first: date, last: date) -> list:
     collected 判定与净额/席位查询必须共用同一套 primary 过滤：collected 旧口径不带
     `is_primary`，某日只剩非 primary 或部分 raw 行时会被记成「已采集」、缺口窗口不
     触发，筛选字段落 0/计数，而评分侧按未发布给 null——同一事实两套口径。统一后
-    「缺失/未发布/真 0」三态只在 `_LhbAggregate` 一处实现。
+    「缺失/未发布/真 0」三态只在 `_LhbAggregate` 一处实现。collected 另排除有未收口
+    lhb partial 缺口行的日子（G-1，与评分侧 `lhb_published` 同读缺口行）。
     """
     return [
         _LHB_RECORD.c.is_primary.is_(True),
@@ -1392,7 +1394,14 @@ async def _load_lhb(
                 await session.execute(
                     select(_LHB_RECORD.c.trade_date)
                     .distinct()
-                    .where(*_lhb_primary_conditions(first, last))
+                    .where(
+                        *_lhb_primary_conditions(first, last),
+                        # G-1（C 片第 2 轮）：当日存在未收口的 lhb partial 缺口行就不算
+                        # 「已采集」——三报表没翻页取尽的日子里，缺的票既可能没落库也可能
+                        # 只剩半张，按已采集会给窗口字段真 0/错净额。与评分侧 `lhb_published`、
+                        # 重评 `recent_lhb_dates` 读同一批缺口行，一套事实一个口径。
+                        ~lhb_partial_open_exists(_LHB_RECORD),
+                    )
                 )
             )
             .scalars()
