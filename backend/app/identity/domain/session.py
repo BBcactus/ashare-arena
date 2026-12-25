@@ -6,8 +6,10 @@
 
 领域规则只有两条，都放在这里（纯 Python，零框架依赖）：
 
-- **重用检测**：已作废/已换发的 refresh 再次提交 → 整族撤销（盗用信号），
-  见 `is_reuse`；换发本身记 `ROTATED`，重用记 `REUSE_DETECTED`。
+- **重用检测**：**仅**「已换发（`rotated`）的 refresh 再次提交」算盗用信号 → 整族撤销并
+  写审计；因正常操作被撤的行（登出 / 退出所有设备 / 改口令 / 停用）再出示只是凭证过期，
+  按普通 401 拒。判定与分流在 `application/user_sessions._is_rotated_reuse`；
+  换发本身记 `ROTATED`，重用记 `REUSE_DETECTED`。
 - **撤销原因的口径**：原因入撤销行与审计 detail，不进日志明文。
 
 PostgreSQL 实现见 `app/identity/infrastructure/session_repository.py`。
@@ -52,8 +54,8 @@ class SessionRevokeReason(StrEnum):
     ADMIN_DISABLED = "admin_disabled"
 
 
-#: 领域实体 `UserSession.active_at` 是唯一的「还能用吗」判据；
-#: 出示已撤销行（`revoked` 为真）即重用，不再细分它此前因何被撤。
+#: 领域实体 `UserSession.active_at` 是唯一的「还能用吗」判据；`revoked` 为真只说明
+#: 这张票不能再用，**是否算盗用信号要看 `revoke_reason`**（分流见上面「重用检测」）。
 
 
 @dataclass(frozen=True, slots=True)

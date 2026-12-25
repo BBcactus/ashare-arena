@@ -8,8 +8,9 @@
 - refresh 明文只在签发响应（Set-Cookie）出现一次；库里只有 HMAC 摘要
   （`domain/session.refresh_token_digest`，密钥复用 `USER_JWT_SECRET`、输入域分隔——
   换密钥 = access 与 refresh 一起作废，等价于一次全员重登的运维动作）。
-- 重用检测：出示已撤销的 refresh（含已换发的旧票）→ 整族撤销并抛
-  `RefreshReuseDetected`，由路由补审计后一起提交。
+- 重用检测：出示**已换发**（`rotated`）的 refresh → 整族撤销并抛 `RefreshReuseDetected`，
+  由路由补审计后一起提交；因登出 / 退出所有设备 / 改口令 / 停用被撤的票再出示只是凭证
+  过期，按普通 401 拒、不写疑似盗用审计（分流见 `_is_rotated_reuse`）。
 
 `LoginUser`（`users.py`）负责口令校验与节流；合法用户拿到后、同一次事务里由
 `issue_session` 登记会话并签发双令牌。
@@ -42,6 +43,31 @@ REFRESH_FAILED_MESSAGE = "刷新凭证无效或已过期，请重新登录"
 
 def new_refresh_token() -> str:
     return secrets.token_urlsafe(REFRESH_TOKEN_BYTES)
+
+
+#: 「因正常操作整体撤销」的原因：这些行所属族早已撤销，再次出示只是凭证过期。
+_NOT_REUSE_REASONS = frozenset(
+    {
+        SessionRevokeReason.LOGOUT.value,
+        SessionRevokeReason.LOGOUT_ALL.value,
+        SessionRevokeReason.PASSWORD_RESET.value,
+        SessionRevokeReason.ADMIN_DISABLED.value,
+        SessionRevokeReason.REUSE_DETECTED.value,
+    }
+)
+
+
+def _is_rotated_reuse(row: UserSession) -> bool:
+    """已撤销票再次出示：**仅** `rotated`（票已换发却再出示）才算盗用信号。
+
+    其余撤销原因（`logout` / `logout_all` / `password_reset` / `admin_disabled` /
+    `reuse_detected`）所属族早已整体撤销，那些设备只是凭证过期了——再出示是正常
+    流程，按普通 401 拒，不写 `auth.session.reuse_detected`（否则「退出所有设备」
+    这类设计内操作每台设备各落一条疑似盗用，告警指标恒被误报，见
+    `docs/deployment.md` §五「重用检测审计应接近 0」）。未知/缺失原因按保守口径
+    当盗用信号处理：宁可误踢一次，不漏掉真实盗用。
+    """
+    return (row.revoke_reason or "") not in _NOT_REUSE_REASONS
 
 
 class RefreshReuseDetected(Exception):
@@ -153,26 +179,55 @@ class RefreshUserSession:
             # 未知票（从未签发 / 已被保留期清扫）：只拒这一次，不动任何族。
             raise TokenError(REFRESH_FAILED_MESSAGE)
         if row.revoked:
-            # 重用检测：已换发 / 已登出的票被再次出示 → 整族撤销（含此刻还活着的票），
-            # 抛错交路由写审计。并发双刷新一轮后到的一轮也会走到这里（行已被前者作废）：
-            # 宁可让竞态受害者重新登录，不给重放者留活口。
-            revoked = await self.sessions.revoke_family(
-                row.family_id, reason=SessionRevokeReason.REUSE_DETECTED, now=now
-            )
-            await self.sessions.mark_used(row.id, now=now)
-            raise RefreshReuseDetected(
-                user_id=row.user_id, family_id=row.family_id, revoked_rows=revoked
-            )
+            if _is_rotated_reuse(row):
+                # 重用检测（盗用信号）：只有「票已被换发（rotated）却再次出示」才算——
+                # 换发是正常轮换，换完再拿旧票来刷，说明票被复制了，整族撤销（含此刻
+                # 还活着的那条新链）并抛错交路由写审计。并发双花也落这条：两只请求重叠
+                # 时由下面 `revoke_by_id` 的返回值判出，那时重新读到的原因同样是 rotated。
+                revoked = await self.sessions.revoke_family(
+                    row.family_id, reason=SessionRevokeReason.REUSE_DETECTED, now=now
+                )
+                await self.sessions.mark_used(row.id, now=now)
+                raise RefreshReuseDetected(
+                    user_id=row.user_id, family_id=row.family_id, revoked_rows=revoked
+                )
+            # 族早已因**正常操作**整体撤销（登出 / 退出所有设备 / 改口令 / 管理员停用，
+            # 或此前的重用检测）：那个设备只是凭证过期了，不是盗用信号——普通 401，
+            # 不写审计、不再 revoke_family、不 mark_used。否则「退出所有设备」这种设计内
+            # 的操作每台设备各落一条疑似盗用审计，告警指标必然常驻误报。
+            raise TokenError(REFRESH_FAILED_MESSAGE)
         if row.expires_at <= now:
             raise TokenError(REFRESH_FAILED_MESSAGE)
         user = await self.repo.get_user_by_id(row.user_id)
         if user is None or not user.active:
             # 停用 / 删号：正常路径整族撤销已把行置终态，这里防「漏网行」换新票。
             raise TokenError(REFRESH_FAILED_MESSAGE)
-        await self.sessions.mark_used(row.id, now=now)
-        await self.sessions.revoke_by_id(
+        # 「作废旧票」是这一轮的抢占点：`revoke_by_id` 是条件 UPDATE（只改仍未撤销的行），
+        # 返回 False 说明在本轮读到行之后、写之前，另一请求（并发双刷新）或登出/重置已把
+        # 同一张票作废。此时绝不能签发新票——否则同一张 refresh 会同时轮换出两条活链，
+        # 重用检测也就被并发绕过了。按重放处理：整族撤销 + 抛错交路由写审计。
+        # 选这条而不是 `SELECT ... FOR UPDATE`：port 契约本就承诺「返回是否发生了撤销」，
+        # 条件 UPDATE 在 Postgres READ COMMITTED 下天然串行化（后到者阻塞到前者提交、
+        # 重评 WHERE 后改到 0 行），不必把行锁持有到签发完成，也不给登出支路的同名义
+        # 方法带上加锁语义。
+        rotated = await self.sessions.revoke_by_id(
             row.id, reason=SessionRevokeReason.ROTATED, now=now
         )
+        if not rotated:
+            # 本次读到「未撤销」之后、写之前，别处已把这张票作废（并发双刷新 / 登出 /
+            # 重置）。重新读一行拿**现行**撤销原因，按同一口径分流：rotated 才算盗用
+            # 信号，正常撤销原因只是普通 401。无论哪种都绝不签发新票。
+            current = await self.sessions.get_by_refresh_hash(digest)
+            if current is not None and _is_rotated_reuse(current):
+                revoked = await self.sessions.revoke_family(
+                    row.family_id, reason=SessionRevokeReason.REUSE_DETECTED, now=now
+                )
+                await self.sessions.mark_used(row.id, now=now)
+                raise RefreshReuseDetected(
+                    user_id=row.user_id, family_id=row.family_id, revoked_rows=revoked
+                )
+            raise TokenError(REFRESH_FAILED_MESSAGE)
+        await self.sessions.mark_used(row.id, now=now)
         return await issue_session(
             self.sessions,
             jwt_secret=self.jwt_secret,
