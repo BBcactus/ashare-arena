@@ -15,7 +15,8 @@
 
 构造函数约定（会按参数名自动注入，不需要也**不应该**读全局 settings）：
 - 第一个位置参数：`httpx.AsyncClient`（由容器的 transport 统一建好，生命周期由容器管）；
-- 可选关键字参数：`raw_store` / `cache` / `timeout`，名字对上就注入。
+- 可选关键字参数：`raw_store` / `cache` / `timeout` / `stream_timeout` /
+  `stream_raw_enabled`（3 秒行情流），名字对上就注入。
 
 为什么用 `"module:Class"` 而不是 `importlib.metadata.entry_points`：
 pip 包级插件是「第三方装包即用」的场景，本项目还没到那一步；字符串 + importlib
@@ -297,6 +298,9 @@ def _build_generic(cls: type, ctx: SourceContext, *, name: str, spec: str) -> An
         "raw_store": ctx.raw_store,
         "cache": ctx.cache,
         "timeout": ctx.settings.http_timeout,
+        # 3 秒行情流：单请求超时由配置真正注入适配器（不是只在用例层 wait_for）
+        "stream_timeout": ctx.settings.quote_stream_timeout_seconds,
+        "stream_raw_enabled": ctx.settings.quote_stream_raw_enabled,
     }
     kwargs = {
         key: value

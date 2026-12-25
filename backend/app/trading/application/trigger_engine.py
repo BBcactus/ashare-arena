@@ -440,20 +440,41 @@ class TriggerEngine:
         sellable_qty: int = 0,
     ) -> None:
         qty = trigger.reserved_qty or trigger.qty
-        cmd = PlaceOrderCommand(
-            code=trigger.code,
-            side=str(Side.SELL),
-            price=price,
-            qty=qty,
-            reason=f"保护单触发（{trigger.kind}）",
-            idempotency_key=trigger.child_idempotency_key,
-            agent_id=trigger.agent_id,
-            account_id=trigger.account_id,
-            origin="risk_trigger",
-            parent_trigger_id=trigger.id,
-            priority=TRIGGER_ORDER_PRIORITY,
-        )
         async with self._repo_scope() as repo:
+            # 保护子单继承父单的试验/打法归属（item 635）：平仓卖出不受试验
+            # 暂停/停用限制，但归属随成交与评价链路延续，不能丢。
+            parent_trial: tuple[int | None, str | None, int | None] = (
+                None,
+                None,
+                None,
+            )
+            if trigger.parent_order_id is not None:
+                try:
+                    parent = await repo.get_order(trigger.parent_order_id)
+                except DomainError:
+                    parent = None
+                if parent is not None:
+                    parent_trial = (
+                        parent.trial_budget_id,
+                        parent.playbook_key,
+                        parent.playbook_version,
+                    )
+            cmd = PlaceOrderCommand(
+                code=trigger.code,
+                side=str(Side.SELL),
+                price=price,
+                qty=qty,
+                reason=f"保护单触发（{trigger.kind}）",
+                idempotency_key=trigger.child_idempotency_key,
+                agent_id=trigger.agent_id,
+                account_id=trigger.account_id,
+                origin="risk_trigger",
+                parent_trigger_id=trigger.id,
+                priority=TRIGGER_ORDER_PRIORITY,
+                trial_budget_id=parent_trial[0],
+                playbook_key=parent_trial[1],
+                playbook_version=parent_trial[2],
+            )
             try:
                 result = await order_uc.place_order(
                     repo,
@@ -462,6 +483,7 @@ class TriggerEngine:
                     cmd,
                     principal_id=None,
                     now=now,
+                    trial_guard=getattr(repo, "trial_guard", None),
                 )
             except DomainError as exc:
                 if exc.code == "account.busy":

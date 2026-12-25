@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-12-24
+updated: 2026-12-25
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -203,8 +203,11 @@ volume/amount
 etl_error       text NULL    -- 采集异常标记（缺数据不当0）
 UNIQUE(code, ts)
 ```
-写入方：`app/marketdata/application/collect_snapshot.py` 的 `quote-snapshot` 周期任务；只插不改
+写入方：`app/marketdata/application/collect_snapshot.py` 的 `quote-snapshot` 周期任务（30s），以及可选的 `app/marketdata/application/collect_quote_stream.py` 的 `quote-stream`（3s，`QUOTE_STREAM_ENABLED` 默认关；复用本表，不新增列/表，与 30s 快照共用写前 `ensure_quote_partitions` 分区确保，见下）；只插不改
 （`ON CONFLICT DO NOTHING`）。`ingested_at` 由数据库 `now()` 列默认值写，采集侧不显式赋值。
+`SqlQuoteSnapshotRepository.save_ticks/save_books` 每次写入包在 SAVEPOINT（`session.begin_nested()`）内：
+单表失败只回滚该 savepoint，不污染共享 session 事务，已成功写入的另一表仍随外层事务提交；3s 流在
+`QUOTE_STREAM_DB_TIMEOUT_SECONDS`（默认 0.5s）预算内写单批，超时记 `db_write_failed` 不虚报行数。
 
 **分区（M1a，2026-12-24）**：`quote_tick` 与 `quote_book` 都是 PostgreSQL 声明式 RANGE 分区表，
 分区键为 `ts`，按**上海自然日**切分（`[当日 00:00+08, 次日 00:00+08)`），子分区名
@@ -230,8 +233,8 @@ bid1..bid5_price  Decimal(10,3)
 bid1..bid5_vol    int
 UNIQUE(code, ts)
 ```
-写入方：同 `quote_tick` 的 `quote-snapshot` 任务，仅排序后的前 `SNAPSHOT_BOOK_MAX_SYMBOLS` 只（默认 50）。
-缺档写 **NULL**（腾讯用 0.00/0 占位，采集时截断），不写 0 冒充「该档价格为零」。
+写入方：同 `quote_tick` 的 `quote-snapshot` 任务（仅排序后的前 `SNAPSHOT_BOOK_MAX_SYMBOLS` 只，默认 50）与默认关闭的 `quote-stream`（3s，≤50 默认/100 硬顶；复用本表不加列）。
+缺档写 **NULL**（腾讯用 0.00/0 占位，采集时截断），不写 0 冒充「该档价格为零」。五档量统一按股计（腾讯原始量 `×100`，含 68 开头代码，见 `docs/data-source-inventory.md` #14 与 `docs/collection-schedule.md` 688 对拍）。
 
 **分区与保留期**：分区规则、建区幂等与迁移同 `quote_tick`（子分区 `quote_book_YYYYMMDD`）。
 每日 04:18 的 `quote-detail-retention` 清理两张表的过期日分区：按上海交易日历保留最近
@@ -1047,6 +1050,19 @@ updated_at / ingested_at        timestamptz
 按 `--table --source --from --to` 只更新 `source IS NULL` 的行。`MARKETDATA_PROVENANCE_ENABLED=false`
 时仓储忽略 source（保留旧行为）。
 
+### 盘中市场温度 / 情绪 / 微观结构特征快照（item 633，**不落表**）
+
+特征由 `app/marketdata/domain/market_temperature.py` 纯函数现算（`rule_version="mt-1"`），
+不新增表/列/迁移，也不写库；口径与固定样例见 `docs/design/agent-realtime-market-stream-research.md`：
+
+- **市场概览** `GetMarketTemperature`：`money_effect` 复用 `GetEmotion`（`zt_pool/zb_pool/dt_pool/emotion_daily` + 昨日涨停现价），
+  `seal_quality` 复用 `GetZtPool` 当日行（`seal_ratio/seal_amount/amount/break_count/first_limit_time`）+ `seal_snapshot` 最新时点，
+  `sector_linkage` 复用 `GetSectorBoard`（`sector_daily`/`sector_flow_daily` 或盘中 `sector_flow_tick`），
+  `turnover` 用 `sector_flow_tick` 最新一拍 Σ`amount` 对比上一交易日同时刻（仅对照可用时）。
+  综合分是透明权重（各项归一 0–1，缺项剔除后按可用权重归一，覆盖 <0.5 不出分）→ 规则化 `stage`（冰点/修复/发酵/分歧/高潮/退潮，仅描述/检索，不自动下单）；缺项写 `gaps[]`，不补 0（来源标记 `as_of`/`captured_at` 逐项标注）。
+- **个股微观结构** `GetStockTemperature`：样本优先 3s `quote_stream` 进程内 ring（不落库），缺失读 `quote_tick`/`quote_book`（30s 快照）回退；只取 `ts <= now` 的样本，窗口 `[last_ts-window, last_ts]`（`window_seconds` 30–900）。VWAP=`Σamount/Σvolume`；量比=最近 60s 量÷前 60s 量；5 分钟均量比=最近 60s 量÷前 300s 均量（每分）；盘口 `spread_bps=(ask1-bid1)/((ask1+bid1)/2)×10000`、`imbalance_top1=(bid1−ask1)/(bid1+ask1)`、`imbalance_top5=(Σ5档买量−Σ5档卖量)/(Σ5档买量+Σ5档卖量)`、涨停封单 `seal_change_60s` 相对 60s 前同票盘口（无基线写 gap）；过期/缺盘口/缺涨停价均为 gap 或 `status=stale`，不填 0。
+- **板块温度** `GetSectorTemperature`：`sector_meta` + `sector_member`（只取代码、不拉日线）+ `sector_board(sort=change)` + `GetEmotion` 梯队交集（连板龙头/跟随）+ `sector_limit_up_counts`；同 kind 截面均值/分位只算同日可比值。未知板块/缺成分/缺涨停梯队都在 `status`/`gaps` 明示（`sector_temperature.*`、`sector_linkage.*`）。
+
 ## 2. 事件中枢（shared/events）
 
 这些表在发布、匹配、认领与回执各环节的读写顺序见[事件订阅、投递与消费](event-subscription-flow.md)。
@@ -1552,6 +1568,22 @@ local_state     jsonb       -- 2026-12-24（迁移 20261308_bridge_local_state�
 last_seen_at    timestamptz
 ```
 后三项（listener_version/skill_version/capabilities）都是「知道才写」：老 listener 不报就留空，服务端按「不知道」处理，不当成落后。`local_state` 同理：旧版不报或心跳未带时保留上一次值，`presence_map` 不显示未上报。</
+
+### agent_capability_upgrade（平台能力升级记录，item 632）
+```
+id              bigint PK
+agent_id        uuid
+component       text        -- skill 技能包 / listener 执行端（CHECK component IN ('skill','listener')）
+seq             int         -- 每 (agent, component) 内的变化序号：0=基线，1..N=按观察顺序的真实变化（CHECK (from_version IS NULL AND seq=0) OR (from_version IS NOT NULL AND seq>0)）
+from_version    text NULL   -- NULL = 首次观测基线（不是升级、不发事件、不告知）；非空=真实变化旧版本
+to_version      text        -- 新版本（CHECK from_version IS NULL OR from_version <> to_version）
+observed_at     timestamptz -- 心跳观察到的时间（UTC 存、API 用北京 ISO）
+source          text NULL   -- 来源；当前只写 heartbeat（无法可靠知道就留空，不编造）
+claimed_run_id  bigint NULL -- 被哪一轮 wake 认领（认领只挂运行账，尚未送达；只读投影 run_record.id/state）
+claimed_at      timestamptz NULL
+delivered_at    timestamptz NULL -- 真正送达（record_delivery outcome=completed）才标；之后不再重放
+```
+写入口只有心跳（`RecordCapabilityUpgrades`，与 `run_record` 心跳更新同事务）：每 (agent, component) 先 `pg_advisory_xact_lock` 串行；首次（无历史）只建基线 `seq=0`；`observed_at` 早于最新记录的乱序/迟到心跳不推进、不回退 `latest`；当前版本等于最新 `to_version` 幂等跳过；A→B（含回滚）写一条 `seq=latest.seq+1` 并同事务发 `agent.capability_upgraded`（`wake_agents=False`、payload 带 `agent_id` 只对该 agent 可见）。去重口径是**变化序列** `(agent_id, component, seq)`（唯一索引 `uq_agent_capability_upgrade_seq`）而不是 `(from, to)`：同一状态连续重复心跳不写；离开后再次回到同一转换（A→B→A→B）拿到新 `seq`，照常记一条并发新事件（事件 `dedupe_key` 也带 `seq`）。部分唯一 `(agent_id, component) WHERE from_version IS NULL` 保证每组件只有一条基线；索引 `(agent_id, observed_at, id)`。告知不依赖订阅：该 agent 下次正常唤醒由 `/wakes/claim` 认领（`ClaimCapabilityNotices`）进 prompt 动态段 `capability_upgrades`，`/agent/runs/{run_id}/prompt/delivery` `outcome=completed` 时结算标 `delivered_at`；失败/取消/超时/未执行释放 `claimed_run_id`（或所属 run 已非 running 由下一轮接管），不占唤醒预算、不额外唤醒。只读 API 见 `api-reference.md` 的 `/my/agents/{agent_id}/capability-upgrades` 与 `/admin/agents/{agent_id}/capability-upgrades`。
 
 ### pairing_code（一次性配对码）
 ```
@@ -2851,6 +2883,204 @@ INDEX ix_playbook_user (user_id)
 ```
 
 > **回填与 NULL 判定**（迁移 `20261124_playbook_owner`）：`agent_id` 能对上 `agent.owner_user_id` 的行回填 `user_id`；对不上的 agent 行保持 `user_id=NULL` 且维持 `private`（仅管理员可见，不放大可见性，与角色迁移同口径）；`source=preset` 与历史 `source=user` 行 `user_id=NULL` = 公共基线，靠 `source` 规则对所有人可见；`shared=true` 的历史行迁移成 `visibility='public'`。
+
+### playbook_version / trade_journal / trade_journal_review（item 634）
+
+```
+playbook_version
+id            bigserial PK
+playbook_key  text NOT NULL        -- 关联 playbook.key（无 FK，沿用 key 作为业务键）
+version       int NOT NULL         -- 与 playbook.version 同号；每次 create/update 追加一行快照
+name          text NOT NULL
+template      jsonb NOT NULL
+description   text
+change_reason text                 -- 本次改版原因（UpdatePlaybook.change_reason，可空）
+effective_at  timestamptz NOT NULL DEFAULT now()
+created_by    text                 -- 操作者（actor_id，可空）
+created_at    timestamptz NOT NULL DEFAULT now()
+UNIQUE uq_playbook_version_key_version (playbook_key, version)
+INDEX ix_playbook_version_playbook_key (playbook_key)
+```
+旧版快照只追加不覆盖；迁移 `20261311_trade_journal` 用 `playbook` 现行行回填当前版本为基线（`change_reason=NULL`，`effective_at=updated_at`）。
+
+```
+trade_journal
+id                bigserial PK
+agent_id          uuid NOT NULL        -- 归属 agent（无 FK；权限按 agent/owner 判定）
+user_id           uuid NULL            -- 记录者所属用户（owner 可见范围）
+account_id        uuid NULL            -- 下单账户（可空；须属该 agent，缺省取默认绑定账户）
+decision          text NOT NULL        -- buy / sell / hold / watch
+code              text NULL            -- 6 位代码（buy/sell 必填）
+name / sector     text NULL
+playbook_key      text NULL            -- 打法 key（校验可见性）
+playbook_version  int NULL             -- 具体版本（省略=当前版本；显式须存在快照）
+setup             text NULL            -- setup 名
+reason            text NOT NULL        -- 当时理由（<=4000）
+hypothesis        text NULL            -- 当时假设
+invalidation      text NULL            -- 失效条件
+plan_position_pct numeric(6,2) NULL    -- 计划仓位百分比 (0,100]
+risk_points       text NULL
+market_snapshot   jsonb NOT NULL DEFAULT '{"status": "unknown"}'  -- 当时市场特征快照；unknown=未记录，provided=含 data
+decision_at       timestamptz NOT NULL -- 决策当时时点（不得晚于 now+5min）
+order_id          bigint NULL          -- 关联订单（可空；须归属）
+created_at / updated_at timestamptz NOT NULL DEFAULT now()
+INDEX ix_trade_journal_agent_id / order_id / code / playbook_key
+```
+
+```
+trade_journal_review
+id            bigserial PK
+journal_id    bigint NOT NULL FK -> trade_journal.id ON DELETE CASCADE
+agent_id      uuid NOT NULL
+verdict       text NOT NULL            -- right / wrong / mixed / unknown
+error_type    text NULL                -- entry_timing / exit_timing / position_size / risk_control / thesis_error / missed_opportunity / execution / other
+lessons       text NULL                -- 复盘教训
+tags          jsonb NOT NULL DEFAULT '[]'  -- 教训标签（<=20 个，每个 <=32 字符）
+notes         text NULL
+horizon_days  int NOT NULL DEFAULT 5   -- 反事实观察窗口（1..60 个交易日）
+counterfactual jsonb NOT NULL DEFAULT '{}' -- 事后视角（post_hoc）反事实结果快照
+reviewed_by   text NULL
+reviewed_at   timestamptz NOT NULL DEFAULT now()
+created_at / updated_at timestamptz NOT NULL DEFAULT now()
+UNIQUE uq_trade_journal_review_journal_id (journal_id)
+INDEX ix_trade_journal_review_agent_id (agent_id)
+```
+`trade_journal_review` 二次复盘覆盖同一 `journal_id` 行（`counterfactual` 同步更新）。实际事实（成交价/数量/费用/已实现/浮动盈亏）不入表，由 `oms_order`/`oms_trade`/`oms_position`/`kline_daily` 只读推导（`docs/trade-journal.md` §3）。事后反事实百分比字段统一**百分点**（5.0=+5%），缺失/不可算写 `unknown` 不写 0。
+
+### trial_budget / trial_budget_event / trial_budget_trade（item 635）
+
+```
+trial_budget
+id                   bigserial PK
+account_id           uuid NOT NULL          -- 归属账户（CapitalAccount.id）
+agent_id             uuid NOT NULL          -- 归属 agent
+user_id              uuid NULL              -- 账户归属用户（用户范围权限）
+playbook_key         text NOT NULL          -- 所试验打法 key
+playbook_version     int NULL               -- 打法版本（缺省=创建时当前版本）
+name                 text NOT NULL          -- 试验名称（<=80）
+status               text NOT NULL DEFAULT 'active'  -- active/paused/exhausted/expired/retired
+baseline_equity      numeric(18,2) NOT NULL -- 创建时账户实时快照权益（不造数；缺价持仓拒建）
+baseline_as_of       timestamptz NOT NULL   -- 基线时点
+max_loss_per_trade   numeric(18,2) NULL     -- 单次最大亏损（元，含费用）
+max_daily_loss       numeric(18,2) NULL     -- 单日最大亏损（元）
+max_cumulative_loss  numeric(18,2) NULL     -- 累计最大亏损（元）
+max_drawdown_pct     numeric(7,4) NULL      -- 最大回撤比例 (0,1]
+max_position_pct     numeric(7,4) NULL      -- 最大仓位比例 (0,1]，相对基线权益
+max_trades_total     int NULL               -- 累计最大成交笔数（>=1）
+max_trades_per_day   int NULL               -- 单日最大成交笔数（>=1）
+deadline_at          timestamptz NULL       -- 试验期限（带时区）
+status_reason        text NULL              -- 最近状态变更原因
+trigger_evidence     jsonb NOT NULL DEFAULT '{}'  -- 触发计算依据（限值/观测/指标/as_of）
+status_changed_at    timestamptz NOT NULL
+idempotency_key      text NULL              -- 创建幂等键（<=80）
+created_by_type      text NOT NULL          -- agent / owner / admin
+created_by_id        text NOT NULL
+created_at / updated_at timestamptz NOT NULL DEFAULT now()
+UNIQUE uq_trial_budget_account_idempotency (account_id, idempotency_key)
+INDEX ix_trial_budget_account_id / agent_id / playbook_key
+INDEX ix_trial_budget_account_status_key (account_id, status, playbook_key)
+```
+
+```
+trial_budget_event
+id            bigserial PK
+budget_id     bigint NOT NULL FK -> trial_budget.id ON DELETE CASCADE
+event_type    text NOT NULL        -- created/updated/paused/resumed/retired/exhausted/expired
+from_status   text NULL
+to_status     text NOT NULL
+reason_code   text NULL            -- 限额/状态停用码（如 daily_loss_limit/cumulative_loss_limit/drawdown_limit/deadline_reached）；非限额事件可空
+reason        text NULL            -- 原因（人工必填场景 <=500；自动停用为机器原因）
+evidence      jsonb NOT NULL DEFAULT '{}'  -- 触发依据/指标/as_of/操作者说明
+as_of         timestamptz NOT NULL
+actor_type    text NOT NULL        -- agent / owner / admin / system
+actor_id      text NOT NULL
+trace_id      text NULL
+created_at    timestamptz NOT NULL DEFAULT now()
+INDEX ix_trial_budget_event_budget_created (budget_id, created_at)
+UNIQUE 部分索引 uq_trial_budget_terminal_event (budget_id, to_status)
+  WHERE event_type IN ('exhausted','expired','retired')  -- 兜底重复停用/退役
+```
+迁移 `20261312_trial_budget`（down_revision `20261311_trade_journal`）同时给 `oms_order` 加 `trial_budget_id`/`playbook_key`/`playbook_version`（+ 两索引）与给 `oms_trade` 加 `realized_pnl numeric(18,2) NOT NULL DEFAULT 0`；后续迁移 `20261313_trial_fills`（down_revision `20261312_trial_budget`，单 head）建 `trial_budget_trade` 成交归属分片表：
+
+```
+trial_budget_trade
+id                  bigserial PK
+budget_id           bigint NOT NULL FK -> trial_budget.id ON DELETE CASCADE
+account_id          uuid NOT NULL
+trade_id            bigint NOT NULL        -- oms_trade.id
+order_id            bigint NOT NULL        -- oms_order.id
+code                text NOT NULL
+side                text NOT NULL          -- buy / sell
+qty                 int NOT NULL CHECK (qty > 0)
+price / amount / fee numeric(18,2) NOT NULL CHECK (>= 0)
+cost_basis_removed  numeric(18,2) NOT NULL DEFAULT 0 CHECK (>= 0)
+realized_pnl        numeric(18,2) NOT NULL DEFAULT 0
+traded_at           timestamptz NOT NULL
+created_at          timestamptz NOT NULL DEFAULT now()
+UNIQUE uq_trial_budget_trade_trade_budget (trade_id, budget_id)
+INDEX ix_trial_budget_trade_budget_traded (budget_id, traded_at, id)
+INDEX ix_trial_budget_trade_account_code (account_id, code, traded_at)
+INDEX ix_trial_budget_trade_trade_id (trade_id)
+```
+
+归属与盈亏口径：买入归属预算全量（成本 = 金额 + 买入费）；卖出显式归属该预算，无归属卖单按账户+代码跨预算最早买入 FIFO 分配（不超各自未平仓量）；分片按预算剩余成本比例扣 `cost_basis_removed = 剩余成本 × 分片量 / 原量`，`realized_pnl = 分片金额 − 分片费用 − cost_basis_removed`。`oms_trade.realized_pnl` 为该成交归属分片 `realized_pnl` 之和（无归属=0）。预算是既有资金/风控上的额外约束，不新建资金池、不改本金/账户分配；消耗由 `trial_budget_trade` 重算（幂等，不重复扣），不依赖账户全仓 `position.cost_price`。
+
+### strategy_rule / strategy_rule_version / strategy_account_switch（item 637 S1）
+
+迁移 `20261314_strategy_rules`（down_revision `20261313_trial_fills`，单 head；设计见 `docs/design/intraday-strategy-execution.md` §7–§8）。S1 只建规则/版本/开关三表，不含回放门槛与影子表。
+
+```
+strategy_rule
+id                  bigserial PK
+rule_key            text NOT NULL              -- 机器标识 ^[a-z0-9][a-z0-9_-]{2,39}$（全局唯一，缺省 rule_<8hex>）
+name                text NOT NULL              -- 规则名（1–80 字）
+account_id          uuid NOT NULL              -- 绑定资金账户（无 FK，口径同 trial_budget.account_id）
+agent_id            uuid NOT NULL              -- 执行 agent
+user_id             uuid NULL                  -- 账户归属用户（owner 范围权限）
+created_by_type     text NOT NULL CHECK IN ('owner','agent')   -- 不含 admin：管理员对规则只读
+created_by_actor_id text NOT NULL              -- 创建者 actor 标识（owner 为 user:<id>，agent 为 agent uuid）
+current_version     int NOT NULL DEFAULT 1     -- 当前版本号（镜像，与版本行同步）
+status              text NOT NULL DEFAULT 'draft'  -- 9 态：draft/validated/replay_checked/shadow/active/paused/standby/auto_stopped/retired
+retired_at          timestamptz NULL
+created_at / updated_at timestamptz NOT NULL DEFAULT now()
+UNIQUE uq_strategy_rule_rule_key (rule_key)
+CHECK ck_strategy_rule_rule_key_format / ck_strategy_rule_created_by_type / ck_strategy_rule_status
+INDEX ix_strategy_rule_account_status (account_id, status) / ix_strategy_rule_agent_id / ix_strategy_rule_user_id
+```
+
+```
+strategy_rule_version
+id                 bigserial PK
+rule_id            bigint NOT NULL FK -> strategy_rule.id ON DELETE CASCADE
+version            int NOT NULL CHECK (version >= 1)
+status             text NOT NULL DEFAULT 'draft' CHECK 同 9 态
+spec               jsonb NULL                  -- 规则 spec（schema_version=1；draft 可空；不可变：校验通过后只读）
+spec_hash          text NULL                  -- 规范化 JSON（排序键、去空格、数值归一）sha256 hex
+validate_report    jsonb NULL                  -- 校验报告：ok/errors/checked_at/spec_hash/feature_catalog_version/warnings
+replay_gate_id     bigint NULL                 -- 回放门槛（S2 启用，S1 恒 null）
+trial_budget_id    bigint NULL FK -> trial_budget.id ON DELETE SET NULL  -- 校验成功时钉住
+playbook_key       text NULL                   -- 校验成功时钉住
+playbook_version   int NULL                    -- 校验成功时钉住
+auto_stop_reason   text NULL                   -- 自动停用码（S3 启用，S1 恒 null）
+auto_stop_detail   jsonb NULL
+validated_at / activated_at / paused_at / auto_stopped_at / retired_at timestamptz NULL
+created_at / updated_at timestamptz NOT NULL DEFAULT now()
+UNIQUE uq_strategy_rule_version (rule_id, version)
+CHECK ck_strategy_rule_version_positive / ck_strategy_rule_version_status
+INDEX ix_strategy_rule_version_status / ix_strategy_rule_version_trial_budget_id
+```
+
+```
+strategy_account_switch
+account_id   uuid PK                       -- 与 capital_account.id 对应（无 FK）
+enabled      boolean NOT NULL DEFAULT false -- 默认关：不自动交易
+reason       text NULL                     -- 变更原因（<=500 字）
+by_type      text NOT NULL CHECK IN ('owner','admin')  -- agent 不可改开关
+by_actor_id  text NOT NULL                 -- 操作者 actor 标识
+updated_at   timestamptz NOT NULL DEFAULT now()
+```
+
+口径：`strategy_rule.status` 为当前版本状态镜像；版本行只增不改（`draft` 阶段可覆写草稿，校验通过后 `spec/spec_hash` 不变）。S1 仅允许 `draft → draft`（存草稿）与 `draft → validated`（两层校验通过），其余迁移 `state.invalid_transition` 409；单规则版本上限 20。校验两层：静态白名单（`strategy/domain/rule_spec.py` + 633 特征目录 `strategy-features.v1`）与 DB 绑定（账户存在/归属、agent 已绑定、试验预算存在且 active/一致、打法版本存在）；失败写 `validate_report` 摘要且状态不变，422 返回逐项 `{code,path,message}`。
 
 ### role（授权对象模板，供用户选 / 自定义）
 ```

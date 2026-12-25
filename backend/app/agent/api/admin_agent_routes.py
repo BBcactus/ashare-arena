@@ -73,6 +73,7 @@ from app.competition.infrastructure.models import Contest, ContestEntry
 from app.core.config import settings
 from app.identity.api.admin_deps import require_admin
 from app.identity.application.agents import DEFAULT_SUBSCRIPTIONS
+from app.identity.application.capability_upgrade import ListCapabilityUpgrades
 from app.identity.application.presence import (
     LISTENER_CONFLICT_VISIBLE_SECONDS,
     ONLINE_TTL_SECONDS,
@@ -82,6 +83,9 @@ from app.identity.application.presence import (
 from app.identity.application.preset_subscriptions import DescribeAgentPresets
 from app.identity.domain.admin import AdminPrincipal
 from app.identity.domain.models import ApiKey, Mandate
+from app.identity.infrastructure.capability_upgrade_repository import (
+    SqlCapabilityUpgradeRepository,
+)
 from app.identity.infrastructure.models import Agent as AgentRow
 from app.identity.infrastructure.models import AgentPlaybookLink as AgentPlaybookLinkRow
 from app.identity.infrastructure.models import UserAccount as UserAccountRow
@@ -532,6 +536,22 @@ async def admin_agent_detail(admin: _AdminDep, agent_id: UUID):
         }
     )
     return api_ok(payload)
+
+
+@router.get("/agents/{agent_id}/capability-upgrades")
+async def admin_agent_capability_upgrades(admin: _AdminDep, agent_id: UUID):
+    """该 agent 的平台能力升级记录（skill / listener 版本变化，只读；不含首次基线）。
+
+    只读、权限点 `agent:agent:read`；agent 不存在 404 `agent.not_found`，不泄露存在性。
+    """
+    async with session_scope() as session:
+        agent = await session.get(AgentRow, agent_id)
+        if agent is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        items = await ListCapabilityUpgrades(
+            SqlCapabilityUpgradeRepository(session)
+        ).execute(agent_id=agent.id)
+    return api_ok({"agent_id": str(agent.id), "items": items, "count": len(items)})
 
 
 @router.get("/agents/{agent_id}/rules")

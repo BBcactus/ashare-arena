@@ -9,9 +9,12 @@
 
 权限沿用 identity 现有的两套依赖（`require_agent` / 后台会话），本片不新造权限点。
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -37,11 +40,20 @@ from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.trace import get_trace_id
 from app.shared.security.auth_dependency import auth_dependency
+from app.strategy.application.journal import (
+    GetJournal,
+    JournalStats,
+    JournalViewer,
+    ListJournals,
+    RecordJournal,
+    ReviewJournal,
+)
 from app.strategy.application.playbooks import (
     CreatePlaybook,
     DeletePlaybook,
     GetPlaybook,
     ListPlaybooks,
+    ListPlaybookVersions,
     SetPlaybookShared,
     UpdatePlaybook,
 )
@@ -53,17 +65,52 @@ from app.strategy.application.roles import (
     SetRoleShared,
     UpdateRole,
 )
+from app.strategy.application.trial_budgets import (
+    CreateTrialBudget,
+    EvaluateTrialBudget,
+    GetTrialBudget,
+    ListTrialBudgets,
+    PauseTrialBudget,
+    ResumeTrialBudget,
+    RetireTrialBudget,
+    UpdateTrialBudget,
+)
+from app.strategy.infrastructure.journal_facts import SqlJournalFacts
+from app.strategy.infrastructure.journal_repository import SqlJournalRepository
 from app.strategy.infrastructure.mandate_defaults import SqlMandateDefaults
 from app.strategy.infrastructure.repository import SqlPlaybookRepository, SqlRoleRepository
 from app.strategy.infrastructure.role_references import SqlRoleReferenceRepository
+from app.strategy.infrastructure.trial_budget_facts import SqlTrialBudgetFacts
+from app.strategy.infrastructure.trial_budget_repository import SqlTrialBudgetRepository
+from app.strategy.infrastructure.trial_replay_adapter import IntradayReplayRunner
 
 router = APIRouter(prefix="/api/v1/strategy", tags=["strategy"])
 
 _SessionDep = Annotated[AsyncSession, Depends(get_session)]
 _KeyPath = Annotated[str, Path(min_length=2, max_length=64, description="playbook key，如 daban")]
-_NamePath = Annotated[str, Path(min_length=1, max_length=64, description="role name，如 稳健打板手")]
+_NamePath = Annotated[
+    str, Path(min_length=1, max_length=64, description="role name，如 稳健打板手")
+]
 _StatusQuery = Annotated[str | None, Query(description="active / draft")]
 _SourceQuery = Annotated[str | None, Query(description="preset / user / agent")]
+_JournalAgentQuery = Annotated[
+    UUID | None, Query(description="按 agent 过滤；agent 凭证只能是自己")
+]
+_JournalDecisionQuery = Annotated[str | None, Query(description="buy / sell / hold / watch")]
+_JournalCodeQuery = Annotated[str | None, Query(description="标的代码过滤")]
+_JournalPlaybookQuery = Annotated[str | None, Query(description="打法 key 过滤")]
+_JournalSetupQuery = Annotated[str | None, Query(description="setup 过滤")]
+_JournalLimitQuery = Annotated[int, Query(ge=1, le=200)]
+_JournalOffsetQuery = Annotated[int, Query(ge=0)]
+_JournalByQuery = Annotated[
+    str,
+    Query(description="setup / playbook / playbook_version / market_stage / sector / code"),
+]
+_JournalMinSampleQuery = Annotated[
+    int,
+    Query(ge=1, le=100, description="样本门槛：低于此数标 insufficient/preliminary"),
+]
+_JournalIdPath = Annotated[int, Path(ge=1, description="交易日志 id")]
 
 
 # ------------------------------------------------------------------ 调用者
@@ -168,9 +215,13 @@ _ViewerDep = Annotated[Actor, Depends(current_viewer)]
 class PlaybookCreateBody(BaseModel):
     key: str = Field(..., min_length=2, max_length=64, description="机器 key，如 daban / custom_x")
     name: str = Field(..., min_length=1, max_length=64, description="中文名，如 打板")
-    template: dict[str, Any] = Field(..., description="声明式模板，至少含 mode/sizing_pct/stop_loss_pct")
+    template: dict[str, Any] = Field(
+        ..., description="声明式模板，至少含 mode/sizing_pct/stop_loss_pct"
+    )
     description: str | None = Field(None, max_length=2000)
-    source: str | None = Field(None, description="preset / user / agent（agent 凭证调用时强制 agent）")
+    source: str | None = Field(
+        None, description="preset / user / agent（agent 凭证调用时强制 agent）"
+    )
     agent_id: UUID | None = Field(None, description="仅管理员可指定；agent 调用时忽略")
     visibility: str | None = Field(None, description="private / public，默认 private")
     status: str | None = Field(None, description="active / draft，默认 active")
@@ -182,6 +233,9 @@ class PlaybookUpdateBody(BaseModel):
     name: str | None = Field(None, min_length=1, max_length=64)
     status: str | None = Field(None, description="active / draft")
     visibility: str | None = Field(None, description="private / public")
+    change_reason: str | None = Field(
+        None, max_length=1000, description="为什么改这一版（写入版本历史，旧版保留可追溯）"
+    )
 
 
 class RoleCreateBody(BaseModel):
@@ -252,9 +306,7 @@ class RoleUpdateBody(BaseModel):
     brief: dict[str, Any] | None = Field(
         None, description="整段替换；传 null/{} 清空。不传则保留原值"
     )
-    tags: list[str] | None = Field(
-        None, description="整组替换；传 [] 清空。不传则保留原值"
-    )
+    tags: list[str] | None = Field(None, description="整组替换；传 [] 清空。不传则保留原值")
     preset_subscriptions: list[str] | None = Field(
         None, description="整组替换；传 [] 清空（不再带出预设）。不传则保留原值"
     )
@@ -299,9 +351,7 @@ def _reject_agent_profile_fields(actor: Actor, body: BaseModel) -> None:
     """
     if actor.agent_id is None:
         return
-    provided = [
-        field for field in _AGENT_FORBIDDEN_PROFILE_FIELDS if _provided(body, field)
-    ]
+    provided = [field for field in _AGENT_FORBIDDEN_PROFILE_FIELDS if _provided(body, field)]
     if provided:
         raise Forbidden(
             "agent 不能修改角色的 capabilities / kind / trading_enabled，请 owner 在控制台调整",
@@ -321,6 +371,7 @@ async def _audit(
     subject_type: str,
     subject_id: str,
     detail: dict[str, Any],
+    result: str = "success",
 ) -> None:
     """写操作落 append-only 审计（`backend/CLAUDE.md` §10）。"""
     await audit_record(
@@ -332,7 +383,7 @@ async def _audit(
             subject_type=subject_type,
             subject_id=subject_id,
             trace_id=get_trace_id(),
-            result="success",
+            result=result,
             detail=detail,
         ),
     )
@@ -362,6 +413,15 @@ async def list_playbooks(
 async def get_playbook(session: _SessionDep, actor: _ViewerDep, key: _KeyPath):
     """单个打法详情：template 全量（agent 据此执行，不用猜参数）。他人的私有打法 404。"""
     result = await GetPlaybook(SqlPlaybookRepository(session)).execute(
+        key, viewer_user_id=actor.user_id, viewer_is_admin=actor.is_admin
+    )
+    return api_ok(result.to_dict())
+
+
+@router.get("/playbooks/{key}/versions")
+async def list_playbook_versions(session: _SessionDep, actor: _ViewerDep, key: _KeyPath):
+    """打法版本历史（按 version 倒序）：每版含当时的模板/说明/变更原因/生效时间，旧版不被覆盖。"""
+    result = await ListPlaybookVersions(SqlPlaybookRepository(session)).execute(
         key, viewer_user_id=actor.user_id, viewer_is_admin=actor.is_admin
     )
     return api_ok(result.to_dict())
@@ -429,6 +489,8 @@ async def update_playbook(
         name=body.name,
         status=body.status,
         visibility=body.visibility,
+        change_reason=body.change_reason,
+        created_by=actor.actor_id,
         actor_is_admin=actor.is_admin,
         actor_user_id=actor.user_id,
     )
@@ -494,6 +556,218 @@ async def share_playbook(
     return api_ok(result.to_dict())
 
 
+# ------------------------------------------------------------------ Trade Journal
+
+
+def _journal_viewer(actor: Actor) -> JournalViewer:
+    """把 Actor 翻成日志权限视角：管理员 / agent（只能看写自己）/ 登录用户（自己的 agent）。"""
+    if actor.is_admin:
+        return JournalViewer(kind="admin", label=actor.actor_id)
+    if actor.agent_id is not None:
+        return JournalViewer(
+            kind="agent",
+            agent_id=actor.agent_id,
+            user_id=actor.user_id,
+            label=f"agent:{actor.agent_id}",
+        )
+    return JournalViewer(kind="owner", user_id=actor.user_id, label=f"user:{actor.user_id}")
+
+
+class JournalCreateBody(BaseModel):
+    agent_id: UUID | None = Field(
+        None,
+        description="owner/admin 记录时必填（目标 agent）；agent 凭证可省略（= 自己）",
+    )
+    decision: str = Field(..., description="buy / sell / hold / watch")
+    reason: str = Field(..., description="当时理由（必填）")
+    code: str | None = Field(None, description="标的代码，如 600519；buy/sell 必填")
+    name: str | None = Field(None, max_length=64)
+    sector: str | None = Field(None, max_length=64)
+    playbook_key: str | None = Field(None, min_length=2, max_length=64)
+    playbook_version: int | None = Field(
+        None, description="打法版本；缺省 = 当前版本；历史版本也可引用（旧版可追溯）"
+    )
+    setup: str | None = Field(None, max_length=64, description="打法内具体 setup，如 首板回封")
+    hypothesis: str | None = Field(None, max_length=2000)
+    invalidation: str | None = Field(None, max_length=2000)
+    plan_position_pct: float | None = Field(None, description="计划仓位百分比 0..100")
+    risk_points: str | None = Field(None, max_length=2000)
+    market_snapshot: dict[str, Any] | None = Field(
+        None, description="当时市场特征快照；缺省/空 记显式 unknown，不编造"
+    )
+    decision_at: datetime | None = Field(
+        None, description="决策时间（ISO8601，带时区）；缺省 = 现在"
+    )
+    order_id: int | None = Field(
+        None, description="可选：显式关联订单 id（否则按 agent+标的+方向自动找）"
+    )
+    account_id: UUID | None = Field(None, description="可选：账户 id；缺省用 agent 默认绑定账户")
+
+
+class JournalReviewBody(BaseModel):
+    verdict: str = Field(..., description="right / wrong / mixed / unknown")
+    error_type: str | None = Field(
+        None,
+        description=(
+            "entry_timing / exit_timing / position_size / risk_control / "
+            "thesis_error / missed_opportunity / execution / other"
+        ),
+    )
+    lessons: str | None = None
+    tags: list[str] | None = None
+    notes: str | None = None
+    horizon_days: int = Field(5, description="反事实观察窗口（交易日数，1..60）")
+
+
+@router.post("/journal")
+async def record_journal(session: _SessionDep, actor: _ActorDep, body: JournalCreateBody):
+    """记录一条交易日志/决策（当时视角）：理由/假设/失效条件/打法版本/市场快照。
+
+    成交价、数量、费用、已实现/浮动盈亏由服务端从订单/成交流水回读（`actual`），
+    agent 不能手填覆盖；对不上就显式 `unknown`。不阻塞下单、不强制每笔记录。
+    """
+    result = await RecordJournal(
+        SqlJournalRepository(session),
+        SqlJournalFacts(session),
+        SqlPlaybookRepository(session),
+    ).execute(
+        _journal_viewer(actor),
+        decision=body.decision,
+        reason=body.reason,
+        agent_id=body.agent_id,
+        code=body.code,
+        name=body.name,
+        sector=body.sector,
+        playbook_key=body.playbook_key,
+        playbook_version=body.playbook_version,
+        setup=body.setup,
+        hypothesis=body.hypothesis,
+        invalidation=body.invalidation,
+        plan_position_pct=body.plan_position_pct,
+        risk_points=body.risk_points,
+        market_snapshot=body.market_snapshot,
+        decision_at=body.decision_at,
+        order_id=body.order_id,
+        account_id=body.account_id,
+    )
+    entry = (result.fact or {}).get("journal") or {}
+    await _audit(
+        session,
+        actor,
+        action="strategy.journal.create",
+        subject_type="trade_journal",
+        subject_id=str(entry.get("id")),
+        detail={
+            "agent_id": entry.get("agent_id"),
+            "decision": entry.get("decision"),
+            "code": entry.get("code"),
+            "playbook_key": entry.get("playbook_key"),
+            "playbook_version": entry.get("playbook_version"),
+            "order_id": entry.get("order_id"),
+        },
+    )
+    await session.commit()
+    return api_ok(result.to_dict())
+
+
+@router.get("/journal")
+async def list_journals(
+    session: _SessionDep,
+    actor: _ViewerDep,
+    agent_id: _JournalAgentQuery = None,
+    decision: _JournalDecisionQuery = None,
+    code: _JournalCodeQuery = None,
+    playbook_key: _JournalPlaybookQuery = None,
+    setup: _JournalSetupQuery = None,
+    limit: _JournalLimitQuery = 50,
+    offset: _JournalOffsetQuery = 0,
+):
+    """交易日志列表（归属范围：agent 自己 / owner 自己的 agent 与记录 / admin 全部）。"""
+    result = await ListJournals(SqlJournalRepository(session), SqlJournalFacts(session)).execute(
+        _journal_viewer(actor),
+        agent_id=agent_id,
+        decision=decision,
+        code=code,
+        playbook_key=playbook_key,
+        setup=setup,
+        limit=limit,
+        offset=offset,
+    )
+    return api_ok(result.to_dict())
+
+
+@router.get("/journal/stats")
+async def journal_stats(
+    session: _SessionDep,
+    actor: _ViewerDep,
+    by: _JournalByQuery = "setup",
+    min_sample: _JournalMinSampleQuery = 5,
+    agent_id: _JournalAgentQuery = None,
+    code: _JournalCodeQuery = None,
+    playbook_key: _JournalPlaybookQuery = None,
+):
+    """统计归因：按维度汇总胜率/盈亏比/期望/费用滑点/回撤/空仓机会成本；样本不足显式提示。"""
+    result = await JournalStats(SqlJournalRepository(session), SqlJournalFacts(session)).execute(
+        _journal_viewer(actor),
+        by=by,
+        min_sample=min_sample,
+        agent_id=agent_id,
+        code=code,
+        playbook_key=playbook_key,
+    )
+    return api_ok(result.to_dict())
+
+
+@router.get("/journal/{journal_id}")
+async def get_journal(
+    session: _SessionDep,
+    actor: _ViewerDep,
+    journal_id: _JournalIdPath,
+):
+    """单条日志详情：当时记录 + 实际事实（actual）+ 事后复盘（review，含 post_hoc 反事实）。"""
+    result = await GetJournal(SqlJournalRepository(session), SqlJournalFacts(session)).execute(
+        journal_id, _journal_viewer(actor)
+    )
+    return api_ok(result.to_dict())
+
+
+@router.post("/journal/{journal_id}/review")
+async def review_journal(
+    session: _SessionDep,
+    actor: _ActorDep,
+    body: JournalReviewBody,
+    journal_id: _JournalIdPath,
+):
+    """事后复盘：结论/错误类型/教训标签 + 用决策日之后日线算反事实（事前事后分开标注）。"""
+    result = await ReviewJournal(SqlJournalRepository(session), SqlJournalFacts(session)).execute(
+        journal_id,
+        _journal_viewer(actor),
+        verdict=body.verdict,
+        error_type=body.error_type,
+        lessons=body.lessons,
+        tags=body.tags,
+        notes=body.notes,
+        horizon_days=body.horizon_days,
+    )
+    review = (result.fact or {}).get("review") or {}
+    counterfactual = review.get("counterfactual") or {}
+    await _audit(
+        session,
+        actor,
+        action="strategy.journal.review",
+        subject_type="trade_journal",
+        subject_id=str(journal_id),
+        detail={
+            "verdict": review.get("verdict"),
+            "error_type": review.get("error_type"),
+            "counterfactual_status": counterfactual.get("status"),
+            "horizon_days": review.get("horizon_days"),
+        },
+    )
+    await session.commit()
+    return api_ok(result.to_dict())
+
+
 # ------------------------------------------------------------------ Role
 
 
@@ -536,16 +810,16 @@ async def create_role(
     字段时缺的用默认补齐；更新角色（PATCH/PUT）不套默认。
     """
     _reject_agent_profile_fields(actor, body)
-    source = body.source if actor.is_admin and body.source else ("agent" if actor.agent_id else "user")
+    source = (
+        body.source if actor.is_admin and body.source else ("agent" if actor.agent_id else "user")
+    )
     role_agent_id = body.agent_id if actor.is_admin else actor.agent_id
     if source == "agent" and role_agent_id is None:
         raise InvalidArgument(
             "source=agent 时无法解析到调用者的 agent_id",
             code="strategy.role.agent_required",
         )
-    result = await CreateRole(
-        SqlRoleRepository(session), SqlMandateDefaults(session)
-    ).execute(
+    result = await CreateRole(SqlRoleRepository(session), SqlMandateDefaults(session)).execute(
         name=body.name,
         mandate=body.mandate,
         allowed_playbooks=body.allowed_playbooks,
@@ -608,9 +882,7 @@ async def update_role(
         preset_subscriptions=body.preset_subscriptions,
         kind=body.kind,
         capabilities=body.capabilities,
-        trading_enabled=(
-            body.trading_enabled if _provided(body, "trading_enabled") else None
-        ),
+        trading_enabled=(body.trading_enabled if _provided(body, "trading_enabled") else None),
         budget=body.budget,
         run_profile=body.run_profile,
         output_contract=body.output_contract,
@@ -638,9 +910,7 @@ async def delete_role(session: _SessionDep, actor: _ActorDep, name: _NamePath):
     """删除角色：只允许删自己创建的（管理员可删任意）；预设/他人角色 404/403。"""
     result = await DeleteRole(
         SqlRoleRepository(session), SqlRoleReferenceRepository(session)
-    ).execute(
-        name, actor_user_id=actor.user_id, actor_is_admin=actor.is_admin
-    )
+    ).execute(name, actor_user_id=actor.user_id, actor_is_admin=actor.is_admin)
     await _audit(
         session,
         actor,
@@ -687,9 +957,7 @@ def _changed(body: BaseModel) -> list[str]:
 
 
 class AiDraftBody(BaseModel):
-    prompt: str = Field(
-        ..., min_length=2, max_length=2000, description="一句话描述想要的风格/打法"
-    )
+    prompt: str = Field(..., min_length=2, max_length=2000, description="一句话描述想要的风格/打法")
 
 
 async def _ai_result(coro):
@@ -704,9 +972,7 @@ async def _ai_result(coro):
     except LlmUnavailable as exc:
         raise DataUnavailable(str(exc), code="strategy.ai.unavailable") from exc
     except LlmInvalidOutput as exc:
-        raise InvalidArgument(
-            f"模型输出不合法：{exc}", code="strategy.ai.invalid_output"
-        ) from exc
+        raise InvalidArgument(f"模型输出不合法：{exc}", code="strategy.ai.invalid_output") from exc
 
 
 @router.post("/roles/ai-draft")
@@ -760,3 +1026,345 @@ async def ai_playbook_draft(session: _SessionDep, actor: _ActorDep, body: AiDraf
 
 
 __all__ = ["Actor", "current_actor", "router"]
+
+# ------------------------------------------------------------------ Trial Budget (item 635)
+
+
+class TrialBudgetCreateBody(BaseModel):
+    """创建一笔策略试验预算（account × 打法版本；不建资金池、不改账户资金）。"""
+
+    account_id: UUID = Field(..., description="账户 id（agent 只能是归属自己的账户）")
+    playbook_key: str = Field(..., min_length=2, max_length=64, description="打法 key")
+    playbook_version: int | None = Field(None, ge=1, description="打法版本；缺省取当前版本")
+    name: str = Field(..., min_length=1, max_length=80, description="试验名称")
+    max_loss_per_trade: Decimal | None = Field(None, gt=0, description="单次最大亏损（元，含费用）")
+    max_daily_loss: Decimal | None = Field(None, gt=0, description="单日最大亏损（元）")
+    max_cumulative_loss: Decimal | None = Field(None, gt=0, description="累计最大亏损（元）")
+    max_drawdown_pct: Decimal | None = Field(None, gt=0, le=1, description="最大回撤比例（0–1）")
+    max_position_pct: Decimal | None = Field(None, gt=0, le=1, description="最大仓位比例（0–1）")
+    max_trades_total: int | None = Field(None, ge=1, description="最大累计成交笔数")
+    max_trades_per_day: int | None = Field(None, ge=1, description="单日最大成交笔数")
+    deadline_at: datetime | None = Field(None, description="试验期限（带时区 ISO 时间）")
+    idempotency_key: str | None = Field(None, max_length=80, description="幂等键：重放返回同一预算")
+    agent_id: UUID | None = Field(None, description="owner/admin 为指定 agent 创建时可传；agent 固定为自己")
+
+
+class TrialBudgetUpdateBody(BaseModel):
+    """调整上限/名称/期限/打法版本（仅 active / paused；只传要改的字段）。"""
+
+    name: str | None = Field(None, min_length=1, max_length=80)
+    playbook_version: int | None = Field(None, ge=1)
+    max_loss_per_trade: Decimal | None = Field(None, gt=0)
+    max_daily_loss: Decimal | None = Field(None, gt=0)
+    max_cumulative_loss: Decimal | None = Field(None, gt=0)
+    max_drawdown_pct: Decimal | None = Field(None, gt=0, le=1)
+    max_position_pct: Decimal | None = Field(None, gt=0, le=1)
+    max_trades_total: int | None = Field(None, ge=1)
+    max_trades_per_day: int | None = Field(None, ge=1)
+    deadline_at: datetime | None = None
+    clear_fields: list[str] | None = Field(
+        None,
+        description="显式清空的可选上限字段名列表（至少保留一条上限；name/playbook_version 不可清空）",
+    )
+    reason: str | None = Field(None, max_length=500, description="调整原因（写入 updated 事件）")
+
+
+_TRIAL_BUDGET_CLEARABLE_FIELDS = frozenset(
+    {
+        "max_loss_per_trade",
+        "max_daily_loss",
+        "max_cumulative_loss",
+        "max_drawdown_pct",
+        "max_position_pct",
+        "max_trades_total",
+        "max_trades_per_day",
+        "deadline_at",
+    }
+)
+
+
+class TrialBudgetReasonBody(BaseModel):
+    reason: str = Field(..., min_length=1, max_length=500, description="暂停/退役原因（必填）")
+
+
+class TrialBudgetResumeBody(BaseModel):
+    reason: str | None = Field(None, max_length=500)
+
+
+class TrialBudgetEvaluateBody(BaseModel):
+    policy: dict[str, Any] | None = Field(None, description="覆盖评价门槛（min_sample 等，见 docs/trial-budget.md）")
+    include_replay: bool = Field(True, description="是否调用盘中回放；不可用时显式进 gaps，不回退造数")
+
+
+_TrialBudgetIdPath = Annotated[int, Path(ge=1, description="试验预算 id")]
+
+
+def _trial_facts(session: AsyncSession) -> SqlTrialBudgetFacts:
+    return SqlTrialBudgetFacts(session)
+
+
+@router.post("/trial-budgets")
+async def create_trial_budget(
+    session: _SessionDep,
+    actor: _ActorDep,
+    body: TrialBudgetCreateBody,
+):
+    """创建策略试验预算（小仓试错、亏损有界；约束叠在现有风控/账务之上）。"""
+    result = await CreateTrialBudget(
+        SqlTrialBudgetRepository(session), _trial_facts(session)
+    ).execute(
+        _journal_viewer(actor),
+        account_id=body.account_id,
+        playbook_key=body.playbook_key,
+        playbook_version=body.playbook_version,
+        name=body.name,
+        max_loss_per_trade=body.max_loss_per_trade,
+        max_daily_loss=body.max_daily_loss,
+        max_cumulative_loss=body.max_cumulative_loss,
+        max_drawdown_pct=body.max_drawdown_pct,
+        max_position_pct=body.max_position_pct,
+        max_trades_total=body.max_trades_total,
+        max_trades_per_day=body.max_trades_per_day,
+        deadline_at=body.deadline_at,
+        idempotency_key=body.idempotency_key,
+        agent_id=body.agent_id,
+    )
+    budget_payload = (result.fact or {}).get("budget") or {}
+    await _audit(
+        session,
+        actor,
+        action="strategy.trial_budget.create",
+        subject_type="trial_budget",
+        subject_id=str(budget_payload.get("id")),
+        detail={
+            "account_id": budget_payload.get("account_id"),
+            "agent_id": budget_payload.get("agent_id"),
+            "playbook_key": budget_payload.get("playbook_key"),
+            "playbook_version": budget_payload.get("playbook_version"),
+            "status": budget_payload.get("status"),
+            "idempotency_key": body.idempotency_key,
+            "replayed": (result.fact or {}).get("replayed"),
+        },
+    )
+    await session.commit()
+    return api_ok(result.to_dict())
+
+
+@router.get("/trial-budgets")
+async def list_trial_budgets(
+    session: _SessionDep,
+    actor: _ViewerDep,
+    account_id: Annotated[UUID | None, Query(description="按账户过滤")] = None,
+    agent_id: Annotated[UUID | None, Query(description="按 agent 过滤")] = None,
+    playbook_key: Annotated[str | None, Query(max_length=64)] = None,
+    status: Annotated[str | None, Query(description="active/paused/exhausted/expired/retired")] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+):
+    """试验预算列表（agent 仅自己账户 / owner 仅自己范围 / admin 全部）。"""
+    result = await ListTrialBudgets(
+        SqlTrialBudgetRepository(session), _trial_facts(session)
+    ).execute(
+        _journal_viewer(actor),
+        account_id=account_id,
+        agent_id=agent_id,
+        playbook_key=playbook_key,
+        status=status,
+        limit=limit,
+        offset=offset,
+    )
+    # 列表入口会惰性迁移已到期的 active 预算（写 expired 事件），需提交事务
+    await session.commit()
+    return api_ok(result.to_dict())
+
+
+@router.get("/trial-budgets/{budget_id}")
+async def get_trial_budget(
+    session: _SessionDep,
+    actor: _ViewerDep,
+    budget_id: _TrialBudgetIdPath,
+):
+    """单笔试验预算：配置 + 实时从成交推导的指标 + 状态事件轨迹（只读）。"""
+    result = await GetTrialBudget(
+        SqlTrialBudgetRepository(session), _trial_facts(session)
+    ).execute(_journal_viewer(actor), budget_id, include_events=True)
+    # 读入口会惰性迁移到期的 active 预算为 expired（写事件），提交以落地
+    await session.commit()
+    return api_ok(result.to_dict())
+
+
+@router.put("/trial-budgets/{budget_id}")
+async def update_trial_budget(
+    session: _SessionDep,
+    actor: _ActorDep,
+    body: TrialBudgetUpdateBody,
+    budget_id: _TrialBudgetIdPath,
+):
+    """调整试验上限/名称/期限/打法版本（仅 active/paused，终态不可改）。"""
+    fields: dict[str, Any] = {}
+    for field in (
+        "name",
+        "playbook_version",
+        "max_loss_per_trade",
+        "max_daily_loss",
+        "max_cumulative_loss",
+        "max_drawdown_pct",
+        "max_position_pct",
+        "max_trades_total",
+        "max_trades_per_day",
+        "deadline_at",
+    ):
+        if field in body.model_fields_set:
+            fields[field] = getattr(body, field)
+    for field in body.clear_fields or []:
+        if field not in _TRIAL_BUDGET_CLEARABLE_FIELDS:
+            raise InvalidArgument(
+                f"字段 {field} 不支持清空（仅可选上限/期限可清空）",
+                code="strategy.trial_budget.invalid_clear_field",
+                detail={"field": field},
+            )
+        if field in fields and fields[field] is not None:
+            raise InvalidArgument(
+                f"字段 {field} 不能同时设值与清空",
+                code="strategy.trial_budget.conflicting_update",
+                detail={"field": field},
+            )
+        fields[field] = None
+    result = await UpdateTrialBudget(
+        SqlTrialBudgetRepository(session), _trial_facts(session)
+    ).execute(_journal_viewer(actor), budget_id, reason=body.reason, **fields)
+    fact = result.fact or {}
+    budget_payload = fact.get("budget") or {}
+    # 更新事件 + 审计 + 业务写同一事务：审计失败则整体回滚，不留「无审计的更新」
+    await _audit(
+        session,
+        actor,
+        action="strategy.trial_budget.update",
+        subject_type="trial_budget",
+        subject_id=str(budget_id),
+        detail={
+            "changed_fields": fact.get("changed_fields"),
+            "clear_fields": body.clear_fields,
+            "reason": body.reason,
+            "status": budget_payload.get("status"),
+        },
+    )
+    await session.commit()
+    return api_ok(result.to_dict())
+
+
+@router.post("/trial-budgets/{budget_id}/pause")
+async def pause_trial_budget(
+    session: _SessionDep,
+    actor: _ActorDep,
+    body: TrialBudgetReasonBody,
+    budget_id: _TrialBudgetIdPath,
+):
+    """暂停试验（active → paused，可恢复；不影响账户其它交易）。"""
+    result = await PauseTrialBudget(
+        SqlTrialBudgetRepository(session), _trial_facts(session)
+    ).execute(_journal_viewer(actor), budget_id, reason=body.reason)
+    fact = result.fact or {}
+    budget_payload = fact.get("budget") or {}
+    await _audit(
+        session,
+        actor,
+        action="strategy.trial_budget.pause",
+        subject_type="trial_budget",
+        subject_id=str(budget_id),
+        detail={
+            "status": budget_payload.get("status"),
+            "changed": fact.get("changed"),
+            "reason": body.reason,
+        },
+    )
+    await session.commit()
+    return api_ok(result.to_dict())
+
+
+@router.post("/trial-budgets/{budget_id}/resume")
+async def resume_trial_budget(
+    session: _SessionDep,
+    actor: _ActorDep,
+    budget_id: _TrialBudgetIdPath,
+    body: TrialBudgetResumeBody | None = None,
+):
+    """恢复已暂停的试验（paused → active）；终态不可恢复，需另建预算。"""
+    result = await ResumeTrialBudget(
+        SqlTrialBudgetRepository(session), _trial_facts(session)
+    ).execute(
+        _journal_viewer(actor), budget_id, reason=(body.reason if body else None)
+    )
+    fact = result.fact or {}
+    budget_payload = fact.get("budget") or {}
+    await _audit(
+        session,
+        actor,
+        action="strategy.trial_budget.resume",
+        subject_type="trial_budget",
+        subject_id=str(budget_id),
+        detail={
+            "status": budget_payload.get("status"),
+            "changed": fact.get("changed"),
+            "reason": body.reason if body else None,
+        },
+    )
+    await session.commit()
+    return api_ok(result.to_dict())
+
+
+@router.post("/trial-budgets/{budget_id}/retire")
+async def retire_trial_budget(
+    session: _SessionDep,
+    actor: _ActorDep,
+    body: TrialBudgetReasonBody,
+    budget_id: _TrialBudgetIdPath,
+):
+    """主动退役试验（终态，须写原因）；不删除历史，可追溯。"""
+    result = await RetireTrialBudget(
+        SqlTrialBudgetRepository(session), _trial_facts(session)
+    ).execute(_journal_viewer(actor), budget_id, reason=body.reason)
+    fact = result.fact or {}
+    budget_payload = fact.get("budget") or {}
+    await _audit(
+        session,
+        actor,
+        action="strategy.trial_budget.retire",
+        subject_type="trial_budget",
+        subject_id=str(budget_id),
+        detail={
+            "status": budget_payload.get("status"),
+            "changed": fact.get("changed"),
+            "reason": body.reason,
+        },
+    )
+    await session.commit()
+    return api_ok(result.to_dict())
+
+
+@router.post("/trial-budgets/{budget_id}/evaluate")
+async def evaluate_trial_budget(
+    session: _SessionDep,
+    actor: _ViewerDep,
+    budget_id: _TrialBudgetIdPath,
+    body: TrialBudgetEvaluateBody | None = None,
+):
+    """评价试点：样本/风险调整指标/回放/回撤 → continue/scale_up/pause/retire 建议。
+
+    只给建议不改状态、不强制交易；回放不可用/样本不足/权益曲线不足显式进 gaps。
+    """
+    result = await EvaluateTrialBudget(
+        SqlTrialBudgetRepository(session),
+        _trial_facts(session),
+        SqlJournalRepository(session),
+        SqlJournalFacts(session),
+        replay_runner=IntradayReplayRunner(session),
+    ).execute(
+        _journal_viewer(actor),
+        budget_id,
+        policy=(body.policy if body else None),
+        include_replay=(body.include_replay if body else True),
+    )
+    # 评价入口同样会惰性迁移到期预算
+    await session.commit()
+    return api_ok(result.to_dict())

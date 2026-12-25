@@ -125,6 +125,8 @@ POST /api/v1/admin/auth/login  {username, password}
 
 **侧栏权限点**：总览/排行榜/策略管理无路由权限门槛（策略写操作后端同样只认后台会话、未挂 `require_admin`，低权限只读角色可写是既有缺口，见 plan §4）；账户与本金池 `account:account:read`；比赛 `contest:contest:read`；用户 `identity:user:read`；Agent 管理/详情/Agent 任务/记忆主题 `agent:agent:read`；上下文会话 `agent:prompt:read`；配置中心/数据健康 `config:param:read`；风控与运维 `risk:param:write`；数据接口 `datasource:endpoint:read`；任务 `task:job:read`；事件 `event:stream:read`；通知通道/渠道连接 `notification:notification:read`；审计 `audit:log:read`；管理员账号 `*`。
 
+**策略管理「交易日志」只读 tab（item 634）**：`/admin-v2/strategy?tab=journal` 调 `GET /api/v1/strategy/journal`、`/strategy/journal/stats`、`/strategy/journal/{id}`（后台 Cookie，路径同其它策略管理接口，不挂 `require_admin`、未新增写入口），只读展示 owner 的决策当时记录、统计归因摘要与事后复盘（post_hoc）；不改角色/打法写权限，保留旧 admin 路由可用。
+
 ### 2.2 v1 历史注记（旧 `/admin` 文件已在 T5.2 删除）
 
 ```
