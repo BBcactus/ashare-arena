@@ -29,6 +29,7 @@ from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.trading_rules import CENT, Side, round_price
 from app.trading.domain.models import Order, OrderStatus, Position
 from app.trading.domain.ports import TradingRepository
+from app.trading.domain.protection_pricing import ratio_price
 from app.trading.domain.trigger import (
     ActionSpec,
     OcoRole,
@@ -557,8 +558,7 @@ def _resolve_pct(
         return spec, False
     if position is None or position.cost_price <= 0:
         return spec, False
-    ratio = _dec(pct, field="trigger.pct")
-    price = round_price(position.cost_price * (Decimal(1) + ratio / Decimal(100)))
+    price = ratio_price(position.cost_price, _dec(pct, field="trigger.pct"))
     if price < CENT or price > MAX_PROTECT_PRICE:
         return spec, True
     resolved = dict(spec)

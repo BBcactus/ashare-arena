@@ -89,6 +89,7 @@ from app.marketdata.application.source_router import (
     RouteSelector,
     SourceRouter,
 )
+from app.marketdata.application.strategy_temperature import StrategyTemperatureProvider
 from app.marketdata.application.trading_calendar import GetTradingCalendar
 from app.marketdata.domain import index_catalog
 from app.marketdata.domain.ports import AuctionSourcePort, DailySnapshotPort, NewsSourcePort
@@ -241,6 +242,7 @@ class MarketDataContainer:
         self.get_market_temperature: GetMarketTemperature | None = None
         self.get_stock_temperature: GetStockTemperature | None = None
         self.get_sector_temperature: GetSectorTemperature | None = None
+        self.strategy_temperature_provider: StrategyTemperatureProvider | None = None
         self.sina: Any | None = None
         self.sina_kline: Any | None = None
         # 资讯源按 settings 顺序装配；同题归并时第一个是主源
@@ -889,6 +891,14 @@ class MarketDataContainer:
             repo_scope=market_repo_scope,
             emotion=self.get_emotion,
             sector_board=self.get_sector_board,
+        )
+        # 策略影子观察用：把 633 三个只读快照折成 compute_features 的 temperature 映射
+        # （item 640 §6.2；缺数据给 None + gap，不补 0）。market/sector 查询重 DB 做短 TTL 缓存。
+        self.strategy_temperature_provider = StrategyTemperatureProvider(
+            market=self.get_market_temperature,
+            stock=self.get_stock_temperature,
+            sector=self.get_sector_temperature,
+            repo_scope=market_repo_scope,
         )
         # 指数分时：只读上游、不落库；外盘走同一入口返回 gap。
         self.get_index_minute = GetIndexMinuteBars(
