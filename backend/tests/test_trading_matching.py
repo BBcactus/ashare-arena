@@ -1,6 +1,8 @@
 """撮合纯函数单测：盘口闸门 / 价格笼子 / 五档吃单 / 费用累计 / 时段闸。"""
 from __future__ import annotations
 
+import asyncio
+import logging
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -410,3 +412,178 @@ async def test_should_run_true_in_continuous_session() -> None:
     """10:00 连续竞价：正常撮合轮次。"""
     matcher = _roll_window_matcher()
     assert await matcher._should_run(datetime(2026, 11, 19, 10, 0, tzinfo=CN_TZ)) is True
+
+
+# -- 九轮 P1：run_once 运行位/健康态/台账的 try 外窗口（#465 协调端新报） ----------
+
+_AFTER_HOURS = datetime(2026, 11, 19, 20, 0, tzinfo=CN_TZ)  # 盘后：_run_once 快速空轮
+
+
+class _StartedRaisesHistory:
+    """第一次 `started()` 抛错（DB 抖动形态），第二次正常返回 run_id。"""
+
+    def __init__(self) -> None:
+        self.started_calls = 0
+        self.finished_calls: list[dict] = []
+
+    async def started(self, task_name, *, trigger, started_at):
+        self.started_calls += 1
+        if self.started_calls == 1:
+            raise RuntimeError("task_run started 炸")
+        return 11
+
+    async def finished(self, run_id, **kwargs) -> None:
+        self.finished_calls.append({"run_id": run_id, **kwargs})
+
+
+class _CancelAtStartedHistory:
+    """第一次 `started()` 挂住（慢提交后被取消的形态），第二次正常。"""
+
+    def __init__(self) -> None:
+        self.entered = asyncio.Event()
+        self.started_calls = 0
+        self.finished_calls: list[dict] = []
+
+    async def started(self, task_name, *, trigger, started_at):
+        self.started_calls += 1
+        if self.started_calls == 1:
+            self.entered.set()
+            await asyncio.Event().wait()  # 永不返回，由测试 cancel
+        return 12
+
+    async def finished(self, run_id, **kwargs) -> None:
+        self.finished_calls.append({"run_id": run_id, **kwargs})
+
+
+class _RecordingHistory:
+    """正常 started 发号、记录每次 finished。"""
+
+    def __init__(self, run_id: int = 7) -> None:
+        self._run_id = run_id
+        self.finished_calls: list[dict] = []
+
+    async def started(self, task_name, *, trigger, started_at):
+        return self._run_id
+
+    async def finished(self, run_id, **kwargs) -> None:
+        self.finished_calls.append({"run_id": run_id, **kwargs})
+
+
+class _ExplodingFinishedHistory(_RecordingHistory):
+    """`finished()` 自身抛错：台账错误不得顶掉本轮真实结局。"""
+
+    async def finished(self, run_id, **kwargs) -> None:
+        raise RuntimeError("台账炸")
+
+
+def _lifecycle_matcher(history, repo_scope=None):
+    from app.trading.application.matching import OrderMatcher
+
+    @asynccontextmanager
+    async def scope():
+        yield _EmptyRollRepo()
+
+    return OrderMatcher(
+        repo_scope=repo_scope or scope,
+        market=object(),
+        settings=Settings(),
+        history=history,
+    )
+
+
+@pytest.mark.asyncio
+async def test_run_once_started_failure_does_not_wedge_matcher() -> None:
+    """行为 1/3(a) 异常形态：`started()` 抛错后运行位必须释放，第二轮正常起跑。
+
+    红（4ee808ab）：`self._running = True` 之后、`try:` 之前有 `await
+    self._history.started(...)`，抛错走不到 `finally`，之后每一轮都被自己挡成
+    Conflict(`system.matcher_running`)——「永久 409」。started() 失败拿不到
+    run_id，按 recorder 实现（失败即回滚、id 只在 commit 后可见）没有行需要
+    收口，台账也不得出现 `finished(None)` 空转。
+    """
+    history = _StartedRaisesHistory()
+    matcher = _lifecycle_matcher(history)
+    with pytest.raises(RuntimeError, match="task_run started 炸"):
+        await matcher.run_once(now=_AFTER_HOURS)
+    summary = await matcher.run_once(now=_AFTER_HOURS)  # 未修形态在此抛 Conflict
+    assert summary.scanned == 0
+    assert [c["run_id"] for c in history.finished_calls] == [11]
+    assert history.finished_calls[0]["ok"] is True
+
+
+@pytest.mark.asyncio
+async def test_run_once_cancelled_at_started_does_not_wedge_matcher() -> None:
+    """行为 1/2/3(a) 取消形态：在 started() 的 await 上被取消，运行位与健康态都落终态。
+
+    红（4ee808ab）：CancelledError 同样绕过 finally——`_running` 永久 True、
+    `_health["state"]` 僵尸在 `running`、第二轮 409。
+    """
+    history = _CancelAtStartedHistory()
+    matcher = _lifecycle_matcher(history)
+    task = asyncio.create_task(matcher.run_once(now=_AFTER_HOURS))
+    await asyncio.wait_for(history.entered.wait(), timeout=5)
+    assert matcher._running is True  # 真在飞：运行位由 run_once 自己置上
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert matcher._health["state"] == "error"
+    assert history.finished_calls == []  # 无 run_id，无行可收，也不空转
+    summary = await matcher.run_once(now=_AFTER_HOURS)
+    assert summary.scanned == 0
+
+
+@pytest.mark.asyncio
+async def test_run_once_cancelled_mid_round_closes_task_run_row() -> None:
+    """行为 3(b)：started 已发号、在撮合本体里被取消——那一行 task_run 当场收口。
+
+    红（4ee808ab）：`except Exception` 接不住 CancelledError，只有 finally 跑，
+    台账行悬在 running、健康态僵尸。收口选择「当场补写 ok=False + 取消继续传播」
+    （与调度器 `_run` 的 CancelledError 分支同口径），启动/周期 `abandon_running`
+    作第二层兜底而非主收口——否则页面上的假「运行中」要留到下个 sweep。
+    """
+    history = _RecordingHistory(run_id=7)
+    entered = asyncio.Event()
+
+    @asynccontextmanager
+    async def hanging_scope():
+        entered.set()
+        await asyncio.Event().wait()  # 永不返回，由测试 cancel
+        yield _EmptyRollRepo()
+
+    matcher = _lifecycle_matcher(history, repo_scope=hanging_scope)
+    task = asyncio.create_task(matcher.run_once(now=_AFTER_HOURS))
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(history.finished_calls) == 1  # 未修形态：[]
+    closing = history.finished_calls[0]
+    assert closing["run_id"] == 7 and closing["ok"] is False
+    assert "取消" in (closing.get("error") or "")
+    assert matcher._health["state"] == "error"
+
+
+@pytest.mark.asyncio
+async def test_run_once_keeps_match_error_when_ledger_close_fails(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """行为 4：except Exception 分支里 `finished()` 自身抛错，原始撮合异常必须保持上抛。
+
+    红（4ee808ab）：台账错误直接顶掉原始异常（原始只在 __context__ 链里），
+    排障时看到的是「台账炸」而不是真正的撮合失败原因。处置：包住收口、只记
+    warning——台账失败照旧可见（admin 页 task_run 缺终态 + 日志），但本轮结局
+    以撮合异常为准。
+    """
+
+    @asynccontextmanager
+    async def boom_scope():
+        raise RuntimeError("原始撮合错")
+        yield _EmptyRollRepo()  # pragma: no cover
+
+    matcher = _lifecycle_matcher(_ExplodingFinishedHistory(), repo_scope=boom_scope)
+    with caplog.at_level(logging.WARNING), pytest.raises(
+        RuntimeError, match="原始撮合错"
+    ):  # 未修形态抛「台账炸」
+        await matcher.run_once(now=_AFTER_HOURS)
+    assert "收口失败" in caplog.text
+    assert matcher._health["state"] == "error"
