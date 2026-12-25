@@ -1177,35 +1177,56 @@ async def test_auth_throttle_purge_job_deletes_only_expired_unlocked() -> None:
         f"user-refresh:ip:purge-{suffix}-expired": (stale, None, True),
         f"user-refresh:ip:purge-{suffix}-fresh": (now, None, False),
     }
-    async with session_scope() as session:
-        for key, (updated, locked, _expect) in rows.items():
-            await session.execute(
-                text(
-                    "INSERT INTO auth_throttle"
-                    " (key, failures, window_started_at, locked_until, updated_at)"
-                    " VALUES (:k, 0, :ws, :lu, :u)"
-                ),
-                {"k": key, "ws": updated, "lu": locked, "u": updated},
-            )
-
-    result = await purge_auth_throttle_expired()
-
-    assert isinstance(result, dict) and set(result) == {"deleted", "batches"}, result
-    async with session_scope() as session:
-        left = {
-            row[0]
-            for row in (
+    keys = list(rows)
+    try:
+        async with session_scope() as session:
+            for key, (updated, locked, _expect) in rows.items():
                 await session.execute(
-                    text("SELECT key FROM auth_throttle WHERE key LIKE :p"),
+                    text(
+                        "INSERT INTO auth_throttle"
+                        " (key, failures, window_started_at, locked_until, updated_at)"
+                        " VALUES (:k, 0, :ws, :lu, :u)"
+                    ),
+                    {"k": key, "ws": updated, "lu": locked, "u": updated},
+                )
+
+        result = await purge_auth_throttle_expired()
+
+        assert isinstance(result, dict) and set(result) == {"deleted", "batches"}, result
+        async with session_scope() as session:
+            left = {
+                row[0]
+                for row in (
+                    await session.execute(
+                        text("SELECT key FROM auth_throttle WHERE key LIKE :p"),
+                        {"p": f"%purge-{suffix}%"},
+                    )
+                ).all()
+            }
+        expected_left = {key for key, (_u, _l, expect) in rows.items() if not expect}
+        assert left == expected_left, (
+            f"作业只该删「过期且不在锁定期」的行：多删/漏删 {left ^ expected_left}"
+        )
+        assert result["deleted"] >= sum(1 for _e in rows.values() if _e[2]), result
+    finally:
+        # C6-3：本用例插的行必须**原样收回**。`-fresh` 行不过期、`-locked` 行在锁定期，
+        # 定期作业永远不会碰它们——不收尾就是每跑一次在 auth_throttle 里积一组测试行；
+        # 删除按**精确 key**（生成的 rows 全集），不放宽成按前缀扫表删别人的行。
+        async with session_scope() as session:
+            for key in keys:
+                await session.execute(
+                    text("DELETE FROM auth_throttle WHERE key = :k"), {"k": key}
+                )
+        async with session_scope() as session:
+            leftover = (
+                await session.execute(
+                    text("SELECT count(*) FROM auth_throttle WHERE key LIKE :p"),
                     {"p": f"%purge-{suffix}%"},
                 )
-            ).all()
-        }
-    expected_left = {key for key, (_u, _l, expect) in rows.items() if not expect}
-    assert left == expected_left, (
-        f"作业只该删「过期且不在锁定期」的行：多删/漏删 {left ^ expected_left}"
-    )
-    assert result["deleted"] >= sum(1 for _e in rows.values() if _e[2]), result
+            ).scalar_one()
+        assert leftover == 0, (
+            f"收尾后按本用例 suffix 回查必须 0 行，实剩 {leftover}——回收漏了"
+        )
 
 
 def test_auth_throttle_purge_job_is_registered_on_scheduler() -> None:

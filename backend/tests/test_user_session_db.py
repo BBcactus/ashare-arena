@@ -107,6 +107,28 @@ def _refresh_from_headers(headers) -> str:
     raise AssertionError("登录/刷新响应没有 refresh Cookie")
 
 
+def _cookie_attrs(headers, name: str = REFRESH_COOKIE) -> dict[str, str]:
+    """把响应里那条 `Set-Cookie: name=…` 拆成属性表（键小写、值去引号）。
+
+    浏览器删 Cookie 按「名字 + Domain + Path」**完全相等**匹配——清 Cookie 的属性断言
+    必须解析后比相等：`assert "Path=/api/v1/auth" in head` 这种子串匹配，对
+    `Path=/api/v1/auth/refresh` 也放行，签发与清除一旦分叉浏览器就删不掉废票
+    （第 6 轮评审 C6-2）。
+    """
+    for raw in headers.get_list("set-cookie"):
+        if raw.split("=", 1)[0].strip('"') == name:
+            attrs: dict[str, str] = {}
+            for piece in raw.split(";")[1:]:
+                p = piece.strip().replace('"', "")
+                if "=" in p:
+                    k, _, v = p.partition("=")
+                    attrs[k.strip().lower()] = v.strip()
+                elif p:
+                    attrs[p.lower()] = ""
+            return attrs
+    raise AssertionError(f"响应没有 {name} 的 Set-Cookie")
+
+
 async def _login(client: AsyncClient, username: str, password: str = PASSWORD) -> tuple[str, str]:
     """返回 (access_token, refresh 明文)。refresh 从 Set-Cookie 头取，
     后续出示旧票一律显式 `Cookie:` 头（httpx 仅在无显式头时才用 jar）。"""
@@ -472,6 +494,8 @@ async def test_refresh_failure_clears_refresh_cookie(api_client: AsyncClient) ->
     _access, refresh = await _login(api_client, name)
     rotated = await api_client.post("/api/v1/auth/refresh")
     assert rotated.status_code == 200, rotated.text
+    # C6-2：清除头的 Path 必须与**签发时实际下发**的 Path 全等（从线上头取，不抄常量）。
+    issued_path = _cookie_attrs(rotated.headers)["path"]
 
     cases = {
         # 必须显式给 `Cookie:` 头：`api_client` 有共享 cookie jar，不给时它会把上一次成功
@@ -494,7 +518,10 @@ async def test_refresh_failure_clears_refresh_cookie(api_client: AsyncClient) ->
         assert cleared, f"{label}：401 必须带清 Cookie 头"
         head = cleared[0]
         assert head.split(";", 1)[0].replace('"', "") == f"{REFRESH_COOKIE}=", head
-        assert "Path=/api/v1/auth" in head, head
+        assert _cookie_attrs(resp.headers).get("path") == issued_path, (
+            f"{label}：清除头 Path 必须与签发完全相等——浏览器按名字+Domain+Path 全等"
+            f"匹配删 Cookie，子串匹配会放行 `Path={issued_path}/refresh` 这类分叉：{head}"
+        )
         assert "HttpOnly" in head, head
         assert "SameSite=lax" in head, head
         assert "Max-Age=0" in head, head
@@ -562,6 +589,7 @@ async def test_locked_429_responses_also_clear_refresh_cookie(
     )
     assert rotated.status_code == 200, rotated.text
     r2 = _refresh_from_headers(rotated.headers)  # r1 置 rotated，r2 是活链
+    issued_path = _cookie_attrs(rotated.headers)["path"]  # C6-2：清除头 Path 与签发全等的基准
     monkeypatch.setattr(app_settings, "user_refresh_ip_max_attempts", 2, raising=False)
     await _clear_refresh_throttle_rows()
 
@@ -574,7 +602,10 @@ async def test_locked_429_responses_also_clear_refresh_cookie(
         assert cleared, f"{resp.status_code} 响应必须带清 Cookie 头：{resp.headers}"
         head = cleared[0]
         assert head.split(";", 1)[0].replace('"', "") == f"{REFRESH_COOKIE}=", head
-        assert "Path=/api/v1/auth" in head, head
+        assert _cookie_attrs(resp.headers).get("path") == issued_path, (
+            f"清除头 Path 必须与签发**完全相等**（浏览器按全等匹配删 Cookie；"
+            f"旧子串断言对 `Path={issued_path}/refresh` 也放行，第 6 轮评审 C6-2）：{head}"
+        )
         assert "HttpOnly" in head, head
         assert "SameSite=lax" in head, head
         assert "Max-Age=0" in head, head
@@ -632,15 +663,20 @@ async def test_repeated_replay_of_rotated_ticket_alerts_only_once(
 
     场景：正常轮换（R1→R2，R1 行 `revoke_reason=rotated`、R2 是活链）之后，同一张 R1
     被三路并发重放。先撤到族的那一笔负责告警（`detail.revoked_rows >= 1`）；族已被撤干净
-    之后的重放（并发落败方、以及纯粹的顺序重试）本次 `revoke_family` 撤到 0 行——按普通
-    401 收，不再各记一条 `auth.session.reuse_detected`。否则一次盗用在按条数的告警阈值里
-    被计成 N 条（其中 N-1 条什么都没撤），`docs/deployment.md` §五「应接近 0、突增是盗用
-    信号」的取证口径就被自己的重复告警污染。
+    之后的重放（并发落败方、以及纯粹的顺序重试）要同时满足「`revoke_family`（含确认轮）
+    撤到 0 行」**且**「新快照下重扫族内确无活跃后代」——即 `user_sessions.py:235` 与
+    `:279` 的 `outcome.revoked == 0 and outcome.live_rows == 0`——才按普通 401 收，不再各记
+    一条 `auth.session.reuse_detected`。判据为什么带后半句：单次撤到 0 行不足以判「族死透」，
+    UPDATE 语句快照看不见并发事务其后插入提交的活后代（第 5 轮 P1），确认轮按新快照补撤并
+    按首次重用告警；本场景族是真被撤干净的，确认轮恒见 0 条活链，「一次盗用只告警一条」
+    不变。否则一次盗用在按条数的告警阈值里被计成 N 条（其中 N-1 条什么都没撤），
+    `docs/deployment.md` §五「应接近 0、突增是盗用信号」的取证口径就被自己的重复告警污染。
 
     「重复」不只发生在并发下：撤完族之后旧行仍是 `rotated`，顺序重试同样每次都会命中
     重用分支——所以本用例断言的是「恰好一条」，三路 gather 只是把两种形态都覆盖到。
 
-    摘除点：`RefreshUserSession.execute` 的两个重用分支去掉 `revoked == 0` 判 →
+    摘除点：`RefreshUserSession.execute` 的两个重用分支去掉
+    `revoked == 0 and live_rows == 0` 判（改回无条件抛事件、每次重放都写审计）→
     本用例红：审计 3 条、其中两条 `revoked_rows=0`。
     """
     name = _tag()
