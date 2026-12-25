@@ -6,7 +6,7 @@
 """
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -289,6 +289,9 @@ def _order(row: OmsOrder) -> Order:
         replaced_by_order_id=row.replaced_by_order_id,
         priority=row.priority if row.priority is not None else 100,
         auction_pending=bool(row.auction_pending),
+        trial_budget_id=row.trial_budget_id,
+        playbook_key=row.playbook_key,
+        playbook_version=row.playbook_version,
     )
 
 
@@ -391,6 +394,7 @@ def _trade(row: OmsTrade) -> Trade:
         ),
         traded_at=row.traded_at,
         match_type=row.match_type or "continuous",
+        realized_pnl=row.realized_pnl if row.realized_pnl is not None else Decimal("0.00"),
     )
 
 
@@ -475,8 +479,102 @@ def _is_order_idempotency_conflict(exc: IntegrityError) -> bool:
 
 
 class SqlTradingRepository:
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(self, session: AsyncSession, *, trial_guard: object | None = None) -> None:
         self.session = session
+        # 试验预算守卫（item 635）：只在下单/成交同事务里追加约束与自动停用，
+        # 不替换任何既有风控。由 container 装配；测试可留空（不挂用预算）。
+        self.trial_guard = trial_guard
+
+    async def notify_trial_settled(
+        self,
+        *,
+        order: Order,
+        account: Account | None = None,
+        trade_ids: Sequence[int] | None = None,
+        now: datetime,
+    ) -> None:
+        """成交结算后同事务通知试验预算（归属分片已写、重算/自动停用/撤在途；不 commit）。"""
+        guard = self.trial_guard
+        if guard is None or order.trial_budget_id is None and not trade_ids:
+            return
+        callback = getattr(guard, "on_trades_settled", None)
+        if callable(callback):
+            await callback(
+                order=order, account=account, trade_ids=trade_ids, now=now
+            )
+            return
+        legacy = getattr(guard, "on_order_settled", None)
+        if legacy is None or order.trial_budget_id is None:
+            return
+        await legacy(
+            account_id=order.account_id,
+            trial_budget_id=order.trial_budget_id,
+            now=now,
+        )
+
+    async def attribute_trial_trade(
+        self, *, order: Order, trade: Trade, now: datetime
+    ) -> Trade:
+        """为单笔成交写试验归属分片（幂等），回写 `oms_trade.realized_pnl` 的试验口径。"""
+        guard = self.trial_guard
+        callback = getattr(guard, "allocate_trade", None)
+        if guard is None or not callable(callback):
+            return trade
+        pnl = await callback(order=order, trade=trade, now=now)
+        if trade.id is not None:
+            await self.session.execute(
+                update(OmsTrade)
+                .where(OmsTrade.id == trade.id)
+                .values(realized_pnl=pnl)
+            )
+            trade.realized_pnl = pnl
+        return trade
+
+    async def allow_trial_fill(
+        self,
+        *,
+        order: Order,
+        account: Account,
+        position: Position | None,
+        now: datetime,
+    ) -> bool:
+        """撮合写入成交前校验试验预算（BUY 且带归属才查；停用/达限/缺数据撤单不成交）。"""
+        guard = self.trial_guard
+        if guard is None or order.trial_budget_id is None:
+            return True
+        if str(getattr(order.side, "value", order.side)).lower() != "buy":
+            return True
+        callback = getattr(guard, "allow_buy_settlement", None)
+        if not callable(callback):
+            return True
+        return bool(
+            await callback(
+                repo=self,
+                order=order,
+                account=account,
+                position=position,
+                now=now,
+            )
+        )
+
+    async def list_open_trial_buy_orders(
+        self, account_id: UUID, trial_budget_id: int
+    ) -> list[Order]:
+        """该账户该试验预算下剩余未成交买单（含部分成交，按 id 升序并加行锁）。"""
+        rows = (
+            await self.session.execute(
+                select(OmsOrder)
+                .where(
+                    OmsOrder.account_id == account_id,
+                    OmsOrder.trial_budget_id == trial_budget_id,
+                    OmsOrder.side == "buy",
+                    OmsOrder.status.in_(["submitted", "partial"]),
+                )
+                .order_by(OmsOrder.id.asc())
+                .with_for_update()
+            )
+        ).scalars().all()
+        return [_order(row) for row in rows]
 
     # ------------------------------------------------------------------ 账户
 
@@ -1074,6 +1172,9 @@ class SqlTradingRepository:
             replaced_by_order_id=order.replaced_by_order_id,
             priority=order.priority,
             auction_pending=order.auction_pending,
+            trial_budget_id=order.trial_budget_id,
+            playbook_key=order.playbook_key,
+            playbook_version=order.playbook_version,
         )
         self.session.add(row)
         try:
@@ -1151,6 +1252,12 @@ class SqlTradingRepository:
         row.last_match_at = order.last_match_at
         row.auction_pending = order.auction_pending
         row.replaced_by_order_id = order.replaced_by_order_id
+        # 试验归属只在首次落库时确定；存量旧行（无归属）在首次 save 时补写一次，
+        # 之后归属不可变（改单继承原单归属，绝不会被 save_order 改写）。
+        if row.trial_budget_id is None and order.trial_budget_id is not None:
+            row.trial_budget_id = order.trial_budget_id
+            row.playbook_key = order.playbook_key
+            row.playbook_version = order.playbook_version
 
     async def record_match_skip(
         self,
@@ -1697,6 +1804,7 @@ class SqlTradingRepository:
             transfer_fee=trade.fee.transfer_fee,
             traded_at=trade.traded_at or now_utc(),
             match_type=trade.match_type,
+            realized_pnl=trade.realized_pnl,
         )
         self.session.add(row)
         await self.session.flush()

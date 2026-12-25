@@ -76,6 +76,7 @@ PUBLIC_BODY_ROUTES: dict[tuple[str, str], str] = {
     ("POST", "/api/v1/analysis/screen/query"): "公开选股查询（只读行情横截面，无私有数据）",
     ("POST", "/api/v1/analysis/screen/explain"): "公开选股解释（只读行情横截面，无私有数据）",
     ("POST", "/api/v1/analysis/screen/backtest"): "公开选股回测（只读历史行情与涨跌停池，无私有数据）",
+    ("POST", "/api/v1/analysis/intraday-replay"): "公开盘中回放（只读历史 tick/五档与日线，内存模拟不写表不交易）",
 }
 
 

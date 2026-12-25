@@ -83,6 +83,7 @@ from app.agent.infrastructure.watch_events import (
     MarketWatchVolumeRatioAdapter,
 )
 from app.agent.infrastructure.watch_quotes import MarketWatchQuoteAdapter
+from app.agent.infrastructure.watch_stream import MarketWatchStreamAdapter
 from app.agent.infrastructure.watch_subjects import (
     MarketWatchBreadthAdapter,
     MarketWatchIndexAdapter,
@@ -140,6 +141,12 @@ from app.marketdata.application.collect_auction import CollectAuction
 from app.marketdata.application.collect_auction_process import CollectAuctionProcess
 from app.marketdata.application.collect_daily_kline import KLINE_TASK_BUDGET_SECONDS
 from app.marketdata.application.collect_news import CollectNews
+from app.marketdata.application.collect_quote_stream import (
+    CollectQuoteStream,
+    QuoteStreamRunner,
+    QuoteStreamSequencer,
+    QuoteStreamStats,
+)
 from app.marketdata.application.collect_snapshot import CollectQuoteSnapshot
 from app.marketdata.application.market_feed import publish_market_slot
 from app.marketdata.application.purge_auction_frames import PurgeAuctionFrames
@@ -154,6 +161,7 @@ from app.marketdata.application.source_health import ProbeSourceHealth
 from app.marketdata.application.sync_daily_tables import SyncMarketIntraday
 from app.marketdata.application.sync_valuation import SyncValuation
 from app.marketdata.domain.news_severity import parse_news_severity_rules
+from app.marketdata.domain.quote_stream import QuoteStreamRing
 from app.marketdata.domain.snapshot import (
     SCOPE_ACTIVE,
     SCOPE_ORDER,
@@ -167,8 +175,16 @@ from app.marketdata.infrastructure.probe import MarketSourceProber
 from app.marketdata.infrastructure.quote_snapshot_repository import (
     SqlQuoteSnapshotRepository,
 )
+from app.marketdata.infrastructure.quote_stream import FileQuoteStreamSeqStore
 from app.marketdata.infrastructure.snapshot_scope import CompositeSnapshotScope
 from app.marketdata.infrastructure.source_catalog_seed import seed_source_catalog
+from app.marketdata.infrastructure.stream_config import (
+    build_stream_signal_config,
+    build_subscription_limits,
+)
+from app.marketdata.infrastructure.stream_subscriptions import (
+    InMemoryStreamSubscriptionRegistry,
+)
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
 from app.notification.api.admin_routes import router as admin_notification_router
 from app.notification.api.channel_admin_routes import (
@@ -220,6 +236,7 @@ from app.shared.kernel.proxy_trust import trusts_forwarded_headers
 from app.shared.kernel.time import is_continuous_trading, is_open_auction, now_cn
 from app.shared.net.loop_errors import install_loop_exception_handler
 from app.strategy.api.routes import router as strategy_router
+from app.strategy.api.rule_routes import router as strategy_rule_router
 from app.strategy.infrastructure.seed import seed_presets
 from app.system.api.admin_audit_routes import router as admin_audit_router
 from app.system.api.admin_config_routes import router as admin_config_router
@@ -550,6 +567,13 @@ async def lifespan(app: FastAPI):
     # watch 评估：观察池命中涨跌停/自定义条件/涨停过程事件 → market.watch_hit 定向唤醒 owner
     # （只在连续竞价时段跑）。量比/涨停池/封单时点只在有对应条件的 watch 存在时才取。
     async def _evaluate_watches() -> dict:
+        stream_config = build_stream_signal_config(settings)
+        streams = MarketWatchStreamAdapter(
+            getattr(app.state, "quote_stream_ring", None),
+            getattr(app.state, "quote_stream_subscriptions", None),
+            stream_config,
+            enabled=bool(settings.quote_stream_enabled and stream_config.enabled),
+        )
         async with session_scope() as session:
             return (
                 await EvaluateWatches(
@@ -572,6 +596,8 @@ async def lifespan(app: FastAPI):
                         else None
                     ),
                     seals=MarketWatchSealAdapter(marketdata.get_seal_slots),
+                    streams=streams,
+                    stream_cooldown_seconds=stream_config.cooldown_seconds,
                 ).execute()
             ).to_payload()
 
@@ -1088,6 +1114,68 @@ async def lifespan(app: FastAPI):
             "quote-snapshot", settings.snapshot_interval_seconds, _collect_snapshot
         )
 
+    # 3 秒实时行情流（M1）：独立固定节拍 runner（不动 30s 快照与 DataScheduler）。
+    # 默认关闭：不建 runner、不读上游、不写库/ring/seq；开启后只采连续竞价时段。
+    # M2 读 ring / 摘要的入口：app.state.quote_stream_ring 与 CollectQuoteStream/QuoteStreamRing。
+    stream_runner: QuoteStreamRunner | None = None
+    app.state.quote_stream_ring = None
+    app.state.quote_stream_stats = None
+    # M3 订阅租约表（进程内，重启即失效；与 ring 同时存在，流未开启也可查看/退订）
+    app.state.quote_stream_subscriptions = InMemoryStreamSubscriptionRegistry()
+    app.state.quote_stream_subscription_limits = build_subscription_limits(settings)
+    app.state.quote_stream_signal_config = build_stream_signal_config(settings)
+    if settings.quote_stream_enabled:
+        if marketdata.quote_stream_source is None:
+            raise RuntimeError("quote_stream_enabled=true 但腾讯行情流适配器未装配")
+        ring = QuoteStreamRing(capacity=settings.quote_stream_ring_capacity)
+        stream_stats = QuoteStreamStats()
+        sequencer = QuoteStreamSequencer(
+            FileQuoteStreamSeqStore(settings.quote_stream_seq_file),
+            timeout_seconds=settings.quote_stream_scope_timeout_seconds,
+        )
+        stream_scope = CompositeSnapshotScope(
+            [
+                (SCOPE_POSITION, _position_codes),
+                (SCOPE_ORDER, _order_codes),
+                (SCOPE_WATCH, _watch_codes),
+                (SCOPE_ACTIVE, _active_codes),
+            ]
+        )
+
+        async def _collect_quote_stream(*, dropped_beats: int = 0):
+            async with session_scope() as session:
+                collector = CollectQuoteStream(
+                    marketdata.quote_stream_source,
+                    SqlQuoteSnapshotRepository(session),
+                    ring=ring,
+                    sequencer=sequencer,
+                    scope=stream_scope,
+                    calendar=marketdata.calendar,
+                    enabled=True,
+                    max_symbols=settings.quote_stream_max_symbols,
+                    max_age_seconds=settings.quote_stream_max_age_seconds,
+                    timeout_seconds=settings.quote_stream_timeout_seconds,
+                    scope_timeout_seconds=settings.quote_stream_scope_timeout_seconds,
+                    db_timeout_seconds=settings.quote_stream_db_timeout_seconds,
+                    stats=stream_stats,
+                )
+                return await collector.execute(dropped_beats=dropped_beats)
+
+        stream_runner = QuoteStreamRunner(_collect_quote_stream)
+        stream_runner.start()
+        app.state.quote_stream_ring = ring
+        app.state.quote_stream_stats = stream_stats
+        # 个股微观结构特征（item 633）优先读 ring，未启用时为 None → 回退本地 quote_tick
+        marketdata.quote_stream_ring = ring
+        logger.info(
+            "quote_stream.enabled interval=3.0 max_symbols=%d timeout=%.1f "
+            "ring_capacity=%d raw=%s",
+            settings.quote_stream_max_symbols,
+            settings.quote_stream_timeout_seconds,
+            settings.quote_stream_ring_capacity,
+            settings.quote_stream_raw_enabled,
+        )
+
     # 资讯周期采集：三源并发拉最新一页，按 news 主键去重，新增事件进入各订阅者的汇总窗口。
     last_market_slot = None
 
@@ -1384,6 +1472,8 @@ async def lifespan(app: FastAPI):
         async with mcp_lifespan(app):
             yield
     finally:
+        if stream_runner is not None:
+            await stream_runner.stop()
         await trading.stop()
         await scheduler.stop()
         await marketdata.stop()
@@ -1498,6 +1588,8 @@ app.include_router(market_router)
 app.include_router(analysis_router)
 # 策略：Role（授权对象模板）/ Playbook（打法模板），见 docs/agent-cycle-and-arena.md §二
 app.include_router(strategy_router)
+# 盘中策略规则 CRUD/校验/账户开关（item 637 S1，docs/design/intraday-strategy-execution.md）
+app.include_router(strategy_rule_router)
 app.include_router(system_router)
 app.include_router(trading_router)
 # agent 自设交易规则（片 B）：rule_add / rule_list / rule_remove，下单前确定性检查

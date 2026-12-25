@@ -8,6 +8,7 @@
 **打法是数据不是代码**：agent 可以生成新打法、owner 可以调参，因此校验只拦
 「结构坏到无法执行」的输入（缺 mode、仓位越界、止损为正），不替用户做风格取舍。
 """
+
 from __future__ import annotations
 
 import logging
@@ -226,9 +227,7 @@ def resolve_mandate_defaults(overrides: Mapping[str, Any] | None = None) -> dict
     return resolved
 
 
-def normalize_mandate(
-    payload: Any, *, defaults: Mapping[str, Any] | None = None
-) -> dict[str, Any]:
+def normalize_mandate(payload: Any, *, defaults: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """mandate 校验复用 identity 的 `Mandate`（(0,1] 比例、trades>=0）。
 
     `defaults` 只在**新建角色**时传：缺字段（或显式传 None）用它补齐，不报错——
@@ -526,6 +525,41 @@ class Playbook:
 
 
 @dataclass(frozen=True, slots=True)
+class PlaybookVersion:
+    """打法某一版本的只读快照（`playbook_version`，只追加不覆盖）。
+
+    交易日志用 `(playbook_key, version)` 关联到决策当时的具体版本；
+    旧版本保留可追溯，见 `docs/trade-journal.md` §二。
+    """
+
+    playbook_key: str
+    version: int
+    name: str
+    template: dict[str, Any]
+    description: str | None = None
+    #: 为什么改成这一版；历史回填基线为空。
+    change_reason: str | None = None
+    effective_at: datetime | None = None
+    created_by: str | None = None
+    id: int | None = None
+    created_at: datetime | None = None
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "playbook_key": self.playbook_key,
+            "version": self.version,
+            "name": self.name,
+            "template": self.template,
+            "description": self.description,
+            "change_reason": self.change_reason,
+            "effective_at": self.effective_at,
+            "created_by": self.created_by,
+            "created_at": self.created_at,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class Role:
     """授权对象模板：mandate（硬约束）+ 允许打法 + 风格。"""
 
@@ -627,9 +661,7 @@ def build_role(
     code = "strategy.role.invalid_name"
     checked_name = validate_name(name, code=code, label="role name")
     checked_source = validate_source(source, ROLE_SOURCES, code="strategy.role.invalid_source")
-    checked_visibility = validate_visibility(
-        visibility, code="strategy.role.invalid_visibility"
-    )
+    checked_visibility = validate_visibility(visibility, code="strategy.role.invalid_visibility")
     checked_status = validate_status(status, code="strategy.role.invalid_status")
     playbooks, warnings = check_allowed_playbooks(allowed_playbooks)
     checked_tags, tag_warnings = validate_tags(tags)
@@ -678,6 +710,7 @@ __all__ = [
     "TEMPLATE_REQUIRED_KEYS",
     "VISIBILITIES",
     "Playbook",
+    "PlaybookVersion",
     "Role",
     "build_role",
     "check_allowed_playbooks",

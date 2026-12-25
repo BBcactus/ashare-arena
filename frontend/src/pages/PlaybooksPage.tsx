@@ -26,6 +26,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Textarea } from "@/components/ui/textarea";
 import {
   Table,
   TableBody,
@@ -40,10 +41,12 @@ import {
   aiDraftPlaybook,
   deletePlaybook,
   getPlaybook,
+  listPlaybookVersions,
   listPlaybooks,
   setPlaybookShared,
   updatePlaybook,
 } from "@/lib/strategy-api";
+import { formatTime } from "@/lib/format";
 import {
   buildPlaybookTemplate,
   draftToPlaybookForm,
@@ -85,17 +88,28 @@ export function PlaybooksPage() {
   const [form, setForm] = useState<PlaybookForm>({ ...EMPTY_PLAYBOOK_FORM });
   const [formError, setFormError] = useState<string | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
+  const [versionsKey, setVersionsKey] = useState<string | null>(null);
+  const [changeReason, setChangeReason] = useState("");
 
   const playbooks = useQuery({
     queryKey: PLAYBOOKS_KEY,
     queryFn: () => listPlaybooks(),
     staleTime: 30_000,
   });
+  const versions = useQuery({
+    queryKey: ["strategy", "playbooks", "versions", versionsKey],
+    queryFn: () => listPlaybookVersions(versionsKey as string),
+    enabled: versionsKey !== null,
+    staleTime: 0,
+  });
 
   const items = playbooks.data?.fact?.items ?? [];
+  const versionItems = versions.data?.fact?.items ?? [];
+  const currentVersion = versions.data?.fact?.current_version ?? null;
 
   function invalidate() {
     void queryClient.invalidateQueries({ queryKey: ["strategy", "playbooks"] });
+    void queryClient.invalidateQueries({ queryKey: ["strategy", "playbooks", "versions"] });
     void queryClient.invalidateQueries({ queryKey: ["strategy", "roles"] });
   }
 
@@ -142,6 +156,7 @@ export function PlaybooksPage() {
       if (!full) throw new Error("打法不存在");
       setForm(playbookToForm(full));
       setEditTarget(full);
+      setChangeReason("");
     } catch (error) {
       setFormError((error as Error).message);
     } finally {
@@ -186,6 +201,7 @@ export function PlaybooksPage() {
         description: form.description.trim() || null,
         visibility: form.visibility,
         status: form.status,
+        change_reason: changeReason.trim() || null,
       },
     });
   }
@@ -271,50 +287,60 @@ export function PlaybooksPage() {
                         {labelOf(STRATEGY_STATUS_LABEL, playbook.status)}
                       </TableCell>
                       <TableCell>
-                        {mine ? (
-                          <div className="flex justify-start gap-1">
+                        <div className="flex flex-wrap items-center justify-start gap-1">
+                          {mine ? (
+                            <>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={loadingDetail}
+                                onClick={() => void openEdit(playbook)}
+                              >
+                                编辑
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => {
+                                  setShareError(null);
+                                  setShareTarget(playbook);
+                                }}
+                              >
+                                {playbook.visibility === "public" ? "设为私有" : "公开"}
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                className="text-destructive"
+                                onClick={() => {
+                                  setFormError(null);
+                                  setDeleteTarget(playbook);
+                                }}
+                              >
+                                删除
+                              </Button>
+                            </>
+                          ) : sharedByOthers || playbook.source === "preset" ? (
                             <Button
                               size="sm"
                               variant="ghost"
                               disabled={loadingDetail}
-                              onClick={() => void openEdit(playbook)}
+                              onClick={() => void openView(playbook)}
                             >
-                              编辑
+                              查看
                             </Button>
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              onClick={() => {
-                                setShareError(null);
-                                setShareTarget(playbook);
-                              }}
-                            >
-                              {playbook.visibility === "public" ? "设为私有" : "公开"}
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              className="text-destructive"
-                              onClick={() => {
-                                setFormError(null);
-                                setDeleteTarget(playbook);
-                              }}
-                            >
-                              删除
-                            </Button>
-                          </div>
-                        ) : sharedByOthers || playbook.source === "preset" ? (
+                          ) : (
+                            <span className="text-xs text-muted-foreground">只读</span>
+                          )}
                           <Button
                             size="sm"
                             variant="ghost"
-                            disabled={loadingDetail}
-                            onClick={() => void openView(playbook)}
+                            aria-label={`版本历史 ${playbook.key}`}
+                            onClick={() => setVersionsKey(playbook.key)}
                           >
-                            查看
+                            版本
                           </Button>
-                        ) : (
-                          <span className="text-xs text-muted-foreground">只读</span>
-                        )}
+                        </div>
                       </TableCell>
                     </TableRow>
                   );
@@ -358,6 +384,22 @@ export function PlaybooksPage() {
             }}
           />
           <PlaybookFields form={form} setForm={setForm} keyEditable={false} />
+          <div className="space-y-1">
+            <label
+              htmlFor="playbook-change-reason"
+              className="text-xs text-muted-foreground"
+            >
+              变更原因（可选，随版本留档）
+            </label>
+            <Textarea
+              id="playbook-change-reason"
+              rows={2}
+              maxLength={1000}
+              value={changeReason}
+              onChange={(event) => setChangeReason(event.target.value)}
+              placeholder="为什么改这一版，如「止盈放宽到 10%」"
+            />
+          </div>
           {formError ? (
             <p className="text-sm text-destructive">{formError}</p>
           ) : null}
@@ -480,6 +522,84 @@ export function PlaybooksPage() {
           ) : null}
           <DialogFooter>
             <Button variant="outline" onClick={() => setViewTarget(null)}>
+              关闭
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={versionsKey !== null}
+        onOpenChange={(open) => {
+          if (!open) setVersionsKey(null);
+        }}
+      >
+        <DialogContent className="max-h-[85vh] overflow-auto sm:max-w-xl">
+          <DialogHeader>
+            <DialogTitle>版本历史 {versionsKey}</DialogTitle>
+            <DialogDescription>
+              每次保存追加一个版本，旧版保留可追溯。
+            </DialogDescription>
+          </DialogHeader>
+          {versions.isPending ? (
+            <div className="space-y-2">
+              <Skeleton className="h-16 w-full" />
+              <Skeleton className="h-16 w-full" />
+            </div>
+          ) : versions.isError ? (
+            <ErrorState
+              message={versions.error.message}
+              onRetry={() => void versions.refetch()}
+            />
+          ) : versionItems.length === 0 ? (
+            <EmptyState message={versions.data?.gap ?? "还没有版本记录"} />
+          ) : (
+            <div className="space-y-2">
+              {versionItems.map((version) => (
+                <div
+                  key={`${version.playbook_key}@${version.version}`}
+                  className="space-y-1 rounded-md border p-3"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge
+                      variant={
+                        version.version === currentVersion
+                          ? "default"
+                          : "outline"
+                      }
+                      className="text-[10px] font-normal"
+                    >
+                      v{version.version}
+                      {version.version === currentVersion ? " 当前" : ""}
+                    </Badge>
+                    <span className="text-xs text-muted-foreground">
+                      {version.created_by ?? "—"}
+                    </span>
+                    <span className="ml-auto text-[11px] text-muted-foreground tabular-nums">
+                      {formatTime(version.effective_at)}
+                    </span>
+                  </div>
+                  <p className="text-sm">
+                    {version.name}
+                    {version.description ? ` · ${version.description}` : ""}
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    变更原因：{version.change_reason ?? "未填"}
+                  </p>
+                  <details className="text-xs">
+                    <summary className="cursor-pointer text-muted-foreground">
+                      模板
+                    </summary>
+                    <pre className="mt-1 overflow-auto rounded-md bg-muted p-2 text-xs">
+                      {JSON.stringify(version.template, null, 2)}
+                    </pre>
+                  </details>
+                </div>
+              ))}
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setVersionsKey(null)}>
               关闭
             </Button>
           </DialogFooter>

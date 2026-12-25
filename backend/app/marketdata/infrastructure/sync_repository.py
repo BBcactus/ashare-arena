@@ -96,6 +96,8 @@ from app.marketdata.infrastructure.models import (
     News,
     OverseasKline,
     PoolFlow,
+    QuoteBook,
+    QuoteTick,
     SealSnapshot,
     SectorDaily,
     SectorDailyLocal,
@@ -5513,3 +5515,102 @@ class SqlSyncRepository:
 
     async def commit(self) -> None:
         await self._session.commit()
+
+    # ---------------------------------------------------------- 盘中特征只读查询（item 633）
+    async def sector_flow_tick_turnover(
+        self, *, captured_at: datetime
+    ) -> tuple[Decimal | None, int]:
+        """某一拍全市场快照的成交额合计（元）与代码数；该拍不存在返回 ``(None, 0)``。
+
+        `sector_flow_tick.amount` 是每只个股**当日累计成交额**，SUM 即全市场近似成交额；
+        没有任何行时直接判不可用（不把空和当 0）。
+        """
+        row = (
+            await self._session.execute(
+                select(
+                    func.count(SectorFlowTick.code), func.sum(SectorFlowTick.amount)
+                ).where(SectorFlowTick.captured_at == captured_at)
+            )
+        ).one()
+        count = int(row[0] or 0)
+        total = Decimal(row[1]) if row[1] is not None else None
+        if count == 0 or total is None:
+            return None, 0
+        return total, count
+
+    async def recent_quote_ticks(
+        self,
+        code: str,
+        *,
+        since: datetime,
+        until: datetime | None = None,
+        limit: int = 600,
+    ) -> list[dict]:
+        """单票窗口内最近 N 拍行情（按 ``ts`` 升序）；``price`` 为空的行不返回。"""
+        stmt = select(QuoteTick).where(QuoteTick.code == code, QuoteTick.ts >= since)
+        if until is not None:
+            stmt = stmt.where(QuoteTick.ts <= until)
+        rows = (
+            (await self._session.execute(stmt.order_by(QuoteTick.ts.desc()).limit(limit)))
+            .scalars()
+            .all()
+        )
+        rows.reverse()
+        return [
+            {
+                "ts": row.ts,
+                "price": row.price,
+                "change_pct": row.change_pct,
+                "volume": row.volume,
+                "amount": row.amount,
+                "ingested_at": row.ingested_at,
+                "source": row.source,
+            }
+            for row in rows
+            if row.price is not None
+        ]
+
+    async def recent_quote_books(
+        self,
+        code: str,
+        *,
+        since: datetime,
+        until: datetime | None = None,
+        limit: int = 120,
+    ) -> list[dict]:
+        """单票窗口内最近 N 盘五档（``ts`` 升序）；缺档按连续有效档截断，不补 0。"""
+        stmt = select(QuoteBook).where(QuoteBook.code == code, QuoteBook.ts >= since)
+        if until is not None:
+            stmt = stmt.where(QuoteBook.ts <= until)
+        rows = (
+            (await self._session.execute(stmt.order_by(QuoteBook.ts.desc()).limit(limit)))
+            .scalars()
+            .all()
+        )
+        rows.reverse()
+        return [
+            {"ts": row.ts, "asks": _book_side(row, "ask"), "bids": _book_side(row, "bid")}
+            for row in rows
+        ]
+
+    async def sector_member_codes(self, board_code: str, *, limit: int = 5000) -> list[str]:
+        """板块成分股代码列表（只取 code，不拉日线；板块联动判定龙头/跟随用）。"""
+        rows = await self._session.execute(
+            select(SectorMember.code)
+            .where(SectorMember.board_code == board_code)
+            .order_by(SectorMember.code)
+            .limit(limit)
+        )
+        return [row[0] for row in rows.all()]
+
+
+def _book_side(row: QuoteBook, side: str) -> list[tuple[Decimal, int]]:
+    """把五档平铺列还原成从一档起的连续有效档 ``[(price, vol), ...]``。"""
+    levels: list[tuple[Decimal, int]] = []
+    for index in range(1, 6):
+        price = getattr(row, f"{side}{index}_price")
+        volume = getattr(row, f"{side}{index}_vol")
+        if price is None or volume is None:
+            break
+        levels.append((price, volume))
+    return levels

@@ -41,6 +41,8 @@ import { PageHeader } from "../../ui/page-header";
 import { PageTabs, tabFromSearch } from "../../ui/page-tabs";
 import { StatusBadge, type StatusTone } from "../../ui/status-badge";
 import { ErrorState, UpdatingNotice } from "../../ui/states";
+import { AdminJournalTab } from "./AdminJournalTab";
+import { AdminTrialBudgetTab } from "./AdminTrialBudgetTab";
 import { PlaybookFormSheet } from "./PlaybookFormSheet";
 import { RoleFormSheet } from "./RoleFormSheet";
 import {
@@ -51,7 +53,7 @@ import {
   strategyRefreshFailureMessage,
 } from "./strategy-model";
 
-type StrategyTab = (typeof STRATEGY_TABS)[number]["value"];
+type StrategyTab = "roles" | "playbooks";
 
 function statusTone(status: StrategyRole["status"]): StatusTone {
   return status === "active" ? "success" : "neutral";
@@ -90,6 +92,17 @@ function metadataText(role: StrategyRole): string {
 export function StrategyPage() {
   const [searchParams] = useSearchParams();
   const requestedTab = tabFromSearch(searchParams);
+  // 交易日志 tab 单独成组件：它有自己的查询与详情弹窗，不拉角色/打法列表。
+  if (requestedTab === "journal") return <AdminJournalTab />;
+  if (requestedTab === "trial-budgets") return <AdminTrialBudgetTab />;
+  return <StrategyContent requestedTab={requestedTab} />;
+}
+
+function StrategyContent({
+  requestedTab,
+}: {
+  readonly requestedTab: string | null | undefined;
+}) {
   const activeTab: StrategyTab =
     requestedTab === "playbooks" ? "playbooks" : "roles";
 
@@ -164,7 +177,8 @@ export function StrategyPage() {
   }, [playbooksQuery, detailQueries]);
 
   const activeQuery = activeTab === "playbooks" ? playbooksQuery : rolesQuery;
-  const refreshActive = activeTab === "playbooks" ? refreshPlaybooks : refreshRoles;
+  const refreshActive =
+    activeTab === "playbooks" ? refreshPlaybooks : refreshRoles;
 
   /* ---------------- 查询状态（六态口径） ---------------- */
 
@@ -452,7 +466,7 @@ export function StrategyPage() {
             ) : null}
           </CardContent>
         </Card>
-      ) : (
+      ) : activeTab === "playbooks" ? (
         <Card>
           <CardHeaderRow>
             <CardTitle as="h2" className="text-sm">
@@ -514,7 +528,7 @@ export function StrategyPage() {
             />
           </CardContent>
         </Card>
-      )}
+      ) : null}
 
       <RoleFormSheet
         open={roleEditor !== null}
@@ -561,6 +575,7 @@ export function StrategyPage() {
           }
         }}
       />
+
     </div>
   );
 }

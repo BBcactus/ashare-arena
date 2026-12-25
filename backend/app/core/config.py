@@ -337,6 +337,51 @@ class Settings(BaseSettings):
     quote_detail_retention_enabled: bool = False
     quote_detail_retention_days: int = Field(default=5, ge=1)
     quote_detail_retention_dry_run: bool = True
+    # 3 秒实时行情流（M1）：默认关闭；关闭时零上游请求、不写 ring/库/seq 水位。
+    # 仅连续竞价 09:30–11:30 / 13:00–14:57 采；目标 = 持仓 ∪ 在途委托 ∪ 观察池 ∪ 活跃强势股，
+    # 默认 ≤50、硬顶 100。
+    quote_stream_enabled: bool = False
+    quote_stream_max_symbols: int = Field(default=50, ge=1, le=100)
+    # 单次上游 HTTP（每个 ≤50 只分块）请求超时；采集层对每块用同一值做独立 wait_for 上限
+    quote_stream_timeout_seconds: float = 2.0
+    # 每拍目标范围(scope)读取与单批 DB 写入的独立预算；慢源/慢库不会拖死 3 秒节拍
+    quote_stream_scope_timeout_seconds: float = 0.5
+    quote_stream_db_timeout_seconds: float = 0.5
+    quote_stream_max_age_seconds: float = 60.0
+    # 流式行情每拍完整响应默认不落 raw（每日约 70–180MB）；需要留档才显式开启
+    quote_stream_raw_enabled: bool = False
+    # 进程内 ring 每 symbol 保留拍数（默认 600≈30 分钟；上限 600）
+    quote_stream_ring_capacity: int = Field(default=600, ge=1, le=600)
+    quote_stream_seq_file: str = "data/quote_stream_seq.json"
+    # M2 唤醒行情流摘要（入口快照，不是查询上限）：默认 ≤800 字符、最多 5 只重点；
+    # 阈值/重点数/窗口可调，摘要本身绝不限制 agent 用 stream_read 查更多标的与窗口。
+    quote_stream_summary_max_chars: int = Field(default=800, ge=200, le=2000)
+    quote_stream_summary_max_symbols: int = Field(default=5, ge=1, le=20)
+    quote_stream_summary_window_seconds: int = Field(default=60, ge=3, le=600)
+    # 窗口涨跌幅超过该 ratio（0.005=0.5%）视为值得摘要提示的变化
+    quote_stream_summary_change_pct: float = 0.005
+    # 五档失衡绝对值超过该阈值（0.35=买一/卖一量差占 35%）视为值得提示
+    quote_stream_summary_book_imbalance: float = 0.35
+    # 摘要/读数的新鲜度阈值（秒）：超过即标陈旧，不伪装成当前拍
+    quote_stream_summary_stale_seconds: float = Field(default=15.0, gt=0)
+    # M3 流信号与订阅租约（默认值按设计稿 §4.8/§4.3，保留正常有意义的信号）。
+    # 信号阈值/窗口/冷却都可配；`quote_stream_signals_enabled` 关闭时 watch 的流条件一律缺数。
+    quote_stream_signals_enabled: bool = True
+    quote_stream_signal_ret_30s: float = Field(default=0.01, gt=0)
+    quote_stream_signal_ret_60s: float = Field(default=0.015, gt=0)
+    quote_stream_signal_window_return: float = Field(default=0.02, gt=0)
+    quote_stream_signal_volume_surge_ratio: float = Field(default=2.5, gt=0)
+    quote_stream_signal_book_imbalance: float = Field(default=0.5, gt=0, le=1)
+    quote_stream_signal_spread_bps: float = Field(default=30.0, gt=0)
+    quote_stream_signal_volume_window_seconds: int = Field(default=60, ge=6, le=600)
+    quote_stream_signal_window_seconds: int = Field(default=180, ge=30, le=1800)
+    quote_stream_signal_cooldown_seconds: int = Field(default=60, ge=1, le=3600)
+    quote_stream_signal_stale_seconds: float = Field(default=15.0, gt=0)
+    # 订阅租约：默认 TTL 300s（30..1800），每 agent 活跃标的默认 ≤50、硬顶 100（进程内，重启失效）
+    quote_stream_subscribe_default_ttl_seconds: int = Field(default=300, ge=30, le=1800)
+    quote_stream_subscribe_min_ttl_seconds: int = Field(default=30, ge=10, le=3600)
+    quote_stream_subscribe_max_ttl_seconds: int = Field(default=1800, ge=30, le=3600)
+    quote_stream_subscribe_max_codes: int = Field(default=50, ge=1, le=100)
     # 资讯周期采集（同花顺 7×24 → news 表）：源站不翻页，间隔过大会永久丢消息
     news_enabled: bool = True
     news_interval_seconds: float = 180.0  # 3 分钟：单页 50 条只够 2 小时，间隔越大挤掉越多

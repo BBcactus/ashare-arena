@@ -2,7 +2,7 @@
 title: Agent 实时行情流与「看着盘」能力调研（OpenAI Skydive 对照）
 aliases: [agent-realtime-market-stream, 实时行情流调研, Skydive 对照, 盯盘行情流, market stream research]
 status: draft
-updated: 2026-12-24
+updated: 2026-12-25
 tags: [doc/design, domain/agent, domain/marketdata, doc/realtime, doc/wake]
 code_anchor: [backend/app/agent/listener/client.py, backend/app/agent/listener/prompt.py, backend/app/agent/api/mcp_server.py, backend/app/agent/domain/watch.py, backend/app/agent/application/watch_evaluator.py, backend/app/marketdata/infrastructure/tencent.py, backend/app/marketdata/application/collect_snapshot.py, backend/app/marketdata/infrastructure/models.py, backend/app/marketdata/application/get_quote.py, backend/app/shared/events/api/routes.py, backend/app/main.py, backend/app/core/config.py, frontend/src/components/charts/MinuteChart.tsx, docs/collection-schedule.md, docs/design/wake-quote-stream.md]
 ---
@@ -12,7 +12,7 @@ code_anchor: [backend/app/agent/listener/client.py, backend/app/agent/listener/p
 > 任务：对应 owner 2026-12-24 的问题——「调研 OpenAI Skydive 的工程能力，agent 能否通过实时语音/实时画面流实时操作；我们的 agent 能不能像人一样看分时走势，而不是调 MCP 接口返回；或者后端 3s 调一次分时、把买卖五档合并成一个数据流接口，支持主动订阅，让 agent 用这个流盯盘分析，模拟人看分时图做高抛低吸。」
 >
 > **只做调研与设计，不改业务代码、不写迁移、不新增依赖、不动真实数据/配置/服务、不部署。**
-> **实现状态追记（2026-12-24）**：§4.10 的硬前置「日分区 + 保留期」已由 M1a 落地（`quote_tick`/`quote_book` 按 `ts` 上海自然日 RANGE 分区 + 默认关闭的 5 交易日 `DROP TABLE` 分区清理；迁移 `20261310_quote_partitions`，详见 `docs/data-model.md` §quote_tick、`docs/collection-schedule.md`）。M1 其余部分（3s `quote-stream`、ring、M2+）仍未实施。
+> **实现状态追记（2026-12-24）**：§4.10 的硬前置「日分区 + 保留期」已由 M1a 落地（`quote_tick`/`quote_book` 按 `ts` 上海自然日 RANGE 分区 + 默认关闭的 5 交易日 `DROP TABLE` 分区清理；迁移 `20261310_quote_partitions`，详见 `docs/data-model.md` §quote_tick、`docs/collection-schedule.md`）。M1 的 3s `quote-stream` + 进程内 ring 已在分支 `BBcactus/m1b-collector-629`（PR #456）实现并**默认关闭**；M2 唤醒摘要 + 按需只读 `stream_read` 已由 item 630 实现并合入（见 §6.2.2）；M3 订阅租约/纯函数信号/watch 流指标扩展已由 item 631 实现（见 §6.2.3）；M3 之后的 SSE/前端与按需 `market.stream_signal` 事件仍未实施。
 > 基线：`origin/develop` @ `474f13c0`（2026-12-24）。术语沿用[术语表](../glossary.md)、[架构](../architecture.md)、[采集调度表](../collection-schedule.md)、[时间语义](../time-semantics.md)。本文与 [wake-quote-stream](wake-quote-stream.md) 是**续作关系**：沿用它对 SSE 复用、3s 敞口子集、分区前置的结论；新增五档合并、订阅语义、派生信号、与视觉路线的对比，并修正其中「必须推给 listener 本地 ring」这一条（理由见 §4.4）。
 
 ## 0. 结论先行
@@ -239,8 +239,8 @@ code_anchor: [backend/app/agent/listener/client.py, backend/app/agent/listener/p
 
 | 层 | 策略 |
 |---|---|
-| 上游采集 | 固定 3s 节拍；上一拍未回不叠加新请求（丢一拍并记 `upstream_slow`），绝不排队堆积；单请求超时 ~2s |
-| 服务端 ring | **按 symbol**（非按 agent）保存最近 600 帧（30 分钟）tick+book；50 只 ≈ 50×600×0.4KB ≈ 12MB；100 只 ≈ 24MB，可接受；ring 是读加速不是账本 |
+| 上游采集 | 固定 3s 节拍；上一拍未回不叠加新请求（丢一拍并记 `upstream_slow`），绝不排队堆积；单个 ≤50 只分块请求超时默认 2s（同值注入 HTTP 请求超时与采集层分块 `wait_for`，块间失败隔离）；scope 读取/DB 单批写入各 0.5s 预算，超时跳过/记 gap |
+| 服务端 ring | **按 symbol**（非按 agent）保存最近 600 帧（30 分钟）tick+book；内层紧凑二进制编码 286B/拍，`tracemalloc` 实测 50 只×600 拍 ≈ 9.5MiB、100 只 ≈ 18.9MiB（含 Python 对象开销；容量 `QUOTE_STREAM_RING_CAPACITY` 可配 1–600）；ring 是读加速不是账本 |
 | 每 agent 下游 | 若未来加 SSE：每 agent 一个有界队列（如 8 帧）；慢客户端**丢最旧**并在下一帧带 `dropped_frames`；广播器绝不 await 慢客户端 |
 | 落库 | 每拍同步批量写（≤50 行 tick + ≤50 行 book，一条 INSERT），失败记 gap 后继续；DB 是回放的唯一事实源 |
 | 读放大防护 | `stream_read` 默认返回「特征序列 + 关键拍」，窗口 >5 分钟自动降采样为 1 分钟聚合（最多 ≤120 点/只）；原始 3s 明细需显式 `raw=true` 且限短窗口/少代码 |
@@ -303,7 +303,7 @@ code_anchor: [backend/app/agent/listener/client.py, backend/app/agent/listener/p
 |---|---|---|
 | tick 明细 | `quote_tick`（已有表） | 23.7 万行/日（现 30s/200 只 ≈ 9.5 万/日）；5 日 ≈ 118 万行 |
 | 五档明细 | `quote_book`（已有表，20 个档位列） | 23.7 万行/日（现 30s/50 只 ≈ 2.37 万/日）；5 日 ≈ 118 万行 |
-| 短窗 ring | 进程内存，按 symbol | ~12MB（50 只）/ ~24MB（100 只） |
+| 短窗 ring | 进程内存，按 symbol | 实测 ~9.5MiB（50 只）/ ~18.9MiB（100 只），600 拍/只；可用 `QUOTE_STREAM_RING_CAPACITY` 调小 |
 | 派生信号/摘要 | 不落新表；事件落既有 `event` 表；需要回放时用 tick/book 重算 | — |
 
 - **必须的前置迁移（M1a 已落地 2026-12-24）**：`quote_tick`/`quote_book` 已按 `ts` 的**上海自然日**做 RANGE 分区（子分区 `quote_tick_YYYYMMDD`/`quote_book_YYYYMMDD`；迁移 `20261310_quote_partitions`）。**未新增 `trade_date` 列**：PK `(code, ts)` 已含分区键，`ON CONFLICT (code, ts) DO NOTHING`、现有 `ts` 查询与分区裁剪零改动；新增列方案必须回填全表并把 `trade_date` 加进 PK/唯一约束，改变现有主键与写入语义。保留期清理每日 04:18 `quote-detail-retention`：默认关闭（`QUOTE_DETAIL_RETENTION_ENABLED=false`）且默认 dry-run（`QUOTE_DETAIL_RETENTION_DRY_RUN=true`），启用后按交易日历保留最近 5 个交易日分区（cutoff 当天及之后保留），更早的交易日分区 `DROP TABLE`，非交易日/当前分区不动，迁移本身不删旧数据；部署风险与前置检查见 `docs/deployment.md` §6。`docs/roadmap.md` 缺口关闭。
@@ -376,6 +376,43 @@ MVP = 用最小改动证明「3s 数值流 + 摘要」比现有 30s 快照在**�
 | **多实例/Redis** | 进程内 ring/租约换 Redis pub/sub 或 DB 读回退 | 部署前置 | 多进程前必须完成；本文不实施 | 另开 |
 
 **不做的清单**：3s 全市场；WebSocket；每 tick 唤醒；原始帧进 prompt；新增技术依赖/可视化；改撮合、风控、账务、采集现有 30s 口径；把信号自动转下单。
+
+### 6.2.1 M1 服务端采集 + ring 落地状态（2026-12-24）
+
+- **已落地（分支 `BBcactus/m1b-collector-629`，仅后端）**：`app/marketdata/domain/quote_stream.py`（帧/gap/ring/端口，ring 每 symbol 600 拍、有界 `deque`、`(code, as_of)` 幂等、跨日清空）、`app/marketdata/application/collect_quote_stream.py`（`CollectQuoteStream` / `QuoteStreamSequencer` / `QuoteStreamRunner`：固定 3s 网格、未回不叠加记 `upstream_slow` 并跳 `seq`、唯一时钟可注入）、`app/marketdata/infrastructure/quote_stream.py`（`FileQuoteStreamSeqStore` 原子 JSON 水位，重启续号/跨日重置/写失败 `seq_persist_failed`）、`TencentAdapter.get_quote_stream`（一次 `qt.gtimg.cn` 批量响应解析 tick+五档，50 分块、~2s 超时、429/非 200/超时/断连/限流/熔断显式 gap，坏行/缺字段不编造）、`parse_depth` 过滤 0 价/0 量并按单边空截断（量仍统一 ×100；688 对拍见 `docs/collection-schedule.md`）。`main.py` 仅在 `QUOTE_STREAM_ENABLED=true` 时创建 runner/collector 并把 ring 挂 `app.state.quote_stream_ring`；默认 false 零请求。配置 `QUOTE_STREAM_MAX_SYMBOLS`（默认 50/硬顶 100）、`QUOTE_STREAM_TIMEOUT_SECONDS`、`QUOTE_STREAM_MAX_AGE_SECONDS`、`QUOTE_STREAM_SEQ_FILE`。
+- **复用现有表**：每拍批量写 `quote_tick` / `quote_book`（`ON CONFLICT DO NOTHING`），不加表/列；已 rebase 到 M1a（e0546830），与 30s 快照共用 `SqlQuoteSnapshotRepository` 写前 `ensure_quote_partitions` 自动建当日分区（跨午夜按各 `ts` 各自 ensure），不重做/修改 M1a 分区逻辑；本项默认关闭，不代表可直接长期开启（真实连续竞价长跑与实测内存/时延仍是上线前置）。
+- **M2 接口位置**：`app.state.quote_stream_ring`（`QuoteStreamRing.latest/series/since/reset/duplicates`）、`QuoteStreamFrame.to_payload()`、`StreamGap`；采集侧 `CollectQuoteStream` / `QuoteStreamSequencer` 可按需复用。**未做**：MCP `stream_read`、唤醒摘要、订阅租约、信号事件、SSE/WS/前端，也未在采集/落库/ring 路径调用 `PublishEvent`/`enqueue_wake`/模型。
+- **独立 review 加固（2026-12-24，PR #456）**：① `QUOTE_STREAM_TIMEOUT_SECONDS` 经 registry 注入 `TencentAdapter.stream_timeout`（HTTP 请求超时真实生效），并与采集层每个 ≤50 分块的 `wait_for` 同值；② >50 只由采集层按块并发、每块独立超时/失败隔离，已成功块不因另一块超时被取消丢弃，分块 gap detail 带起止范围（`:chunk:start..end`）使同类型两块失败保留 2 条；③ `SqlQuoteSnapshotRepository.save_ticks/save_books` 以 SAVEPOINT 隔离，真实 DB 写入失败只回滚该表 savepoint、不污染共享 session、不虚报写入行数；④ ring 改紧凑二进制编码（286B/拍，实测 50 只×600 拍 9.5MiB / 100 只 18.9MiB），容量 `QUOTE_STREAM_RING_CAPACITY` 可配 1–600；`append_frame` 先局部预编码全部条目、成功后才原子提交状态，编码失败 ring 不变并记 `ring_append_failed` gap；seq 水位读写同样受 0.5s 超时约束记 `seq_persist_failed`；⑤ scope 加载（含外部活跃强势股源）与单批 DB 写入分别 0.5s 超时，超时跳过/记 gap 并打 warning，慢源不拖死 3s 节拍；⑥ 3s 流默认不逐拍落 raw（`QUOTE_STREAM_RAW_ENABLED=false`），避免 70–180MB/交易日膨胀，30s 快照 raw 行为不变；⑦ 配置注释补齐「活跃强势股」第四类目标。新增回归覆盖注册表注入/raw 开关、真实 `TencentAdapter` 跨块超时隔离、慢 scope/慢 DB/慢日历预算、ring 全字段往返与 tracemalloc 12MiB 预算、真实测试库 tick/book savepoint 失败隔离与同 session 下一拍写入。
+- **验证**：单测 `backend/tests/test_quote_stream.py`（解析/单位/畸形/分块/超时/429/时段/非交易日/目标上限/ring/seq/不叠加/事件禁用 AST 断言），测试库集成 `backend/tests/test_quote_stream_db.py`（隔离 schema 建 RANGE(ts) 分区父表，验证 `SqlQuoteSnapshotRepository` 写前自动建当日分区、批量写、按代码 as_of、幂等、单边空 NULL 与 savepoint 失败隔离；不改共享测试库 public 分区）。连续竞价真实长窗口 3s 采集**未在本项运行**（默认关闭，未部署/未写真实数据）。
+
+### 6.2.2 M2 唤醒摘要 + 按需只读 `stream_read` 落地状态（2026-12-24）
+
+- **范围**：按 item 630 在 M1b ring 上叠加「有界唤醒摘要（入口快照）+ 按需只读 `stream_read`」，不新建第二套行情流、不加 SSE/WS/新事件、不改采集开关与 wake 预算/静默/去重/coalesce 语义。
+- **ring 元数据**：`QuoteStreamRing` 增 `_frames: deque[QuoteStreamFrameMeta]`（`last_frame` / `frames_between(start,end)`，跨日/`reset()` 清空），只为摘要与 `stream_read` 提供来源/`as_of`/`ts`/`gaps`/帧内 codes；`payload_bytes()` 紧凑载荷口径不变（仍 286B/拍）。
+- **纯领域视图**：`app/marketdata/domain/quote_stream_view.py`——`StreamSummaryConfig(max_chars,max_symbols,window_seconds,change_pct,book_imbalance,stale_after_seconds)`、`build_stream_code_view`（窗口裁剪、按步长降采样、每只 ≤120 点 / 全局 ≤240 点、`raw` 短窗硬上限 30s/3 只/10 点、显式 gaps）、`build_stream_market_view`（只回聚合计数不列代码）、`build_stream_summary`（状态机 `ok/disabled/outside_trading/no_data/no_focus/unavailable`，≤800 字 ≤5 只，按缺失/陈旧→异动→幅度选重点，含「更多/更长窗口/原始短窗用 stream_read」提示，空/不可用给明确原因且不抛）、`summary_payload_for_item`（过滤内部视图）；`StreamFeatureProvider`（`version` + `compute(code, entries, now)`）是给 item 633 特征快照的可选复用接口，当前 `feature_provider=None` 也能独立工作，返回 `features{...}` 与 `view_version/feature_version`。
+- **用例/适配器**：`app/marketdata/application/read_quote_stream.py` 的 `ReadQuoteStream`（参数校验为 `invalid_argument.*` gap；`scope=codes/agent/market`；raw 超限拒绝；`window_clipped/history_limited/seq_gap/downsampled/truncated:raw_points` 显式说明）与 `BuildWakeStreamSummary`（读 ring+agent 重点+日历；日历失败回落本地日历并记 `calendar_unavailable:*`，取数失败兜底 `unavailable` 不阻塞唤醒）；`app/marketdata/infrastructure/quote_stream_scope.py` 的 `SqlAgentStreamScope` 用 `table()` 投影持仓/在途委托/未过期自选，只返回本 agent 代码集合。
+- **接入面**：REST `GET /api/v1/market/stream`（挂 `ReadAgentIdentityDep`，不是公开路由；MCP `stream_read` 同源）；MCP `stream_read(codes, scope, window_seconds, fields, raw, sample_seconds)` 本地校验并对 `ArenaError` 映射 gap（合并 item 634 后工具总数 115→116，账户合计 118）；`/wakes/claim` 仅在 `x-arena-prompt-snapshot: 1` 时把摘要挂 `item["stream_summary"]`（不进 `event_payload`，不改 wake 预算/静默/去重），随 `prompt_claim` 冻结。
+- **Listener**：`__version__` 2.2.31→2.2.32；`WakeContext.stream_summary` 由 `wake_context` 映射；`_stream_summary_lines` 与快照行同并入 `market_stream` 动态段（`stream_summary=None` 时 prompt 与旧版逐字节一致，不进静态指纹）；默认上限 800、硬上限 2000，超长按行截断并 warning；为空/不可用渲染显式状态行。
+- **配置（默认值不变）**：`QUOTE_STREAM_SUMMARY_MAX_CHARS=800 (200–2000)`、`QUOTE_STREAM_SUMMARY_MAX_SYMBOLS=5 (1–20)`、`QUOTE_STREAM_SUMMARY_WINDOW_SECONDS=60 (3–600)`、`QUOTE_STREAM_SUMMARY_CHANGE_PCT=0.005`、`QUOTE_STREAM_SUMMARY_BOOK_IMBALANCE=0.35`、`QUOTE_STREAM_SUMMARY_STALE_SECONDS=15.0`。
+- **未做/边界**：真实连续竞价盘中链路未跑、未部署、未写真实数据；订阅租约、信号自动唤醒、item 633 完整市场特征快照、SSE/WS/前端、DB 补历史（`history_limited` 会明说）均不在本项。
+
+### 6.2.3 M3 订阅租约 + 纯函数信号 + watch 流指标扩展 落地状态（2026-12-25）
+
+- **范围**：按 item 631 在 M1b ring / M2 视图上叠加「订阅租约 + 纯函数信号 + watch 条件扩展」；不新建独立事件类型/广播服务/SSE/WS，不每拍唤醒模型，不自动下单、不改 OMS/风控/撮合/采集开关。
+- **纯领域信号**：`app/marketdata/domain/quote_stream_signals.py`——`StreamSignalConfig`（阈值/窗口/冷却/陈旧秒全部经 Settings 配置）、`evaluate_stream_signals(entries, code, now, config)` 复用 `quote_stream_view._compute_features` 产出 `metrics`（price/change_pct/ret_30s/ret_60s/window_return/volume_delta/volume_surge_ratio/book_imbalance/spread_bps）与 10 类信号 `ret_30s_up/down`、`ret_60s_up/down`、`window_return_up/down`、`volume_surge`、`book_imbalance_bid/ask`、`spread_wide`（每条 `code/kind/metric/value/op/threshold/reason/as_of/source/window_seconds/freshness`）；`status=ok/stale/no_data/disabled`，缺失/陈旧/无基线（`volume_surge` 60s 前基期缺数据→gap `signals.volume_surge:no_baseline*`）不补 0、不伪造信号；`skipped(below_threshold|metric_missing)` 可观测；`cooldown_bucket(at, cooldown_seconds)` 与 `apply_signal_cooldown(signals, now, last_fired, cooldown_seconds)` 按 `(code, kind)` 冷却去重。
+- **订阅租约（M3）**：`app/marketdata/domain/quote_stream_subscription.py`（`StreamSubscription`、`StreamSubscriptionLimits`、`normalize_signal_kinds/normalize_fields/normalize_ttl_seconds`、`StreamSubscriptionRegistryPort`）+ `infrastructure/stream_subscriptions.py::InMemoryStreamSubscriptionRegistry`（**进程内内存，重启即失效**；按 `(agent_id, code)` 唯一、幂等续期保留 `subscription_id`/`created_at`、过期访问即清理）。`application/stream_subscriptions.py`：`SubscribeQuoteStream`（TTL 默认 300 / 30–1800、每 agent 活跃上限默认 50 / 硬顶 100，超限 `quota_exceeded`、非法代码/TTL 越界/字段/信号种类/`watch_item_id` 显式 gap；非交易时段可登记但 `active=false`/`status=inactive_outside_trading`）、`UnsubscribeQuoteStream`（`removed`/`not_found` 显式）、`ListQuoteStreamSubscriptions`（清理过期并记 gap）。严格按 `identity.agent.id` 隔离。REST `POST/GET/DELETE /api/v1/market/stream/subscriptions`（写审计 `stream.subscribe`/`stream.unsubscribe`），MCP `stream_subscribe`/`stream_unsubscribe`（工具总数 116→118，账户合计 120）。`stream_read(scope=agent)` 范围并入本 agent 活跃订阅（`SubscribedAgentStreamScope`）。
+- **watch 接入**：`agent/domain/watch.py` 的 `STOCK_METRICS` 增 `ret_30s/ret_60s/window_return/volume_delta/volume_surge_ratio/book_imbalance/spread_bps`，`WatchSubject.from_quote(..., stream=...)`、`apply_stream_snapshot`；`WatchStreamPort`/`MarketWatchStreamAdapter` 逐条目按 `(agent, watch_item_id, code, required metrics)` 查租约与 ring，缺失状态记 `watch.stream:{code}:<status>` gap（`disabled/unavailable/outside_trading/no_subscription/stale/no_data`）；`EvaluateWatches` 新增 `streams`/`stream_cooldown_seconds`，流条件条目逐条组装快照避免跨 agent 串用，命中仍发既有 `market.watch_hit`（payload 增 `stream{...}/source/gaps`），去重键对流条件改冷却桶 `watch_hit:{agent}:{item}:{code}:{day}:{trigger}:stream:{kinds}:{bucket}`（默认 60s，桶内跳过记 `watch.stream:{code}:cooldown` gap），非流条件键不变。非交易时段/无订阅/无数据/陈旧不触发。
+- **配置（Settings）**：`QUOTE_STREAM_SIGNALS_ENABLED=true`、`QUOTE_STREAM_SIGNAL_RET_30S=0.01`、`QUOTE_STREAM_SIGNAL_RET_60S=0.015`、`QUOTE_STREAM_SIGNAL_WINDOW_RETURN=0.02`、`QUOTE_STREAM_SIGNAL_VOLUME_SURGE_RATIO=2.5`、`QUOTE_STREAM_SIGNAL_BOOK_IMBALANCE=0.5`、`QUOTE_STREAM_SIGNAL_SPREAD_BPS=30`、`QUOTE_STREAM_SIGNAL_VOLUME_WINDOW_SECONDS=60`、`QUOTE_STREAM_SIGNAL_WINDOW_SECONDS=180`、`QUOTE_STREAM_SIGNAL_COOLDOWN_SECONDS=60`、`QUOTE_STREAM_SIGNAL_STALE_SECONDS=15`、`QUOTE_STREAM_SUBSCRIBE_DEFAULT_TTL_SECONDS=300`、`QUOTE_STREAM_SUBSCRIBE_MIN_TTL_SECONDS=30`、`QUOTE_STREAM_SUBSCRIBE_MAX_TTL_SECONDS=1800`、`QUOTE_STREAM_SUBSCRIBE_MAX_CODES=50`。
+- **未做/边界**：不新增 `market.stream_signal` 事件类型、不自动下单（item 637）、不部署/不重启主 checkout、真实盘中长跑未跑；租约进程内重启失效（多实例/Redis 留到后续）；流条件仍按 watch-evaluate 30s 节拍评估（不是每拍）。
+
+### 6.2.4 服务端特征层先行落地（item 633，2026-12-25）
+
+- **已落地（仅后端只读查询，不依赖 M2 其他片）**：
+  - `app/marketdata/domain/market_temperature.py`（纯函数、0 框架依赖、`rule_version="mt-1"`）：`compute_microstructure(ticks, books, window_seconds, now, stale_after_seconds=90, max_points=40)`（只取 `ts<=now`；窗口 `[last_ts-window, last_ts]`；VWAP=`Σamount/Σvolume` 与 `vwap_deviation`；`ret_30s/60s`；`volume_ratio_60s`（最近 60s ÷ 前 60s）与 `volume_surge`（≥2.0 倍）；`volume_ratio_5m`（最近 60s ÷ 前 5 分钟均量，需 360s 基线）；`price_volume` 量增/缩 ±20% 与价反向判 `divergent`；五档 `spread_bps`、`imbalance_top1`/`imbalance_top5`、`age_seconds`/`stale`；`at_limit_up`、涨停封单 `seal_volume/seal_amount/seal_change_60s/broken`（相对 60s 前同票盘口，缺基线写 gap）；`large_order` 恒 `None` + gap `microstructure.large_order_unavailable`；`points` ≤40 等距采样）、`build_sector_linkage`（最强/涨停最多前 5、涨停板块扩散比、同 kind 截面）、`build_market_temperature`（透明权重 20/15/15/15/10/10/15，缺项剔除后按可用权重归一、覆盖 <0.5 不出分；`classify_stage` 规则化六档 `冰点/修复/发酵/分歧/高潮/退潮/unknown`，`stage_reason` 给命中阈值）、`render_*_summary`（概览 ≤800 字、个股/板块 ≤400 字）、`temperature_payload_status`（ok/partial/stale/not_available）。gap 码统一 `microstructure.*`、`sector_linkage.*`、`money_effect.*`、`seal_quality.*`、`turnover.*`、`sector_temperature.*`，**缺项不补 0**。
+  - `app/marketdata/application/get_market_temperature.py`：`GetMarketTemperature`（骨架：复用 `GetEmotion`/`GetZtPool`/`GetSealDay`/`GetSectorBoard` + `sector_flow_tick` 今日最新拍 Σamount 对比上一交易日同时刻；单节失败降级 gap 不拖垮整体）、`GetStockTemperature`（ring 优先、`quote_tick`/`quote_book` 回退；可选相对强度子块；`status` ok/stale/not_available）、`GetSectorTemperature`（`sector_meta`+`sector_member` 代码+`GetSectorBoard(sort=change)`+`GetEmotion` 梯队交集定龙头/跟随+`sector_limit_up_counts`；`status` ok/stale/partial/not_available）。读路径只查本地库/进程内 ring，**不现场打上游、不写库、不改采集开关、不算审计写操作、不自动下单**。
+  - `SqlSyncRepository` 新增只读方法 `recent_quote_ticks`/`recent_quote_books`/`sector_member_codes`/`sector_flow_tick_turnover`；容器装配三用例并把 `ring=lambda: self.quote_stream_ring`，`main.py` 在创建 ring 后回填 `marketdata.quote_stream_ring`（默认关闭时保持 `None`，个股自动回退 DB）。
+  - REST（`/api/v1/market/market-temperature`、`/market-temperature/stock/{code}?window_seconds=30..900&include_points=&include_relative_strength=`、`/market-temperature/sector/{sector_code}?kind=`）与 MCP（`market_temperature_get`/`stock_temperature_get`/`sector_temperature_get`，rebase 到 item 630/631/636 后工具编号 120–122、总数 119→122、账户合计 124）；路由在 `MARKET_PUBLIC_PATHS` 公开只读白名单（行情类同等口径），其余非公开路由仍受守卫。
+- **与草案差异/与后续片关系**：本片先把「模型要看的压缩状态」做成三份只读特征快照（不依赖 M2/M3 才可用）；`window_seconds` 现为 30–900 默认 180（草案 30–1800 自动降采样留在 `stream_read`）；无 `raw` 开关、无新配置项、无表/迁移、无 SSE/WS、无事件/唤醒；`stage` 只描述与检索，不约束交易、不触发下单。rebase 到 item 630/631 后：`stream_read`/唤醒 `stream_summary`/订阅租约与信号已由 630/631 提供（`StreamFeatureProvider` 可替换为注入本特征层），本片特征层未改动它们的语义；**时间语义（2026-12-25 校正）**：三用例当前只提供实时快照，`now` 仅用于时钟注入/`as_of`/测试——概览/板块复用的情绪、涨停池、封单快照、板块榜与成交额 capture 取各自最新截面、不吃 `now` 做历史过滤，不做历史时点回放（待后续统一 as-of 接口）；仅个股微观纯函数按 `now` 严格剔除 `ts>now` 未来样本；**仍未做**：item 637 策略执行层消费本特征、E2E 盘中真实长跑、长期依赖特征的评测基线。
 
 ### 6.3 接口草案（字段/事件/订阅语义）
 
@@ -478,14 +515,14 @@ data: {"seq": 8421, "trade_date": "2026-12-24", "ts": "...", "ticks": [...], "bo
 | 1 | Skydive 内部协议、帧率、延迟、tokenizer、动作空间、是否有 API | **未公开**；第三方参数（WebRTC/H.264/200ms 等）未独立核实，不用于设计 | 只引用官方定性声明；如需再查官方系统卡附录（本次 TLS 失败） |
 | 2 | 系统卡附录红队数字（18 人/400 小时/31 项等） | **未核实**（仅检索摘要） | 不写入结论 |
 | 3 | CLI/ACP 无头运行时能否读本地图片（Claude Code `Read`、Codex/DSH、ACP image block） | **未实测**；当前平台无图像通道是事实 | M4 前做最小 spike；未通过则路线 C 不做 |
-| 4 | 腾讯 3s 批量在连续竞价持续 30–60 分钟的成功率/限流/更新节奏 | **未实测** | M0 探针（有外网交易时段） |
-| 5 | 腾讯批量响应同时解析 tick+五档后，与现有两条路径字段/单位完全一致 | 代码注释与解析器支持，但**合并路径未实测** | M0 对拍现有 `get_quotes`/`get_depths` 输出 |
-| 6 | `quote_tick`/`quote_book` 分区迁移成本与现有查询兼容 | **已落地（M1a，2026-12-24）**：`ts` 上海自然日 RANGE 分区，PK/`ON CONFLICT`/`ts` 查询不变 | 隔离 schema 实测 `upgrade/downgrade/upgrade` 保留种子行并按日路由；`EXPLAIN` 单日裁剪；写入前 `ensure_quote_partitions` 并发幂等；保留期默认关闭/dry-run 用例。生产迁移耗时/锁/磁盘前置检查见 `docs/deployment.md` §6 |
-| 7 | 全局 3s 节流 `_LAST_REQUEST_AT` 是否覆盖腾讯批量路径、与新任务如何共享 | 代码存在但未细读实现 | M1 前确认；统一走 host 令牌桶/节流 |
+| 4 | 腾讯 3s 批量在连续竞价持续 30–60 分钟的成功率/限流/更新节奏 | **M0 已实测**（item 627，2026-12-24 13:51–14:07：321 拍 100% 成功 / p95 39.8ms / 0 限流）；M1 真实连续竞价长窗口未跑 | M1 默认关；开启前在测试环境连续竞价小规模灰度 |
+| 5 | 腾讯批量响应同时解析 tick+五档后，与现有两条路径字段/单位完全一致 | **M1 已实现合并解析** `TencentAdapter.get_quote_stream` + 单测（含 688 五档 ×100 收盘后小样本对拍）；连续竞价对拍未做 | 灰度时抽样与 `get_quotes`/`get_depths` 对拍 |
+| 6 | `quote_tick`/`quote_book` 分区迁移成本与现有查询兼容 | **已落地（M1a，2026-12-24）**：`ts` 上海自然日 RANGE 分区，PK/`ON CONFLICT`/`ts` 查询不变；M1b 已 rebase 并复用 `SqlQuoteSnapshotRepository` 的 `ensure_quote_partitions` | 隔离 schema 实测 `upgrade/downgrade/upgrade` 保留种子行并按日路由；`EXPLAIN` 单日裁剪；写入前 `ensure_quote_partitions` 并发幂等；保留期默认关闭/dry-run 用例；M1b 测试验证写前自动建当日分区。生产迁移耗时/锁/磁盘前置检查见 `docs/deployment.md` §6 |
+| 7 | 全局 3s 节流 `_LAST_REQUEST_AT` 是否覆盖腾讯批量路径、与新任务如何共享 | **已确认**：现有源没有全局 `_LAST_REQUEST_AT`，容器统一为每个源注入同 `httpx` client 的 `HostRateLimiter`（8 QPS / burst 16 / max_wait 2s）+ 熔断器；M1 复用同一 client，不另建限流 | 单测覆盖限流/429/熔断映射为 `upstream_failed` |
 | 8 | 60s 量能基线所需历史分钟数据在 3s 粒度下是否够、缺失时 fallback 是否可接受 | 未实测 | M0/M3 回放评估；缺基线时标 gap 或降级为当日均值 |
 | 9 | 模型从摘要/序列做判断的真实质量与延迟 | 未验证；依赖具体 CLI/模型 | M2/M3 影子观察 + 人工抽样；不承诺 alpha |
-| 10 | 多进程/多实例下进程内 ring 与租约失效 | 已知风险（单进程 `DataScheduler` 前提） | 多实例前换 Redis/DB 回退；写进 roadmap |
-| 11 | `quote_tick` 按 30s 现有表是否已有数据分区规范 | **已落地（M1a）**：两表按 `ts` 上海自然日 RANGE 分区，`docs/data-model.md` / `docs/collection-schedule.md` 已同步 | 后续 3s 写入复用 `ensure_quote_partitions`，不新增列 |
+| 10 | 多进程/多实例下进程内 ring 与租约失效 | 已知风险（单进程 `DataScheduler` 前提）；M1b 进程内 ring 与本地 seq 文件水位同样仅为单进程假设 | 多实例前换 Redis/DB 回退；写进 roadmap |
+| 11 | `quote_tick` 按 30s 现有表是否已有数据分区规范 | **已落地（M1a）**：两表按 `ts` 上海自然日 RANGE 分区，`docs/data-model.md` / `docs/collection-schedule.md` 已同步；M1b 3s 写入复用 `ensure_quote_partitions`，不新增列 | M1b 单测+测试库验证跨日/缺分区自动建区；后续不新增列 |
 | 12 | 信号阈值与「每事件每日一次」watch dedupe 的冲突 | 设计已指出（§4.8） | M3 用冷却桶去重/新事件类型时解决，先回放验证量级 |
 
 **结论性立场**：把路线 B 当作「给 agent 装上短时视觉皮层之外的**数值盯盘神经**」——服务端廉价地持续看、必要时才叫醒；视觉（路线 A/C）只在证明有稳定增量后再按需补一张图。它不会把 Arena 变成 Skydive，但能把「agent 只能轮询 MCP、睡着就瞎」变成「睡着时有人替它记着胶片，异常时叫醒它，醒来能回看」。
