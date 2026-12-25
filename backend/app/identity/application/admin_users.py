@@ -102,7 +102,9 @@ class ResetUserPassword:
             # 默认全量轮换：该用户名下所有 apikey 与未兑换配对码一并失效。
             # 显式保留时只动 token_version，agent 凭据继续可用。
             await self.repo.bump_user_credential_version(user.id)
-        await self.repo.commit()
+        # 不在这里 commit：提交点归调用方（路由），它要先写 `admin.user.reset_password`
+        # 审计再一起提交。用例内部提交过 = 撤销与审计落在两个事务，审计写失败时口令已改、
+        # 会话已撤而账上没有记录，正是 `docs/security.md` §一那句承诺要排除的形态。
         return PasswordReset(
             user=user,
             password=plain,
@@ -131,7 +133,7 @@ class SetUserStatus:
             await self.sessions.revoke_all_for_user(
                 user.id, reason=SessionRevokeReason.ADMIN_DISABLED, now=now_utc()
             )
-        await self.repo.commit()
+        # 提交点同 `ResetUserPassword`：归调用方，与 `admin.user.update` 审计同一个事务。
         return user
 
 
