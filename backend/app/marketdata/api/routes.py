@@ -9,11 +9,36 @@ from datetime import date
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request
+from pydantic import BaseModel, Field
 
+from app.core.config import get_settings
+from app.identity.api.deps import AgentIdentityDep, ReadAgentIdentityDep
+from app.marketdata.application.read_quote_stream import ReadQuoteStream
+from app.marketdata.application.stream_subscriptions import (
+    ListQuoteStreamSubscriptions,
+    SubscribeQuoteStream,
+    UnsubscribeQuoteStream,
+)
+from app.marketdata.domain.quote_stream_subscription import (
+    StreamSubscriptionLimits,
+    StreamSubscriptionRegistryPort,
+)
 from app.marketdata.infrastructure.container import MarketDataContainer
+from app.marketdata.infrastructure.quote_stream_scope import (
+    SqlAgentStreamScope,
+    SubscribedAgentStreamScope,
+)
+from app.marketdata.infrastructure.stream_config import build_subscription_limits
+from app.marketdata.infrastructure.stream_subscriptions import (
+    InMemoryStreamSubscriptionRegistry,
+)
+from app.shared.audit.records import AuditRecord
+from app.shared.audit.store import record as audit_record
+from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.pagination import MAX_PAGE_SIZE, attach_pagination, page_fact
 from app.shared.kernel.query import TradeDateParam, reject_unknown_query_params
+from app.shared.kernel.result import ToolResult
 
 router = APIRouter(
     prefix="/api/v1/market",
@@ -51,6 +76,8 @@ IndexGranularityQuery = Annotated[str, Query(pattern="^(1|5)$")]
 IndexCountQuery = Annotated[int, Query(ge=1, le=1000)]
 #: 涨速窗口（秒）：与 application/get_speed.py 的上下限保持一致。
 WindowQuery = Annotated[int, Query(ge=30, le=600)]
+#: 个股微观结构样本窗（秒）：与 domain/market_temperature.py 的 MICRO_MIN/MAX 一致。
+StockTempWindowQuery = Annotated[int, Query(ge=30, le=900)]
 #: 竞价过程时段边界：HH:MM 或 HH:MM:SS；时分秒范围由用例 `time.fromisoformat` 校验。
 ClockQuery = Annotated[str, Query(pattern=r"^\d{1,2}:\d{2}(:\d{2})?$")]
 
@@ -756,4 +783,236 @@ async def get_auction_process(
         end_time=end_time,
         limit=limit,
     )
+    return api_ok(result.to_dict())
+
+
+@router.get("/stream")
+async def get_market_stream(
+    request: Request,
+    identity: ReadAgentIdentityDep,
+    codes: Annotated[
+        str | None,
+        Query(max_length=400, description="逗号分隔的 6 位股票代码（最多 20 只）"),
+    ] = None,
+    scope: Annotated[
+        str | None,
+        Query(description="codes（显式代码）| agent（本 agent 重点范围）| market（全局聚合）"),
+    ] = None,
+    window_seconds: Annotated[int, Query(ge=30, le=1800, description="回看窗口（秒）")] = 180,
+    fields: Annotated[
+        str | None,
+        Query(description="逗号分隔：tick,book（默认两者）"),
+    ] = None,
+    raw: Annotated[bool, Query(description="true=原始短窗（≤30s、≤3 只），默认聚合")] = False,
+    sample_seconds: Annotated[
+        int | None,
+        Query(ge=3, le=1800, description="显式采样步长（秒）；缺省自动（>300s 窗口 60s）"),
+    ] = None,
+):
+    """只读行情流视图（M2）：进程内 3 秒 ring 的窗口聚合/原始短窗/全局入口。
+
+    `codes` 显式给代码、`scope=agent` 读本 agent 持仓/在途委托/自选范围、`scope=market`
+    只回聚合计数（不列其他 agent 范围里的代码）。窗口/数量/raw 超限会显式写 gap，
+    缺失/陈旧/seq 跳号同样写 gap，不补 0。只读、不审计（纯读）。
+    """
+    ring = getattr(request.app.state, "quote_stream_ring", None)
+    async with session_scope() as session:
+        reader = ReadQuoteStream(
+            ring,
+            enabled=ring is not None,
+            focus_scope=SubscribedAgentStreamScope(
+                SqlAgentStreamScope(session), _subscription_registry(request)
+            ),
+        )
+        result = await reader.execute(
+            codes=codes,
+            scope=scope,
+            window_seconds=window_seconds,
+            fields=fields,
+            raw=raw,
+            sample_seconds=sample_seconds,
+            agent_id=identity.agent.id,
+        )
+    return api_ok(result.to_dict())
+
+
+# ----------------------------------------------------------------- 行情流订阅（M3）
+#
+# 订阅是「服务端评估 / 拉取的门票」，不因订阅存在而每拍唤醒模型；命中仍走既有
+# `market.watch_hit` 事件。租约表在进程内（重启即失效），按 agent 身份隔离。
+
+
+def _subscription_registry(request: Request) -> StreamSubscriptionRegistryPort:
+    registry = getattr(request.app.state, "quote_stream_subscriptions", None)
+    if registry is None:
+        registry = InMemoryStreamSubscriptionRegistry()
+        request.app.state.quote_stream_subscriptions = registry
+    return registry
+
+
+def _subscription_limits() -> StreamSubscriptionLimits:
+    return build_subscription_limits(get_settings())
+
+
+def _subscribe_subject_id(result: ToolResult, raw_codes: str | list[str]) -> str:
+    """订阅审计的 subject_id：优先取已登记的规范化代码（字符串输入不会按字符拆开）。"""
+    subscriptions = (result.fact or {}).get("subscriptions") or []
+    codes = [
+        str(entry["code"])
+        for entry in subscriptions
+        if isinstance(entry, dict) and entry.get("code")
+    ]
+    if not codes:
+        parts = (
+            raw_codes
+            if isinstance(raw_codes, list)
+            else str(raw_codes).replace("，", ",").split(",")
+        )
+        codes = [str(part).strip() for part in parts if str(part).strip()]
+    return ",".join(codes)[:64]
+
+
+class StreamSubscribeBody(BaseModel):
+    codes: str | list[str] = Field(
+        ..., description="6 位股票代码（逗号分隔字符串或数组；单次最多 100 只）"
+    )
+    fields: str | list[str] | None = Field(
+        None, description="tick,book（默认两者）"
+    )
+    ttl_seconds: int | None = Field(
+        None, description="租约 TTL（秒）；缺省用配置默认值（300），越界显式 gap"
+    )
+    watch_item_id: int | None = Field(
+        None, description="可选：只服务这条 watch_item 的订阅"
+    )
+    signal_kinds: str | list[str] | None = Field(
+        None, description="可选：订阅的信号种类（缺省全部）"
+    )
+
+
+@router.post("/stream/subscriptions")
+async def subscribe_market_stream(
+    body: StreamSubscribeBody,
+    request: Request,
+    identity: AgentIdentityDep,
+):
+    """订阅（或续期/更新）行情流租约：幂等，按 agent 隔离，配额/TTL/代码越界显式 gap。"""
+    result = await SubscribeQuoteStream(
+        _subscription_registry(request), limits=_subscription_limits()
+    ).execute(
+        agent_id=identity.agent.id,
+        codes=body.codes,
+        fields=body.fields,
+        ttl_seconds=body.ttl_seconds,
+        watch_item_id=body.watch_item_id,
+        signal_kinds=body.signal_kinds,
+    )
+    async with session_scope() as session:
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(identity.agent.id),
+                action="stream.subscribe",
+                subject_type="stream_subscription",
+                subject_id=_subscribe_subject_id(result, body.codes),
+                result="rejected" if result.gap else "success",
+                detail={
+                    "gap": result.gap,
+                    "created": (result.fact or {}).get("created"),
+                    "updated": (result.fact or {}).get("updated"),
+                },
+            ),
+        )
+        await session.commit()
+    return api_ok(result.to_dict())
+
+
+@router.get("/stream/subscriptions")
+async def list_market_stream_subscriptions(request: Request, identity: ReadAgentIdentityDep):
+    """列出本 agent 当前活跃租约（只读、不审计；过期条目会被清理并记 gap）。"""
+    result = await ListQuoteStreamSubscriptions(
+        _subscription_registry(request), limits=_subscription_limits()
+    ).execute(agent_id=identity.agent.id)
+    return api_ok(result.to_dict())
+
+
+@router.delete("/stream/subscriptions")
+async def unsubscribe_market_stream(
+    request: Request,
+    identity: AgentIdentityDep,
+    codes: Annotated[
+        str | None,
+        Query(max_length=400, description="逗号分隔代码；省略=退订本 agent 全部租约"),
+    ] = None,
+):
+    """退订指定代码或全部租约；只影响本 agent 自己的订阅。"""
+    result = await UnsubscribeQuoteStream(_subscription_registry(request)).execute(
+        agent_id=identity.agent.id, codes=codes
+    )
+    async with session_scope() as session:
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="agent",
+                actor_id=str(identity.agent.id),
+                action="stream.unsubscribe",
+                subject_type="stream_subscription",
+                subject_id=(codes or "*")[:64],
+                result="success",
+                detail={
+                    "removed": (result.fact or {}).get("removed"),
+                    "not_found": (result.fact or {}).get("not_found"),
+                },
+            ),
+        )
+        await session.commit()
+
+
+@router.get("/market-temperature")
+async def market_temperature(request: Request):
+    """盘中市场温度与情绪特征快照（只读）：赚钱效应 / 封板质量 / 板块联动 / 成交额变化。
+
+    另给 0–100 温度分与规则化阶段标签（只描述与检索，不是交易指令）。
+    缺分项不补 0：`fact.status`（ok/partial/stale/not_available）+ `fact.gaps[]` 说明；
+    只用本地库与进程内行情流，不现场打上游。
+    """
+    result = await _container(request).get_market_temperature.execute()
+    return api_ok(result.to_dict())
+
+
+@router.get("/market-temperature/stock/{code}")
+async def stock_temperature(
+    request: Request,
+    code: str,
+    window_seconds: StockTempWindowQuery = 180,
+    include_points: bool = True,
+    include_relative_strength: bool = True,
+):
+    """个股盘中微观结构特征快照：VWAP 偏离 / 30s·60s 动量 / 量比 / 价量背离 / 五档失衡 / 封单变化。
+
+    样本优先取进程内 3 秒行情流 ring（开启时），否则回退本地 quote_tick/quote_book（30s 快照）；
+    无样本时 `fact.status=not_available` + `fact.gaps`（不报错、不编造）。
+    """
+    result = await _container(request).get_stock_temperature.execute(
+        code,
+        window_seconds=window_seconds,
+        include_points=include_points,
+        include_relative_strength=include_relative_strength,
+    )
+    return api_ok(result.to_dict())
+
+
+@router.get("/market-temperature/sector/{sector_code}")
+async def sector_temperature(
+    request: Request,
+    sector_code: str,
+    kind: str | None = Query(None, pattern="^(industry|concept)$"),
+):
+    """板块盘中温度特征快照：相对同 kind 排名 / 涨停结构 / 连板龙头与跟随。
+
+    成分涨停家数取本地涨停池 + 板块成员交集，龙头/跟随取当日情绪梯队在成分股中的匹配；
+    本地板块表无此代码时 `gap=sector_temperature.unknown_sector`。
+    """
+    result = await _container(request).get_sector_temperature.execute(sector_code, kind=kind)
     return api_ok(result.to_dict())

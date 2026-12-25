@@ -107,8 +107,13 @@ export type AuditSubjectType =
   | "principal"
   | "role"
   | "room"
+  | "stream_subscription"
+  | "strategy_account_switch"
+  | "strategy_rule"
+  | "strategy_rule_version"
   | "task"
   | "trade_rule"
+  | "trial_budget"
   | "user_account"
   | "wake_queue";
 /** Agent 的在线度（管理端列表，由最近一次心跳合成）。 */
@@ -323,8 +328,13 @@ export const AUDIT_SUBJECT_LABEL: Record<AuditSubjectType, string> = {
   principal: "资金主体",
   role: "角色",
   room: "群聊房间",
+  stream_subscription: "行情流订阅",
+  strategy_account_switch: "账户策略开关",
+  strategy_rule: "策略规则",
+  strategy_rule_version: "策略规则版本",
   task: "定时任务",
   trade_rule: "交易规则",
+  trial_budget: "试验预算",
   user_account: "用户账号",
   wake_queue: "唤醒队列",
 };

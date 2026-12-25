@@ -42,6 +42,7 @@ export const EVENT_TYPES: EventTypeOption[] = [
   { type: "trading.auction_settled", severity: 1, group: "交易", label: "竞价结算", description: "09:25 开盘集合竞价结算完成：开盘价、竞价量额与本人成交结果" },
   { type: "agent.agenda_due", severity: 1, group: "Agent", label: "议程到期", description: "agent 自己排的议程到点" },
   { type: "agent.wake_budget_exhausted", severity: 2, group: "Agent", label: "唤醒预算耗尽", description: "agent 当日唤醒次数已达上限，后续事件已落库但未入唤醒队列" },
+  { type: "agent.capability_upgraded", severity: 2, group: "Agent", label: "平台能力升级", description: "agent 的 skill 或 listener 版本发生真实变化（旧版本→新版本，含回滚）" },
   { type: "agent.commitment_unfulfilled", severity: 1, group: "Agent", label: "承诺未核验", description: "承诺过了执行窗仍未核验通过（错过/失败/无法核实/部分完成），通知 owner" },
   { type: "agent.unbound", severity: 1, group: "Agent", label: "解绑引擎", description: "agent 与 CLI 引擎解绑（换引擎前先断开）" },
   { type: "agent.deleted", severity: 0, group: "Agent", label: "Agent 已删除", description: "agent 被软删除，本地要清目录" },

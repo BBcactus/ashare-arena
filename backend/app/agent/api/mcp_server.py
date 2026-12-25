@@ -307,6 +307,79 @@ CODE_HINT: dict[str, str] = {
     "output.share_confirmation_required": "深度研究（research）可能含第三方版权内容，"
     "分享必须 owner 在用户端带 confirm_share 确认；agent 侧不要重试",
     "output.not_found": "先 output_list 看有没有这份产出；slug 大小写/日期前缀不对也会 404",
+    # 交易日志 / 反事实归因 / 版本化打法账本（item 634）
+    "strategy.journal.not_found": "journal_id 不对或不在你的归属范围内；先 journal_list 看列表",
+    "strategy.journal.forbidden": "这条日志/动作不属于你：agent 只能读写自己的日志，"
+    "看不到别人的就跳过，不要换 agent_id 绕过",
+    "strategy.journal.invalid_decision": "decision 只能是 buy / sell / hold / watch",
+    "strategy.journal.invalid_verdict": "verdict 只能是 right / wrong / mixed / unknown",
+    "strategy.journal.invalid_error_type": "error_type 用文档列出的八类之一或省略，"
+    "不知道就省略，不要猜",
+    "strategy.journal.code_required": "buy / sell 必须带 6 位数字标的代码 code；hold / watch 可省略",
+    "strategy.journal.invalid_code": "code 必须是 6 位数字（如 600519 / 000001 / 920001）",
+    "strategy.journal.invalid_playbook_version": "playbook_version 是正整数；省略=当前版本",
+    "strategy.journal.unknown_playbook_version": "该打法没有这个版本；先 playbook_versions "
+    "看真实存在过的版本，别编版本号",
+    "strategy.journal.playbook_key_required": "要指定 playbook_version 时必须同时给 playbook_key",
+    "strategy.journal.invalid_playbook_key": "playbook_key 只能是小写字母开头的 a-z0-9_，2–64 位",
+    "strategy.journal.invalid_horizon": "horizon_days 取 1..60 的整数（交易日数），省略=5",
+    "strategy.journal.invalid_min_sample": "min_sample 取 1..100 的整数，省略=5",
+    "strategy.playbook.invalid_change_reason": "change_reason 是字符串（≤1000 字），"
+    "更新模板时说明为什么改；省略也允许",
+    # 策略试验预算与打法晋级/退役（item 635）
+    "strategy.trial_budget.not_found": "budget_id 不对或不在你的归属范围内；先 trial_budget_list",
+    "strategy.trial_budget.account_forbidden": "只能给自己归属的账户建/改试验预算；"
+    "agent 不能动别的 agent 或别的用户的账户",
+    "strategy.trial_budget.account_mismatch": "订单/预算的另一半属性与账户不一致，别混用",
+    "strategy.trial_budget.agent_mismatch": "试验预算不属于当前 agent，不能挂用",
+    "strategy.trial_budget.playbook_mismatch": "订单打法归属与预算不一致：别混挂",
+    "strategy.trial_budget.playbook_version_mismatch": "订单打法版本与预算不一致：别混挂",
+    "strategy.trial_budget.paused": "试验预算已暂停：先 trial_budget_resume 或另建预算，别绕过",
+    "strategy.trial_budget.exhausted": "试验预算已用尽（达上限自动停用）：这是约束不是故障；"
+    "如实记录，另建新试验预算或调整策略，不要拆单绕过",
+    "strategy.trial_budget.not_active": "试验预算已非 active，不能继续买入；卖出平仓不受限",
+    "strategy.trial_budget.expired": "试验预算已到期（期限到即 expired），不能继续买入；另建新预算",
+    "strategy.trial_budget.retired": "试验预算已退役，不能继续买入；另建新预算",
+    "strategy.trial_budget.deadline_reached": "试验期限已到：已自动停用该试验，平仓不受限",
+    "strategy.trial_budget.reason_required": "暂停/退役必须填写非空原因（≤500 字）",
+    "strategy.trial_budget.invalid_reason": "原因需为不超过 500 字的文本",
+    "strategy.trial_budget.invalid_clear_field": "clear_fields 含不可清空或未知字段（只能清可选上限/期限）",
+    "strategy.trial_budget.conflicting_update": "clear_fields 与同字段设值不能并存",
+    "strategy.trial_budget.idempotency_conflict": "同 idempotency_key 并发创建冲突：重试/查询既有预算",
+    "strategy.trial_budget.forbidden_agent": "该 agent 不在你的名下，不能按它筛选试验预算",
+    "strategy.trial_budget.per_trade_limit": "本单最坏亏损超过单次上限：减小数量或调整预算",
+    "strategy.trial_budget.daily_loss_limit": "当日亏损已达试验上限",
+    "strategy.trial_budget.cumulative_loss_limit": "累计亏损已达试验上限",
+    "strategy.trial_budget.drawdown_limit": "回撤已达试验上限",
+    "strategy.trial_budget.trades_total_limit": "累计成交笔数已达试验上限",
+    "strategy.trial_budget.trades_per_day_limit": "单日成交笔数已达试验上限",
+    "strategy.trial_budget.position_limit": "买入后仓位会超过试验最大仓位比例",
+    "strategy.trial_budget.metrics_unavailable": "持仓缺价，无法计算仓位上限；等行情恢复再试",
+    "strategy.trial_budget.not_editable": "试验预算已到终态，不能调整；另建新预算",
+    "strategy.trial_budget.invalid_transition": "状态迁移不允许（终态不可恢复，暂停需先 active/paused）",
+    "strategy.trial_budget.no_limits": "至少要设一个上限（金额/比例/次数/期限）",
+    "strategy.trial_budget.invalid_limit": "金额/比例/次数超范围：金额>0、比例(0,1]、次数≥1",
+    "strategy.trial_budget.invalid_deadline": "deadline_at 需带时区且晚于当前时间",
+    "strategy.trial_budget.invalid_policy": "评价参数越界或含未知字段：对照 docs/trial-budget.md",
+    "strategy.trial_budget.guard_unavailable": "当前链路未装配试验预算守卫：不能挂用 trial_budget_id",
+    "strategy.rule_not_found": "策略规则不存在或不在你的可见范围内（不区分两者）；先用 strategy_rule_list 查",
+    "strategy.rule_version_not_found": "该规则没有这个版本号；先 strategy_rule_get 看 versions",
+    "strategy.rule_key_conflict": "rule_key 已被别的规则占用：换一个或省略让系统生成",
+    "strategy.admin_readonly": "管理员对策略规则只读（只能查看/写账户开关）；规则写入需 owner 或 agent 凭证",
+    "strategy.rule.account_forbidden": "账户不归你：只能给自己名下（agent 为自己绑定的）账户建规则",
+    "strategy.account_not_found": "账户不存在：核对 account_id",
+    "strategy.rule.invalid_key": "rule_key 需匹配 ^[a-z0-9][a-z0-9_-]{2,39}$（小写字母数字开头，3–40 位）",
+    "strategy.rule.invalid_name": "规则名去空白后需 1–80 字",
+    "strategy.rule.invalid_spec": "spec 必须是 JSON 对象",
+    "strategy.rule.invalid_status": "status 必须是 9 个规则状态之一：draft/validated/replay_checked/shadow/active/paused/standby/auto_stopped/retired",
+    "strategy.rule.invalid_pagination": "limit 取 1–200，offset ≥ 0",
+    "strategy.rule.version_limit": "该规则版本数已达上限 20：不能再建新版本",
+    "strategy.rule.validation_failed": "校验未通过：看 fact.errors 的 code/path/message 逐项修改草稿后再 strategy_rule_validate",
+    "strategy.rule.forbidden": "调用者身份不完整，无法访问策略规则",
+    "state.invalid_transition": "状态迁移不允许：S1 仅 draft 可存草稿/校验；validated 及以上不能改草稿",
+    "binding.agent_not_bound": "所选 agent 不存在、已删除或未绑定到该账户：先绑定或换账户/agent",
+    "strategy.account_switch_forbidden": "agent 不能修改账户策略开关；由 owner 或管理员设置",
+    "strategy.account_switch.invalid_reason": "reason 需为不超过 500 字的文本",
 }
 
 
@@ -811,6 +884,18 @@ async def order_place(
             "止盈 opposite_best）。至少一腿；卖单不可绑定。"
         ),
     ] = None,
+    trial_budget_id: Annotated[
+        int | None,
+        Field(description="可选：把本单挂在某笔策略试验预算下（仅限该预算所属账户；买入额外受试验上限约束，达限只停用该试验并拒单）", ge=1),
+    ] = None,
+    playbook_key: Annotated[
+        str | None,
+        Field(description="可选：试验打法 key（须与该预算一致；只给归属不传 trial_budget_id 时仅作标注）", max_length=64),
+    ] = None,
+    playbook_version: Annotated[
+        int | None,
+        Field(description="可选：试验打法版本（须与预算一致）", ge=1),
+    ] = None,
 ) -> dict[str, Any]:
     body = {
         "code": code,
@@ -824,6 +909,12 @@ async def order_place(
         body["idempotency_key"] = idempotency_key
     if protect is not None:
         body["protect"] = protect
+    if trial_budget_id is not None:
+        body["trial_budget_id"] = trial_budget_id
+    if playbook_key is not None:
+        body["playbook_key"] = playbook_key
+    if playbook_version is not None:
+        body["playbook_version"] = playbook_version
     try:
         return await _request("POST", "/api/v1/order", json=body)
     except ArenaError as exc:
@@ -877,7 +968,8 @@ async def order_cancel(
     "回执 frozen_delta 买单单位是元、卖单单位是股。"
     "改单按新单口径（price × (qty − filled_qty)）重跑平台/风控闸门：mandate 仓位/总仓/"
     "日亏损/笔数、异常暂停、熔断、账户板块/打法规则、agent 自设规则；买单一律过闸，"
-    "减量/降价也不豁免。原单 idempotency_key 跟到新单（重放命中新单，不再返回已撤旧单）。"
+    "减量/降价也不豁免。新单**继承原单的试验预算/打法归属**（改单不能更换试验预算或打法；"
+    "要换试验请撤旧单后重下），并对原试验预算重新校验。原单 idempotency_key 跟到新单（重放命中新单，不再返回已撤旧单）。"
     "原买单绑定的服务端保护腿自动迁到新单：新数量更小时按新量缩减，整单保护随加量放大。"
     "成交明细仍挂旧 order_id（新单只承载累计视图），对账按 order_query(kind=trades) 汇总；"
     "查新单用 new_order_id。拒绝码：order.state_changed / order.already_filled / "
@@ -1194,6 +1286,15 @@ def _quote_argument_gap(message: str) -> dict[str, Any]:
     }
 
 
+def _stream_argument_gap(code: str, message: str, next_step: str) -> dict[str, Any]:
+    return {
+        "fact": None,
+        "gap": f"[{code}] {message}｜下一步：{next_step}",
+        "evidence": "MCP 参数校验（未发出上游请求）",
+        "as_of": None,
+    }
+
+
 async def _quote_batch(codes: str) -> dict[str, Any]:
     """`codes` 批量分支：逐个消歧同码/指数，再一次性打上游 `?codes=`。"""
     requested = list(
@@ -1370,6 +1471,186 @@ async def depth_get(
 ) -> dict[str, Any]:
     try:
         return await _request("GET", f"/api/v1/market/depth/{code}")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="按需读最近行情流（3 秒一拍的 tick+五档有界环形缓冲）：入口摘要不够时用它看"
+    "更多标的、更长窗口或原始短窗。**摘要只是入口快照，不是查询上限**。"
+    "何时用：唤醒摘要没列出你关心的票 / 摘要显示缺拍或陈旧 / 需要窗口涨速·量增·五档失衡·"
+    "价差·seq 丢拍明细 / 想自己核对原始短窗。不知道看什么就先看 market 全局入口再挑票。"
+    "参数：codes 逗号分隔 6 位代码（≤20 只，raw 时 ≤3 只）；scope=market（全市场入口，"
+    "不传 codes 默认）/codes（默认给 codes 时）/agent（当前 agent 持仓+挂单+自选重点，"
+    "受身份权限约束）；window_seconds 30–1800 默认 180，>300s 自动 1 分钟桶降采样；"
+    "fields=`tick,book` 任意组合默认全给；raw=true 原始短窗（仅 ≤30s、≤10 点/只，"
+    "与 sample_seconds 互斥）；sample_seconds 采样步长秒（≥3，不传自动 3s 短窗/60s 长窗）。"
+    "返回：fact 含 source/as_of/trade_date/window_start/window_end/seq/新鲜度 + series[]"
+    "（每只 code 的 points[] 与 features[]：price/change_pct/window_return/ret_30s/"
+    "ret_60s/volume_delta/vwap_dev/book_imbalance/spread_bps）+ gaps[]（缺失/陈旧/丢拍/"
+    "截断显式列出，不静默丢）+ view_version/feature_version。"
+    "失败：参数越界或窗口溢出会返回 gap 并说明；缺数给 gap 不补 0。"
+)
+async def stream_read(
+    codes: Annotated[
+        str | None,
+        Field(description="逗号分隔的 6 位股票代码，最多 20 只；raw 时最多 3 只"),
+    ] = None,
+    scope: Annotated[
+        str | None,
+        Field(description="market / codes / agent；不传时给 codes=按 codes，否则 market"),
+    ] = None,
+    window_seconds: Annotated[
+        int,
+        Field(description="回看窗口秒数 30–1800，默认 180；>300s 自动 1 分钟桶降采样"),
+    ] = 180,
+    fields: Annotated[
+        str | None,
+        Field(description="tick,book 任意组合，默认两者都给"),
+    ] = None,
+    raw: Annotated[
+        bool,
+        Field(description="原始短窗：仅 ≤30 秒、最多 3 只、≤10 点/只；与 sample_seconds 互斥"),
+    ] = False,
+    sample_seconds: Annotated[
+        int | None,
+        Field(description="采样步长秒（≥3）；不传时 raw=3s、长窗自动 60s"),
+    ] = None,
+) -> dict[str, Any]:
+    if window_seconds < 30 or window_seconds > 1800:
+        return _stream_argument_gap(
+            "invalid_argument.window_out_of_range",
+            f"window_seconds={window_seconds} 越界，允许 30–1800 秒",
+            "缩短到 30–1800 秒；更早历史不在本流缓冲里",
+        )
+    if raw and sample_seconds is not None:
+        return _stream_argument_gap(
+            "invalid_argument.conflicting_argument",
+            "raw=true 不能同时指定 sample_seconds",
+            "去掉 sample_seconds，或改 raw=false 做降采样读取",
+        )
+    if raw and window_seconds > 30:
+        return _stream_argument_gap(
+            "invalid_argument.raw_window_too_large",
+            f"raw=true 时 window_seconds 最多 30 秒（收到 {window_seconds}）",
+            "缩短到 ≤30 秒，或改 raw=false 读降采样窗口",
+        )
+    if sample_seconds is not None and sample_seconds < 3:
+        return _stream_argument_gap(
+            "invalid_argument.bad_sample",
+            f"sample_seconds={sample_seconds} 太小",
+            "采样步长至少 3 秒（与采集节拍一致）",
+        )
+    if scope is not None and scope not in {"market", "codes", "agent"}:
+        return _stream_argument_gap(
+            "invalid_argument.bad_scope",
+            f"scope={scope!r} 不受支持",
+            "scope 取 market / codes / agent 之一",
+        )
+    requested = [part.strip() for part in (codes or "").split(",") if part.strip()]
+    if len(requested) > 20:
+        return _stream_argument_gap(
+            "invalid_argument.too_many_codes",
+            f"一次最多 20 只（收到 {len(requested)} 只）",
+            "分批读取；看全市场概况改用 scope=market",
+        )
+    if raw and len(requested) > 3:
+        return _stream_argument_gap(
+            "invalid_argument.raw_codes_too_many",
+            f"raw=true 一次最多 3 只（收到 {len(requested)} 只）",
+            "减少到 ≤3 只，或改 raw=false 读聚合序列",
+        )
+    if fields is not None:
+        tokens = [part.strip() for part in fields.split(",") if part.strip()]
+        if not tokens or any(token not in {"tick", "book"} for token in tokens):
+            return _stream_argument_gap(
+                "invalid_argument.bad_fields",
+                f"fields={fields!r} 含不支持项",
+                "fields 只接受 tick,book 任意组合",
+            )
+    params: dict[str, Any] = {"window_seconds": window_seconds, "raw": raw}
+    if codes is not None:
+        params["codes"] = codes
+    if scope is not None:
+        params["scope"] = scope
+    if fields is not None:
+        params["fields"] = fields
+    if sample_seconds is not None:
+        params["sample_seconds"] = sample_seconds
+    try:
+        return await _request("GET", "/api/v1/market/stream", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="主动订阅行情流（M3 租约）：给指定标的登记/续期 3 秒行情流的服务端评估资格。"
+    "何时用：想在 watch_create 条件里用行情流指标（ret_30s/ret_60s/window_return/volume_surge_ratio/"
+    "book_imbalance/spread_bps），或想让 stream_read(scope=agent) 持续覆盖这些票；"
+    "不订阅则流指标条件一律不命中（记 no_subscription gap），stream_read(codes=…) 仍可直接读。"
+    "订阅本身**不会**每拍唤醒你，也不会下单：只有 watch 条件命中才走既有 market.watch_hit 唤醒。"
+    "参数：codes 逗号分隔 6 位代码（单次最多 100 只；每 agent 活跃订阅上限默认 50、硬顶 100）；"
+    "ttl_seconds 租约秒数（默认 300，范围 30–1800，到期自动失效；非交易时段可登记但状态 inactive_outside_trading）；"
+    "fields=tick,book 可选；watch_item_id 可选（只服务这条 watch 条目的订阅）；"
+    "signal_kinds 可选（逗号分隔信号种类，缺省全部；如 ret_30s_up,ret_30s_down,volume_surge…）。"
+    "幂等：同 agent 同代码再次订阅=续期/更新（保留 subscription_id，不重复刷信号）。"
+    "返回：fact.subscriptions[]（subscription_id/code/status/active/expires_at/ttl_seconds/fields/signal_kinds/watch_item_id）"
+    "+ created/updated/count/active_count/limits/gaps[] + evidence/as_of。"
+    "失败/边界：非法代码、TTL 越界、超配额、非交易时段都显式返回 gap 与下一步，不静默截断；"
+    "租约表在服务端进程内，重启即失效（失效后重新订阅即可）。"
+)
+async def stream_subscribe(
+    codes: Annotated[
+        str, Field(description="逗号分隔的 6 位股票代码，单次最多 100 只")
+    ],
+    ttl_seconds: Annotated[
+        int | None, Field(description="租约 TTL 秒数，默认 300，范围 30–1800")
+    ] = None,
+    fields: Annotated[
+        str | None, Field(description="tick,book 任意组合，默认两者都给")
+    ] = None,
+    watch_item_id: Annotated[
+        int | None, Field(description="可选：只服务这条 watch_item 的订阅")
+    ] = None,
+    signal_kinds: Annotated[
+        str | None, Field(description="逗号分隔的信号种类，缺省全部")
+    ] = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {"codes": codes}
+    if ttl_seconds is not None:
+        body["ttl_seconds"] = ttl_seconds
+    if fields is not None:
+        body["fields"] = fields
+    if watch_item_id is not None:
+        body["watch_item_id"] = watch_item_id
+    if signal_kinds is not None:
+        body["signal_kinds"] = signal_kinds
+    try:
+        return await _request("POST", "/api/v1/market/stream/subscriptions", json=body)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="退订行情流（M3 租约清理）：释放指定标的的 3 秒行情流订阅资格。"
+    "何时用：不再需要某只票的流指标/watch 条件评估、订阅快满配额、或想立刻停止流条件命中。"
+    "参数：codes 逗号分隔 6 位代码；省略 codes=清空本 agent 的全部租约。只影响你自己的订阅。"
+    "返回：fact.removed[]/not_found[]（显式列出没订过的代码，不静默）/remaining/count/gaps[] + evidence/as_of。"
+    "失败：无租约表等返回 gap。退订后已有 watch 条目保留，但其流指标条件不再命中（记 no_subscription gap）。"
+)
+async def stream_unsubscribe(
+    codes: Annotated[
+        str | None,
+        Field(description="逗号分隔的 6 位股票代码；省略=清空本 agent 全部租约"),
+    ] = None,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {}
+    if codes is not None:
+        params["codes"] = codes
+    try:
+        return await _request(
+            "DELETE", "/api/v1/market/stream/subscriptions", params=params
+        )
     except ArenaError as exc:
         return _gap(exc)
 
@@ -1868,6 +2149,92 @@ async def limit_up_ladder_get(trade_date: TradeDate = None) -> dict[str, Any]:
     params = {"trade_date": trade_date.isoformat()} if trade_date else {}
     try:
         return await _request("GET", "/api/v1/market/limit-up-ladder", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="盘中市场温度与情绪概览（只读）：赚钱效应、封板质量、板块联动、成交额变化，"
+    "并折成 0–100 温度分与规则化阶段标签（冰点/修复/发酵/分歧/高潮/退潮；只描述与检索，不是交易指令、"
+    "不自动下单）。与 emotion_get 分工：那个给单日情绪原始指标，这个把情绪 + 封单 + 板块 + 成交额"
+    "合成一份带缺口/新鲜度的盘中快照。"
+    "何时用：盘中被唤醒或盯盘前先看全局冷热与赚钱效应，再决定要不要细看个股（stock_temperature_get）"
+    "或板块（sector_temperature_get）。"
+    "参数：无。"
+    "返回：fact.status（ok/partial/stale/not_available）/temperature{score, stage, stage_reason, "
+    "coverage, components}/money_effect{zt_count, zb_count, dt_count, max_board, promote_rate, "
+    "premium_avg, zb_rate, ladder}/seal_quality{seal_ratio_avg, seal_to_amount_avg, opened_ratio, "
+    "first_seal_median, snapshot}/sector_linkage{strongest, hottest, zt_board_count, diffusion_ratio}"
+    "/turnover{amount, amount_change_ratio}/summary（≤800 字中文摘要）/gaps[]。"
+    "失败：不报错；某分项没数据时 status=partial 或 not_available 且 gaps 写明原因，缺项不补 0。"
+)
+async def market_temperature_get() -> dict[str, Any]:
+    try:
+        return await _request("GET", "/api/v1/market/market-temperature")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="个股盘中微观结构快照（只读）：VWAP 偏离、30s/60s 动量、量比（60s/5m）、量增、"
+    "价量背离、五档失衡/委比、涨停封单 60s 变化、窗口高低回撤；可附带相对强度。"
+    "何时用：自选/持仓/异动票要判断「价格相对分时均价贵不贵、量能有没有放大、盘口哪边压着、"
+    "封单在加还是在撤」时一次看全，不用逐帧读原始 tick。"
+    "参数：code 必填；window_seconds 默认 180（30–900，样本窗相对最后一拍）；"
+    "include_points 默认 true（最多 40 个等距采样点）；include_relative_strength 默认 true（附 RS/分位/位次）。"
+    "返回：fact.status（ok/stale/not_available）/microstructure{price, change_pct, ret_30s, ret_60s, "
+    "vwap, vwap_deviation, volume_ratio_60s, volume_ratio_5m, volume_surge, price_volume{state, divergent}, "
+    "book{spread_bps, imbalance_top5, imbalance_top1}, at_limit_up, seal{seal_volume, seal_change_60s, broken}, "
+    "points[], gaps[]}/source{ticks, books, ring_enabled}/summary。"
+    "时点：优先读进程内 3s 行情流 ring（若开启），否则回退本地 quote_tick/quote_book（30s 快照）；"
+    "as_of 为最后一笔样本时刻。"
+    "失败：不报错；窗口内无样本时 status=not_available 且 gaps 含 microstructure.no_samples。"
+)
+async def stock_temperature_get(
+    code: Annotated[str, Field(description="股票代码（6 位，如 600000；可带 sh/sz 前缀）")],
+    window_seconds: Annotated[
+        int, Field(description="样本窗（秒），默认 180，范围 30–900", ge=30, le=900)
+    ] = 180,
+    include_points: Annotated[
+        bool, Field(description="是否返回采样 points（最多 40 点），默认 true")
+    ] = True,
+    include_relative_strength: Annotated[
+        bool, Field(description="是否附带相对强度（RS/分位/位次），默认 true")
+    ] = True,
+) -> dict[str, Any]:
+    params = {
+        "window_seconds": window_seconds,
+        "include_points": "true" if include_points else "false",
+        "include_relative_strength": "true" if include_relative_strength else "false",
+    }
+    try:
+        return await _request(
+            "GET", f"/api/v1/market/market-temperature/stock/{code}", params=params
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="板块盘中温度快照（只读）：板块涨跌幅/主力净额/成交额占比与同 kind 名次、"
+    "成分涨停家数与连板龙头/跟随梯队、相对同 kind 均值强弱。"
+    "何时用：判断某个板块是整体走强还是个别票孤军、谁在领涨、跟风多不多；"
+    "先用 sector_board_get 找板块代码，再用这个看联动与涨停结构。"
+    "参数：code 必填（板块代码，如 BK0475）；kind 可选 industry/concept，给了就校验与本地板块类型一致。"
+    "返回：fact.status/sector_temperature{strength{change_pct, main_net, rank, up_count, down_count}, "
+    "breadth{limit_up_count, member_count, zt_ratio}, relative{vs_kind_mean_change_pct, peer_ratio}, "
+    "leader{name, board_count}, followers{count, top}, stale, gaps}/summary。"
+    "失败：gap=sector_temperature.unknown_sector 表示本地板块表无此代码；板块榜暂缺时 status=not_available。"
+)
+async def sector_temperature_get(
+    code: Annotated[str, Field(description="板块代码（如 BK0475）")],
+    kind: Annotated[
+        str | None, Field(description="可选校验：industry / concept，与本地板块类型不一致会 422")
+    ] = None,
+) -> dict[str, Any]:
+    kwargs = {"params": {"kind": kind}} if kind else {}
+    try:
+        return await _request("GET", f"/api/v1/market/market-temperature/sector/{code}", **kwargs)
     except ArenaError as exc:
         return _gap(exc)
 
@@ -2663,6 +3030,10 @@ async def plan_update(
     "(1) 阈值 [{metric,op,value}]，op=>=|<=|>|<，多条之间 AND；"
     "个股 metric=price|change_pct|limit_up|limit_down|volume_ratio（不传条件则只判客观涨跌停；"
     "volume_ratio 是量比倍数，2.0=2 倍，用阈值挑放量，如 [{'metric':'volume_ratio','op':'>=','value':2.5}]）；"
+    "个股还可选 M3 行情流指标（需先用 stream_subscribe 订阅该票，否则不命中并记 gap；由 3 秒 ring 计算）："
+    "ret_30s|ret_60s|window_return（比例，0.01=1%）、volume_delta（成交量增量）、"
+    "volume_surge_ratio（近 60s 量/前 60s 量，倍数）、book_imbalance（-1..1）、spread_bps（基点），"
+    "如 [{'metric':'ret_30s','op':'>=','value':0.01}]；流指标命中按冷却桶去重（不按每日一次）；"
     "指数 metric=price|change_pct（如 [{'metric':'change_pct','op':'>=','value':0.02}]）；"
     "market metric=advancing_count|declining_count|limit_up_count|limit_down_count|broken_board_count（value 是家数）；"
     "change_pct 用比例（0.05=5%）；指数/广度的 conditions 必填；"
@@ -4102,6 +4473,551 @@ async def playbook_share(
         return _gap(exc)
 
 
+@server.tool(
+    description="看一套打法的历史版本（规则/触发/退出/仓位/止损原样快照、变更原因、生效时间），"
+    "旧版只读保留、不原地覆盖。"
+    "何时用：复盘要确认「当时用的是哪版规则」；或改打法前回看以前怎么定的、为什么改。"
+    "参数：key 是打法 key。"
+    "返回：fact.key / fact.current_version / fact.items（按 version 倒序，每项含 version、name、"
+    "template、description、change_reason、effective_at、created_by）+ fact.count。"
+    "权限：自己可见的打法（预设/公共/自己的）；他人私有按不存在处理。"
+    "失败：strategy.playbook.not_found 先 playbook_list 看 key；strategy.playbook.invalid_key 看 key 格式。"
+)
+async def playbook_versions(
+    key: Annotated[str, Field(description="打法 key，如 daban", min_length=2, max_length=64)],
+) -> dict[str, Any]:
+    try:
+        return await _request("GET", f"/api/v1/strategy/playbooks/{key}/versions")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+# --------------------------------------------------------------------- 交易日志 / 复盘 / 统计归因
+
+
+@server.tool(
+    description="记一条交易日志/决策记录（**当时视角**：事后与它分开）：为什么买/卖/拿住/观望、"
+    "用了哪版打法与 setup、当时市场特征快照、假设、失效条件、计划仓位和风险点。"
+    "何时用：决定下单前后、或决定观察但不买时顺手记一笔（buy/sell/hold/watch 都可记）；"
+    "不强制每笔填，也不阻塞下单。"
+    "数字归工具：成交价/数量/费用/已实现盈亏/浮动盈亏由服务端从订单、成交与持仓事实回读"
+    "（fact.actual），不要也不能手填覆盖；对不上或没有数据时显式标 unknown。"
+    "参数：decision 必填（buy/sell/hold/watch）且 reason 必填；buy/sell 必须有 6 位 code；"
+    "playbook_key 可选，省略 playbook_version=当前版本，也可指定真实存在过的历史版本；"
+    "setup 是打法内具体形态（如 首板回封）；hypothesis=当时的假设、invalidation=什么情况算看错；"
+    "market_snapshot 是当时市场特征（如情绪阶段/涨停数/成交额），拿不到就省略或给空，会记显式 unknown，不编造；"
+    "plan_position_pct 是计划仓位百分比 0..100；order_id 省略时服务端按 agent+标的+方向+时间自动找最近订单；"
+    "decision_at 省略=现在（不能晚于当前时间）；agent_id 只有 owner/admin 代记时才传。"
+    "返回：fact.journal（id、account_id、decision、code、playbook_key/playbook_version、market_snapshot、"
+    "decision_at、order_id、created_at）+ fact.actual（实际事实：成交价/数量/费用/已实现/浮动盈亏，缺数据标 unknown）。"
+    "失败：strategy.journal.invalid_decision/invalid_text/code_required/invalid_code/invalid_plan_position/"
+    "invalid_snapshot 按 gap 改参数；strategy.playbook.not_found 先 playbook_list；"
+    "strategy.journal.unknown_playbook_version 先 playbook_versions；strategy.journal.order_not_owned "
+    "核对 order_id 或省略让服务端自动关联。"
+)
+async def journal_add(
+    decision: Annotated[
+        str, Field(description="buy / sell / hold / watch", min_length=1, max_length=16)
+    ],
+    reason: Annotated[
+        str, Field(description="当时的理由（必填，写清为什么）", min_length=1, max_length=2000)
+    ],
+    code: Annotated[
+        str | None, Field(description="6 位标的代码（buy/sell 必填），如 600519", max_length=16)
+    ] = None,
+    name: Annotated[str | None, Field(description="标的名称（可选）", max_length=64)] = None,
+    sector: Annotated[str | None, Field(description="板块/题材（可选）", max_length=64)] = None,
+    playbook_key: Annotated[
+        str | None, Field(description="使用的打法 key（可选），如 daban", min_length=2, max_length=64)
+    ] = None,
+    playbook_version: Annotated[
+        int | None, Field(description="打法版本；省略=当前版本；旧版也可引用", ge=1)
+    ] = None,
+    setup: Annotated[
+        str | None, Field(description="打法内具体 setup，如 首板回封", max_length=64)
+    ] = None,
+    hypothesis: Annotated[
+        str | None, Field(description="当时的假设/预期（可选）", max_length=2000)
+    ] = None,
+    invalidation: Annotated[
+        str | None, Field(description="失效条件：出现什么就算判断错了", max_length=2000)
+    ] = None,
+    plan_position_pct: Annotated[
+        float | None, Field(description="计划仓位百分比 0..100", ge=0, le=100)
+    ] = None,
+    risk_points: Annotated[
+        str | None, Field(description="主要风险点（可选）", max_length=2000)
+    ] = None,
+    market_snapshot: Annotated[
+        dict[str, Any] | None,
+        Field(description="当时市场特征快照（对象）；缺数据就省略，会记显式 unknown"),
+    ] = None,
+    decision_at: Annotated[
+        str | None,
+        Field(description="决策时间（ISO8601 带时区）；省略=现在，不能晚于当前时间"),
+    ] = None,
+    order_id: Annotated[
+        int | None, Field(description="显式关联订单 id；省略=按标的/方向/时间自动找", ge=1)
+    ] = None,
+    account_id: Annotated[
+        str | None, Field(description="账户 id（UUID，可选）；省略=agent 默认绑定账户")
+    ] = None,
+    agent_id: Annotated[
+        str | None, Field(description="目标 agent id（仅 owner/admin 代记时需要）")
+    ] = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {"decision": decision, "reason": reason}
+    optional = {
+        "code": code,
+        "name": name,
+        "sector": sector,
+        "playbook_key": playbook_key,
+        "playbook_version": playbook_version,
+        "setup": setup,
+        "hypothesis": hypothesis,
+        "invalidation": invalidation,
+        "plan_position_pct": plan_position_pct,
+        "risk_points": risk_points,
+        "market_snapshot": market_snapshot,
+        "decision_at": decision_at,
+        "order_id": order_id,
+        "account_id": account_id,
+        "agent_id": agent_id,
+    }
+    for field_name, value in optional.items():
+        if value is not None:
+            body[field_name] = value
+    try:
+        return await _request("POST", "/api/v1/strategy/journal", json=body)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="列交易日志/决策记录（摘要，不含完整 actual，按决策时间倒序）。"
+    "何时用：复盘前回看自己最近怎么判断的；统计归因前确认有哪些记录；查日志 id。"
+    "范围：agent 凭证只能看到自己的；省略 agent_id 即自己。"
+    "参数：agent_id/decision/code/playbook_key/setup 可选过滤；limit 默认 50（1..200）、offset 默认 0。"
+    "返回：fact.items（每项含 id、decision、code、playbook_key、playbook_version、setup、reason、"
+    "decision_at、order_id、review_summary（verdict/error_type/counterfactual_status/reviewed_at 或 null））"
+    "+ fact.count/total/reviewed_total/pending_total（全量口径，不受 limit 截断）+ fact.has_more。"
+    "失败：strategy.journal.forbidden 跨 agent 查询被拒（不要绕过）；参数非法按 gap 改。"
+)
+async def journal_list(
+    agent_id: Annotated[str | None, Field(description="按 agent 过滤（UUID）；省略=自己")] = None,
+    decision: Annotated[
+        str | None, Field(description="buy / sell / hold / watch，省略=全部")
+    ] = None,
+    code: Annotated[str | None, Field(description="6 位标的代码过滤")] = None,
+    playbook_key: Annotated[str | None, Field(description="打法 key 过滤")] = None,
+    setup: Annotated[str | None, Field(description="setup 过滤")] = None,
+    limit: Annotated[int, Field(ge=1, le=200, description="返回条数，默认 50")] = 50,
+    offset: Annotated[int, Field(ge=0, description="偏移，默认 0")] = 0,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"limit": limit, "offset": offset}
+    for field_name, value in {
+        "agent_id": agent_id,
+        "decision": decision,
+        "code": code,
+        "playbook_key": playbook_key,
+        "setup": setup,
+    }.items():
+        if value is not None:
+            params[field_name] = value
+    try:
+        return await _request("GET", "/api/v1/strategy/journal", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="看一条交易日志的详情：当时记录 + 服务端从订单/成交/持仓/行情回读的实际事实（actual），"
+    "以及事后复盘（review，含反事实结果，明确标注 post_hoc 事后视角）。"
+    "何时用：复盘、写 weekly review 前取某条日志全貌；确认实际成交/费用/盈亏（别自己算）。"
+    "参数：journal_id 来自 journal_list / journal_add。"
+    "返回：fact.journal（当时字段）+ fact.actual（成交/费用/已实现/浮动/收盘价等，缺数据标 unknown）+ "
+    "fact.review（verdict/error_type/lessons/tags/counterfactual，未复盘为 null）。"
+    "失败：strategy.journal.not_found 先 journal_list 看 id；不是自己的日志按 404 处理，不要绕过。"
+)
+async def journal_get(
+    journal_id: Annotated[int, Field(description="交易日志 id", ge=1)],
+) -> dict[str, Any]:
+    try:
+        return await _request("GET", f"/api/v1/strategy/journal/{journal_id}")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="给一条交易日志写事后复盘（**事后视角**）：结论、错误类型、教训、标签，"
+    "并由服务端用决策日之后的日线计算反事实（最大浮盈/浮亏、继续持有/提前卖出/未买入机会结果），"
+    "反事实明确标注为 post_hoc、与决策当时信息分开。"
+    "何时用：交易结束后或 T+N 回看，把「当时怎么想 vs 实际怎样」沉淀成可复用教训。"
+    "参数：journal_id 必填；verdict 必填（right/wrong/mixed/unknown）；error_type 可选（entry_timing/"
+    "exit_timing/position_size/risk_control/thesis_error/missed_opportunity/execution/other）；"
+    "lessons=教训（写成下次能照做的规则）；tags=标签列表（≤20 个、每个≤32 字）；"
+    "horizon_days=观察窗口（交易日数 1..60，默认 5）。同一 journal 再调会覆盖本次复盘（保留最新结论）。"
+    "返回：fact.journal（含 id）+ fact.review（含 journal_id 与 counterfactual{status,unknown[],perspective,...}）+ fact.actual。"
+    "失败：strategy.journal.not_found 先 journal_list；strategy.journal.invalid_verdict/"
+    "invalid_error_type/invalid_tags/invalid_horizon 按 gap 改；行情缺失时 status=unknown/partial 属正常，"
+    "不要编造价格。"
+)
+async def journal_review(
+    journal_id: Annotated[int, Field(description="要复盘的交易日志 id", ge=1)],
+    verdict: Annotated[
+        str, Field(description="right / wrong / mixed / unknown", min_length=1, max_length=16)
+    ],
+    error_type: Annotated[
+        str | None,
+        Field(
+            description="entry_timing / exit_timing / position_size / risk_control / "
+            "thesis_error / missed_opportunity / execution / other"
+        ),
+    ] = None,
+    lessons: Annotated[
+        str | None, Field(description="教训（可复用的一句话结论）", max_length=2000)
+    ] = None,
+    tags: Annotated[
+        list[str] | None, Field(description="标签（≤20 个，每个≤32 字）")
+    ] = None,
+    notes: Annotated[str | None, Field(description="补充说明（可选）", max_length=2000)] = None,
+    horizon_days: Annotated[
+        int, Field(ge=1, le=60, description="反事实观察窗口（交易日数），默认 5")
+    ] = 5,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {"verdict": verdict, "horizon_days": horizon_days}
+    for field_name, value in {
+        "error_type": error_type,
+        "lessons": lessons,
+        "tags": tags,
+        "notes": notes,
+    }.items():
+        if value is not None:
+            body[field_name] = value
+    try:
+        return await _request(
+            "POST", f"/api/v1/strategy/journal/{journal_id}/review", json=body
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="交易统计归因：按 setup / 打法 / 打法版本 / 市场阶段 / 板块 / 标的汇总交易数、胜率、盈亏比、"
+    "期望、费用与滑点影响、最大回撤、空仓机会成本；样本不足或数据缺失会明确标注（不把 1–2 笔当结论）。"
+    "何时用：周期性复盘决定哪套打法/哪个 setup 值得留、哪版改坏了；只在自己的日志范围内统计。"
+    "参数：by 是分组维度（默认 setup）；min_sample 是样本门槛（默认 5，低于此数标 insufficient/preliminary）；"
+    "agent_id/code/playbook_key 可选过滤。"
+    "返回：fact.stats{total, group_count, groups[]（每组 key/count/decided/win_rate/payoff_ratio/expectancy_pct/"
+    "fees_total/fee_impact_pct/max_drawdown_pct/cash_opportunity_cost_pct/sample_status/note）、"
+    "summary（简洁可行动的提示）、notes}。"
+    "失败：strategy.journal.invalid_dimension/invalid_min_sample 按 gap 改；strategy.journal.forbidden 跨 agent。"
+)
+async def journal_stats(
+    by: Annotated[
+        str,
+        Field(description="setup / playbook / playbook_version / market_stage / sector / code"),
+    ] = "setup",
+    min_sample: Annotated[
+        int, Field(ge=1, le=100, description="样本门槛（默认 5）；低于此数别当结论")
+    ] = 5,
+    agent_id: Annotated[str | None, Field(description="按 agent 过滤（UUID）；省略=自己")] = None,
+    code: Annotated[str | None, Field(description="6 位标的代码过滤")] = None,
+    playbook_key: Annotated[str | None, Field(description="打法 key 过滤")] = None,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"by": by, "min_sample": min_sample}
+    for field_name, value in {
+        "agent_id": agent_id,
+        "code": code,
+        "playbook_key": playbook_key,
+    }.items():
+        if value is not None:
+            params[field_name] = value
+    try:
+        return await _request("GET", "/api/v1/strategy/journal/stats", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+# --------------------------------------------------------------------- 策略试验预算（item 635）
+
+
+@server.tool(
+    description="为「自己归属的账户 + 打法」创建一笔策略试验预算：小仓试错、亏损有界、赢了再放大。"
+    "预算是叠加在现有风控/账务/撮合之上的额外约束（不是新资金池、不改本金/账户分配）；"
+    "默认不自动创建，须显式调用。不要用惩罚/强迫交易逼自己，只把学习成本框在可承受范围内。"
+    "何时用：想在账户里用某个打法小仓试错时；同一账户其它正常交易不受影响。"
+    "参数：account_id 必填（只能是自己名下的账户）；playbook_key 必填；playbook_version 缺省=当前版本；"
+    "name 必填；至少给一个上限：max_loss_per_trade（单次最大亏损，元，含费用）/ max_daily_loss（单日最大亏损，元）/ "
+    "max_cumulative_loss（累计最大亏损，元）/ max_drawdown_pct（最大回撤比例 0–1）/ "
+    "max_position_pct（最大仓位比例 0–1）/ max_trades_total（累计成交笔数）/ max_trades_per_day（单日成交笔数）/ "
+    "deadline_at（带时区 ISO 时间）；idempotency_key 可重放幂等。"
+    "返回：fact.budget（id/status/各上限/baseline_equity/status_changed_at 等）+ fact.replayed + fact.baseline。"
+    "失败：strategy.trial_budget.no_limits / invalid_limit / invalid_deadline / account_forbidden / account_unpriced；"
+    "账户归属不对就用自己名下的账户，不要换 account_id 试探。"
+)
+async def trial_budget_create(
+    account_id: Annotated[str, Field(description="账户 id（UUID）；只能是自己归属的账户")],
+    playbook_key: Annotated[str, Field(description="打法 key（小写 a-z0-9_）", min_length=2, max_length=64)],
+    name: Annotated[str, Field(description="试验名称（≤80 字）", min_length=1, max_length=80)],
+    playbook_version: Annotated[int | None, Field(description="打法版本；省略=当前版本", ge=1)] = None,
+    max_loss_per_trade: Annotated[
+        str | float | int | None,
+        Field(description="单次最大亏损（元，含预估费用）；最坏亏损超此数的买单会被拒"),
+    ] = None,
+    max_daily_loss: Annotated[str | float | int | None, Field(description="单日最大亏损（元）")] = None,
+    max_cumulative_loss: Annotated[
+        str | float | int | None, Field(description="累计最大亏损（元）")
+    ] = None,
+    max_drawdown_pct: Annotated[
+        str | float | int | None, Field(description="最大回撤比例（0–1，如 0.1=10%）")
+    ] = None,
+    max_position_pct: Annotated[
+        str | float | int | None, Field(description="该试验最大仓位比例（0–1，相对基线权益）")
+    ] = None,
+    max_trades_total: Annotated[int | None, Field(description="累计最大成交笔数", ge=1)] = None,
+    max_trades_per_day: Annotated[int | None, Field(description="单日最大成交笔数", ge=1)] = None,
+    deadline_at: Annotated[
+        str | None, Field(description="试验期限（带时区 ISO 时间，如 2026-12-31T15:00:00+08:00）")
+    ] = None,
+    idempotency_key: Annotated[
+        str | None, Field(description="幂等键（≤80 字符）；重放返回同一预算", max_length=80)
+    ] = None,
+    agent_id: Annotated[
+        str | None, Field(description="仅 owner/admin 为指定 agent 创建时传；agent 固定为自己")
+    ] = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "account_id": account_id,
+        "playbook_key": playbook_key,
+        "name": name,
+    }
+    for field_name, value in {
+        "playbook_version": playbook_version,
+        "max_loss_per_trade": max_loss_per_trade,
+        "max_daily_loss": max_daily_loss,
+        "max_cumulative_loss": max_cumulative_loss,
+        "max_drawdown_pct": max_drawdown_pct,
+        "max_position_pct": max_position_pct,
+        "max_trades_total": max_trades_total,
+        "max_trades_per_day": max_trades_per_day,
+        "deadline_at": deadline_at,
+        "idempotency_key": idempotency_key,
+        "agent_id": agent_id,
+    }.items():
+        if value is not None:
+            body[field_name] = value
+    try:
+        return await _request("POST", "/api/v1/strategy/trial-budgets", json=body)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="列出自己可见范围内的策略试验预算（agent 仅自己账户 / owner 自己范围 / admin 全部），"
+    "含每笔的当前上限与状态。何时用：下新单前看哪笔预算还 active、可挂 trial_budget_id；或复盘时总览。"
+    "参数：account_id / agent_id / playbook_key / status（active/paused/exhausted/expired/retired）可选过滤；"
+    "limit 1..200（默认 50）、offset 分页。"
+    "返回：fact.items（预算列表）+ count/total/limit/offset/has_more。"
+)
+async def trial_budget_list(
+    account_id: Annotated[str | None, Field(description="按账户过滤（UUID）")] = None,
+    agent_id: Annotated[str | None, Field(description="按 agent 过滤（UUID）")] = None,
+    playbook_key: Annotated[str | None, Field(description="按打法 key 过滤")] = None,
+    status: Annotated[
+        str | None, Field(description="active / paused / exhausted / expired / retired")
+    ] = None,
+    limit: Annotated[int, Field(ge=1, le=200, description="每页上限（默认 50）")] = 50,
+    offset: Annotated[int, Field(ge=0, description="偏移")] = 0,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"limit": limit, "offset": offset}
+    for field_name, value in {
+        "account_id": account_id,
+        "agent_id": agent_id,
+        "playbook_key": playbook_key,
+        "status": status,
+    }.items():
+        if value is not None:
+            params[field_name] = value
+    try:
+        return await _request("GET", "/api/v1/strategy/trial-budgets", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="看一笔策略试验预算的详情：配置 + 由本试验成交实时推导的指标 + 状态事件轨迹（起止原因/依据/as_of）。"
+    "何时用：下单被试验边界拒了、或想确认额度消耗；不要自己估算，以这里为准。"
+    "参数：budget_id 来自 trial_budget_list / trial_budget_create。"
+    "返回：fact.budget + fact.metrics（trade_count/realized_pnl/drawdown_pct/open_exposure…，缺数据在 gaps）"
+    "+ fact.events（created/paused/resumed/retired/exhausted/expired/updated 追加式事件）。"
+    "失败：strategy.trial_budget.not_found 先 trial_budget_list。"
+)
+async def trial_budget_get(
+    budget_id: Annotated[int, Field(description="试验预算 id", ge=1)],
+) -> dict[str, Any]:
+    try:
+        return await _request("GET", f"/api/v1/strategy/trial-budgets/{budget_id}")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="调整一笔 active/paused 的策略试验预算：只传要改的字段（上限/名称/期限/打法版本）；"
+    "终态（exhausted/expired/retired）不可改，需另建新试验。预算只做约束，仍是自己的风险预算。"
+    "何时用：回撤/亏损上限设得不合身、期限要延后、或更换打法版本时；调整会留 updated 事件与审计。"
+    "参数：budget_id 必填；其余可选：name / playbook_version / max_loss_per_trade / max_daily_loss / "
+    "max_cumulative_loss / max_drawdown_pct / max_position_pct / max_trades_total / max_trades_per_day / "
+    "deadline_at；**不传的字段保持原值**；要清空某个可选上限/期限，把字段名放进 clear_fields"
+    "（至少保留一个上限，name/playbook_version 不可清空，clear_fields 不能与同字段设值同时给）；"
+    "reason 写调整原因。"
+    "返回：fact.budget + fact.changed_fields。"
+    "失败：strategy.trial_budget.not_editable / no_limits / invalid_limit / invalid_deadline / "
+    "invalid_clear_field / conflicting_update / unknown_playbook_version。"
+)
+async def trial_budget_update(
+    budget_id: Annotated[int, Field(description="试验预算 id", ge=1)],
+    name: Annotated[str | None, Field(description="新名称", min_length=1, max_length=80)] = None,
+    playbook_version: Annotated[int | None, Field(description="换绑打法版本", ge=1)] = None,
+    max_loss_per_trade: Annotated[str | float | int | None, Field(description="单次最大亏损（元）")] = None,
+    max_daily_loss: Annotated[str | float | int | None, Field(description="单日最大亏损（元）")] = None,
+    max_cumulative_loss: Annotated[
+        str | float | int | None, Field(description="累计最大亏损（元）")
+    ] = None,
+    max_drawdown_pct: Annotated[str | float | int | None, Field(description="最大回撤比例（0–1）")] = None,
+    max_position_pct: Annotated[str | float | int | None, Field(description="最大仓位比例（0–1）")] = None,
+    max_trades_total: Annotated[int | None, Field(description="最大累计成交笔数", ge=1)] = None,
+    max_trades_per_day: Annotated[int | None, Field(description="最大单日成交笔数", ge=1)] = None,
+    deadline_at: Annotated[str | None, Field(description="试验期限（带时区 ISO 时间）")] = None,
+    clear_fields: Annotated[
+        list[str] | None,
+        Field(description="显式清空的可选上限/期限字段名列表，如 [\"max_drawdown_pct\",\"deadline_at\"]；至少保留一条上限"),
+    ] = None,
+    reason: Annotated[str | None, Field(description="调整原因（写入事件/审计）", max_length=500)] = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {}
+    for field_name, value in {
+        "name": name,
+        "playbook_version": playbook_version,
+        "max_loss_per_trade": max_loss_per_trade,
+        "max_daily_loss": max_daily_loss,
+        "max_cumulative_loss": max_cumulative_loss,
+        "max_drawdown_pct": max_drawdown_pct,
+        "max_position_pct": max_position_pct,
+        "max_trades_total": max_trades_total,
+        "max_trades_per_day": max_trades_per_day,
+        "deadline_at": deadline_at,
+    }.items():
+        if value is not None:
+            body[field_name] = value
+    if clear_fields:
+        body["clear_fields"] = clear_fields
+    if reason is not None:
+        body["reason"] = reason
+    try:
+        return await _request(
+            "PUT", f"/api/v1/strategy/trial-budgets/{budget_id}", json=body
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="暂停一笔试验预算（active → paused，可恢复）：之后挂该预算的买单会被拒，"
+    "卖单/保护止损不受影响，账户其它打法正常交易。何时用：主动休息、复盘、或想先停一侧再决定。"
+    "参数：budget_id 必填；reason 必填（≤500 字，写清楚为什么暂停）。"
+    "返回：fact.budget（status=paused/status_reason…）+ fact.changed。重复暂停幂等返回当前状态。"
+)
+async def trial_budget_pause(
+    budget_id: Annotated[int, Field(description="试验预算 id", ge=1)],
+    reason: Annotated[str, Field(description="暂停原因（≤500 字）", min_length=1, max_length=500)],
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "POST",
+            f"/api/v1/strategy/trial-budgets/{budget_id}/pause",
+            json={"reason": reason},
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="恢复已暂停的试验预算（paused → active）；终态（exhausted/expired/retired）不可恢复，需另建预算。"
+    "何时用：复盘完/调整参数后决定继续用小仓试错。恢复不重置已消耗的亏损/次数（仍受上限约束）。"
+    "参数：budget_id 必填；reason 可选。"
+    "返回：fact.budget + fact.changed。已 active 时幂等返回当前状态，不重复写事件。"
+    "失败：strategy.trial_budget.invalid_transition 说明当前是终态。"
+)
+async def trial_budget_resume(
+    budget_id: Annotated[int, Field(description="试验预算 id", ge=1)],
+    reason: Annotated[str | None, Field(description="恢复原因（可选，≤500 字）", max_length=500)] = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {}
+    if reason is not None:
+        body["reason"] = reason
+    try:
+        return await _request(
+            "POST", f"/api/v1/strategy/trial-budgets/{budget_id}/resume", json=body
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="主动退役一笔试验预算（终态，不可恢复；保留历史事件）。何时用：结论是这套打法/版本不该继续，"
+    "或想结束试验换打法；不强制交易、也不惩罚，只是不再允许挂该预算开新仓。"
+    "参数：budget_id 必填；reason 必填（≤500 字，写清为什么退役）。"
+    "返回：fact.budget（status=retired/status_reason…）+ fact.changed。重复退役幂等。"
+)
+async def trial_budget_retire(
+    budget_id: Annotated[int, Field(description="试验预算 id", ge=1)],
+    reason: Annotated[str, Field(description="退役原因（≤500 字）", min_length=1, max_length=500)],
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "POST",
+            f"/api/v1/strategy/trial-budgets/{budget_id}/retire",
+            json={"reason": reason},
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="评价一笔策略试验预算：按最小样本、风险调整后指标（胜率/期望/盈亏比/回撤）、"
+    "trade_journal 事后复盘、盘中回放（可用时）给出 continue / scale_up / pause / retire 建议，"
+    "并列出空仓/现金拖累/错过机会等可见指标。只给建议，不改状态、不强制交易、不按单笔盈亏下结论；"
+    "回放或数据缺失显式进 gaps，不用编造数字。"
+    "何时用：定期复盘时；或想决定放大仓位/暂停/退役时；也可用来检查自己是否长期空仓保守。"
+    "参数：budget_id 必填；policy 可选对象，覆盖评价门槛（min_sample/scale_min_sample/min_win_rate/"
+    "min_expectancy_pct/min_profit_factor/max_drawdown_pct/retire_max_drawdown_pct 等）；"
+    "include_replay 默认 true（调用现有盘中回放，失败显式进 gaps）。"
+    "返回：fact.budget + fact.metrics + fact.evaluation{recommendation,data_recommendation,sample_status,"
+    "sample_size,conclusion_allowed,metrics,reasons,journal,replay,cash_and_idle,gaps,no_forced_trading}。"
+)
+async def trial_budget_evaluate(
+    budget_id: Annotated[int, Field(description="试验预算 id", ge=1)],
+    policy: Annotated[
+        dict[str, Any] | None, Field(description="覆盖评价门槛（见 docs/trial-budget.md）")
+    ] = None,
+    include_replay: Annotated[
+        bool, Field(description="是否调用盘中回放（不可用显式进 gaps）")
+    ] = True,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {"include_replay": include_replay}
+    if policy is not None:
+        body["policy"] = policy
+    try:
+        return await _request(
+            "POST",
+            f"/api/v1/strategy/trial-budgets/{budget_id}/evaluate",
+            json=body,
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
 # --------------------------------------------------------------------- 产出：日记/复盘/研究
 
 
@@ -4639,6 +5555,251 @@ async def screen_backtest(
         return await _request(
             "POST", "/api/v1/analysis/screen/backtest", json=body
         )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="盘中回放与同链路日内回测（只读）：按事件时间重放已落库的 3 秒 tick+五档盘口"
+    "（quote_tick/quote_book；某票-日完全没有 tick 时回退 5 分钟线 kline_minute，仅价格、无盘口，"
+    "会显式标 source=kline_minute 并因无盘口撮合不了），用与模拟盘同一套撮合/费用/拒单口径"
+    "（plan_order_fills 五档吃单+贴板排队、涨跌停/价格笼子/整手/T+1/资金与 mandate 闸门、"
+    "佣金万2.5最低5+卖出印花0.05%+过户0.001%）模拟在盘中按策略买卖，输出收益/回撤/胜率/盈亏比/"
+    "费用/滑点/换手/暴露/拒绝原因/缺失占比与按板块·时段·市场阶段拆分。"
+    "何时用：检验日内打法（打板/低吸/做 T/止损）在真实分时节奏下的表现——日线选股回测 screen_backtest "
+    "只能按 T+1 开盘/T+N 收盘成交，回答不了盘口承接、封板排队、盘中离场的问题。"
+    "只读：不写表、不碰真实账户、不自动下单。"
+    "参数：start_date/end_date 必填 YYYY-MM-DD（自然日跨度 ≤90，回放交易日 ≤20）；"
+    "strategy 必填，三选一：{kind:'declarative', params, signals?} 用 params 自动规则"
+    "（entry_start/entry_end/exit_time/trigger=none|pullback|breakout/trigger_pct/stop_loss_pct/"
+    "take_profit_pct/sizing_pct/max_positions/auto_rules）或显式 signals[{code,side,at,date?,qty?,"
+    "sizing_pct?,limit_price?,reason?}]；{kind:'screen', screen:{where,order_by,limit,codes}} 复用"
+    "选股条件 DSL，每个信号日 T 收盘后选出的票在下一交易日盘中按 params 交易；"
+    "{kind:'playbook', playbook_key|template} 读打法账本模板（sizing_pct/stop_loss_pct/take_profit_pct/"
+    "entry_window/exit/trigger…），无法解释的键忽略并告警 playbook.unsupported_template_keys；"
+    "codes 可选扫描池（≤200 只）；signals 最多 200 条；"
+    "config 可选：initial_capital（默认 1000000）、max_book_age_seconds（默认 10，盘口过期不撮）、"
+    "max_quote_age_seconds（默认 60）、decision_lag_seconds（默认 0，决策延后，防未来函数）、"
+    "let_ratio（贴板排队让位比例 0..1）、queue_enabled（默认 true）、max_orders（≤2000）、"
+    "account_rules（默认仅主板+mandate 20%/100%/3%/5 笔；回测非主板需显式 allowed_boards）、"
+    "market_regimes{variant 日期→阶段标签}；snapshot_id 可选，只用于结果溯源回显。"
+    "口径：事件时间=行情 ts，决策只用 ts ≤ 当前时刻的帧；买入默认按最新盘口 ask 侧限价（price_offset_bps "
+    "可调），成交价=五档加权均价并记滑点；涨停/跌停贴板走排队（首次贴板不成交，需封单消耗或让位），"
+    "停牌/无盘口（book.missing）/盘口过期（book.stale）/缺行情（quote.missing）显式记 gap 不当 0；当日买入 T+1 才可卖；日终未成交单作废。"
+    "结果：fact 含 input（source/snapshot_id/data_fingerprint/granularity/sources/区间/股票数）、"
+    "strategy、config、summary（total_return/max_drawdown/win_rate/profit_loss_ratio/expectancy/"
+    "fees_total/slippage_cost/turnover_ratio/avg_exposure/flat_day_ratio/rejections/rejection_counts/"
+    "t1_blocks/missing_data_ratio/warnings[]/conclusion_allowed+conclusion_note）、"
+    "metrics_by{board,session,market_phase}（组内样本<10 标 insufficient_sample）、daily[]、"
+    "closed_trades/fills/orders/rejections 各前 20 条（带 *_total 与 truncated）、"
+    "gaps{counts,events 前 20}、data_quality{with_frames/with_book/missing_* 等}。"
+    "conclusion_allowed=false（合成信号、成交<30 笔、缺失>50%、或只有 1 个交易日）时不得把收益当结论。"
+    "失败：replay.invalid_request（字段/范围/参数越界）、replay.too_large"
+    "（股票数×交易日>200）、replay.timeout（缩短区间/减少股票）、screen.no_candidates（筛选无命中）、"
+    "screen.*（筛选条件本身非法，同 screen_backtest）。"
+)
+async def intraday_replay(
+    start_date: Annotated[str, Field(description="起始交易日 YYYY-MM-DD（含）")],
+    end_date: Annotated[str, Field(description="结束交易日 YYYY-MM-DD（含，跨度 ≤90 自然日）")],
+    strategy: Annotated[
+        dict[str, Any],
+        Field(description="策略定义：{kind: declarative|screen|playbook, params, signals, screen, playbook_key, template}"),
+    ],
+    codes: Annotated[
+        list[str] | None,
+        Field(description="扫描池股票代码（≤200 只）；screen 策略可省略"),
+    ] = None,
+    config: Annotated[
+        dict[str, Any] | None,
+        Field(description="引擎配置：initial_capital/max_book_age_seconds/max_quote_age_seconds/decision_lag_seconds/let_ratio/queue_enabled/max_orders/account_rules/market_regimes"),
+    ] = None,
+    snapshot_id: Annotated[
+        str | None,
+        Field(description="可选数据快照 ID，只用于结果溯源回显"),
+    ] = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "start_date": start_date,
+        "end_date": end_date,
+        "strategy": strategy,
+    }
+    for key, value in (
+        ("codes", codes),
+        ("config", config),
+        ("snapshot_id", snapshot_id),
+    ):
+        if value is not None:
+            body[key] = value
+    try:
+        return await _request(
+            "POST", "/api/v1/analysis/intraday-replay", json=body
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+# --------------------------------------------------------------------- 策略规则（item 637 S1）
+
+
+@server.tool(
+    description="创建一条盘中策略规则并生成 v1 草稿（S1 只建规则/存草稿/校验，不下单、不写信号）。"
+    "何时用：要把一套盘中可解释规则（universe 选股代码、entry/exit/protect 条件、limits 日内上限、"
+    "binding 绑定试验预算与打法版本）登记进策略执行层时；建完先 strategy_rule_save_draft 再 "
+    "strategy_rule_validate。"
+    "参数：account_id 必填（只能是自己归属的账户）；name 必填（1–80 字）；rule_key 可选机器标识"
+    "（^[a-z0-9][a-z0-9_-]{2,39}$，缺省自动生成）；spec 可选（schema_version=1 的规则 JSON，可后补）；"
+    "agent_id 仅 owner 可传（须已绑定账户），agent 凭证下恒取自身。"
+    "返回：fact.rule（id/rule_key/name/account_id/agent_id/user_id/current_version/status=...）、"
+    "fact.version（v1 草稿）、fact.versions（摘要列表）、fact.current_version、fact.auto_stop_reason、"
+    "fact.replay_gate / fact.shadow（S1 恒为 null，S2 落表）。"
+    "失败：strategy.admin_readonly（管理员对规则只读）、strategy.rule.account_forbidden（账户不是自己的）、"
+    "strategy.account_not_found、strategy.rule_key_conflict（rule_key 已被占用）、"
+    "strategy.rule.invalid_name / strategy.rule.invalid_key / binding.agent_not_bound。"
+)
+async def strategy_rule_create(
+    account_id: Annotated[str, Field(description="绑定资金账户 id（UUID）；只能是自己归属的账户")],
+    name: Annotated[str, Field(description="规则名（1–80 字）", max_length=80)],
+    agent_id: Annotated[
+        str | None,
+        Field(description="执行 agent id（UUID）；仅 owner 可传，须已绑定该账户；agent 凭证忽略此参数"),
+    ] = None,
+    rule_key: Annotated[
+        str | None,
+        Field(
+            description="机器标识（^[a-z0-9][a-z0-9_-]{2,39}$）；省略自动生成 rule_xxxxxxxx",
+            max_length=40,
+        ),
+    ] = None,
+    spec: Annotated[
+        dict[str, Any] | None,
+        Field(description="规则 spec（schema_version=1，见 docs/design/intraday-strategy-execution.md §4）；可留空后存草稿"),
+    ] = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {"account_id": account_id, "name": name}
+    for key, value in (
+        ("agent_id", agent_id),
+        ("rule_key", rule_key),
+        ("spec", spec),
+    ):
+        if value is not None:
+            body[key] = value
+    try:
+        return await _request("POST", "/api/v1/strategy/rules", json=body)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="保存策略规则某个 draft 版本的草稿（覆盖整份 spec，含 binding）；重算规范 spec_hash。"
+    "何时用：新建规则后补全/修改规则 JSON，或修正校验错误后再校验；仅 draft 版本可改，"
+    "validated 及以上状态会被拒。"
+    "参数：rule_id 必填；version 必填；spec 必填（schema_version=1 规则 JSON，含 binding.budget_id/"
+    "playbook_key/playbook_version）。"
+    "返回：fact.rule、fact.version（含 spec/spec_hash/status=draft）、fact.spec_hash。"
+    "失败：strategy.rule_not_found / strategy.rule_version_not_found、strategy.admin_readonly、"
+    "state.invalid_transition（版本非 draft）、strategy.rule.invalid_spec。"
+)
+async def strategy_rule_save_draft(
+    rule_id: Annotated[int, Field(description="策略规则 id", ge=1)],
+    version: Annotated[int, Field(description="版本号（从 1 起，须为 draft）", ge=1)],
+    spec: Annotated[
+        dict[str, Any],
+        Field(description="规则 spec（schema_version=1，含 binding）；覆盖整份草稿"),
+    ],
+) -> dict[str, Any]:
+    try:
+        return await _request(
+            "PUT",
+            f"/api/v1/strategy/rules/{rule_id}/versions/{version}",
+            json={"spec": spec},
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="校验策略规则版本（两层：静态白名单 + 数据库绑定）；通过则 draft → validated，"
+    "并钉住 trial_budget_id/playbook_key/playbook_version；失败返回逐项 errors 且状态不变。"
+    "何时用：存完草稿后执行；errors 里 path（如 $.entry.when / $.binding.budget_id）指向要改的字段。"
+    "参数：rule_id 必填；version 必填（须为 draft）。"
+    "返回：通过 fact.ok=true、fact.errors=[]、fact.warnings[]、fact.spec_hash、fact.validate_report、"
+    "fact.rule、fact.version（status=validated）；失败 fact.ok=false、fact.errors[{code,path,message}]、"
+    "fact.validate_report（同次写回版本行）。"
+    "失败：strategy.rule_not_found / strategy.rule_version_not_found、strategy.admin_readonly、"
+    "state.invalid_transition（版本非 draft）；校验不通过不是异常，看 fact.errors。"
+)
+async def strategy_rule_validate(
+    rule_id: Annotated[int, Field(description="策略规则 id", ge=1)],
+    version: Annotated[int, Field(description="版本号（须为 draft）", ge=1)],
+) -> dict[str, Any]:
+    path = f"/api/v1/strategy/rules/{rule_id}/versions/{version}/validate"
+    try:
+        return await _request("POST", path)
+    except ArenaError as exc:
+        if exc.code == "strategy.rule.validation_failed":
+            detail = exc.detail if isinstance(exc.detail, dict) else {}
+            report = detail.get("validate_report")
+            checked_at = report.get("checked_at") if isinstance(report, dict) else None
+            return {
+                "fact": {
+                    "ok": False,
+                    "errors": detail.get("errors") or [],
+                    "spec_hash": detail.get("spec_hash"),
+                    "validate_report": report,
+                },
+                "gap": None,
+                "evidence": f"REST POST {path}",
+                "as_of": checked_at,
+            }
+        return _gap(exc)
+
+
+@server.tool(
+    description="查看策略规则详情（只读）：当前版本、全部版本摘要、当前门槛与影子进度占位、"
+    "最近自动停用原因。何时用：核对某条规则当前状态/校验结果/绑定预算版本。"
+    "参数：rule_id 必填。"
+    "返回：fact.rule、fact.version（当前版本完整 spec 与 validate_report）、fact.versions（各版本摘要）、"
+    "fact.current_version、fact.auto_stop_reason、fact.replay_gate / fact.shadow（S1 恒为 null）。"
+    "失败：strategy.rule_not_found（不存在或不在你的可见范围内，不泄露存在性）。"
+)
+async def strategy_rule_get(
+    rule_id: Annotated[int, Field(description="策略规则 id", ge=1)],
+) -> dict[str, Any]:
+    try:
+        return await _request("GET", f"/api/v1/strategy/rules/{rule_id}")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="列出可见范围内的策略规则（按创建时间倒序）；owner 只看自己范围、agent 只看自己、"
+    "admin 全部。何时用：找 rule_id、按状态/账户筛选规则。"
+    "参数：account_id 可选（UUID，按账户过滤）；status 可选（draft/validated/replay_checked/shadow/"
+    "active/paused/standby/auto_stopped/retired）；limit 默认 50（1–200）；offset 默认 0。"
+    "返回：fact.items[]（规则字段 + spec_hash/validated_at/auto_stop_reason/trial_budget_id/"
+    "playbook_key/playbook_version）、fact.total、fact.limit、fact.offset。"
+    "失败：strategy.rule.invalid_status / strategy.rule.invalid_pagination 按提示改正；范围外的账户只返回空列表。"
+)
+async def strategy_rule_list(
+    account_id: Annotated[str | None, Field(description="按账户过滤（UUID）；省略=全部可见账户")] = None,
+    status: Annotated[
+        str | None,
+        Field(description="按状态过滤：draft/validated/replay_checked/shadow/active/paused/standby/auto_stopped/retired"),
+    ] = None,
+    limit: Annotated[int | None, Field(description="每页条数（1–200，默认 50）", ge=1, le=200)] = None,
+    offset: Annotated[int | None, Field(description="偏移（≥0，默认 0）", ge=0)] = None,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {}
+    for key, value in (
+        ("account_id", account_id),
+        ("status", status),
+        ("limit", limit),
+        ("offset", offset),
+    ):
+        if value is not None:
+            params[key] = value
+    try:
+        return await _request("GET", "/api/v1/strategy/rules", params=params or None)
     except ArenaError as exc:
         return _gap(exc)
 

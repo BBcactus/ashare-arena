@@ -185,9 +185,8 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "tools-market-notes.md",
         "行情参数边界",
         (
-            "查行情工具参数上下限、分页截断、别名与 gap 语义；"
-            "`auction_process_get` 看 09:15–09:25 逐帧虚拟匹配（09:20 前后跳变/撤单），"
-            "`auction_get` 是 09:25 定盘"
+            "行情参数边界、分页截断、别名与 gap；"
+            "`auction_process_get` 看竞价逐帧，`auction_get` 是 09:25 定盘"
         ),
         "`kline_get` `minute_get` `pool_get` `auction_get` `auction_process_get` `news_get` 的参数边界",
     ),
@@ -195,8 +194,8 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "tools-market-extra.md",
         "个股详情、板块与排行",
         (
-            "一次看全个股详情、板块榜与资金池、全市场排行、指数快照、跌停池、涨停原因；"
-            "指数点位用 index_snapshot_get（000001.SH 是上证，深市同码平安银行走 quote_get）"
+            "看个股详情、板块榜与资金池、排行、指数快照、跌停池、涨停原因；"
+            "指数点位用 index_snapshot_get（个股走 quote_get）"
         ),
         "`stock_get` `sector_board_get` `sector_pool_get` `ranking_get` `index_snapshot_get` `zt_reasons_get`",
     ),
@@ -224,15 +223,14 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
     (
         "tools-index-kline.md",
         "指数 K 线与分时",
-        "查上证/深成/创业板/沪深300 等指数的历史 K 线与 1/5 分钟分时；指数代码怎么写、分时窗口有多长",
+        "查主要指数历史 K 线与 1/5 分钟分时；指数代码怎么写、分时窗口多长",
         "`kline_get` `minute_get` `index_snapshot_get`",
     ),
     (
         "tools-calendar.md",
         "交易日历与龙虎榜画像",
         (
-            "查某天/某段日期开不开市、算下一交易日；看龙虎榜营业部与游资画像、"
-            "挑有龙虎榜数据的历史日期（dragon_tiger_get 的 profiles / dates 两个 view）"
+            "交易日历；龙虎榜营业部/游资画像与历史榜单日"
         ),
         "`calendar_get` `dragon_tiger_get`",
     ),
@@ -258,6 +256,24 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "`screen_backtest`",
     ),
     (
+        "tools-intraday-replay.md",
+        "盘中回放",
+        "tick+五档重放、同链路撮合",
+        "`intraday_replay`",
+    ),
+    (
+        "tools-intraday-replay-params.md",
+        "回放参数",
+        "`strategy` 三种写法与 `config` 上限",
+        "`intraday_replay` 参数",
+    ),
+    (
+        "tools-intraday-replay-output.md",
+        "回放输出",
+        "成交/拒单口径与告警字段",
+        "`intraday_replay` 口径",
+    ),
+    (
         "tools-account-config.md",
         "股票账户配置",
         "查改账户买入板块/仓位/日亏/笔数/打法白名单",
@@ -266,27 +282,26 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
     (
         "tools-trading.md",
         "交易与账户",
-        "下单/撤单、查委托与成交、查持仓与资金、先看自己在哪个账户上、看风控状态与拒单口径",
+        "下单/撤单、委托成交、持仓资金、看自己在哪个账户、风控状态与拒单口径",
         "`account_query` `position_query` `order_place` `order_cancel` `order_query` `risk_get`",
     ),
     (
         "tools-agent.md",
         "自省、记忆与计划",
-        "自省工作台、候选池打分、写笔记/计划/议程、自选盯盘",
+        "自省、候选池打分、笔记/计划/议程、自选盯盘",
         "`desk_get` `candidate_get` `note_add` `plan_create` `agenda_add` `watch_create`",
     ),
     (
         "tools-agent-wake.md",
         "唤醒、事件、订阅与任务板",
-        "排唤醒/收尾、读写事件、改订阅、会话、派活",
+        "排唤醒/收尾、事件、订阅、会话、派活",
         "`wake_schedule` `wake_done` `event_create` `event_list` `subscribe_update` `task_assign` `task_update`",
     ),
     (
         "tools-outputs.md",
         "agent 产出（日记 / 复盘 / 研究）",
         (
-            "写日记/计划复盘/日复盘/深度研究/笔记、回看自己写过什么、按可见性分享；"
-            "产出要先写 workdir 的 `outputs/<kind>/<date>-<slug>.md` 再上传，可见性 room 只能 owner 设"
+            "写日记/复盘/研究/笔记、回看产出、按可见性分享（先落盘再上传）"
         ),
         "`output_write` `output_list` `output_read`",
     ),
@@ -297,10 +312,28 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
         "`commitment_add` `commitment_list` `commitment_cancel`",
     ),
     (
+        "tools-journal.md",
+        "交易日志、反事实复盘与打法版本",
+        "记当时决策/打法版本、事后反事实复盘（缺数据 unknown）、统计归因、打法改版历史",
+        "`journal_add` `journal_review` `journal_stats` `playbook_versions`",
+    ),
+    (
         "tools-strategy.md",
         "身份、比赛与策略",
         "我是谁、报名/查看比赛与排行榜、角色与打法、资金池",
         "`agent_whoami` `contest_list` `contest_join` `role_list` `playbook_create` `capital_pool_get`",
+    ),
+    (
+        "tools-trial-budget.md",
+        "策略试验预算与晋级/退役",
+        "小仓试错/上限/暂停恢复退役/按样本晋级",
+        "`trial_budget_create` `trial_budget_evaluate`",
+    ),
+    (
+        "tools-strategy-rules.md",
+        "策略规则（建/草稿/校验/查询）",
+        "策略规则 JSON 建、存草稿、两层校验、查询（S1 不交易）",
+        "`strategy_rule_create` `strategy_rule_save_draft` `strategy_rule_validate`",
     ),
 )
 
@@ -380,6 +413,29 @@ _TOOL_REF_PLAN: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         ("三之九、选股回测（screen backtest）",),
     ),
     (
+        "tools-intraday-replay.md",
+        "盘中回放工具（intraday replay）",
+        (
+            "只读确定性盘中回放：按事件时间重放 3 秒 tick+五档（缺 tick 回退 5 分钟线仅作价格、"
+            "无盘口则撮合不了），走与模拟盘同一套撮合/费用/拒单/风控口径；输出收益、回撤、胜率、"
+            "盈亏比、费用滑点、换手、拒绝原因、缺失占比与板块/时段/市场阶段拆分。"
+            "`conclusion_allowed=false` 时不得把结果当结论；不写表不下单。"
+        ),
+        ("三之十、盘中回放与同链路日内回测（intraday replay）",),
+    ),
+    (
+        "tools-intraday-replay-params.md",
+        "盘中回放策略与配置",
+        "`strategy` 三种写法（declarative / screen / playbook）与 `config` 上下限、决策时点。",
+        ("三之十附、盘中回放策略与配置（intraday replay）",),
+    ),
+    (
+        "tools-intraday-replay-output.md",
+        "盘中回放成交口径与输出",
+        "与模拟盘同序的下单闸门/撮合/结算口径、逐日与逐笔字段、指标拆分、样本告警与错误码。",
+        ("三之十附二、盘中回放成交口径与输出（intraday replay）",),
+    ),
+    (
         "tools-account-config.md", "账户所有者配置工具", "连接账户配置 MCP 时阅读。",
         ("二之一、股票账户配置",),
     ),
@@ -422,6 +478,36 @@ _TOOL_REF_PLAN: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         "我是谁、比赛、角色与打法、资金池。",
         ("七、身份、比赛与策略",),
     ),
+    (
+        "tools-journal.md",
+        "交易日志、反事实复盘与版本化打法账本工具",
+        (
+            "记当时决策（买/卖/持有/观望：理由、打法版本、市场快照、假设、失效条件），"
+            "事后复盘与反事实（`perspective=post_hoc`，缺数据显式 unknown），"
+            "统计归因（样本不足标 insufficient），打法版本历史（旧版只读）。"
+        ),
+        ("五之四、交易日志、反事实复盘与版本化打法账本",),
+    ),
+    (
+        "tools-trial-budget.md",
+        "策略试验预算与打法晋级/退役工具",
+        (
+            "为「账户+打法版本」设小额风险预算（单次/单日/累计亏损、最大回撤与仓位、次数、期限），"
+            "订单带 `trial_budget_id` 受其约束（不削弱既有风控）；达限自动只停该试验。"
+            "按样本/指标/回放给 continue/scale_up/pause/retire 建议，不强制交易。"
+        ),
+        ("五之五、策略试验预算与打法晋级/退役",),
+    ),
+    (
+        "tools-strategy-rules.md",
+        "策略规则工具（建规则/草稿/校验/查询）",
+        (
+            "把盘中可解释规则（universe/entry/exit/protect/limits/binding）登记成版本化策略规则，"
+            "存草稿后两层校验（静态 DSL + 账户/预算/打法绑定），失败返回逐项 errors；"
+            "S1 只做规则 CRUD 与校验，不执行交易。"
+        ),
+        ("五之六、策略规则",),
+    ),
 )
 
 
@@ -445,8 +531,7 @@ def _render_tools_index(doc: str) -> str:
     parts = [
         "# 工具总览与路由（先读这份）",
         "",
-        "> 工具按场景拆成 " + str(len(TOOL_REF_ROUTES)) + " 份，一次只读你要用的那份；全量清单见安装目录的",
-        "> `references/`。本文件与其余 `tools-*.md` 都由 `docs/mcp-tools.md` 构建期生成。",
+        "> 按场景拆成 " + str(len(TOOL_REF_ROUTES)) + " 份，只读要用的那份；其余由 `docs/mcp-tools.md` 构建期生成。",
         "",
         "## 我要做 X → 读哪份",
         "",

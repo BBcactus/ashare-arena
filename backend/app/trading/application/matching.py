@@ -918,6 +918,15 @@ class OrderMatcher:
                 last_price=order.price,
             )
         assert position is not None
+        allow_trial_fill = getattr(repo, "allow_trial_fill", None)
+        if is_buy and callable(allow_trial_fill):
+            allowed = await allow_trial_fill(
+                order=order, account=account, position=position, now=now
+            )
+            if not allowed:
+                return
+        attribute_trial_trade = getattr(repo, "attribute_trial_trade", None)
+        trade_ids: list[int] = []
 
         prior_amount = order.filled_amount
         last_trade: Trade | None = None
@@ -947,6 +956,9 @@ class OrderMatcher:
                 delta_qty = fill.qty
             else:
                 proceeds = money(amount - fee.total)
+                # 已实现盈亏不再用账户全仓均价：按试验预算归属分片各自的成本
+                # 在 `attribute_trial_trade` / `trial_budget_trade` 里计算（item 635）；
+                # 账务入账仍按 proceeds，口径不变。
                 account.cash = money(account.cash + proceeds)
                 position.qty_total -= fill.qty
                 position.qty_available -= fill.qty
@@ -975,7 +987,13 @@ class OrderMatcher:
                 traded_at=now,
                 match_type=match_type,
             )
-            await repo.add_trade(last_trade)
+            last_trade = await repo.add_trade(last_trade)
+            if callable(attribute_trial_trade):
+                last_trade = await attribute_trial_trade(
+                    order=order, trade=last_trade, now=now
+                )
+            if last_trade.id is not None:
+                trade_ids.append(int(last_trade.id))
             await repo.add_ledger(
                 LedgerEntry(
                     account_id=account.id,
@@ -1035,6 +1053,16 @@ class OrderMatcher:
                 await reconcile_position(
                     repo, order.account_id, order.code, position, now=now
                 )
+
+        # ---- 试验预算（item 635）：成交结算后同事务重算指标、达限只自动停用该试验 ----
+        # 放在保护联动之后：若自动停用撤销当前部分成交买单，保护腿会一并撤销。
+        notify_trial = getattr(repo, "notify_trial_settled", None)
+        if callable(notify_trial) and (
+            order.trial_budget_id is not None or trade_ids
+        ):
+            await notify_trial(
+                order=order, account=account, trade_ids=trade_ids, now=now
+            )
 
         # 成交事实回灌事件中枢（与成交同事务：不会出现「有成交没事件」）
         event = order_event(

@@ -52,10 +52,23 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: 2026-12-16 盘前承诺：commitment_add / list / cancel / reply / tools：102 → 107。
 #: 2026-12-17 成长闭环：discipline_feedback（过程证据/反例）：107 → 108。
 #: 2026-12-21 选股回测（item 581）：screen_backtest（只读选股回测 + T+N 前向收益 + 情绪分层）：108 → 109。
-EXPECTED_TOOL_COUNT = 109
+#: 2026-12-24 交易日志/反事实归因/版本化打法账本（item 634）：
+#: journal_add/journal_list/journal_get/journal_review/journal_stats/playbook_versions：109 → 115。
+#: 2026-12-24 唤醒行情流（item 630）：stream_read（按需只读最近行情流窗口/降采样/raw 短窗）：115 → 116。
+#: 2026-12-25 M3 行情流订阅（item 631）：stream_subscribe/stream_unsubscribe（租约 TTL/配额）：116 → 118。
+#: 2026-12-25 盘中回放（item 636）：intraday_replay（确定性 tick+五档回放 / 同链路撮合 / 日内指标）：118 → 119。
+#: 2026-12-25 盘中市场温度/情绪/微观结构特征（item 633）：market_temperature_get /
+#: stock_temperature_get / sector_temperature_get：119 → 122。
+#: 2026-12-25 策略试验预算（item 635）：trial_budget_create/list/get/update/pause/resume/
+#: retire/evaluate：122 → 130。
+#: 2026-12-25 策略规则 S1（item 637）：strategy_rule_create/save_draft/validate/get/list：130 → 135。
+EXPECTED_TOOL_COUNT = 135
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
+    "stream_read": ("GET", "/api/v1/market/stream"),
+    "stream_subscribe": ("POST", "/api/v1/market/stream/subscriptions"),
+    "stream_unsubscribe": ("DELETE", "/api/v1/market/stream/subscriptions"),
     "ledger_get": ("GET", "/api/v1/portfolio/ledger"),
     "session_rotate": ("POST", "/api/v1/agent/session/rotate"),
     # item 274 片 3：同形族合并后的判别参数工具
@@ -84,6 +97,10 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     # 审计缺口 #12：相对强度（个股 + 榜单同一工具的个股分支）
     "relative_strength_get": ("GET", "/api/v1/market/relative-strength/{code}"),
     "emotion_get": ("GET", "/api/v1/market/emotion"),
+    # item 633：盘中市场温度概览 / 个股微观结构 / 板块温度（只读特征快照）
+    "market_temperature_get": ("GET", "/api/v1/market/market-temperature"),
+    "stock_temperature_get": ("GET", "/api/v1/market/market-temperature/stock/{code}"),
+    "sector_temperature_get": ("GET", "/api/v1/market/market-temperature/sector/{sector_code}"),
     "limit_up_ladder_get": ("GET", "/api/v1/market/limit-up-ladder"),
     "auction_get": ("GET", "/api/v1/market/auction"),
     "auction_process_get": ("GET", "/api/v1/market/auction/process"),
@@ -137,11 +154,31 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "screen_query": ("POST", "/api/v1/analysis/screen/agent/query"),
     "screen_explain": ("POST", "/api/v1/analysis/screen/agent/explain"),
     "screen_backtest": ("POST", "/api/v1/analysis/screen/backtest"),
+    "intraday_replay": ("POST", "/api/v1/analysis/intraday-replay"),
     # 选股 S4：agent 回传一句话请求的解析结果（只转 agent 侧 REST）
     "screen_result_submit": ("POST", "/api/v1/agent/screen/requests/{request_id}/result"),
     # 执行链 S3：单事务改单 + 批量撤
     "order_replace": ("PUT", "/api/v1/order/{order_id}"),
     "order_cancel_all": ("POST", "/api/v1/order/cancel-all"),
+    # item 634：交易日志 / 事后反事实复盘 / 统计归因 / 版本化打法账本
+    "journal_add": ("POST", "/api/v1/strategy/journal"),
+    "journal_list": ("GET", "/api/v1/strategy/journal"),
+    "journal_get": ("GET", "/api/v1/strategy/journal/{journal_id}"),
+    "journal_review": ("POST", "/api/v1/strategy/journal/{journal_id}/review"),
+    "journal_stats": ("GET", "/api/v1/strategy/journal/stats"),
+    "playbook_versions": ("GET", "/api/v1/strategy/playbooks/{key}/versions"),
+    # item 637 S1：策略规则（只建规则/存草稿/校验/查，不执行交易）
+    "strategy_rule_create": ("POST", "/api/v1/strategy/rules"),
+    "strategy_rule_save_draft": (
+        "PUT",
+        "/api/v1/strategy/rules/{rule_id}/versions/{version}",
+    ),
+    "strategy_rule_validate": (
+        "POST",
+        "/api/v1/strategy/rules/{rule_id}/versions/{version}/validate",
+    ),
+    "strategy_rule_get": ("GET", "/api/v1/strategy/rules/{rule_id}"),
+    "strategy_rule_list": ("GET", "/api/v1/strategy/rules"),
 }
 
 #: 必填参数（调用时补上，其它工具全用默认值）。
@@ -158,9 +195,12 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
     "sector_members_get": {"code": "BK0475"},
     "sector_profile_get": {"code": "BK0475"},
     "sector_flow_history_get": {"code": "BK0475"},
+    "stock_temperature_get": {"code": "600519"},
+    "sector_temperature_get": {"code": "BK0475"},
     "screen_result_submit": {"request_id": "test-request", "status": "parsed"},
     "order_replace": {"order_id": 1, "price": 10.0, "qty": 100},
     "seal_snapshot_get": {"code": "002199"},
+    "stream_subscribe": {"codes": "600000"},
     "agenda_done": {"agenda_id": 1},
     "note_add": {"claim": "缩量回踩", "evidence": "stub", "confidence": 0.5},
     "wake_done": {"session_id": "test-session", "outcome": "noop"},
@@ -209,6 +249,38 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
         "where": {"field": "change_pct_1d", "op": ">", "value": 0.1},
         "forward_days": [3, 5],
     },
+    # item 634：交易日志 / 反事实归因 / 版本化打法账本
+    "journal_add": {"decision": "buy", "reason": "首板回封，冲高试仓"},
+    "journal_get": {"journal_id": 1},
+    "journal_review": {"journal_id": 1, "verdict": "right"},
+    "playbook_versions": {"key": "daban"},
+    "intraday_replay": {
+        "start_date": "2026-11-02",
+        "end_date": "2026-11-03",
+        "strategy": {"kind": "declarative", "params": {"sizing_pct": 10}},
+        "codes": ["600519"],
+    },
+    # item 635：策略试验预算
+    "trial_budget_create": {
+        "account_id": agent_uuid(1),
+        "playbook_key": "daban",
+        "name": "首板小仓试错",
+        "max_loss_per_trade": 200,
+        "max_trades_total": 10,
+    },
+    "trial_budget_get": {"budget_id": 1},
+    "trial_budget_pause": {"budget_id": 1, "reason": "回撤偏大先停"},
+    "trial_budget_resume": {"budget_id": 1, "reason": "复盘后继续试错"},
+    "trial_budget_retire": {"budget_id": 1, "reason": "结论是不适合该打法"},
+    "trial_budget_evaluate": {"budget_id": 1},
+    # item 637 S1：策略规则
+    "strategy_rule_create": {
+        "account_id": agent_uuid(1),
+        "name": "首板回封规则",
+    },
+    "strategy_rule_save_draft": {"rule_id": 1, "version": 1, "spec": {"schema_version": 1}},
+    "strategy_rule_validate": {"rule_id": 1, "version": 1},
+    "strategy_rule_get": {"rule_id": 1},
 }
 
 
@@ -264,7 +336,7 @@ async def test_catalog_read_tools_still_registered() -> None:
     """角色/打法目录读 4 个仍在注册表里（工具全放开后可见性分层下线，注册面不变）。"""
     names = set(await _tool_names())
     assert {"role_list", "role_get", "playbook_list", "playbook_get"} <= names
-    assert EXPECTED_TOOL_COUNT == 109
+    assert EXPECTED_TOOL_COUNT == 135
 
 
 async def test_all_new_tools_registered() -> None:
@@ -305,6 +377,9 @@ async def test_new_tool_calls_its_rest_endpoint(tool_name: str, calls: _Recorder
         rule_id=required.get("rule_id"),
         request_id=required.get("request_id"),
         order_id=required.get("order_id"),
+        journal_id=required.get("journal_id"),
+        budget_id=required.get("budget_id"),
+        version=required.get("version"),
     )
     assert calls.calls[-1]["method"] == method
     assert calls.calls[-1]["path"] == path
@@ -425,6 +500,39 @@ async def test_default_params(calls: _Recorder) -> None:
     assert calls.calls[-1]["params"] == {"limit": 50}
     await mcp_server.watchlist_get()
     assert calls.calls[-1]["params"] == {}
+
+
+async def test_market_temperature_params(calls: _Recorder) -> None:
+    """温度三工具：概览无参、个股默认带全窗口参数、板块只在给了 kind 时才发。"""
+    await mcp_server.market_temperature_get()
+    assert calls.calls[-1]["method"] == "GET"
+    assert calls.calls[-1]["path"] == "/api/v1/market/market-temperature"
+    assert "params" not in calls.calls[-1]
+
+    await mcp_server.stock_temperature_get(code="600519")
+    assert calls.calls[-1]["path"] == "/api/v1/market/market-temperature/stock/600519"
+    assert calls.calls[-1]["params"] == {
+        "window_seconds": 180,
+        "include_points": "true",
+        "include_relative_strength": "true",
+    }
+    await mcp_server.stock_temperature_get(
+        code="600519",
+        window_seconds=60,
+        include_points=False,
+        include_relative_strength=False,
+    )
+    assert calls.calls[-1]["params"] == {
+        "window_seconds": 60,
+        "include_points": "false",
+        "include_relative_strength": "false",
+    }
+
+    await mcp_server.sector_temperature_get(code="BK0475")
+    assert calls.calls[-1]["path"] == "/api/v1/market/market-temperature/sector/BK0475"
+    assert "params" not in calls.calls[-1]
+    await mcp_server.sector_temperature_get(code="BK0475", kind="industry")
+    assert calls.calls[-1]["params"] == {"kind": "industry"}
 
 
 async def test_relative_strength_get_branches(calls: _Recorder) -> None:
@@ -1013,6 +1121,54 @@ def test_screen_tool_descriptions_are_self_explanatory() -> None:
         assert kernel in backtest_text, f"screen_backtest 描述缺少 {kernel}"
 
 
+async def test_intraday_replay_description_is_self_explanatory() -> None:
+    """盘中回放描述要写清口径、边界、gap 与错误码，agent 不读源码也能判断该不该用。"""
+    assert "intraday_replay" in await _tool_names()
+    tools = {t.name: t for t in mcp_server.server._tool_manager.list_tools()}
+    text = tools["intraday_replay"].description or ""
+    for kernel in (
+        "只读",
+        "replay.invalid_request",
+        "replay.too_large",
+        "replay.timeout",
+        "T+1",
+        "conclusion_allowed",
+        "book.missing",
+        "kline_minute",
+        "screen_backtest",
+    ):
+        assert kernel in text, f"intraday_replay 描述缺少 {kernel}"
+
+
+async def test_intraday_replay_passes_arguments_in_body(calls: _Recorder) -> None:
+    """回放工具：必填 start/end/strategy；可选参数只传非 None。"""
+    strategy = {"kind": "declarative", "params": {"sizing_pct": 10}}
+    await mcp_server.intraday_replay(
+        start_date="2026-11-02", end_date="2026-11-03", strategy=strategy
+    )
+    call = calls.calls[-1]
+    assert call["method"] == "POST"
+    assert call["path"] == "/api/v1/analysis/intraday-replay"
+    assert call["json"] == {
+        "start_date": "2026-11-02",
+        "end_date": "2026-11-03",
+        "strategy": strategy,
+    }
+
+    await mcp_server.intraday_replay(
+        start_date="2026-11-02",
+        end_date="2026-11-03",
+        strategy=strategy,
+        codes=["sh600519"],
+        config={"initial_capital": "200000"},
+        snapshot_id="snap-1",
+    )
+    call = calls.calls[-1]
+    assert call["json"]["codes"] == ["sh600519"]
+    assert call["json"]["config"] == {"initial_capital": "200000"}
+    assert call["json"]["snapshot_id"] == "snap-1"
+
+
 async def test_screen_backtest_passes_arguments_in_body(calls: _Recorder) -> None:
     """回测工具：只把非 None 的参数写进 body，start/end 必填、默认不传的字段不出现。"""
     await mcp_server.screen_backtest(start_date="2026-11-02", end_date="2026-11-13")
@@ -1111,3 +1267,16 @@ async def test_commitment_add_omitted_params_stay_backward_compatible(calls: _Re
     assert body["required_artifacts"] == []
     assert body["cadence"] == "once"
     assert body["execution_window_seconds"] == 3600
+
+
+def test_journal_tool_descriptions_match_actual_response_fields() -> None:
+    """journal_add / journal_review 的返回字段说明要与真实响应结构一致（不存在的字段不许写）。"""
+    tools = {tool.name: tool for tool in mcp_server.server._tool_manager.list_tools()}
+    add_text = tools["journal_add"].description or ""
+    review_text = tools["journal_review"].description or ""
+    assert "fact.actual" in add_text
+    assert "fact.journal.actual" not in add_text
+    assert "fact.journal" in add_text
+    assert "fact.review" in review_text
+    assert "fact.journal" in review_text
+    assert "fact.journal_id" not in review_text

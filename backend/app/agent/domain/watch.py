@@ -41,6 +41,10 @@
 
 - `stock`（6 位代码）：`price` / `change_pct` / `limit_up` / `limit_down` /
   `volume_ratio`（量比，multiple：`2.0` 表示 2 倍）；
+  以及 M3 行情流指标（需 agent 持有覆盖它的订阅租约，由 3s ring 计算）：
+  `ret_30s` / `ret_60s` / `window_return`（比例）、`volume_delta`（手/股增量）、
+  `volume_surge_ratio`（近 60s 量 / 前 60s 量，倍数）、`book_imbalance`（-1..1）、
+  `spread_bps`（基点）；
 - `index`（`sh` / `sz` / `cyb` / `kc50` / `bj50` / `hs300`）：`price` / `change_pct`；
 - `breadth`（`market`，全市场涨跌家数）：`advancing_count` / `declining_count` /
   `limit_up_count` / `limit_down_count` / `broken_board_count`。
@@ -55,7 +59,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
@@ -82,6 +86,16 @@ BREADTH_TARGET_ALIASES: frozenset[str] = frozenset({BREADTH_TARGET, "breadth"})
 #: 广度目标的中文名
 BREADTH_LABEL = "全市场"
 
+#: M3 行情流指标（与 marketdata `STREAM_WATCH_METRICS` 同口径；见 quote_stream_signals）
+STREAM_METRICS: tuple[str, ...] = (
+    "ret_30s",
+    "ret_60s",
+    "window_return",
+    "volume_delta",
+    "volume_surge_ratio",
+    "book_imbalance",
+    "spread_bps",
+)
 #: 个股阈值条件可用指标（`volume_ratio` 是量比 multiple，2.0 = 2 倍）
 STOCK_METRICS: tuple[str, ...] = (
     "price",
@@ -89,6 +103,7 @@ STOCK_METRICS: tuple[str, ...] = (
     "limit_up",
     "limit_down",
     "volume_ratio",
+    *STREAM_METRICS,
 )
 #: 指数条件可用指标（指数没有涨跌停价）
 INDEX_METRICS: tuple[str, ...] = ("price", "change_pct")
@@ -107,6 +122,7 @@ CONDITION_METRICS: tuple[str, ...] = (
     "limit_up",
     "limit_down",
     "volume_ratio",
+    *STREAM_METRICS,
     "advancing_count",
     "declining_count",
     "limit_up_count",
@@ -219,8 +235,9 @@ class WatchSubject:
         *,
         volume_ratio: Decimal | None = None,
         events: frozenset[WatchEvent] = frozenset(),
+        stream: Mapping[str, Decimal | None] | None = None,
     ) -> WatchSubject:
-        """个股行情 + 可选的量比 / 事件 → 统一快照。"""
+        """个股行情 + 可选的量比 / 事件 / 行情流指标 → 统一快照。"""
         return cls(
             code=quote.code,
             name=quote.name,
@@ -232,9 +249,52 @@ class WatchSubject:
                 "limit_up": quote.limit_up,
                 "limit_down": quote.limit_down,
                 "volume_ratio": volume_ratio,
+                **(dict(stream) if stream else {}),
             },
             events=frozenset(events),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class WatchStreamSnapshot:
+    """行情流快照（3s ring 评估结果；由 `agent/infrastructure/watch_stream.py` 组装）。
+
+    `status`：`ok`（新鲜可用）/ `stale`（超过新鲜度阈值）/ `no_data`（ring 无该票）/
+    `disabled`（流信号关闭）/ `unavailable`（流未启用或服务端无订阅表）/
+    `no_subscription`（本 agent 无覆盖该条目的活跃租约）。
+    只有 `ok` 的流指标并入 WatchSubject；其余不补 0、不伪造信号。
+    """
+
+    code: str
+    subscribed: bool
+    status: str
+    source: str | None = None
+    as_of: datetime | None = None
+    age_seconds: float | None = None
+    price: Decimal | None = None
+    change_pct: Decimal | None = None
+    metrics: Mapping[str, Decimal | None] = field(default_factory=dict)
+    gaps: tuple[str, ...] = ()
+    signals: tuple[Mapping[str, Any], ...] = ()
+
+    @property
+    def usable(self) -> bool:
+        return self.status == "ok"
+
+    def payload(self) -> dict[str, Any]:
+        return {
+            "source": self.source,
+            "status": self.status,
+            "subscribed": self.subscribed,
+            "as_of": None if self.as_of is None else self.as_of.isoformat(),
+            "age_seconds": self.age_seconds,
+            "metrics": {
+                name: (None if value is None else str(value))
+                for name, value in self.metrics.items()
+            },
+            "signals": [dict(signal) for signal in self.signals],
+            "gaps": list(self.gaps),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -402,6 +462,63 @@ def condition_metrics(item: WatchItem) -> frozenset[str]:
         if isinstance(condition, Mapping) and "metric" in condition:
             names.add(str(condition.get("metric", "")).strip())
     return frozenset(names)
+
+
+def stream_condition_metrics(item: WatchItem) -> tuple[str, ...]:
+    """该 watch 用到的行情流指标（保条件顺序；空 = 不依赖流，不受订阅/流状态影响）。"""
+    seen: list[str] = []
+    for condition in item.conditions or ():
+        if not isinstance(condition, Mapping) or "metric" not in condition:
+            continue
+        metric = str(condition.get("metric", "")).strip()
+        if metric in STREAM_METRICS and metric not in seen:
+            seen.append(metric)
+    return tuple(seen)
+
+
+def apply_stream_snapshot(
+    subject: WatchSubject | None,
+    snapshot: WatchStreamSnapshot | None,
+    *,
+    code: str,
+    name: str,
+    at: datetime,
+    events: frozenset[WatchEvent] = frozenset(),
+) -> WatchSubject | None:
+    """把 `ok` 的行情流快照并入个股快照；陈旧/缺数据/未订阅不改动（不补 0）。
+
+    没有行情报价（`subject is None`）但有可用流快照（含价格）时，用流快照的
+    `price/change_pct` 构造个股快照——ring 本身就是行情来源。
+    """
+    if snapshot is None or not snapshot.usable:
+        return subject
+    stream_values = {
+        key: value for key, value in snapshot.metrics.items() if value is not None
+    }
+    if subject is not None:
+        if subject.code != code:
+            return subject
+        return replace(
+            subject,
+            counts={**dict(subject.counts), **stream_values},
+        )
+    if snapshot.price is None or snapshot.price <= 0:
+        return subject
+    return WatchSubject(
+        code=code,
+        name=name,
+        kind=WatchTargetKind.STOCK,
+        as_of=snapshot.as_of or at,
+        price=snapshot.price,
+        change_pct=snapshot.change_pct,
+        counts={
+            "limit_up": None,
+            "limit_down": None,
+            "volume_ratio": None,
+            **stream_values,
+        },
+        events=frozenset(events),
+    )
 
 
 def condition_events(item: WatchItem) -> frozenset[WatchEvent]:

@@ -31,7 +31,17 @@ import type {
   TradeItem,
   TriggerItem,
 } from "@/lib/types";
-import type { AgentMemoryFileDetail, AgentSessionDigests } from "@/lib/user-auth";
+import type { AgentCapabilityUpgrade, AgentMemoryFileDetail, AgentSessionDigests } from "@/lib/user-auth";
+import type {
+  JournalDetailFact,
+  JournalListFact,
+  JournalStatsFact,
+} from "@/lib/journal-types";
+import type {
+  TrialBudgetDetailFact,
+  TrialBudgetListFact,
+  TrialBudgetListParams,
+} from "@/lib/trial-budget-types";
 
 export class AdminApiError extends Error {
   status: number;
@@ -928,6 +938,14 @@ export function listAdminAgentRuns(agentId: AgentId, page = 1, pageSize = 20) {
     count: number;
     pagination: PaginationMeta;
   }>("GET", `/admin/agents/${agentId}/runs?page=${page}&page_size=${pageSize}`);
+}
+
+export function getAdminAgentCapabilityUpgrades(agentId: AgentId) {
+  return adminRequest<{
+    agent_id: AgentId;
+    items: AgentCapabilityUpgrade[];
+    count: number;
+  }>("GET", `/admin/agents/${agentId}/capability-upgrades`);
 }
 
 export function getAdminAgentCost(agentId: AgentId, days = 7) {
@@ -2553,6 +2571,87 @@ export function updateAdminPlaybook(
     "PUT",
     `/strategy/playbooks/${encodeURIComponent(key)}`,
     input
+  );
+}
+
+/* ---------------- 交易日志（只读，docs/trade-journal.md） ---------------- */
+
+export interface AdminJournalListParams {
+  agent_id?: string;
+  decision?: string;
+  code?: string;
+  playbook_key?: string;
+  setup?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export function listAdminJournals(params?: AdminJournalListParams) {
+  const search = new URLSearchParams();
+  if (params?.agent_id) search.set("agent_id", params.agent_id);
+  if (params?.decision) search.set("decision", params.decision);
+  if (params?.code) search.set("code", params.code);
+  if (params?.playbook_key) search.set("playbook_key", params.playbook_key);
+  if (params?.setup) search.set("setup", params.setup);
+  if (params?.limit != null) search.set("limit", String(params.limit));
+  if (params?.offset != null) search.set("offset", String(params.offset));
+  const query = search.toString();
+  return adminRequest<StrategyEnvelope<JournalListFact>>(
+    "GET",
+    `/strategy/journal${query ? `?${query}` : ""}`
+  );
+}
+
+export function getAdminJournal(journalId: number) {
+  return adminRequest<StrategyEnvelope<JournalDetailFact>>(
+    "GET",
+    `/strategy/journal/${journalId}`
+  );
+}
+
+export function getAdminJournalStats(params?: {
+  by?: string;
+  min_sample?: number;
+  agent_id?: string;
+  code?: string;
+  playbook_key?: string;
+}) {
+  const search = new URLSearchParams();
+  if (params?.by) search.set("by", params.by);
+  if (params?.min_sample != null) {
+    search.set("min_sample", String(params.min_sample));
+  }
+  if (params?.agent_id) search.set("agent_id", params.agent_id);
+  if (params?.code) search.set("code", params.code);
+  if (params?.playbook_key) search.set("playbook_key", params.playbook_key);
+  const query = search.toString();
+  return adminRequest<StrategyEnvelope<JournalStatsFact>>(
+    "GET",
+    `/strategy/journal/stats${query ? `?${query}` : ""}`
+  );
+}
+
+/* ---------------- 策略试验预算（只读，docs/trial-budget.md） ---------------- */
+
+export function listAdminTrialBudgets(params?: TrialBudgetListParams) {
+  const search = new URLSearchParams();
+  if (params?.account_id) search.set("account_id", params.account_id);
+  if (params?.agent_id) search.set("agent_id", params.agent_id);
+  if (params?.playbook_key) search.set("playbook_key", params.playbook_key);
+  if (params?.status) search.set("status", params.status);
+  if (params?.limit != null) search.set("limit", String(params.limit));
+  if (params?.offset != null) search.set("offset", String(params.offset));
+  const query = search.toString();
+  return adminRequest<StrategyEnvelope<TrialBudgetListFact>>(
+    "GET",
+    `/strategy/trial-budgets${query ? `?${query}` : ""}`
+  );
+}
+
+export function getAdminTrialBudget(budgetId: number) {
+  return adminRequest<StrategyEnvelope<TrialBudgetDetailFact>>(
+    "GET",
+    `/strategy/trial-budgets/${budgetId}`
   );
 }
 

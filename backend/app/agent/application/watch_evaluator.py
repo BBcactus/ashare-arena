@@ -9,6 +9,10 @@
   超过 `MAX_QUOTE_AGE_SECONDS`）不当事实使用，只记 gap；
 - **只发一次**：`on_trigger="once"` 的 watch 首次命中后把 `expires_at` 置为本次评估
   时刻（命中即自过期），下一轮直接跳过——与 `dedupe_key` 同处一个事务，不会「发了没标」。
+- **M3 行情流条件**：条件里用到流指标（`ret_30s` 等）的 watch 才走 `WatchStreamPort`
+  （3s ring + 订阅租约），按 `watch_item_id` 逐条组装快照（不同 agent 的租约互不串用）；
+  命中仍发同一条 `market.watch_hit`，但去重键带信号桶（`stream:{kinds}:{bucket}`），
+  冷却期过后同一条件可再次命中——普通 watch 的「每事件每日一次」语义不变。
 
 两类来源都评估：`source=agent` 是 agent 自己的观察池；`source=user` 是用户在自选页
 建的提醒（阈值由用户给，agent 只负责把它当事实转成事件、定向唤醒自己）——
@@ -29,24 +33,34 @@ from app.agent.domain.ports import (
     WatchPoolPort,
     WatchQuotePort,
     WatchSealPort,
+    WatchStreamPort,
     WatchVolumeRatioPort,
 )
 from app.agent.domain.watch import (
     POOL_EVENTS,
     SEAL_EVENTS,
     WatchEvent,
+    WatchHit,
     WatchPoolState,
     WatchQuote,
     WatchSealPoint,
+    WatchStreamSnapshot,
     WatchSubject,
     WatchTargetKind,
+    apply_stream_snapshot,
     condition_events,
     condition_metrics,
+    evaluate_subject,
     evaluate_subjects,
     is_expired,
     pool_events,
     seal_ratio_drop,
+    stream_condition_metrics,
     watch_target_kind,
+)
+from app.marketdata.domain.quote_stream_signals import (
+    cooldown_bucket,
+    required_signal_kinds,
 )
 from app.marketdata.domain.trading_days import is_trading_day
 from app.shared.events.application.publish import PublishEvent
@@ -110,6 +124,10 @@ class EvaluateWatches:
     volume_ratios: WatchVolumeRatioPort | None = None
     pools: WatchPoolPort | None = None
     seals: WatchSealPort | None = None
+    #: M3 行情流信号端口可选：只有条件用了流指标的 watch 才会调用；未装配记 gap
+    streams: WatchStreamPort | None = None
+    #: 流条件命中的冷却桶宽度（与 marketdata `quote_stream_signal_cooldown_seconds` 同值）
+    stream_cooldown_seconds: int = 60
 
     async def execute(
         self, *, now: datetime | None = None, force: bool = False
@@ -184,13 +202,29 @@ class EvaluateWatches:
         stock_subjects = self._stock_subjects(
             stock_items, quote_map, ratios, pool_states, seal_points, as_of
         )
+        # M3：只有条件里用到流指标的 watch 才查行情流；按 item 组装，租约按 agent 隔离
+        stream_items = {
+            item.id: item for item in stock_items if stream_condition_metrics(item)
+        }
+        stream_snapshots = self._stream_snapshots(stream_items, as_of, result.gaps)
+        plain_stock_items = [item for item in stock_items if item.id not in stream_items]
         hits = (
-            evaluate_subjects(stock_items, stock_subjects, at=as_of)
+            evaluate_subjects(plain_stock_items, stock_subjects, at=as_of)
+            + self._evaluate_stream_items(
+                list(stream_items.values()),
+                stock_subjects,
+                quote_map,
+                pool_states,
+                seal_points,
+                stream_snapshots,
+                as_of,
+            )
             + evaluate_subjects(index_items, index_map, at=as_of)
             + evaluate_subjects(breadth_items, breadth_map, at=as_of)
         )
         result.hits = len(hits)
         if not hits:
+            result.gaps = list(dict.fromkeys(result.gaps))
             return result
 
         by_id = {item.id: item for item in active}
@@ -198,40 +232,56 @@ class EvaluateWatches:
         publisher = PublishEvent(self.events)
         for hit in hits:
             fired = by_id.get(hit.watch_item_id)
+            snapshot = stream_snapshots.get(hit.watch_item_id)
+            stream_metrics = (
+                stream_condition_metrics(fired)
+                if fired is not None and snapshot is not None
+                else ()
+            )
+            dedupe_key = (
+                f"watch_hit:{hit.agent_id}:{hit.watch_item_id}:"
+                f"{hit.code}:{day}:{hit.trigger.value}"
+            )
+            if stream_metrics:
+                kinds = ",".join(sorted(required_signal_kinds(stream_metrics)))
+                bucket = cooldown_bucket(as_of, self.stream_cooldown_seconds)
+                dedupe_key = f"{dedupe_key}:stream:{kinds}:{bucket}"
+            payload: dict[str, Any] = {
+                "watch_item_id": hit.watch_item_id,
+                "agent_id": hit.agent_id,
+                # 定向：只唤醒 watch 的 owner（security.md 防越权/防刷屏）
+                "target_agent_id": hit.agent_id,
+                "code": hit.code,
+                "name": hit.name,
+                # 目标类型：agent 一眼分清是个股、指数还是全市场涨跌家数
+                "subject_kind": hit.kind.value,
+                "trigger": hit.trigger.value,
+                # 本次命中的全部事件（纯阈值/涨跌停为空数组）
+                "events": sorted(event.value for event in hit.events),
+                "price": str(hit.price) if hit.price is not None else None,
+                "change_pct": (
+                    str(hit.change_pct) if hit.change_pct is not None else None
+                ),
+                # 命中指标快照（广度目标带家数；流指标也在这里），不用 agent 再查一次
+                "metrics": {
+                    name: str(value) for name, value in hit.metrics.items()
+                },
+                # 条件快照：事件要能自解释「凭什么算异动」，不能只留一个 trigger
+                "conditions": list(fired.conditions) if fired else [],
+                "as_of": to_beijing_iso(hit.as_of),
+                "triggered_at": to_beijing_iso(as_of),
+            }
+            if stream_metrics and snapshot is not None:
+                payload["stream"] = snapshot.payload()
+                payload["source"] = snapshot.source
+                payload["gaps"] = list(snapshot.gaps)
             receipt = await publisher.execute(
                 NewEvent(
                     type=WATCH_HIT_EVENT,
                     subject_type="watch_item",
                     subject_id=str(hit.watch_item_id),
-                    payload={
-                        "watch_item_id": hit.watch_item_id,
-                        "agent_id": hit.agent_id,
-                        # 定向：只唤醒 watch 的 owner（security.md 防越权/防刷屏）
-                        "target_agent_id": hit.agent_id,
-                        "code": hit.code,
-                        "name": hit.name,
-                        # 目标类型：agent 一眼分清是个股、指数还是全市场涨跌家数
-                        "subject_kind": hit.kind.value,
-                        "trigger": hit.trigger.value,
-                        # 本次命中的全部事件（纯阈值/涨跌停为空数组）
-                        "events": sorted(event.value for event in hit.events),
-                        "price": str(hit.price) if hit.price is not None else None,
-                        "change_pct": (
-                            str(hit.change_pct) if hit.change_pct is not None else None
-                        ),
-                        # 命中指标快照（广度目标带家数），不用 agent 再查一次
-                        "metrics": {
-                            name: str(value) for name, value in hit.metrics.items()
-                        },
-                        # 条件快照：事件要能自解释「凭什么算异动」，不能只留一个 trigger
-                        "conditions": list(fired.conditions) if fired else [],
-                        "as_of": to_beijing_iso(hit.as_of),
-                        "triggered_at": to_beijing_iso(as_of),
-                    },
-                    dedupe_key=(
-                        f"watch_hit:{hit.agent_id}:{hit.watch_item_id}:"
-                        f"{hit.code}:{day}:{hit.trigger.value}"
-                    ),
+                    payload=payload,
+                    dedupe_key=dedupe_key,
                     origin="rule",
                     severity=severity_of(WATCH_HIT_EVENT),
                     as_of=hit.as_of,
@@ -240,11 +290,85 @@ class EvaluateWatches:
             )
             if receipt.created:
                 result.published += 1
+            elif stream_metrics:
+                # 命中但被冷却桶去重（或同键已有事件）：可观测跳过原因
+                result.gaps.append(f"watch.stream:{hit.code}:cooldown")
             if fired is not None and fired.on_trigger is WatchOnTrigger.ONCE:
                 # 命中即自过期；写与事件同一事务（`events.commit()`）落库
                 await self.repo.mark_watch_fired(hit.watch_item_id, as_of)
         await self.events.commit()
+        result.gaps = list(dict.fromkeys(result.gaps))
         return result
+
+    def _stream_snapshots(
+        self,
+        stream_items: dict[int, WatchItem],
+        as_of: datetime,
+        gaps: list[str],
+    ) -> dict[int, WatchStreamSnapshot]:
+        """按 watch 条目取行情流快照；未装配 / 失败记 gap，不补 0。"""
+        if not stream_items:
+            return {}
+        if self.streams is None:
+            gaps.append("watch.stream:unavailable")
+            return {}
+        snapshots: dict[int, WatchStreamSnapshot] = {}
+        for item_id, item in stream_items.items():
+            try:
+                snapshot = self.streams.snapshot(
+                    item.code,
+                    at=as_of,
+                    agent_id=item.agent_id,
+                    watch_item_id=item.id,
+                    metrics=stream_condition_metrics(item),
+                )
+            except DomainError as exc:
+                gaps.append(f"watch.stream:{exc.code}")
+                continue
+            snapshots[item_id] = snapshot
+            gaps.extend(snapshot.gaps)
+        return snapshots
+
+    def _evaluate_stream_items(
+        self,
+        items: list[WatchItem],
+        stock_subjects: dict[str, WatchSubject],
+        quote_map: dict[str, WatchQuote],
+        pool_states: dict[str, WatchPoolState],
+        seal_points: dict[str, list[WatchSealPoint]],
+        snapshots: dict[int, WatchStreamSnapshot],
+        as_of: datetime,
+    ) -> list[WatchHit]:
+        """流条件条目逐条组装快照（不同 agent 的租约 / 状态不串用）。"""
+        hits: list[WatchHit] = []
+        for item in items:
+            code = item.code
+            quote = quote_map.get(code)
+            name = item.name or (quote.name if quote is not None else "")
+            base = stock_subjects.get(code)
+            if base is None:
+                events: set[WatchEvent] = set()
+                state = pool_states.get(code)
+                if state is not None:
+                    events.update(pool_events(state))
+                if seal_ratio_drop(seal_points.get(code, ()), at=as_of):
+                    events.add(WatchEvent.SEAL_RATIO_DROP)
+            else:
+                events = set(base.events)
+            subject = apply_stream_snapshot(
+                base,
+                snapshots.get(item.id),
+                code=code,
+                name=name,
+                at=as_of,
+                events=frozenset(events),
+            )
+            if subject is None:
+                continue
+            hit = evaluate_subject(item, subject, at=as_of)
+            if hit is not None:
+                hits.append(hit)
+        return hits
 
     def _stock_subjects(
         self,
