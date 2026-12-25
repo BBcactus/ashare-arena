@@ -57,9 +57,11 @@ from app.competition.application.contests import (
     UpdateContest,
     WithdrawContest,
     _live_rank_key,
+    _validated_amount,
 )
 from app.competition.domain.models import Contest, ContestStatus, Duration
 from app.competition.infrastructure.adapters import SqlAgentDirectory
+from app.competition.infrastructure.models import Contest as ContestRow
 from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.core.config import settings
 from app.marketdata.domain.trading_days import previous_trading_day
@@ -1532,6 +1534,74 @@ async def test_amount_input_rejects_beyond_fen_precision() -> None:
                     initial_capital=Decimal("100000.001"),
                 )
         assert exc3.value.code == "contest.amount_precision"
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+# ------------------ 五轮评审 P3-1：有限大金额必须 422，不许漏 InvalidOperation
+
+
+async def test_amount_input_huge_finite_value_rejected_not_crash() -> None:
+    """`entry_fee=1e30` 必须 422 `contest.amount_invalid`，不许裸抛 InvalidOperation。
+
+    旧实现把 quantize 放在 try 外：`Decimal("1E+30")` 过 `is_finite()`，但
+    quantize(0.01) 需要 33 位有效数字 > decimal 上下文精度 28，`InvalidOperation`
+    直接漏出用例 → 500（评审 P3-1）。`1E+20` 能量化但超出 `Numeric(18,2)`
+    的记账范围（整数部分最多 16 位），过去要等落库才炸 DataError——同为 500。
+    先校记账上界再 quantize，两类超大有限值统一按 422 拒。
+    """
+    with pytest.raises(InvalidArgument) as exc:
+        _validated_amount(1e30, field="报名费")
+    assert exc.value.code == "contest.amount_invalid"
+    with pytest.raises(InvalidArgument) as exc2:
+        _validated_amount(Decimal("1E+20"), field="初始资金")
+    assert exc2.value.code == "contest.amount_invalid"
+    # 上界内的大值不误伤：9999999999999999.99 恰好是列能存的最大值（16 位整数）。
+    assert _validated_amount(
+        Decimal("9999999999999999.99"), field="奖金池"
+    ) == Decimal("9999999999999999.99")
+
+
+# ------------------ 五轮评审 P3-2：回执必须真读回库行，不吃身份映射
+
+
+class _ReceiptDriftRepo(SqlContestRepository):
+    """save_contest 后强引用行对象、再用裸 SQL 把库行 entry_fee 改成 99.99。
+
+    模拟入口变宽或库端改写（P3-2 里回执承诺要防的正是要来的情形）。强引用是
+    关键：身份映射只存弱引用，行对象平时随建随弃，`get_contest` 的 `session.get`
+    恰好在对象被回收后重发 SELECT——「读回持久化行」碰巧成立，却是 GC 时序巧合，
+    不是设计保证。同会话只要有任何一方还攥着这行（同请求的其它取数就是常态），
+    旧实现就命中身份映射、不发 SQL，返回内存里的 88.88——假读回。修后走
+    `get_contest_refreshed`（新 SELECT + populate_existing，与 F-A4
+    `get_entry_refreshed` 同口径），回执无条件取库值 99.99。
+    """
+
+    async def save_contest(self, contest: Contest) -> None:
+        await super().save_contest(contest)
+        self.held_row = await self.session.get(ContestRow, contest.id)
+        await self.session.execute(
+            text("UPDATE contest SET entry_fee = 99.99 WHERE id = :c"),
+            {"c": contest.id},
+        )
+
+
+async def test_create_contest_receipt_reads_persisted_row_not_identity_map() -> None:
+    """行对象在会话内仍存活时，回执取库值而不是内存值——真读回（评审 P3-2）。"""
+    tag = f"fap32-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        async with session_scope() as session:
+            payload = await CreateContest(_ReceiptDriftRepo(session)).execute(
+                name=tag,
+                start_date=now_cn().date(),
+                entry_fee=Decimal("88.88"),
+            )
+        contest_id = payload["id"]
+        assert payload["entry_fee"] == "99.99", (
+            "回执必须等于库里存的值：返回 88.88 说明 get_contest 命中了身份映射"
+            "（session.get 不发 SQL），「看到的=库里存的」只是口头承诺"
+        )
     finally:
         await _cleanup(tag, [contest_id] if contest_id else [])
 

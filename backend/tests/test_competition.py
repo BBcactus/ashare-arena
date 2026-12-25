@@ -109,6 +109,10 @@ class FakeContestRepo:
     async def get_contest(self, contest_id: int) -> Contest | None:
         return self.contests.get(contest_id)
 
+    async def get_contest_refreshed(self, contest_id: int) -> Contest | None:
+        # Fake 的内存 dict 就是「库」：重读等价于读，无需绕过身份映射。
+        return self.contests.get(contest_id)
+
     async def get_contest_for_update(self, contest_id: int) -> Contest | None:
         # 单进程 Fake 没有真行锁；测试串行调用，语义等价于「读当前已提交值」。
         return self.contests.get(contest_id)

@@ -174,6 +174,10 @@ def _validate_prize_split(prize_split: list[float], *, existing_tiers: int = 0) 
         )
 
 
+# 金额列 `AMOUNT = Numeric(18,2)` 的可记账上界：整数部分 16 位（评审 P3-1）。
+_MAX_ACCOUNTABLE = Decimal("1E16")
+
+
 def _validated_amount(value: object, *, field: str) -> Decimal:
     """金额输入必须落进存储精度 `AMOUNT = Numeric(18,2)`（四轮补单 P2）。
 
@@ -181,6 +185,11 @@ def _validated_amount(value: object, *, field: str) -> Decimal:
     的是内存 Decimal——「看到的金额」与「存下的金额」可能不是一个数。入口统一
     改精确口径：小数位超过 2 位直接 422（不静默舍入，钱不让数据库改写法），
     合格值归一到分位量化（100.1 → 100.10，值不变、形态进库即所见）。
+
+    五轮评审 P3-1：`1e30` 这类有限大值过去在 quantize 处裸抛 `InvalidOperation`
+    （33 位有效数字 > decimal 上下文精度 28）变 500；`1e20` 能量化却超出列容量，
+    落库才炸 DataError——同为 500。先校记账上界再 quantize，且 quantize 也在
+    try 内，两类统一按 422 `contest.amount_invalid` 拒。
     """
     try:
         amount = Decimal(str(value))
@@ -190,7 +199,18 @@ def _validated_amount(value: object, *, field: str) -> Decimal:
         ) from exc
     if not amount.is_finite():
         raise InvalidArgument(f"{field}必须是有限数字", code="contest.amount_invalid")
-    quantized = amount.quantize(Decimal("0.01"))
+    # Numeric(18,2)：整数部分最多 16 位，可记账上界 10^16−0.01；界外连量化都不必做。
+    if abs(amount) >= _MAX_ACCOUNTABLE:
+        raise InvalidArgument(
+            f"{field}超出可记账金额范围（Numeric(18,2)，< 10^16）：{amount}",
+            code="contest.amount_invalid",
+        )
+    try:
+        quantized = amount.quantize(Decimal("0.01"))
+    except (InvalidOperation, ValueError) as exc:
+        raise InvalidArgument(
+            f"{field}无法量化到分位（{amount}）", code="contest.amount_invalid"
+        ) from exc
     if quantized != amount:
         # 按数值判定而非写法判定：100.500 只是尾零写法，归一放行；100.005 是真实的
         # 亚分位金额，落库必被舍入，直接拒。
@@ -271,10 +291,14 @@ class CreateContest:
         )
         await self.repo.save_contest(created)
         await self.repo.commit()
-        # 回执读回持久化行（补单 P2）：金额不再从内存对象抄——「看到的 = 库里存的」
-        # 从口头承诺变成可测承诺（入口已按分位量化，这里防的是未来入口再变宽）。
+        # 回执 = 真读回（五轮评审 P3-2）：`get_contest` 走 `session.get`，命中身份
+        # 映射就不发 SQL、返回内存对象——`expire_on_commit=False` 下只要该行还被
+        # 会话强引用着，库端改写就看不见；过去「恰好读到库值」是行对象被 GC、
+        # 弱引用映射条目失效的巧合，不是保证。改用 `get_contest_refreshed`
+        # （新 SELECT + populate_existing，与 F-A4 `get_entry_refreshed` 同口径），
+        # 「看到的 = 库里存的」才无条件成立（防入口变宽 / 库端改写）。
         stored = (
-            await self.repo.get_contest(created.id)
+            await self.repo.get_contest_refreshed(created.id)
             if created.id is not None
             else None
         )

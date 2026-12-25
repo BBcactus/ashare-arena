@@ -138,6 +138,16 @@ class ContestRepositoryPort(Protocol):
     async def create_contest(self, contest: Contest) -> Contest: ...
     async def get_contest(self, contest_id: int) -> Contest | None: ...
 
+    async def get_contest_refreshed(self, contest_id: int) -> Contest | None:
+        """绕过身份映射重读赛事行（新查询 + `populate_existing`，不加行锁）。
+
+        `get_contest` 走 `session.get`：同会话内该行对象还存活（含被别处强引用）
+        就直接命中、不发 SQL，`expire_on_commit=False` 下拿到的是内存副本而不是
+        库值。回执类「读回持久化行」的用途必须走本方法（评审 P3-2，与
+        `get_entry_refreshed`（F-A4）同口径）。
+        """
+        ...
+
     async def get_contest_for_update(self, contest_id: int) -> Contest | None:
         """锁读赛事行（`SELECT ... FOR UPDATE`），锁持有到事务提交。
 

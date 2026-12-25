@@ -155,6 +155,18 @@ class SqlContestRepository:
         row = await self.session.get(ContestRow, contest_id)
         return _contest(row) if row is not None else None
 
+    async def get_contest_refreshed(self, contest_id: int) -> Contest | None:
+        # 同 get_entry_refreshed（评审 P3-2）：`session.get` 命中身份映射就不发
+        # SELECT，`expire_on_commit=False` 下返回的是内存副本；必须新查询 +
+        # populate_existing 才拿到库值。不加行锁——串行化由调用方自己决定。
+        stmt = (
+            select(ContestRow)
+            .where(ContestRow.id == contest_id)
+            .execution_options(populate_existing=True)
+        )
+        row = (await self.session.execute(stmt)).scalar_one_or_none()
+        return _contest(row) if row is not None else None
+
     async def get_contest_for_update(self, contest_id: int) -> Contest | None:
         """锁读赛事行（`FOR UPDATE` + `populate_existing`，锁持有到事务提交）。
 
