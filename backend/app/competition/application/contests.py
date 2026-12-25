@@ -2501,6 +2501,21 @@ class SettleContest:
             return end_date
         return offline_previous_trading_day(end_date)
 
+    def _safe_expected_final_date(
+        self, end_date: date
+    ) -> tuple[date | None, str | None]:
+        """`_expected_final_date` 的结构化版本（四轮评审 F-A11）。
+
+        离线休市表坏/覆盖越界时 `previous_trading_day` 抛 ValueError。`_load_calendar`
+        已在 `end_date < today` 分支捕获它，但 `end_date >= today` 直接返回日历，
+        调用方再裸算 expected 就会把 ValueError 裸抛成 500——归档补偿与结算主路径
+        两处都这样。这里统一转 `(None, 原因)`，由调用方决定记 gap 继续还是 409。
+        """
+        try:
+            return self._expected_final_date(end_date), None
+        except ValueError as exc:
+            return None, f"{type(exc).__name__}: {exc}"[:200]
+
     def _waiver_expected_fields(self, end_date: date) -> dict[str, object]:
         """豁免留痕里的「应发奖日」（第三轮 N1）：expected 按离线休市表独立算，不依赖日历。
 
@@ -2802,8 +2817,21 @@ class SettleContest:
                     )
                 else:
                     assert cal is not None
-                    expected = self._expected_final_date(stored.end_date)
-                    if final_date < expected:
+                    expected, expected_err = self._safe_expected_final_date(
+                        stored.end_date
+                    )
+                    if expected is None:
+                        # F-A11：离线表算不出赛末日——归档重放不 500，记 gap 继续收口
+                        # （重放的职责是补事实，日历断不了归档收口的路，见 roadmap #31）。
+                        gaps.append("settlement.expected_date_unavailable")
+                        logger.warning(
+                            "归档重放无法按离线休市表算出赛末交易日 contest=%s "
+                            "end_date=%s: %s",
+                            contest_id,
+                            stored.end_date,
+                            expected_err,
+                        )
+                    elif final_date < expected:
                         gaps.append("settlement.final_day_snapshot_missing")
                         logger.warning(
                             "归档重放按非赛末冻结日收口 contest=%s end_date=%s "
@@ -2876,7 +2904,20 @@ class SettleContest:
                         )
                 if waiver_kind != "calendar_unknown":
                     assert cal is not None
-                    expected = self._expected_final_date(stored.end_date)
+                    expected, expected_err = self._safe_expected_final_date(
+                        stored.end_date
+                    )
+                    if expected is None:
+                        # F-A11：主结算路径算不出赛末日 → 结构化 409（不裸 ValueError）。
+                        raise Conflict(
+                            "无法按离线休市表算出赛末最后一个交易日，拒绝结算",
+                            code="settlement.expected_date_unavailable",
+                            detail={
+                                "contest_id": contest_id,
+                                "end_date": stored.end_date.isoformat(),
+                                "reason": expected_err,
+                            },
+                        )
                     # G5：只有「最新快照日 != expected」的合格报名才受末日错误影响。
                     missing_entries = sum(
                         1
