@@ -587,7 +587,9 @@ async def test_disabled_user_cannot_login_or_load():
     )
     with pytest.raises(Forbidden) as login:
         await _login(repo).execute(username="awu", password="12345678")
-    assert login.value.code == "auth.user_disabled"
+    # BF2：停用账号口令正确也统一回 bad_credentials（与未知用户/错口令同码同文案）
+    assert login.value.code == "auth.bad_credentials"
+    assert login.value.message == "用户名或口令不对"
     with pytest.raises(Forbidden):
         await load_user(repo, user.principal_id)
 
@@ -832,7 +834,8 @@ async def test_admin_disable_then_login_is_refused():
     login = _login(repo)
     with pytest.raises(Forbidden) as exc:
         await login.execute(username="awu", password="original-pass")
-    assert exc.value.code == "auth.user_disabled"
+    # BF2：登录面不再区分「已停用」，与未知用户名/错口令同码
+    assert exc.value.code == "auth.bad_credentials"
 
     with pytest.raises(InvalidArgument) as exc:
         await SetUserStatus(repo).execute(user.id, status="deleted")

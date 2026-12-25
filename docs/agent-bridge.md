@@ -2,7 +2,7 @@
 title: Agent Bridge 桥接层
 aliases: [Agent Bridge, 桥接层]
 status: stable
-updated: 2026-12-20
+updated: 2026-12-25
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent, backend/app/identity]
 ---
@@ -101,6 +101,7 @@ listener 认领后**不再自己拼消息**（不调 start_message/chunk/finish�
 
 - 写：`POST /agent/turns/{batch_id}/events`，`source_event_id` 幂等（重发不重复写，序号可留洞）。
 - 读：`GET /agent/turns/{batch_id}/events`（SSE）按 `sequence` 回放后 live tail，支持 `Last-Event-ID` 续传；`done|error` 后发 `event: end` 关流。
+- 流式端点的身份复查（`/chat/stream`、`/turns/{batch_id}/events`）不止比对凭证水位：用户 JWT 建的流每 30 秒同时复查 **agent 终态**（管理员停用 → `auth_revoked code=agent.disabled`、软删 → `agent.deleted`，deleted 优先，`paused` 不拦），失效即收流；只读历史入口（`GET /chat/messages` 等，`require_read_agent`）不受此限，「停用后还能看历史」的既有语义保留。判据细节见 `security.md` §一「已建立的 SSE 长连接」。
 - 序号由服务端 `UPDATE agent_conversation SET last_sequence=last_sequence+N RETURNING` 原子分配，并发写不撞号。
 - `chat_message` 部分唯一索引 `(agent_id, batch_id) WHERE role='agent'`：一轮只物化一条气泡，重复 `done` 幂等。
 
