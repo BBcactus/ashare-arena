@@ -258,6 +258,68 @@ async def test_rule_signals_error_becomes_gap_with_hint(install) -> None:
     assert "下一步：" in result["gap"]
 
 
+async def test_rule_signals_schema_exposes_date_alias() -> None:
+    tools = {tool.name: tool for tool in mcp_server.server._tool_manager.list_tools()}
+    props = tools["strategy_rule_signals"].parameters["properties"]
+    assert "trade_date" in props
+    assert "date" in props
+
+
+async def test_rule_signals_date_alias_forwards_to_rest(install) -> None:
+    calls = install()
+    result = await mcp_server.strategy_rule_signals(
+        rule_id=7, version=2, date="2026-12-24"
+    )
+    assert calls.calls == [
+        {
+            "method": "GET",
+            "path": "/api/v1/strategy/rules/7/versions/2/signals",
+            "params": {"limit": 50, "offset": 0, "date": "2026-12-24"},
+        }
+    ]
+    assert result["fact"]["ok"] is True
+
+
+async def test_rule_signals_date_alias_same_value_as_trade_date(install) -> None:
+    calls = install()
+    await mcp_server.strategy_rule_signals(
+        rule_id=7,
+        version=2,
+        trade_date="2026-12-24",
+        date="2026-12-24",
+    )
+    assert calls.calls[0]["params"] == {
+        "limit": 50,
+        "offset": 0,
+        "trade_date": "2026-12-24",
+        "date": "2026-12-24",
+    }
+
+
+async def test_rule_signals_date_alias_conflict_becomes_gap(install) -> None:
+    calls = install(
+        error=ArenaError(
+            "HTTP 422: trade_date=2026-12-24 与 date=2026-12-23 不一致",
+            code="invalid_argument.conflicting_trade_date",
+        )
+    )
+    result = await mcp_server.strategy_rule_signals(
+        rule_id=7,
+        version=2,
+        trade_date="2026-12-24",
+        date="2026-12-23",
+    )
+    assert calls.calls[0]["params"] == {
+        "limit": 50,
+        "offset": 0,
+        "trade_date": "2026-12-24",
+        "date": "2026-12-23",
+    }
+    assert result["fact"] is None
+    assert "[invalid_argument.conflicting_trade_date]" in result["gap"]
+    assert "下一步：" in result["gap"]
+
+
 async def test_rule_stats_forwards_only_given_params(install) -> None:
     calls = install()
     await mcp_server.strategy_rule_stats(rule_id=7, version=2)

@@ -18,6 +18,7 @@ code_anchor: []
 - **行情适配器 stub**：`marketdata/infrastructure/template.py` 为 `SyncRepository` 新增的 M1a 分区端口补 `list_quote_partitions` / `drop_quote_partition` stub（`_todo` 显式未实现，风格同其它端口）。
 - **交易日别名契约**：策略信号列表 `GET /api/v1/strategy/rules/{rule_id}/versions/{version}/signals` 增 `date` 历史别名（`rule_shadow.resolve_signal_trade_date` 统一解析，非法日期仍 422 `strategy.signal.invalid_filter`；两名同给且不同日 422 `invalid_argument.conflicting_trade_date`）；`test_query_param_contract.py` 用单条路由白名单显式纳入契约（不放开整个策略域），`test_strategy_rule_gate_api.py` 补别名/同值/冲突/非法别名用例；`api-reference.md`、`standards/api-contract.md`、`mcp-tools.md`（143）与 MCP `strategy_rule_signals` 描述同步。
 - **验证**：隔离测试库（`ARENA_TEST_DATABASE_URL=…/ashare_arena_test`）下 `test_schema.py`、`test_agent_purge_coverage_db.py`、`test_agent_delete.py`、`test_admin_user_delete.py`、`test_datasource_registry.py`、`test_query_param_contract.py`、`test_strategy_rule_gate_api.py` 等定向用例全绿；另跑 strategy 观测/控制 API、MCP 工具清单、ruff、`check_docs.py`、`check_changelog_monotonic`、`git diff --check`。全量日志中的 3 条 stale-quote 用例在本分支单独/整文件均通过（非本次改动路径），仅记录不修。
+- **审查补修（PR #476）**：MCP `strategy_rule_signals` 工具签名补可选 `date` 参数（wire 名即 `date`，原样透传到 REST `/signals` 的 `date` 查询参数）；REST 已统一处理 `date`/`trade_date` 等价与冲突（同给不同日 422 `invalid_argument.conflicting_trade_date`），工具错误经 `_gap` 映射保留错误码；`test_mcp_strategy_rule_tools.py` 补仅 `date` 透传、同值双给、冲突转 gap 三条用例，`docs/mcp-tools.md` #143 与工具描述同步。
 
 ### ✅ 已落地：成交归因 None 防御与回放终态统一入口（item 644，2026-12-25）
 
