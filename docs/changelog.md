@@ -11,6 +11,13 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：成交归因 None 防御与回放终态统一入口（item 644，2026-12-25）
+
+- **成交归因（`backend/app/trading/application/matching.py` `settle_fills`）**：`repo.add_trade` 返回 None 时保留本地 Trade，不再把 `last_trade` 覆盖成 None（旧 fake 在 `last_trade.id` 崩）；`attribute_trial_trade` / `attribute_strategy_trade` 返回 None 时同样保留原 Trade，仅 `last_trade.id` 非空才写 `trade_ids`。真实 `SqlTradingRepository` 仍返回带 id 的 Trade，成交/费用流水、成交事件与试验结算通知行为不变；成交事件与 ledger 不因 id 缺失丢失。
+- **回放终态统一入口（`backend/app/analysis/domain/intraday_replay.py`）**：`ReplayOrder` 增 `enter_terminal(status, *, at)`（与 `Order.enter_terminal` 同契约：只接受终态目标、只接受在途来源；置 `status` + 盖 `completed_at`）；收盘废单与成交终态改走该入口，消除静态守卫 `test_no_bare_terminal_status_assignment` 命中的两处裸写，回放输出 `status/completed_at` 与成交累计不变。
+- **测试**：`backend/tests/test_trading_settle_quote.py` 补 `_AttributionRepo` 与两条回归（add_trade + 归属钩子均返回 None 不崩不丢账务；真实 trade id=101 在归属钩子返回 None 时保留 id 并通知 `[101]`）；`backend/tests/test_intraday_replay.py` 补成交/废单 `completed_at` 断言与 `ReplayOrder.enter_terminal` 契约用例。验证：定向单测 121 passed；真库 `test_strategy_execution_integration_db.py` + `test_intraday_replay_db.py` + `test_trading_auction_pending_terminal_db.py` 14 passed，`test_strategy_execution_db.py` + `test_trading_order_atomicity_db.py` 38 passed；ruff check 通过、`git diff --check` 通过。
+- **顺手核对（只报告不修）**：全量日志里的 3 条 stale-quote 失败（`test_book_stale_is_persisted_on_order`、`test_recovery_partial_fill_clears_stale_skip`、`test_replace_stale_quote_is_atomic`）在当前分支单独/整文件均通过（`test_trading_order_skip_visibility.py` 22 passed、两条 DB 用例 2 passed），与本项改动无关，沿用既有跨用例/共享测试库污染记录。
+
 ### ✅ 已落地：声明式盘中策略执行层 S4——可观测、用户端与管理端 UI、文档与总验收（item 642，2026-12-25）
 
 - **范围**：按 `docs/design/intraday-strategy-execution.md` §10 S4 落地只读观测接口、用户端策略规则页、admin-v2 策略规则 tab 与文档/测试同步；基于 S1–S3 基线 `origin/develop@4b2e7d41`（S3 item 641 #473）。不新增交易执行逻辑、不改下单/风控/自动停用业务逻辑、不新增事件/迁移/配置。
