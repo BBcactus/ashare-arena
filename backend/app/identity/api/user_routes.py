@@ -128,6 +128,8 @@ from app.identity.domain.throttle import (
     RateLimitPolicy,
     opaque_ip,
     register_ip_key,
+    seconds_until,
+    user_refresh_ip_key,
 )
 from app.identity.infrastructure.account_rules import SqlAgentAccountRules
 from app.identity.infrastructure.capability_upgrade_repository import (
@@ -209,6 +211,21 @@ def _user_login_policy() -> LoginThrottlePolicy:
     )
 
 
+def _user_refresh_policy() -> AttemptPolicy:
+    """刷新失败的锁定预算：直接复用登录的**单 IP** 那组数值，不新增配置项。
+
+    理由：两者检测的是同一件事——同一来源反复出示无效凭证。刷新没有账号维度可分
+    （未知票拿不到 user），只有 IP；计数 key 用 `user-refresh:ip:*` 独立命名空间，
+    所以刷失败不会锁掉登录、登录失败也不会把刷新一起锁掉（反之亦然，见
+    `domain/throttle.user_refresh_ip_key`）。
+    """
+    return AttemptPolicy(
+        max_attempts=settings.user_login_ip_max_attempts,
+        window_minutes=settings.user_login_window_minutes,
+        lock_minutes=settings.user_login_lock_minutes,
+    )
+
+
 class LoginBody(BaseModel):
     username: str = Field(..., min_length=1, max_length=32)
     password: str = Field(..., min_length=1, max_length=128)
@@ -238,6 +255,52 @@ def _refresh_cookie_kwargs() -> dict:
         "samesite": "lax",
         "path": REFRESH_COOKIE_PATH,
     }
+
+
+def _refresh_clear_cookie_kwargs() -> dict:
+    """清除该 Cookie 时必须带的属性：与签发时同名、同 `Path`、同 `Secure`/`HttpOnly`。
+
+    浏览器按「名字 + Domain + Path」匹配要删的那条，`Secure` 不匹配时安全上下文里的
+    删除可能被丢弃；所以这里镜像签发口径，而不是写一条更弱的清除头。
+    """
+    issued = _refresh_cookie_kwargs()
+    return {
+        "key": issued["key"],
+        "path": issued["path"],
+        "httponly": issued["httponly"],
+        "secure": issued["secure"],
+        "samesite": issued["samesite"],
+    }
+
+
+def _clear_refresh_cookie(response: Response) -> None:
+    response.delete_cookie(**_refresh_clear_cookie_kwargs())
+
+
+def _refresh_clear_cookie_header() -> str:
+    """要挂到错误响应上的那条 `Set-Cookie` 原文。
+
+    交给 Starlette 自己拼，而不是手写字符串：属性一旦在 `_refresh_cookie_kwargs()`
+    改了，清除头跟着变，不会留下「签发带 Secure、清除不带」这类漂移。
+    """
+    probe = Response()
+    _clear_refresh_cookie(probe)
+    return probe.headers["set-cookie"]
+
+
+class RefreshRejected(TokenError):
+    """`/auth/refresh` 被拒（401）：除标准错误外壳，还必须清掉浏览器里那张废票。
+
+    为什么不沿用 `response.delete_cookie()` 再 `raise`：路径操作里注入的 `Response`
+    头只在**正常返回**时被 FastAPI 合并进最终响应；一旦抛异常，响应由
+    `main.py:domain_error_handler` 重新构造，注入对象上的 Cookie 头整个丢掉。于是
+    失败响应留着旧 Cookie，客户端下一轮又重放同一张废票——这正是重用检测误报的放大器
+    （见 `docs/security.md` §一）。改成「响应头由错误自己带」，与 `RateLimited` 带
+    `Retry-After` 是同一先例。
+    """
+
+    def response_headers(self) -> dict[str, str]:
+        return {"Set-Cookie": _refresh_clear_cookie_header()}
 
 
 class MyAgentBody(BaseModel):
@@ -320,7 +383,11 @@ async def login(request: Request, response: Response, body: LoginBody):
             device_label=(request.headers.get("user-agent") or "")[:200],
         ).execute(username=body.username, password=body.password, ip=ip)
         session_outcome = outcome.session
-    assert session_outcome is not None  # 本路由必定传入会话仓储
+    if session_outcome is None:
+        # 装配错误（本路由必定传入会话仓储），不是客户端能修的凭证问题：
+        # 不用 `assert`——`python -O` 会把它剥掉，接着在下一行变成
+        # `AttributeError: 'NoneType'` 的无上下文 500；显式抛错留得住原因。
+        raise RuntimeError("登录未返回会话行：本路由必须传入 sessions 仓储")
     response.set_cookie(
         value=session_outcome.refresh_token, **_refresh_cookie_kwargs()
     )
@@ -336,18 +403,43 @@ async def login(request: Request, response: Response, body: LoginBody):
 
 @router.post("/auth/refresh")
 async def refresh(request: Request, response: Response):
-    """refresh 轮换（同族继承）；已作废票被再次出示 → 整族撤销 + 审计（盗用信号）。
+    """refresh 轮换（同族继承）；已换发票被再次出示 → 整族撤销 + 审计（盗用信号）。
 
-    审计与撤销**同一事务**：`RefreshReuseDetected` 抛出时撤销已 flush 未提交，
-    这里补审计后一起 commit；审计写失败则撤销一起回滚（宁可没撤成，不能撤了没账）。
+    四条口径写在一起，改一条要一起看：
+
+    - **审计与撤销同一事务**：`RefreshReuseDetected` 抛出时撤销已 flush 未提交，这里补
+      审计（和失败计数）后随本事务一起 commit；审计写失败则撤销一起回滚——宁可没撤成，
+      不能撤了没账。
+    - **只有 `rotated` 再出示算盗用**（分流在 `user_sessions._is_rotated_reuse`）：登出 /
+      退出所有设备 / 改口令 / 停用之后的旧票只是凭证过期，回普通 401，不写疑似盗用审计。
+    - **每个失败响应都清 Cookie**：靠 `RefreshRejected.response_headers()` 带上清除头。
+      在 `raise` 路径上，注入的 `response` 对象不会进最终响应（FastAPI 只在正常返回时
+      合并它的头），所以必须挂在异常上，否则废票留在浏览器里被反复重放。
+    - **失败按来源 IP 节流**：复用 `auth_throttle` 既有设施与登录的单 IP 预算
+      （`_user_refresh_policy()`），超限回 429 + `Retry-After`。没带 Cookie 的空手请求
+      不计数——那是「不曾登录」的形态，计入只会让 NAT 出口把自己人的刷新锁掉。
     """
     plain = request.cookies.get(REFRESH_COOKIE_NAME, "").strip()
     if not plain:
-        raise TokenError(REFRESH_FAILED_MESSAGE)
-    ip = rate_limit_client_ip(
-        request, trust_proxy_headers=trusts_forwarded_headers(request)
+        raise RefreshRejected(REFRESH_FAILED_MESSAGE)
+    ip = (
+        rate_limit_client_ip(
+            request, trust_proxy_headers=trusts_forwarded_headers(request)
+        )
+        or "unknown"
     )
+    ip_token = opaque_ip(ip, secret=settings.auth_throttle_ip_secret)
+    throttle_key = user_refresh_ip_key(ip_token)
+    now = now_utc()
+    rejected: TokenError | None = None
+    cause: BaseException | None = None
     async with session_scope() as session:
+        throttle = _auth_throttle(session)
+        locked = await throttle.locked_until(throttle_key, now=now)
+        if locked is not None:
+            raise rate_limited_error(
+                "刷新过于频繁，请稍后再试", seconds_until(locked, now)
+            )
         uc = RefreshUserSession(
             SqlUserSession(session),
             SqlIdentityRepository(session),
@@ -370,20 +462,26 @@ async def refresh(request: Request, response: Response):
                     detail={
                         "family_id": str(ev.family_id),
                         "revoked_rows": ev.revoked_rows,
-                        "ip_token": (
-                            opaque_ip(ip, secret=settings.auth_throttle_ip_secret)
-                            if ip
-                            else None
-                        ),
+                        "ip_token": ip_token,
                     },
                 ),
             )
-            await session.commit()
-            response.delete_cookie(
-                key=REFRESH_COOKIE_NAME, path=REFRESH_COOKIE_PATH
+            await throttle.record_failure(
+                throttle_key, policy=_user_refresh_policy(), now=now
             )
-            raise TokenError(REFRESH_FAILED_MESSAGE)
-        await session.commit()
+            rejected, cause = RefreshRejected(REFRESH_FAILED_MESSAGE), ev
+        except TokenError as exc:
+            await throttle.record_failure(
+                throttle_key, policy=_user_refresh_policy(), now=now
+            )
+            rejected, cause = RefreshRejected(exc.message, detail=exc.detail), exc
+    # 故意不在成功时 `clear(throttle_key)`：登录会清（成功证明这是本人），刷新不清——
+    # 浏览器每 15 分钟自动刷一次，若刷成功就清零，同一 IP 上的攻击计数几乎永远攒不到
+    # 上限，节流形同虚设。窗口自然过期即可（`auth_throttle_retention_hours` 负责清扫）。
+    # 让 `session_scope()` 正常退出提交「撤销 + 审计 + 计数」，再抛错：在 `with` 里抛会
+    # 回滚整个事务，重用检测的撤销与审计就一起丢了（正是上面那条承诺要防的）。
+    if rejected is not None:
+        raise rejected from cause
     response.set_cookie(value=issued.refresh_token, **_refresh_cookie_kwargs())
     return api_ok(
         {
@@ -392,6 +490,23 @@ async def refresh(request: Request, response: Response):
             "expires_at": to_beijing_iso(issued.access_expires_at),
         }
     )
+
+
+def _session_id_of(payload: dict) -> UUID | None:
+    """access JWT 的 `jti` → 会话行 id；口径与 `deps._ensure_access_session_live` 一致。
+
+    非法 `jti` 必须转成 `TokenError`（`Unauthorized` 子类）而不是让 `UUID()` 的
+    `ValueError` 往上冒：调用处的 `try` 只捕 `Unauthorized`，ValueError 会让登出变成
+    500，而这里的正确行为是「access 不可用 → 幂等退到 refresh Cookie 支路」。
+    不依赖 `user_from_token` 先把这一行拦下来——那条闸的顺序不属于本函数的契约。
+    """
+    raw = payload.get("jti")
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        return UUID(raw)
+    except ValueError as exc:
+        raise TokenError("登录已失效，请重新登录") from exc
 
 
 @router.post("/auth/logout")
@@ -416,9 +531,8 @@ async def logout(request: Request, response: Response, body: LogoutBody | None =
         try:
             user_ctx = await user_from_token(token)
             payload = decode_token(token, secret=settings.user_jwt_secret)
-            raw_jti = payload.get("jti")
             user_id = user_ctx.user.id
-            session_id = UUID(raw_jti) if isinstance(raw_jti, str) and raw_jti else None
+            session_id = _session_id_of(payload)
         except Unauthorized:
             # access 已失效不是错误：继续试 Cookie 支路（登出要能幂等完成）。
             user_id = session_id = None
@@ -458,7 +572,7 @@ async def logout(request: Request, response: Response, body: LogoutBody | None =
             ),
         )
         await session.commit()
-    response.delete_cookie(key=REFRESH_COOKIE_NAME, path=REFRESH_COOKIE_PATH)
+    _clear_refresh_cookie(response)
     return api_ok({"revoked": rows})
 
 
