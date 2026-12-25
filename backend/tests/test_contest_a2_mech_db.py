@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from datetime import time
 from decimal import Decimal
 
 import pytest
@@ -38,15 +39,19 @@ from app.competition.application.contests import (
     RejectEntry,
     ScanContestBusts,
     SettleContest,
+    TransitionContest,
     _live_rank_key,
 )
+from app.competition.domain.models import ContestStatus
 from app.competition.infrastructure.adapters import SqlAgentDirectory
 from app.competition.infrastructure.sql_repository import SqlContestRepository
+from app.core.config import settings
 from app.marketdata.domain.trading_days import previous_trading_day
 from app.shared.infra.db import session_scope
 from app.shared.infra.models import AuditLog
 from app.shared.kernel.errors import Conflict
 from app.shared.kernel.time import now_cn
+from app.system.application.scheduler import DataScheduler, Job
 from tests.calendar_fixtures import FakeCalendarPort
 from tests.identity_fixtures import agent_uuid
 from tests.test_competition_audit_p2b2_db import (
@@ -59,6 +64,7 @@ from tests.test_contest_batch_jobs_db import (
     _eliminated_event_count,
     _entry_status,
     _ScopedContestRepository,
+    _snapshot_rows,
     _SpyDirectory,
     _SpyTrading,
 )
@@ -76,6 +82,7 @@ from tests.test_contest_settlement_db import (
     _write_snapshot,
 )
 from tests.test_contest_stale_valuation_db import _set_cash, _SparseQuotes
+from tests.test_scheduler import _at, _Market
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
@@ -529,10 +536,34 @@ async def test_bust_scan_rolls_back_partial_writes_of_failing_contest() -> None:
         await _drop_contests(tags, contest_ids)
 
 
-async def test_session_close_isolates_a_failing_contest() -> None:
-    """F3 红→绿：收盘唤醒第 2 场抛错 → 其余场次仍发事件、仍落名次快照，回执带 failed。
+class _FailAfterSnapshotWrite(_ScopedContestRepository):
+    """第 2 场在「当日名次快照已写库、还没提交」处抛错（返工：收盘侧 F3 的脏写半边）。
 
-    同时钉住计数回退：一场失败不能把它的半成品计数留在回执里（回执要等于真落库的工作）。
+    旧注入挂在 `list_entries`，失败时一笔写都没发生——把 savepoint 删掉用例照样绿，
+    隔离的那一半其实没被钉住。挪到 `save_rank_snapshots` 之后：快照是真写、事件是已发，
+    回滚与不回滚从此可分辨（同盘前侧 `_FailEmitForFirstContest` 的点位口径）。
+    """
+
+    def __init__(self, session, contest_ids: list[int]) -> None:
+        super().__init__(session, contest_ids)
+        self._broken = contest_ids[1]
+        self._fired = False
+
+    async def save_rank_snapshots(self, records) -> None:
+        await super().save_rank_snapshots(records)
+        if records and records[0].contest_id == self._broken and not self._fired:
+            self._fired = True
+            raise RuntimeError("simulated failure after snapshot write")
+
+
+async def test_session_close_isolates_a_failing_contest() -> None:
+    """F3 红→绿：收盘唤醒第 2 场在「快照已落、未提交」处抛错 → 该场写整体回滚、其余照跑。
+
+    钉住三件事（评审返工补强）：
+    - 脏写半边：失败场次的当日 `leaderboard_snapshot` **零行**、事件零条（去掉 savepoint
+      这两条即红——旧注入点无写，删掉隔离也测不出）；
+    - 回执只反映真落库的工作：计数与 gaps 退回进入点；
+    - 其余场次的事件与快照不受牵连。
     """
     prefix = f"a2f3close-{uuid.uuid4().hex[:6]}"
     contest_ids: list[int] = []
@@ -541,27 +572,30 @@ async def test_session_close_isolates_a_failing_contest() -> None:
         contest_ids, _, tags = await _seed_bustable_contests(
             prefix, 3, cash=Decimal("100000.00")
         )
+        broken = contest_ids[1]
         async with session_scope() as session:
             result = await ContestSessionClose(
-                _FailSecondContest(session, contest_ids),
+                _FailAfterSnapshotWrite(session, contest_ids),
                 _SpyDirectory(),
                 _SpyTrading(_SparseQuotes(set())),
             ).execute()
-        assert [row["contest_id"] for row in result["failed"]] == [contest_ids[1]]
+        assert [row["contest_id"] for row in result["failed"]] == [broken]
         assert result["failed"][0]["error"] == "RuntimeError"
         assert result["contests"] == 2, "失败场次的计数必须退回进入点"
         assert result["entries"] == 2, "失败场次的计数必须退回进入点"
-        async with session_scope() as session:
-            rows = (
-                await session.execute(
-                    text(
-                        "SELECT DISTINCT contest_id FROM leaderboard_snapshot "
-                        "WHERE contest_id = ANY(:ids)"
-                    ),
-                    {"ids": contest_ids},
-                )
-            ).all()
-        assert {r[0] for r in rows} == {contest_ids[0], contest_ids[2]}
+        assert result["session_close"] == 2, "失败场次的事件计数必须退回进入点"
+        assert result["snapshots"] == 2, "失败场次的快照计数必须退回进入点"
+        assert result["gaps"] == [], "失败场次的半成品 gaps 必须退回进入点"
+        # 脏写撤回：本场的快照与事件都随 savepoint 回滚，一条不剩。
+        assert await _snapshot_rows(broken) == [], (
+            "失败场次的当日快照必须随 savepoint 回滚为零行——旧注入点无写，测不到这条"
+        )
+        assert await _event_count("contest.session_close", broken) == 0
+        # 其余场次正常：快照与事件都在。
+        for cid in (contest_ids[0], contest_ids[2]):
+            rows = await _snapshot_rows(cid)
+            assert len(rows) == 1, f"其余场次的快照不能被失败场牵连（contest={cid}）"
+            assert await _event_count("contest.session_close", cid) == 1
     finally:
         await _drop_contests(tags, contest_ids)
 
@@ -761,3 +795,178 @@ async def test_reject_entry_cannot_overwrite_settlement_closeout() -> None:
         assert await _event_count("contest.entry_rejected", contest_id) == 0
     finally:
         await _drop([contest_id], seeded)
+
+
+# ---------------------------------------------------- 返工 N1：逐场隔离作业的重试语义
+
+
+class _FailAllContests(_ScopedContestRepository):
+    """每场取报名都抛错（N1「整批失败」形态）：模拟 DB 抖动把本轮全部场次打挂。"""
+
+    async def list_entries(self, contest_id: int):
+        raise RuntimeError("simulated per-contest failure")
+
+
+async def _drain_job(scheduler: DataScheduler, name: str) -> dict:
+    """等调度器本轮任务落账（state 变 ok/error），最长 6 秒。"""
+    for _ in range(600):
+        await asyncio.sleep(0.01)
+        entry = scheduler._health.get(name)
+        if entry and entry.get("state") in ("ok", "error"):
+            return dict(entry)
+    raise AssertionError(f"调度任务 {name} 未在 6 秒内结束")
+
+
+def _bust_scheduler(run) -> DataScheduler:
+    scheduler = DataScheduler(settings, _Market(True))  # type: ignore[arg-type]
+    scheduler._jobs = [Job("contest_bust_scan", time(15, 10), run)]
+    return scheduler
+
+
+async def test_bust_scan_whole_batch_failure_retries_same_day() -> None:
+    """N1 红→绿：巡检整批失败 → 调度器当天仍会重试（`_done` 未被写），且健康行是 error。
+
+    F3 把异常吞进 `failed` 后作业正常返回，而调度器 `_needs_another_round` 只认
+    `stopped` / `skipped`、**不看 `failed`**：回执不带标记就会记 `_done`、当天不再重试
+    ——旧形态异常外溢反而每个 tick 重试。15:10 收盘/巡检整批失败当天静默缺失、
+    调度页还显示 ok，正是这条回归。修复 = 回执补 `skipped="fetch_failed"`（重试）+
+    整批失败再补 `failure`（`_terminal_failure` 记 error 行）。
+
+    注入（红点）：删掉 `ScanContestBusts.execute` 出口的 `mark_contest_job_failures` 包装
+    → 第一次 tick 后 `_done` 被写、第二次 tick 返回 `[]`、健康行 state 为 "ok"。
+    """
+    prefix = f"a2n1all-{uuid.uuid4().hex[:6]}"
+    contest_ids: list[int] = []
+    tags: list[str] = []
+    attempts: list[int] = []
+    try:
+        contest_ids, _, tags = await _seed_bustable_contests(
+            prefix, 2, cash=Decimal("0.00")
+        )
+
+        async def _run() -> dict:
+            attempts.append(1)
+            async with session_scope() as session:
+                return await ScanContestBusts(
+                    _FailAllContests(session, contest_ids),
+                    _SpyDirectory(),
+                    _SpyTrading(_SparseQuotes(set())),
+                ).execute()
+
+        scheduler = _bust_scheduler(_run)
+        assert await scheduler.tick(now=_at(15, 10)) == ["contest_bust_scan"]
+        health = await _drain_job(scheduler, "contest_bust_scan")
+        assert "contest_bust_scan" not in scheduler._done, (
+            "整批失败却记了 _done = 当天不再重试，这正是 N1 引入的回归"
+        )
+        assert health["state"] == "error", "整批失败不能还在调度页显示 ok"
+        assert "全部 2 场处理失败" in (health["error"] or "")
+        # 同一交易日的下一个 tick 必须再排上（旧形态的当日自愈能力）。
+        assert await scheduler.tick(now=_at(15, 11)) == ["contest_bust_scan"]
+        await _drain_job(scheduler, "contest_bust_scan")
+        assert len(attempts) == 2
+    finally:
+        await _drop_contests(tags, contest_ids)
+
+
+async def test_bust_scan_partial_failure_retries_without_error_row() -> None:
+    """N1 边界：部分失败只安排重试、不记 error——其余场次的事实已落库。
+
+    「2 场成功 + 1 场待重试」若被洗成整轮失败，调度页会把可用结果报成故障；
+    但 `_done` 同样不能写，否则失败的那场要等到明天。
+    """
+    prefix = f"a2n1part-{uuid.uuid4().hex[:6]}"
+    contest_ids: list[int] = []
+    tags: list[str] = []
+    try:
+        contest_ids, _, tags = await _seed_bustable_contests(
+            prefix, 3, cash=Decimal("0.00")
+        )
+
+        async def _run() -> dict:
+            async with session_scope() as session:
+                return await ScanContestBusts(
+                    _FailSecondContest(session, contest_ids),
+                    _SpyDirectory(),
+                    _SpyTrading(_SparseQuotes(set())),
+                ).execute()
+
+        scheduler = _bust_scheduler(_run)
+        assert await scheduler.tick(now=_at(15, 10)) == ["contest_bust_scan"]
+        health = await _drain_job(scheduler, "contest_bust_scan")
+        assert health["state"] == "ok", "部分成功不应把整轮报成 error"
+        assert health["result"]["skipped"] == "fetch_failed"
+        assert "failure" not in health["result"]
+        assert "contest_bust_scan" not in scheduler._done, (
+            "还有失败场次待重试，_done 不能被写掉"
+        )
+        assert await scheduler.tick(now=_at(15, 11)) == ["contest_bust_scan"]
+        await _drain_job(scheduler, "contest_bust_scan")
+    finally:
+        await _drop_contests(tags, contest_ids)
+
+
+# ---------------------------------------------------- 返工 N2：同族审计写进不可逆提交
+
+
+async def test_transition_cancel_audits_ride_the_irreversible_commit() -> None:
+    """N2 红→绿：`/transition` 取消委托 `CancelContest`，审计必须随不可逆终态同事务。
+
+    旧形态「用例 commit → 路由写审计 → 二次 commit」在这条委托路径上同样存在：崩溃窗口里
+    赛事已 cancelled、奖金池已清零，`admin.contest.transition` 与 `admin.contest.cancel`
+    一条都查不到。注入 = 审计写入失败：整体回滚，状态没变、两条审计零行。
+
+    注入（红点）：去掉 `TransitionContest` 取消分支的 audits/extra_audits 接线（退回旧形态，
+    用例根本不写审计）→ 取消照常提交、状态变 cancelled，用例在 `status == "running"` 处红。
+    """
+    tag = f"a2n2trans-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"), running=True)
+        # `pytest.raises` 必须在 `session_scope` **外面**：写在里面会把 RuntimeError 就地吞掉，
+        # 事务边界按「正常收尾」提交，回滚语义根本没被走到（同 F1 用例的结构）。
+        with pytest.raises(RuntimeError, match="simulated audit write failure"):
+            async with session_scope() as session:
+                await TransitionContest(
+                    _FailAudit(session),
+                    _SpyTrading(_SparseQuotes(set())),
+                    _registrar("admin.contest.transition", contest_id),
+                ).execute(
+                    contest_id=contest_id,
+                    target=ContestStatus.CANCELLED,
+                    reason="测试撤赛",
+                )
+        status, _pool = await _contest_status_and_pool(contest_id)
+        assert status == "running", "审计写不进去时取消必须整体回滚，不能留下无审计的终态"
+        assert await _audit_details("admin.contest.transition", contest_id) == []
+        assert await _audit_details("admin.contest.cancel", contest_id) == []
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+async def test_reject_entry_audit_rolls_back_with_status() -> None:
+    """N2 红→绿：拒绝的审计写不进去 → 状态与事件整体回滚。
+
+    拒绝理由只有管理员知道，旧形态由路由二次提交审计，崩溃窗口里报名已 rejected 而理由
+    查无来源。注入（红点）：`RejectEntry` 退回不写审计的旧形态 → 拒绝照常提交，
+    用例在 `status == "pending"` 处红。
+    """
+    tag = f"a2n2reject-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"), running=True)
+        entry_id = await _insert_pending_entry(contest_id)
+        with pytest.raises(RuntimeError, match="simulated audit write failure"):
+            async with session_scope() as session:
+                await RejectEntry(
+                    _FailAudit(session),
+                    _registrar("admin.contest.entry_reject", contest_id),
+                ).execute(
+                    contest_id=contest_id, entry_id=entry_id, reason="资金不足"
+                )
+        assert await _entry_status(contest_id, PENDING_AGENT) == "pending", (
+            "审计失败时拒绝必须整体回滚"
+        )
+        assert await _event_count("contest.entry_rejected", contest_id) == 0
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])

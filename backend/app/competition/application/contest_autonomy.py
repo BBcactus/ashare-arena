@@ -19,6 +19,7 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
+from app.competition.application.contests import mark_contest_job_failures
 from app.competition.domain.models import (
     CONTEST_RANK_MOVED_EVENT,
     CONTEST_RIVAL_ACTION_EVENT,
@@ -185,7 +186,9 @@ class ContestSessionOpen:
                 )
         if commit:
             await self.repo.commit()
-        return summary
+        # 失败必须让调度器看得见（评审返工 N1）：吞掉异常后正常返回，调度器只认
+        # `stopped` / `skipped`，会照常记 `_done`、当天不再重试——旧形态异常外溢才会重试。
+        return mark_contest_job_failures(summary, len(running))
 
     async def _open_one(self, contest: Contest, today: date, summary: dict) -> None:
         entries = _active_entries(await self.repo.list_entries(contest.id))
@@ -313,7 +316,8 @@ class ContestSessionClose:
         # 出口去重（P3-1 增量复评）：同一只票的缺行 / 同一次源故障会按账户重复追加，
         # 作业回执按 gap 计数消费时必须是一次事实一条。
         summary["gaps"] = list(dict.fromkeys(summary["gaps"]))
-        return summary
+        # 同盘前作业（评审返工 N1）：有失败场就要让调度器当天重试，整批失败再记 error。
+        return mark_contest_job_failures(summary, len(running))
 
     async def _close_one(self, contest: Contest, today: date, summary: dict) -> None:
         entries = _active_entries(await self.repo.list_entries(contest.id))

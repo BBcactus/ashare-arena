@@ -11,6 +11,7 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from typing import Any
 from uuid import UUID
 
 from app.competition.application.audit import AuditRegistrar
@@ -64,6 +65,7 @@ from app.marketdata.domain.trading_days import (
 from app.marketdata.domain.trading_days import (
     previous_trading_day as offline_previous_trading_day,
 )
+from app.shared.audit.records import AuditRecord
 from app.shared.events.domain.models import NewEvent
 from app.shared.infra.calendar import TradingCalendar
 from app.shared.kernel.errors import (
@@ -375,11 +377,16 @@ class CancelContest:
         repo: ContestRepositoryPort,
         trading: TradingAccountPort,
         audits: AuditRegistrar | None = None,
+        extra_audits: tuple[AuditRecord, ...] = (),
     ) -> None:
         self.repo = repo
         self.trading = trading
         # 审计登记（评审 F1）：写在「终态 + 清池」那次提交之前，与不可逆状态同事务。
         self.audits = audits
+        # 委托入口（`TransitionContest` 走 `/transition` 取消）另带一条自己的审计：
+        # 它没有自己的提交点，只能随本事务一起落，否则又退回「业务已提交、审计二次提交」
+        # 的崩溃窗口（评审返工 N2）。
+        self.extra_audits = extra_audits
 
     async def execute(self, *, contest_id: int, reason: str = "") -> dict:
         # 与结算抢同一把行锁：取消与结算只能有一个先完成，另一个看到已变更的状态。
@@ -464,6 +471,9 @@ class CancelContest:
                     }
                 )
             )
+        # 委托入口（`/transition` 取消）自带的那条审计随同一事务落，不再有二次提交窗口。
+        for record in self.extra_audits:
+            await self.repo.record_audit(record)
         await self.repo.commit()  # 终态 + 清池先落库（不可逆的安全侧）
 
         # 第三遍：逐笔退费。单笔失败/无归属池不抛错——记失败并继续，避免一个坏报名把
@@ -581,6 +591,8 @@ class CancelContest:
                     }
                 )
             )
+        for record in self.extra_audits:
+            await self.repo.record_audit(record)
         await self.repo.commit()
         payload = {
             **contest.to_payload(trade_date_of(now_cn())),
@@ -1165,10 +1177,14 @@ class ApproveEntry:
         repo: ContestRepositoryPort,
         directory: AgentDirectoryPort,
         trading: TradingAccountPort,
+        audits: AuditRegistrar | None = None,
     ) -> None:
         self.repo = repo
         self.directory = directory
         self.trading = trading
+        # 审计与「entry=active + 奖金池累加」同事务（评审返工 N2）：审批扣真钱、进奖金池，
+        # 旧形态由路由二次提交审计，崩溃窗口里钱已入池却查不到是谁批的。
+        self.audits = audits
 
     async def execute(self, *, contest_id: int, entry_id: int) -> dict:
         # 审批与结算/取消抢同一把行锁（持有到 commit）：审批通过要么在结算看到之前
@@ -1220,6 +1236,13 @@ class ApproveEntry:
                 as_of=now_cn(),
             )
         )
+        # 审计与审批同事务（评审返工 N2）：写不进去就整笔回滚，钱不会「已入池但无人知道是谁批的」。
+        if self.audits is not None:
+            await self.repo.record_audit(
+                self.audits.record(
+                    {"contest_id": contest_id, "agent_id": entry.agent_id}
+                )
+            )
         await self.repo.commit()
         return entry.to_payload()
 
@@ -1227,8 +1250,12 @@ class ApproveEntry:
 class RejectEntry:
     """审批拒绝：不改账户、不扣费，只落状态与理由。"""
 
-    def __init__(self, repo: ContestRepositoryPort) -> None:
+    def __init__(
+        self, repo: ContestRepositoryPort, audits: AuditRegistrar | None = None
+    ) -> None:
         self.repo = repo
+        # 审计与「entry=rejected + contest.entry_rejected 事件」同事务（评审返工 N2）。
+        self.audits = audits
 
     async def execute(self, *, contest_id: int, entry_id: int, reason: str = "") -> dict:
         # 与 ApproveEntry / 结算 / 取消抢同一把行锁（评审 F5）：拒绝过去不锁赛事行，能在
@@ -1261,6 +1288,13 @@ class RejectEntry:
                 as_of=now_cn(),
             )
         )
+        # 审计与拒绝同事务（评审返工 N2）：拒绝理由只有管理员知道，丢了补不回来。
+        if self.audits is not None:
+            await self.repo.record_audit(
+                self.audits.record(
+                    {"contest_id": contest_id, "reason": entry.reason or reason}
+                )
+            )
         await self.repo.commit()
         return entry.to_payload()
 
@@ -1453,9 +1487,18 @@ class TransitionContest:
     进入终态，否则结算入口的 phase 闸门会把奖金与本金焊死。
     """
 
-    def __init__(self, repo: ContestRepositoryPort, trading: TradingAccountPort) -> None:
+    def __init__(
+        self,
+        repo: ContestRepositoryPort,
+        trading: TradingAccountPort,
+        audits: AuditRegistrar | None = None,
+    ) -> None:
         self.repo = repo
         self.trading = trading
+        # 审计登记（评审返工 N2）：`/transition` 是管理员改状态的真实入口，
+        # 旧形态「用例 commit → 路由写审计 → 二次 commit」在这里同样存在。
+        # 定时/内部调用（`AdvanceContestPhases`）不传，表示没有管理员操作者。
+        self.audits = audits
 
     async def execute(
         self, *, contest_id: int, target: ContestStatus | str, reason: str = ""
@@ -1489,9 +1532,23 @@ class TransitionContest:
                     as_of=now_cn(),
                 )
             )
-            result = await CancelContest(self.repo, self.trading).execute(
-                contest_id=contest_id, reason=reason
+            # 委托取消时把两条审计一起带进那个不可逆事务（评审返工 N2）：
+            # 本分支没有自己的 commit 点——`CancelContest` 内部提交，路由再补审计就又回到
+            # F1 那个崩溃窗口。`admin.contest.cancel` 记取消动作本身，
+            # `admin.contest.transition` 记「谁把它流转成 cancelled」，两条同事务落库。
+            extra = (
+                (self.audits.record({"to": to.value, "reason": reason}),)
+                if self.audits is not None
+                else ()
             )
+            cancel_audits = (
+                self.audits.with_action("admin.contest.cancel")
+                if self.audits is not None
+                else None
+            )
+            result = await CancelContest(
+                self.repo, self.trading, cancel_audits, extra
+            ).execute(contest_id=contest_id, reason=reason)
             return {**result, "previous_status": current.value}
         elif to not in ALLOWED_TRANSITIONS.get(current, set()):
             raise Conflict(
@@ -1544,6 +1601,12 @@ class TransitionContest:
             # 与状态流转同事务——通知写不进去就整体回滚，管理员重试即可，
             # 不会出现「已开赛但参赛 agent 永远收不到规则」的中间态。
             await AnnounceContest(self.repo).execute(contest_id=contest_id, commit=False)
+        # 审计与状态流转同事务（评审返工 N2）：`save_contest`、事件、审计共享这一次提交，
+        # 崩溃窗口里不会再出现「状态已流转、查不到是谁转的」。
+        if self.audits is not None:
+            await self.repo.record_audit(
+                self.audits.record({"to": to.value, "reason": reason})
+            )
         await self.repo.commit()
         return {**contest.to_payload(today), "previous_status": current.value}
 
@@ -3112,6 +3175,39 @@ class SettleContest:
         return released
 
 
+#: 逐场隔离的作业必须自己声明「本轮没干完」（A2 评审返工 N1）。
+#: 调度器 `system/application/scheduler.py::_needs_another_round` 只认
+#: `stopped=="budget"` 与 `skipped in RETRYABLE_SKIPS`，**不看 `failed`**：作业正常返回
+#: 就走 `_record_end` 记 `_done[day]`、当天不再重试。旧形态异常外溢时不记 `_done`，
+#: 每个 tick 重试，DB 瞬时抖动当天能自愈——吞掉异常就等于把这条自愈能力删掉。
+JOB_RETRY_SKIP = "fetch_failed"
+
+
+def mark_contest_job_failures(summary: dict[str, Any], attempted: int) -> dict[str, Any]:
+    """给逐场隔离的作业回执补上调度器认得的标记（评审返工 N1）。
+
+    - `failed` 非空 → `skipped="fetch_failed"`：调度器不记 `_done`，下一个 tick（20s 后）
+      重试，恢复旧形态的当日自愈。日任务若当天始终失败，真正的下一轮才是次日。
+    - 尝试过的场次**全部**失败 → 另带 `failure`：调度器把该轮 `task_run` 记 error
+      （`_terminal_failure`），调度页不再显示 ok。部分成功不带 `failure`——其余场次的
+      事实已落库，报 error 会把「29 场成功 + 1 场待重试」洗成整轮失败。
+
+    两个键同时给是有意为之：整批失败既要不丢重试机会（`skipped`），又要当场可见（`failure`），
+    与旧「异常外溢 → error 行 + 不记 `_done` → 一直重试」的观察结果等价，只是不再把
+    其余场次一起拖崩。
+    """
+    failed = summary.get("failed") or []
+    if not failed:
+        return summary
+    summary["skipped"] = JOB_RETRY_SKIP
+    if attempted > 0 and len(failed) >= attempted:
+        kinds = ",".join(sorted({str(row.get("error")) for row in failed}))
+        summary["failure"] = (
+            f"全部 {len(failed)} 场处理失败（{kinds}），本轮未产出可用结果，已安排当日重试"
+        )
+    return summary
+
+
 class ScanContestBusts:
     """爆仓巡检：只标出局 + 发事件，不强平、不禁单、不冻结（proposal-bust-scan 口径）。
 
@@ -3172,17 +3268,21 @@ class ScanContestBusts:
 
         if eliminated:
             await self.repo.commit()
-        return {
-            "scanned_contests": scanned,
-            "unsettled_total": len(candidates),
-            "eliminated": eliminated,
-            # 出口去重：同场多人持同一只停牌票时，逐账户 snapshot.gaps 会重复同一条。
-            "gaps": list(dict.fromkeys(gaps)),
-            # 评审 F2 / F3：并发收口跳过的场数，以及本轮失败（已隔离、下轮重扫）的场次。
-            "settled_skips": settled_skips,
-            "failed": failed,
-            "as_of": to_beijing_iso(at),
-        }
+        return mark_contest_job_failures(
+            {
+                "scanned_contests": scanned,
+                "unsettled_total": len(candidates),
+                "eliminated": eliminated,
+                # 出口去重：同场多人持同一只停牌票时，逐账户 snapshot.gaps 会重复同一条。
+                "gaps": list(dict.fromkeys(gaps)),
+                # 评审 F2 / F3：并发收口跳过的场数，以及本轮失败的场次。失败场不静默——
+                # 它同时驱动下面 `mark_contest_job_failures` 补的当日重试标记（N1）。
+                "settled_skips": settled_skips,
+                "failed": failed,
+                "as_of": to_beijing_iso(at),
+            },
+            scanned,
+        )
 
     async def _scan_one(
         self,

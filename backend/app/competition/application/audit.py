@@ -12,7 +12,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from app.shared.audit.records import AuditRecord
@@ -55,6 +55,27 @@ class AuditRegistrar:
     action: str
     subject_type: str
     subject_id: str
+
+    def record(self, detail: dict[str, Any]) -> AuditRecord:
+        """通用组装：动作与主体由登记员自带，`detail` 由用例给出本次事实。
+
+        流转 / 审批 / 拒绝这类用例的审计内容就是它自己知道的几个字段，没必要为每条
+        动作再开一个专用方法；结算与取消另有 `settle` / `cancel`，因为它们要从回执里
+        挑键（正常结算不写豁免键，避免审计行多出恒为 null 的字段）。
+        """
+        return AuditRecord(
+            actor_type=self.actor_type,
+            actor_id=self.actor_id,
+            action=self.action,
+            subject_type=self.subject_type,
+            subject_id=self.subject_id,
+            result="success",
+            detail=detail,
+        )
+
+    def with_action(self, action: str) -> AuditRegistrar:
+        """换动作名的副本：`TransitionContest` 委托取消时要另记一条 `admin.contest.cancel`。"""
+        return replace(self, action=action)
 
     def settle(self, receipt: dict[str, Any]) -> AuditRecord:
         """结算审计：回执里的对账字段原样带出，豁免字段按存在性挑。"""

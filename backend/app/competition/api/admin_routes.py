@@ -419,22 +419,19 @@ async def admin_transition_contest(
     contest_id: int, body: TransitionBody, request: Request, admin: AdminWriteDep
 ):
     async with session_scope() as session:
+        # 审计交给用例在同一事务落库（评审返工 N2）：取消分支委托 `CancelContest`，
+        # 那条路径连 `admin.contest.cancel` 一并同事务，路由不再二次提交。
         result = await TransitionContest(
-            SqlContestRepository(session), _trading(request)
-        ).execute(contest_id=contest_id, target=body.status, reason=body.reason)
-        await audit_record(
-            session,
-            AuditRecord(
+            SqlContestRepository(session),
+            _trading(request),
+            AuditRegistrar(
                 actor_type="admin",
                 actor_id=admin.user.id,
                 action="admin.contest.transition",
                 subject_type="contest",
                 subject_id=str(contest_id),
-                result="success",
-                detail={"to": body.status.value, "reason": body.reason},
             ),
-        )
-        await session.commit()
+        ).execute(contest_id=contest_id, target=body.status, reason=body.reason)
     return api_ok(result)
 
 
@@ -443,22 +440,19 @@ async def admin_approve_entry(
     contest_id: int, entry_id: int, request: Request, admin: AdminWriteDep
 ):
     async with session_scope() as session:
+        # 审计与「entry=active + 奖金池累加」同事务（评审返工 N2）。
         result = await ApproveEntry(
-            SqlContestRepository(session), SqlAgentDirectory(), _trading(request)
-        ).execute(contest_id=contest_id, entry_id=entry_id)
-        await audit_record(
-            session,
-            AuditRecord(
+            SqlContestRepository(session),
+            SqlAgentDirectory(),
+            _trading(request),
+            AuditRegistrar(
                 actor_type="admin",
                 actor_id=admin.user.id,
                 action="admin.contest.entry_approve",
                 subject_type="contest_entry",
                 subject_id=str(entry_id),
-                result="success",
-                detail={"contest_id": contest_id, "agent_id": result.get("agent_id")},
             ),
-        )
-        await session.commit()
+        ).execute(contest_id=contest_id, entry_id=entry_id)
     return api_ok(result)
 
 
@@ -472,20 +466,16 @@ async def admin_reject_entry(
 ):
     reason = body.reason if body else ""
     async with session_scope() as session:
-        result = await RejectEntry(SqlContestRepository(session)).execute(
-            contest_id=contest_id, entry_id=entry_id, reason=reason
-        )
-        await audit_record(
-            session,
-            AuditRecord(
+        # 审计与「entry=rejected」同事务（评审返工 N2）：拒绝理由只有管理员知道，
+        # 旧形态审计二次提交，崩溃窗口里状态已拒绝、理由查无来源。
+        result = await RejectEntry(
+            SqlContestRepository(session),
+            AuditRegistrar(
                 actor_type="admin",
                 actor_id=admin.user.id,
                 action="admin.contest.entry_reject",
                 subject_type="contest_entry",
                 subject_id=str(entry_id),
-                result="success",
-                detail={"contest_id": contest_id, "reason": reason},
             ),
-        )
-        await session.commit()
+        ).execute(contest_id=contest_id, entry_id=entry_id, reason=reason)
     return api_ok(result)
