@@ -8,7 +8,8 @@
 - ``stock_microstructure_score``：`GetStockTemperature` 的微观结构结果经 633 纯领域
   `stock_microstructure_score_from_micro` 折成的 0–100 分（按代码映射）；
 - ``sector_temperature_score``：`GetSectorTemperature` 的 ``strength.rank_pct``（同 kind
-  板块横截面名次，1.0 最强 / 0.0 最弱）× 100（按代码映射，经本地行业成分表映射板块）。
+  板块横截面名次，1.0 最强 / 0.0 最弱）× 100（按代码映射，经本地行业成分表映射板块；
+  只取 ``sector_meta.kind == 'industry'``，概念板块不进行业口径）。
 
 约定（与 633 一致）：
 - 只读、不写库、不产生事件、不发审计；
@@ -176,9 +177,11 @@ class StrategyTemperatureProvider:
         gaps: list[str] = []
         try:
             async with self._repo_scope() as repo:
-                by_board = await repo.sector_members_by_board()
-            for board_code, members in (by_board or {}).items():
-                for member in members or ():
+                by_board = await repo.sector_members_by_board(kind="industry")
+            # 同一代码若属多个行业板块，按 board_code 升序取第一个，保证映射确定。
+            for board_code in sorted(by_board or {}):
+                members = by_board[board_code]
+                for member in sorted(members or ()):
                     mapping.setdefault(str(member).strip(), str(board_code).strip())
         except Exception:
             logger.warning("strategy_temperature: 行业成分查询失败", exc_info=True)

@@ -53,8 +53,12 @@ class _FakeUseCase:
 class _FakeRepo:
     def __init__(self, by_board: dict[str, list[str]]) -> None:
         self._by_board = by_board
+        self.kinds: list[str | None] = []
 
-    async def sector_members_by_board(self) -> dict[str, list[str]]:
+    async def sector_members_by_board(
+        self, *, kind: str | None = None
+    ) -> dict[str, list[str]]:
+        self.kinds.append(kind)
         return self._by_board
 
 
@@ -251,6 +255,30 @@ async def test_snapshot_empty_codes_skips_stock_and_sector() -> None:
     assert result["gaps"] == []
     assert stock.calls == []
     assert sector.calls == []
+
+
+@pytest.mark.asyncio
+async def test_snapshot_sector_mapping_requests_industry_and_tie_breaks_by_board() -> None:
+    """行业温度只查 industry 板块；同代码多行业时按 board_code 升序取第一。"""
+    captured: list[_FakeRepo] = []
+
+    @asynccontextmanager
+    async def _scope():
+        repo = _FakeRepo({"BK002": ["600000"], "BK001": ["600000"]})
+        captured.append(repo)
+        yield repo
+
+    sector = _FakeUseCase(_sector_ok(0.5))
+    provider = StrategyTemperatureProvider(
+        market=_FakeUseCase(_market_ok(70.0)),
+        stock=_FakeUseCase(_stock_ok()),
+        sector=sector,
+        repo_scope=_scope,
+    )
+    result = await provider.snapshot(NOW, ["600000"])
+    assert captured[0].kinds == ["industry"]
+    assert sector.calls[0][0] == ("BK001",)
+    assert result["sector_temperature_score"] == {"600000": 50.0}
 
 
 @pytest.mark.asyncio

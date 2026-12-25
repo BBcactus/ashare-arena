@@ -11,6 +11,12 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：S2 规则镜像恒等与 633 行业成分过滤补正（item 640 / PR #469，2026-12-25）
+
+- **规则镜像 §5.1 恒等**：`SqlRuleRepository.update_rule_mirror` 不再接受调用方传入的 `current_version`/`status`，改为锁定规则行后按版本号最大的版本行回写 `current_version` 与该版本真实 `status`（`retired` 规则级终态不被覆盖）；`insert_version`/`mark_version_validated`/`record_replay_gate_result`/`enter_shadow_version`/`activate_version` 全部调用它。修复 v1 replay_checked + v2 draft 时对 v1 EnterShadow 把 `rule.status` 写成 shadow，以及 v2 active/v1 paused 时 Activate v1 后镜像仍 active 的问题（`CreateRuleVersion` 也不再对 active 规则特判旧状态）。
+- **633 行业温度只看 industry**：`SqlSyncRepository.sector_members_by_board(kind=None)` 可选 join `sector_meta` 按 `kind` 过滤并 `ORDER BY board_code, code` 保证确定顺序（不传 `kind` 保持原全量口径）；`StrategyTemperatureProvider._industry_members` 改调 `sector_members_by_board(kind="industry")` 并按 board_code 升序取值，概念板块不再混入行业温度映射。
+- **测试**：`tests/test_strategy_gate_shadow_db.py` 增 v1 EnterShadow 不改 v2 镜像、Activate v1 把 v2 降 standby 且镜像=最大版本 v2 的断言并重写 mirror 同步用例；`tests/test_sector_members_db.py` 增隔离 schema 的 kind 过滤/排序 DB 测试；`tests/test_strategy_temperature_provider.py` 断言请求 `kind="industry"` 与同代码多行业按 board_code 升序 tie-break；设计文档 §4.3 同步。
+
 ### ✅ 已落地：声明式盘中策略执行层 S2 审查修复（item 640 / PR #469，2026-12-25）
 
 - **门槛重跑与并发**：`RecordReplayGate` 允许在 `validated`/`replay_checked`/`shadow`/`paused`/`auto_stopped` 重跑 636 回放门槛（`rule_state.GATE_RERUN_STATUSES`）；仅 `validated` 通过时推进 `replay_checked`，其它状态保持原状态、只更新 `version.replay_gate_id`；失败保持状态并 append-only 写门槛。`draft`/`retired`/`active` 409 `state.invalid_transition`。门槛执行前 `pg_advisory_xact_lock`（`acquire_version_gate_lock`）+ `record_replay_gate_result` 重查版本状态与最新 gate（旧结果 `gate.superseded`/`version.status_changed` 不再覆盖）；拒绝非空 `config` 覆盖（422 `strategy.gate.invalid_config`）；回算 `spec_hash` 与版本不一致 409 `state_conflict`（`version.spec_hash_mismatch`）；POST/GET 的 `gate_valid` 统一用 `rule_gate.gate_is_active`（最新一条通过且未过期）。修复门槛失败响应 `gate_valid` 误为 true，以及 `POST replay-gate` 审计 `detail.rule_key` 恒 None（改取响应顶层 `rule_key`）。

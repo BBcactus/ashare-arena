@@ -328,14 +328,13 @@ class SqlRuleRepository:
         await self._session.refresh(version_row)
         return _to_rule(rule_row), _to_version(version_row)
 
-    async def update_rule_mirror(
-        self,
-        rule_id: int,
-        *,
-        current_version: int | None = None,
-        status: str | None = None,
-        now: datetime,
-    ) -> StrategyRule:
+    async def update_rule_mirror(self, rule_id: int, *, now: datetime) -> StrategyRule:
+        """按版本行重算规则镜像（设计 §5.1）。
+
+        镜像恒等：`current_version` = 该规则数值最大的版本号；`status` = 该版本行的
+        `status`。版本行是唯一事实来源——对旧版本（如 v1）进影子/启用不得把镜像
+        写成 v1 的状态；`retired` 是规则级终态，不被版本状态覆盖。
+        """
         row = (
             await self._session.execute(
                 select(StrategyRuleRow)
@@ -343,11 +342,19 @@ class SqlRuleRepository:
                 .with_for_update()
             )
         ).scalar_one()
-        if current_version is not None and current_version > row.current_version:
-            # 当前版本只增不减：旧版本进影子/启用不得把 v2 草稿镜像回退成 v1。
-            row.current_version = current_version
-        if status is not None:
-            row.status = status
+        latest = (
+            await self._session.execute(
+                select(StrategyRuleVersionRow)
+                .where(StrategyRuleVersionRow.rule_id == rule_id)
+                .order_by(StrategyRuleVersionRow.version.desc())
+                .limit(1)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if latest is not None:
+            row.current_version = latest.version
+            if row.status != "retired":
+                row.status = latest.status
         row.updated_at = now
         await self._session.flush()
         await self._session.refresh(row)
@@ -416,6 +423,8 @@ class SqlRuleRepository:
         self._session.add(row)
         await self._session.flush()
         await self._session.refresh(row)
+        # 新版本是最大版本：镜像切到新版本状态（draft）。
+        await self.update_rule_mirror(rule_id, now=now)
         return _to_version(row)
 
     async def update_version_draft(
@@ -469,6 +478,7 @@ class SqlRuleRepository:
         row.validated_at = now
         row.updated_at = now
         await self._session.flush()
+        await self.update_rule_mirror(row.rule_id, now=now)
         await self._session.refresh(row)
         return _to_version(row)
 
@@ -682,6 +692,7 @@ class SqlRuleRepository:
         row.replay_gate_id = gate_id
         row.updated_at = now
         await self._session.flush()
+        await self.update_rule_mirror(row.rule_id, now=now)
         await self._session.refresh(row)
         return _to_version(row)
 
@@ -1111,7 +1122,7 @@ class SqlRuleRepository:
     async def enter_shadow_version(
         self, *, version_id: int, now: datetime
     ) -> StrategyRuleVersion:
-        """replay_checked → shadow；镜像规则状态为 shadow。"""
+        """replay_checked → shadow；镜像按最大版本行重算（旧版本进影子不改镜像）。"""
         row = (
             await self._session.execute(
                 select(StrategyRuleVersionRow)
@@ -1122,12 +1133,7 @@ class SqlRuleRepository:
         row.status = next_status(row.status, "enter_shadow")
         row.updated_at = now
         await self._session.flush()
-        await self.update_rule_mirror(
-            row.rule_id,
-            current_version=row.version,
-            status="shadow",
-            now=now,
-        )
+        await self.update_rule_mirror(row.rule_id, now=now)
         await self._session.refresh(row)
         return _to_version(row)
 
@@ -1142,7 +1148,7 @@ class SqlRuleRepository:
     async def activate_version(
         self, *, version_id: int, now: datetime
     ) -> StrategyRuleVersion:
-        """shadow → active；镜像规则状态为 active。"""
+        """shadow/standby/auto_stopped/paused → active；镜像按最大版本行重算。"""
         row = (
             await self._session.execute(
                 select(StrategyRuleVersionRow)
@@ -1172,12 +1178,7 @@ class SqlRuleRepository:
             other.status = "standby"
             other.updated_at = now
         await self._session.flush()
-        await self.update_rule_mirror(
-            row.rule_id,
-            current_version=row.version,
-            status="active",
-            now=now,
-        )
+        await self.update_rule_mirror(row.rule_id, now=now)
         await self._session.refresh(row)
         return _to_version(row)
 

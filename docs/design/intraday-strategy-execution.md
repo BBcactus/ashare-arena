@@ -268,7 +268,7 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
 - 实时 633 适配器：`marketdata/application/strategy_temperature.py::StrategyTemperatureProvider`（`main.py` 装配进 runner 的 `temperature_provider`，随 `MarketDataContainer.strategy_temperature_provider` 构建）：
   - `market_temperature_score` = `GetMarketTemperature` 的 `fact.temperature.score`（`available=true` 且分数非空才给值）；
   - `stock_microstructure_score` = `GetStockTemperature(include_points=False, include_relative_strength=False, window_seconds=180)` 的 `fact.microstructure` 经 633 纯函数 `stock_microstructure_score_from_micro` 折成 0–100 分（按代码映射）；与回放/回退路径同一公式；
-  - `sector_temperature_score` = 本地 `sector_member` 行业板块映射（`sector_members_by_board` 反查）→ 每唯一板块调 `GetSectorTemperature`，取 `fact.sector_temperature.strength.rank_pct`（0..1）× 100（按代码映射）；
+  - `sector_temperature_score` = 本地行业板块映射（`sector_members_by_board(kind="industry")` 反查，只取 `sector_meta.kind='industry'` 的板块，概念板块不混入；同代码属多个行业时按 board_code 升序取第一）→ 每唯一板块调 `GetSectorTemperature`，取 `fact.sector_temperature.strength.rank_pct`（0..1）× 100（按代码映射）；
   - 市场与板块查询重 DB 做 15s TTL 缓存、行业成分映射 300s 缓存；个股微观每拍实时读 ring，不缓存；
   - 任一子块缺失/异常写 `gaps`：`temperature.market_unavailable`、`temperature.sector_unavailable`、`temperature.sector_member_missing`、`temperature.sector_score_unavailable`、`temperature.stock_unavailable`（不含 0 占位）；runner 在 `temperature_gaps` 原样记录并把有 gap 的拍计入 observation/daily 的 `gaps_count`/`gap_ticks`（不阻断其它特征评估）。
 

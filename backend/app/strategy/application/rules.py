@@ -131,14 +131,7 @@ class RuleRepositoryPort(Protocol):
         self, *, version_id: int, report: dict[str, Any], now: datetime
     ) -> StrategyRuleVersion: ...
 
-    async def update_rule_mirror(
-        self,
-        rule_id: int,
-        *,
-        current_version: int | None = None,
-        status: str | None = None,
-        now: datetime,
-    ) -> StrategyRule: ...
+    async def update_rule_mirror(self, rule_id: int, *, now: datetime) -> StrategyRule: ...
 
     async def get_account_switch(self, account_id: UUID) -> StrategyAccountSwitch | None: ...
 

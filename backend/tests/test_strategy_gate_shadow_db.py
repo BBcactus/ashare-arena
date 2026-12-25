@@ -612,29 +612,91 @@ async def test_repository_activate_demotes_other_active_and_mirror_monotonic() -
         assert rule is not None
         assert rule.status == "active" and rule.current_version == 2
 
-        # 镜像 current_version 只增不减：回退镜像不得把 current_version 写低
-        await repo.update_rule_mirror(11, current_version=3, status="active", now=NOW)
-        await repo.update_rule_mirror(11, current_version=2, status="active", now=NOW)
-        rule = await repo.fetch_rule(11)
-        assert rule is not None and rule.current_version == 3
-
-        # 激活另一个版本（paused）时，之前的 active v2 降级 standby
-        await session.execute(
-            sa.text("UPDATE strategy_rule_version SET status = 'paused' WHERE id = 21")
+        # 镜像按最大版本行重算：新版本 draft 成为 current_version，重复同步不倒退
+        await repo.insert_version(
+            rule_id=11, version=3, spec={}, spec_hash="d" * 64, now=NOW
         )
-        # 先把 v2 改回 active 可能需要另一来源：新建 v3 paused
+        rule = await repo.update_rule_mirror(11, now=NOW)
+        assert rule.current_version == 3 and rule.status == "draft"
+
+        # 激活另一个版本（v3 paused）：之前的 active v2 降级 standby，镜像 = v3 active
         await session.execute(
             sa.text(
-                "INSERT INTO strategy_rule_version "
-                "(id, rule_id, version, status, spec, spec_hash, created_at, updated_at) "
-                "VALUES (23, 11, 3, 'paused', '{}'::jsonb, :h, now(), now())"
-            ),
-            {"h": "d" * 64},
+                "UPDATE strategy_rule_version SET status = 'paused' "
+                "WHERE rule_id = 11 AND version = 3"
+            )
         )
-        v3 = await repo.activate_version(version_id=23, now=NOW)
+        v3_row = await repo.fetch_version(11, 3)
+        assert v3_row is not None
+        v3 = await repo.activate_version(version_id=v3_row.id, now=NOW)
         assert v3.status == "active"
         v2 = await repo.fetch_version(11, 2)
         assert v2 is not None and v2.status == "standby"
+        rule = await repo.fetch_rule(11)
+        assert rule is not None
+        assert rule.current_version == 3 and rule.status == "active"
+        await session.commit()
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_repository_mirror_tracks_max_version_on_old_version_enter_shadow() -> None:
+    """§5.1：v1 replay_checked + v2 draft 时 v1 EnterShadow，镜像仍是 v2 draft。"""
+    async with _seeded_schema() as (session, _engine, _schema, _v):
+        repo = SqlRuleRepository(session)
+        # 门槛通过：v1 validated → replay_checked，镜像同步
+        gate = await repo.insert_replay_gate(**_gate_payload())
+        checked = await repo.record_replay_gate_result(
+            version_id=21, gate_id=gate.id, passed=True, now=NOW
+        )
+        assert checked.status == "replay_checked"
+        rule = await repo.fetch_rule(11)
+        assert rule is not None
+        assert rule.current_version == 1 and rule.status == "replay_checked"
+
+        # v2 draft（最大版本）→ 镜像 current_version=2、status=draft
+        await repo.insert_version(
+            rule_id=11, version=2, spec={}, spec_hash="c" * 64, now=NOW
+        )
+        rule = await repo.fetch_rule(11)
+        assert rule is not None
+        assert rule.current_version == 2 and rule.status == "draft"
+
+        # 对旧版 v1 EnterShadow：v1 转 shadow，但镜像保持 v2 draft
+        shadowed = await repo.enter_shadow_version(version_id=21, now=NOW)
+        assert shadowed.status == "shadow"
+        rule = await repo.fetch_rule(11)
+        assert rule is not None
+        assert rule.current_version == 2 and rule.status == "draft"
+        await session.commit()
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_repository_mirror_tracks_max_version_on_old_version_activate() -> None:
+    """§5.1：v2 active、v1 paused 时 Activate v1，v2 降 standby 且镜像 = v2 standby。"""
+    async with _seeded_schema() as (session, _engine, _schema, _v):
+        repo = SqlRuleRepository(session)
+        await session.execute(
+            sa.text("UPDATE strategy_rule_version SET status = 'paused' WHERE id = 21")
+        )
+        await repo.insert_version(
+            rule_id=11, version=2, spec={}, spec_hash="c" * 64, now=NOW
+        )
+        await session.execute(
+            sa.text(
+                "UPDATE strategy_rule_version SET status = 'active' "
+                "WHERE rule_id = 11 AND version = 2"
+            )
+        )
+        rule = await repo.update_rule_mirror(11, now=NOW)
+        assert rule.current_version == 2 and rule.status == "active"
+
+        activated = await repo.activate_version(version_id=21, now=NOW)
+        assert activated.status == "active"
+        v2 = await repo.fetch_version(11, 2)
+        assert v2 is not None and v2.status == "standby"
+        rule = await repo.fetch_rule(11)
+        assert rule is not None
+        assert rule.current_version == 2 and rule.status == "standby"
         await session.commit()
 
 

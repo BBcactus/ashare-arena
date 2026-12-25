@@ -57,7 +57,7 @@ from app.strategy.domain.rule_spec import (
     spec_hash,
     validate_rule_spec,
 )
-from app.strategy.domain.rule_state import INITIAL_STATUS, RuleStateInvalidTransition
+from app.strategy.domain.rule_state import RuleStateInvalidTransition
 
 MAX_SWITCH_REASON_LENGTH = 500
 STATIC_EVIDENCE = "strategy_rule_spec: static whitelist validation (strategy-features.v1)"
@@ -450,12 +450,8 @@ class ValidateRuleVersion:
             playbook_version=binding["playbook_version"],
             now=now,
         )
-        if rule.current_version == version_row.version:
-            rule = await self._repo.update_rule_mirror(
-                rule.id, status="validated", now=now
-            )
-        else:
-            rule = await self._repo.update_rule_mirror(rule.id, now=now)
+        # 镜像以最大版本行为准：校验旧版本可能不改镜像（§5.1）。
+        rule = await self._repo.update_rule_mirror(rule.id, now=now)
         return ok(
             {
                 "ok": True,
@@ -630,11 +626,8 @@ class CreateRuleVersion:
             spec_hash=copied_hash,
             now=now,
         )
-        # 规则若 active 不变，旧版仍跑；其余镜像为当前（新）版本状态 draft
-        mirror_status = "active" if rule.status == "active" else INITIAL_STATUS
-        rule_updated = await self._repo.update_rule_mirror(
-            rule_id, current_version=new_version, status=mirror_status, now=now
-        )
+        # 新版本是最大版本 → 镜像恒等为它的状态 draft（即使旧版正在 active，§5.1）
+        rule_updated = await self._repo.update_rule_mirror(rule_id, now=now)
         return ok(
             {
                 "rule": rule_updated.to_payload(),

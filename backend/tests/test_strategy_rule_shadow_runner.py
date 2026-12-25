@@ -1419,7 +1419,7 @@ async def test_shadow_runner_with_633_temperature_provider_end_to_end():
             return self._result
 
     class _Repo:
-        async def sector_members_by_board(self):
+        async def sector_members_by_board(self, *, kind=None):
             return {"BK001": ["600000"]}
 
     @asynccontextmanager
