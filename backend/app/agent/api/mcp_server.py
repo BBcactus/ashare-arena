@@ -259,6 +259,8 @@ CODE_HINT: dict[str, str] = {
     "risk.protection_unavailable": "服务端保护不可用（触发引擎异常），暂不能开新仓；先平仓/等待，不要重试",
     "invalid_argument.unsupported": "检查参数组合：个股分时只有 1 分钟；5 分钟分时与 "
     "count 仅指数支持，且 granularity 只能是 1 或 5。",
+    "invalid_argument.conflicting_trade_date": "trade_date 与 date 同给且不是同一天："
+    "只传 trade_date（或只传 date），不要两个都给",
     "quote.missing": "行情源暂时没有该代码；换个代码或稍后再取，不要当成停牌",
     "quote.stale": "盘口超过 10 秒未更新，撮合不会成交；稍后重试",
     "quote.no_prev_close": "缺昨收，无法算涨跌停；当日不要交易该代码",
@@ -6037,11 +6039,14 @@ async def _resolve_rule_version(rule_id: int, version: int | None) -> int:
     description="列出某条策略规则某版本的信号（只读，按 id 倒序）；影子/实盘触发、下单、拒单都落在这里。"
     "何时用：盘后复盘策略为何没下单（看 rejected + reject_code）、看影子触发、找 signal_id 查详情。"
     "参数：rule_id 必填；version 缺省取当前版本；status 可选（claimed/shadow/placed/rejected/error）；"
-    "mode 可选（live/shadow）；code 可选（证券代码）；trade_date 可选（YYYY-MM-DD）；"
+    "mode 可选（live/shadow）；code 可选（证券代码）；trade_date 可选（YYYY-MM-DD，规范名）；"
+    "date 可选（历史别名，与 trade_date 等价）；两者同给且不是同一天时 REST 返回 422 "
+    "invalid_argument.conflicting_trade_date；"
     "limit 默认 50（超过 50 按 50 截断，返回 fact.truncated=true）；offset 默认 0。"
     "返回：fact.rule_id、fact.version、fact.items[]（含 features/snapshot/reject_code/as_of/order_id 等）、"
     "fact.total、fact.limit、fact.offset、fact.truncated；无信号时 items 为空数组。"
-    "失败：strategy.rule_not_found / strategy.rule_version_not_found、strategy.signal.invalid_filter 按提示改正。"
+    "失败：strategy.rule_not_found / strategy.rule_version_not_found、strategy.signal.invalid_filter、"
+    "invalid_argument.conflicting_trade_date 按提示改正。"
 )
 async def strategy_rule_signals(
     rule_id: Annotated[int, Field(description="策略规则 id", ge=1)],
@@ -6053,7 +6058,14 @@ async def strategy_rule_signals(
     ] = None,
     mode: Annotated[str | None, Field(description="按模式过滤：live/shadow")] = None,
     code: Annotated[str | None, Field(description="按证券代码过滤")] = None,
-    trade_date: Annotated[str | None, Field(description="按交易日过滤 YYYY-MM-DD")] = None,
+    trade_date: Annotated[
+        str | None,
+        Field(description="按交易日过滤 YYYY-MM-DD（规范名；别名 date 等价，同给且不一致报冲突）"),
+    ] = None,
+    date: Annotated[
+        str | None,
+        Field(description="按交易日过滤 YYYY-MM-DD（历史别名，等同 trade_date）"),
+    ] = None,
     limit: Annotated[
         int,
         Field(description="每页条数（默认 50；超过 50 按 50 截断并置 fact.truncated=true）", ge=1, le=200),
@@ -6072,6 +6084,8 @@ async def strategy_rule_signals(
             params["code"] = code
         if trade_date is not None:
             params["trade_date"] = trade_date
+        if date is not None:
+            params["date"] = date
         data = await _request(
             "GET",
             f"/api/v1/strategy/rules/{rule_id}/versions/{resolved}/signals",

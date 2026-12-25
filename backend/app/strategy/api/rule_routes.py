@@ -55,6 +55,7 @@ from app.strategy.application.rule_shadow import (
     EnterShadow,
     GetShadow,
     ListSignals,
+    resolve_signal_trade_date,
 )
 from app.strategy.application.rule_signals import GetRuleStats, GetSignalDetail
 from app.strategy.application.rules import (
@@ -693,12 +694,21 @@ async def list_rule_signals(
     ] = None,
     code: Annotated[str | None, Query(description="按证券代码过滤")] = None,
     trade_date: Annotated[
-        str | None, Query(description="按交易日过滤 YYYY-MM-DD")
+        str | None, Query(description="按交易日过滤 YYYY-MM-DD（规范名）")
+    ] = None,
+    date_alias: Annotated[
+        str | None,
+        Query(alias="date", description="按交易日过滤 YYYY-MM-DD（历史别名，等同 trade_date）"),
     ] = None,
     limit: Annotated[int, Query(ge=1, le=MAX_LIST_LIMIT)] = DEFAULT_LIST_LIMIT,
     offset: Annotated[int, Query(ge=0)] = 0,
 ):
-    """版本信号列表（影子信号 `mode=shadow, status=shadow`；仅读，按可见性过滤）。"""
+    """版本信号列表（影子信号 `mode=shadow, status=shadow`；仅读，按可见性过滤）。
+
+    `trade_date` 与别名 `date` 都收；两者都给且不是同一天 → 422
+    `invalid_argument.conflicting_trade_date`；非法日期仍 422 `strategy.signal.invalid_filter`。
+    """
+    resolved_trade_date = resolve_signal_trade_date(trade_date, date_alias)
     result = await ListSignals(_repo(session), _facts(session)).execute(
         _journal_viewer(actor),
         rule_id=rule_id,
@@ -706,7 +716,7 @@ async def list_rule_signals(
         status=status,
         mode=mode,
         code=code,
-        trade_date=trade_date,
+        trade_date=resolved_trade_date,
         limit=limit,
         offset=offset,
     )

@@ -11,6 +11,15 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：全量测试静态契约回归修复（item 643，2026-12-25）
+
+- **表注册清单**：`backend/tests/test_schema.py` 的 `EXPECTED_TABLES` 补齐近期 18 张新表（策略规则 12 张、交易日志/复盘 2 张、试验预算 3 张、`agent_capability_upgrade`、`playbook_version`），并全部列入 `MARKETDATA_TABLES` 排除集（策略/日志/预算按业务时间，能力台账按 `observed_at`，均无 `ingested_at`）；未删表、未放宽断言。
+- **删号清理分类**：`shared/agent_purge/domain.py` 按语义补登记——`HISTORY_TABLES` += `trade_journal` / `trade_journal_review` / `trial_budget` / `strategy_rule`（有历史强制软删保留；规则删除按 FK 级联版本/信号/门槛/影子/成交/持仓记录），`RUNTIME_TABLES` += `agent_capability_upgrade`（心跳观测/投递台账，首次心跳即建基线行，软删/硬删都清）；`identity/infrastructure/user_purge.py` 的 `SqlUserPurge` 按 `trade_journal_review → trade_journal → strategy_rule → trial_budget → agent_capability_upgrade` 顺序清理，覆盖契约测试与真实库删号/软删语义不变。`docs/data-model.md` 同步分类与顺序说明。
+- **行情适配器 stub**：`marketdata/infrastructure/template.py` 为 `SyncRepository` 新增的 M1a 分区端口补 `list_quote_partitions` / `drop_quote_partition` stub（`_todo` 显式未实现，风格同其它端口）。
+- **交易日别名契约**：策略信号列表 `GET /api/v1/strategy/rules/{rule_id}/versions/{version}/signals` 增 `date` 历史别名（`rule_shadow.resolve_signal_trade_date` 统一解析，非法日期仍 422 `strategy.signal.invalid_filter`；两名同给且不同日 422 `invalid_argument.conflicting_trade_date`）；`test_query_param_contract.py` 用单条路由白名单显式纳入契约（不放开整个策略域），`test_strategy_rule_gate_api.py` 补别名/同值/冲突/非法别名用例；`api-reference.md`、`standards/api-contract.md`、`mcp-tools.md`（143）与 MCP `strategy_rule_signals` 描述同步。
+- **验证**：隔离测试库（`ARENA_TEST_DATABASE_URL=…/ashare_arena_test`）下 `test_schema.py`、`test_agent_purge_coverage_db.py`、`test_agent_delete.py`、`test_admin_user_delete.py`、`test_datasource_registry.py`、`test_query_param_contract.py`、`test_strategy_rule_gate_api.py` 等定向用例全绿；另跑 strategy 观测/控制 API、MCP 工具清单、ruff、`check_docs.py`、`check_changelog_monotonic`、`git diff --check`。全量日志中的 3 条 stale-quote 用例在本分支单独/整文件均通过（非本次改动路径），仅记录不修。
+- **审查补修（PR #476）**：MCP `strategy_rule_signals` 工具签名补可选 `date` 参数（wire 名即 `date`，原样透传到 REST `/signals` 的 `date` 查询参数）；REST 已统一处理 `date`/`trade_date` 等价与冲突（同给不同日 422 `invalid_argument.conflicting_trade_date`），工具错误经 `_gap` 映射保留错误码；`test_mcp_strategy_rule_tools.py` 补仅 `date` 透传、同值双给、冲突转 gap 三条用例，`docs/mcp-tools.md` #143 与工具描述同步。
+
 ### ✅ 已落地：成交归因 None 防御与回放终态统一入口（item 644，2026-12-25）
 
 - **成交归因（`backend/app/trading/application/matching.py` `settle_fills`）**：`repo.add_trade` 返回 None 时保留本地 Trade，不再把 `last_trade` 覆盖成 None（旧 fake 在 `last_trade.id` 崩）；`attribute_trial_trade` / `attribute_strategy_trade` 返回 None 时同样保留原 Trade，仅 `last_trade.id` 非空才写 `trade_ids`。真实 `SqlTradingRepository` 仍返回带 id 的 Trade，成交/费用流水、成交事件与试验结算通知行为不变；成交事件与 ledger 不因 id 缺失丢失。
