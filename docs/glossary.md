@@ -209,6 +209,18 @@ code_anchor: []
 | **共享内核（shared）** | kernel / security 防护层 / infra / events 事件中枢 / observability 可观测门面 / audit 审计 |
 | **基础设施（core）** | 配置与依赖注入（Settings / 中间件 / 容器），不承载业务规则 |
 
+## 七之二、身份与会话（identity，item 224 已落地）
+
+| 术语 | 定义 | 禁止同义词 |
+|---|---|---|
+| **访问令牌（access token）** | 用户登录新签的短时 JWT（`typ=access` + `jti`，默认 `USER_ACCESS_TTL_MINUTES=15` 分钟），随 `Authorization: Bearer` 出示；每次认证回库比 `token_version` 水位 + 查 `user_session` 撤销锚点 | 会话令牌、短令牌 |
+| **刷新令牌（refresh token）** | 30 天可轮换的长期凭据（`arena_refresh` HttpOnly Cookie，Path=`/api/v1/auth`）；服务端**只存 HMAC-SHA256 摘要**（`refresh_hash`，keyed by `USER_JWT_SECRET`），明文不落库、不下发脚本可读处 | 长效令牌、长期票 |
+| **刷新族（family）** | 一次登录派生的 access/refresh 轮换链共享的 `family_id`；登出/重用检测撤销**整族**，`all=true` 撤该用户全部族 | 会话组、token 组 |
+| **会话撤销（session revocation）** | 把 `user_session` 行标 `revoked_at` + `revoke_reason`（logout/logout_all/rotated/reuse_detected/password_reset/admin_disabled）使对应 access 下一次请求即 401；**撤销与审计同一事务** | 踢下线、吊销 token |
+| **重用检测（reuse detection）** | 出示已撤销/已轮换的 refresh 即判定该族疑似被复制 → 整族撤销 + 写审计 `auth.session.reuse_detected`（result=rejected），是盗用信号 | token 复用、双花 |
+| **兼容窗口（legacy window）** | 升级前签发的无 `jti` 旧 token（`typ=user`）不受 `user_session` 行级撤销，只随 `token_version` 水位 +1 或自然过期失效（默认 `USER_JWT_TTL_HOURS=168`）；即「立即踢下线」只保证覆盖合并后新签 token | 过渡期、宽限期 |
+| **会话保留期（session retention）** | 过期/撤销的 `user_session` 行留表内供重用检测与审计回溯的天数（`USER_SESSION_RETENTION_DAYS`，默认 7），超期由调度任务 `user-session-purge` 分批回收 | TTL、留存期 |
+
 ## 八、可观测性域（observability / audit）
 
 | 术语 | 定义 |
