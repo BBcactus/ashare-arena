@@ -134,7 +134,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 > `attempt_times_since` 不按 trigger 过滤，手动与自动的行同构）。即**后台手动重试会消耗当天的
 > 自动重试额度**；手动触发是否被每日上限拒绝由 `WEEKLY_MANUAL_BYPASS_CAP` 决定（默认 `true` =
 > 人工覆盖，当天打满 4 次仍可立即重跑；`false` = 与自动 gate 对齐，当天已达上限时手动触发返回
-> 409 `weekly_daily_cap`，不再空跑一次耗尽上游）。
+> 409 `system.weekly_daily_cap`，不再空跑一次耗尽上游）。
 > **CLI 不在该账本内**：`scripts/sync_marketdata.py` 直接调用 `run_sync`，不经过调度器、也不写
 > `task_run`，所以 CLI 成功既不写本周完成标记，失败也不占当天的尝试次数与退避档位。
 >

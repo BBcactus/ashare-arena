@@ -324,7 +324,9 @@ class OrderMatcher:
         """跑一轮撮合，并把这一轮写进 `task_run`（running → ok/error）。"""
         if self._running:
             raise Conflict(
-                "撮合正在运行中，请稍后", detail={"name": MATCHER_TASK_NAME}
+                "撮合正在运行中，请稍后",
+                code="system.matcher_running",
+                detail={"name": MATCHER_TASK_NAME},
             )
         self._running = True
         started_at = now_cn()
