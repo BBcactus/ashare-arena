@@ -14,18 +14,40 @@ DB 不可用时整个文件 skip（`api_client` fixture 自带跳过）。
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from typing import Any
 
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import text
 
+from app.core.config import settings
 from app.identity.application.users import RegisterUser
+from app.identity.domain.throttle import (
+    opaque_ip,
+    user_login_ip_key,
+    user_login_username_key,
+)
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.infra.db import session_scope
 
 LOOP_SCOPE = "session"
 PASSWORD = "bf2-pass-1234"
+#: `api_client` 的 `httpx.ASGITransport`（0.29.0 实测）默认 `client=("127.0.0.1", 123)`，
+#: 路由 `rate_limit_client_ip` 在无 XFF、不信任代理头时取该 TCP 对端——IP 维度 throttle
+#: key 由此可精确推导（复评 P3-2：只清本用例确定产生的行，不全表删）。
+TRANSPORT_CLIENT_IP = "127.0.0.1"
+
+
+def _login_throttle_keys(*usernames: str) -> list[str]:
+    """本用例失败登录确定写下的 `auth_throttle` key：账号维度逐个 + 共享 IP 维度。"""
+    keys = [user_login_username_key(username.strip().lower()) for username in usernames]
+    keys.append(
+        user_login_ip_key(
+            opaque_ip(TRANSPORT_CLIENT_IP, secret=settings.auth_throttle_ip_secret)
+        )
+    )
+    return keys
 
 
 async def _register(username: str) -> tuple[uuid.UUID, uuid.UUID]:
@@ -47,9 +69,12 @@ async def _set_disabled(user_id: uuid.UUID) -> None:
         )
 
 
-async def _cleanup(user_id: uuid.UUID, principal_id: uuid.UUID) -> None:
+async def _cleanup(
+    user_id: uuid.UUID, principal_id: uuid.UUID, *, throttle_keys: Sequence[str] = ()
+) -> None:
     """收尾顺序对齐仓内现成用例（先取 id 再删，如 `test_agent_disabled_auth_db.py`）：
-    清 principal 名下行 → 删 user_account → 删 principal。"""
+    清 principal 名下行 → 删 user_account → 删 principal → 按精确 key 清
+    `auth_throttle`（复评 P3-2；按 key 清不全表删，避免影响别人的用例）。"""
     async with session_scope() as session:
         await session.execute(
             text("DELETE FROM principal_session WHERE principal_id = :pid"),
@@ -61,10 +86,16 @@ async def _cleanup(user_id: uuid.UUID, principal_id: uuid.UUID) -> None:
         await session.execute(
             text("DELETE FROM principal WHERE id = :pid"), {"pid": principal_id}
         )
+        for key in throttle_keys:
+            await session.execute(
+                text("DELETE FROM auth_throttle WHERE key = :k"), {"k": key}
+            )
 
 
-async def _assert_rows_gone(user_id: uuid.UUID, principal_id: uuid.UUID) -> None:
-    """泄漏守卫：本用例创建的 principal / user_account 收尾后必须为 0。"""
+async def _assert_rows_gone(
+    user_id: uuid.UUID, principal_id: uuid.UUID, *, throttle_keys: Sequence[str] = ()
+) -> None:
+    """泄漏守卫：本用例创建的 principal / user_account、写下的 throttle 行收尾后必须为 0。"""
     async with session_scope() as session:
         users_left = (
             await session.execute(
@@ -78,8 +109,19 @@ async def _assert_rows_gone(user_id: uuid.UUID, principal_id: uuid.UUID) -> None
                 {"pid": principal_id},
             )
         ).scalar_one()
-    assert (users_left, principals_left) == (0, 0), (
-        f"收尾泄漏：user_account={users_left}, principal={principals_left}"
+        throttle_leaks = [
+            key
+            for key in throttle_keys
+            if (
+                await session.execute(
+                    text("SELECT count(*) FROM auth_throttle WHERE key = :k"),
+                    {"k": key},
+                )
+            ).scalar_one()
+        ]
+    assert (users_left, principals_left, throttle_leaks) == (0, 0, []), (
+        f"收尾泄漏：user_account={users_left}, principal={principals_left}, "
+        f"auth_throttle={throttle_leaks}"
     )
 
 
@@ -96,6 +138,8 @@ async def test_disabled_account_login_indistinguishable_from_bad_credentials(
 ) -> None:
     tag = "bf2" + uuid.uuid4().hex[:10]
     user_id, principal_id = await _register(tag)
+    # 失败登录（未知用户 / 错口令）写账号维度 + 共享 IP 维度计数；停用+对口令不计数
+    throttle_keys = _login_throttle_keys(tag, f"ghost-{tag}")
     try:
         await _set_disabled(user_id)
         unknown = await _login(api_client, f"ghost-{tag}", "whatever-1")
@@ -113,8 +157,10 @@ async def test_disabled_account_login_indistinguishable_from_bad_credentials(
         # 停用 + 正确口令也绝不发 token
         assert "access_token" not in str(disabled_right["body"])
     finally:
-        await _cleanup(user_id, principal_id)
-    await _assert_rows_gone(user_id, principal_id)
+        await _cleanup(user_id, principal_id, throttle_keys=throttle_keys)
+    await _assert_rows_gone(
+        user_id, principal_id, throttle_keys=throttle_keys
+    )
 
 
 @pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
@@ -122,10 +168,14 @@ async def test_active_account_login_still_issues_token(api_client: AsyncClient) 
     """对照：登录链路本身没坏——active 账号正确口令照常 200 发 token。"""
     tag = "bf2ok" + uuid.uuid4().hex[:10]
     user_id, principal_id = await _register(tag)
+    # 成功登录会 `throttle.clear` 账号维度 key；本用例不产生失败计数
+    throttle_keys = _login_throttle_keys(tag)
     try:
         result = await _login(api_client, tag, PASSWORD)
         assert result["status"] == 200, result["body"]
         assert result["body"]["data"]["access_token"]
     finally:
-        await _cleanup(user_id, principal_id)
-    await _assert_rows_gone(user_id, principal_id)
+        await _cleanup(user_id, principal_id, throttle_keys=throttle_keys)
+    await _assert_rows_gone(
+        user_id, principal_id, throttle_keys=throttle_keys
+    )
