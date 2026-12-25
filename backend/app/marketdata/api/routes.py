@@ -967,6 +967,7 @@ async def unsubscribe_market_stream(
             ),
         )
         await session.commit()
+    return api_ok(result.to_dict())
 
 
 @router.get("/market-temperature")

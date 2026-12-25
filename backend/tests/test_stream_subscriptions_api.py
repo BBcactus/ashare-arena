@@ -116,3 +116,31 @@ async def test_subscribe_audit_subject_id_is_bounded_to_64_chars(
     assert len(ids) == 1
     assert ids[0] is not None and len(ids[0]) == 64
     assert ids[0] == ",".join(codes)[:64]
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_unsubscribe_returns_api_envelope(
+    client: tuple[AsyncClient, uuid.UUID],
+) -> None:
+    """DELETE 必须返回 api_ok envelope（含 fact.removed/not_found）——MCP stream_unsubscribe 依赖它。"""
+    http, _ = client
+    await http.post(
+        "/api/v1/market/stream/subscriptions",
+        json={"codes": "600000,000001"},
+    )
+    with_codes = await http.delete(
+        "/api/v1/market/stream/subscriptions", params={"codes": "600000"}
+    )
+    assert with_codes.status_code == 200, with_codes.text
+    body = with_codes.json()
+    assert body["data"]["gap"] is None
+    assert body["data"]["fact"]["removed"] == ["600000"]
+    assert body["data"]["fact"]["not_found"] == []
+    assert body["data"]["fact"]["remaining"] == 1
+
+    without_codes = await http.delete("/api/v1/market/stream/subscriptions")
+    assert without_codes.status_code == 200, without_codes.text
+    fact = without_codes.json()["data"]["fact"]
+    assert fact["removed"] == ["000001"]
+    assert fact["remaining"] == 0
+    assert fact["count"] == 0
