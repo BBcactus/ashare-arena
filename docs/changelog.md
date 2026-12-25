@@ -11,6 +11,15 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：用户会话撤销——短效 access + refresh 轮换与 jti 撤销判定（item 224，2026-12-25）
+
+- **范围**：按 `docs/security.md` §一「用户通道」补齐会话生命周期：登录新签 15 分钟 access JWT（`typ=access` + `jti`）+ 30 天可轮换 refresh（HttpOnly Cookie，服务端只存 HMAC 摘要）；登出/管理员重置/停用立即撤销；refresh 重放整族撤销（盗用信号）；过期行批量回收。不改交易/风控/行情代码；F-A3 赞助闸门不在本片。
+- **数据**：新表 `user_session`（迁移 `20261317_user_session`，单头挂在 `20261316_strategy_execution` 后）：`id`=jti 撤销锚点、`family_id` 刷新族、`refresh_hash`（HMAC-SHA256，keyed by `USER_JWT_SECRET`，域前缀 `arena.user_session.refresh.v1|`）、`revoke_reason`（logout/logout_all/rotated/reuse_detected/password_reset/admin_disabled）、`ip_token` HMAC 不落明文；部分唯一索引 `uq_user_session_refresh_active`（仅未撤销行）让轮换旧行留哈希供重用检测；`ix_user_session_user_expires` 供保留期回收。**存量不回填**：升级前的无 `jti` 旧 token 继续走 `token_version` 水位（兼容窗口）。
+- **后端**：`shared/kernel/jwt.py` 扩 `typ=access`/`jti`（`decode` 同收 `typ=user` 旧票）；`identity/domain/session.py`（撤销原因/摘要/`UserSessionPort`）+ `infrastructure/session_repository.py`；`application/user_sessions.py` 用例四件套（`issue_session`/`RefreshUserSession`/`LogoutUserSession`/`PurgeExpiredUserSessions`），`LoginUser` 返回 `LoginOutcome`（附 `IssuedSession`）；`api/user_routes.py` 登录下发 Cookie、`POST /auth/refresh`（重用检测→整族撤销+审计 `auth.session.reuse_detected`+401）、`POST /auth/logout`（JWT/Cookie 双支路、`all=true` 全撤、审计 `auth.session.logout`，**撤销与审计同一事务**）；判定接入 `user_from_token` 与 `user_identity` 两条入口 + SSE `identity_credentials_current`（登出后最长一个 30s 复查周期收流推 `auth_revoked`/`auth.token_invalid`），`/mcp/account` 经 `user_from_token` 自动继承；`ResetUserPassword`/`SetUserStatus(disabled)` 同事务整用户撤销；既有 DataScheduler 加间隔任务 `user-session-purge`（不新增常驻协程，分批提交）。新配置 `USER_ACCESS_TTL_MINUTES/USER_REFRESH_TTL_DAYS/USER_REFRESH_COOKIE_SECURE/USER_SESSION_RETENTION_DAYS/USER_SESSION_CLEANUP_*`。
+- **前端**：`auth-storage.ts` 拆 `logout()`（真调 `POST /auth/logout`，3s 超时不阻塞本地清理）与 `clearLocal()`；`api.ts` 会话类 401 → 单飞 `POST /auth/refresh` → 重放一次，刷新失败才清态（并发共享同一刷新 Promise；`/auth/*` 自身 401 不递归）；`RequireUser` 过期兜底改 `clearLocal`；用户菜单登出 `void logout()`。
+- **测试**：`backend/tests/test_user_session_db.py` 11 条真库回归（登出即失效、重用整族撤销+审计、重置双水位、停用 403、旧无 `jti` 票登出无效/重置即死、SSE 复查收流、审计失败撤销同回滚、purge 分批不碰活行、`all=true` 全撤、`/mcp/account` 继承、agent 通道登出后 401）；故障注入 11 点先红（各 rc=1，摘除点写在用例 docstring）后全绿。迁移经完整链 `alembic upgrade head` + 父子往返（upgrade→downgrade -1→re-upgrade）在一次性库验证，无回填、`alembic check` 无新增漂移（既有 `uq_trial_budget_terminal_event` 存量漂移归 issue #459，未触碰策略 ORM）。前端 `node --test` 1368 全绿（含刷新重放/单飞/失败清态/登出真调 4 条新用例）、`tsc -b` 通过。
+- **文档**：`docs/security.md` §一（会话撤销与刷新轮换全量口径 + 兼容窗口边界「登出只影响新签 token」+ 前端登录态 + 实现现状）、`docs/api-reference.md`（login/refresh/logout/me 四行）、`docs/data-model.md`（`user_session` 表 + 关系 + JWT 载荷注记）、`docs/deployment.md` §五（新配置、purge 作业、密钥轮换语义、升级必做与前后端配套发布边界）。
+
 ### ✅ 已落地：声明式盘中策略执行层 S4——可观测、用户端与管理端 UI、文档与总验收（item 642，2026-12-25）
 
 - **范围**：按 `docs/design/intraday-strategy-execution.md` §10 S4 落地只读观测接口、用户端策略规则页、admin-v2 策略规则 tab 与文档/测试同步；基于 S1–S3 基线 `origin/develop@4b2e7d41`（S3 item 641 #473）。不新增交易执行逻辑、不改下单/风控/自动停用业务逻辑、不新增事件/迁移/配置。

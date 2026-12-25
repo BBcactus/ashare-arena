@@ -551,7 +551,7 @@ class Settings(BaseSettings):
     #: refresh Cookie 的 Secure 生效值：留空 = 非 dev 由 `PUBLIC_BASE_URL=https://`
     #: 推导（与 `ADMIN_COOKIE_SECURE` 同一口径，见 `core/auth_config.py`）。
     user_refresh_cookie_secure: bool | None = None
-    #: `user_session` 过期行的保留期与批量回收（docs/deployment.md 维护作业表）：
+    #: `user_session` 过期行的保留期与批量回收（docs/deployment.md §五「用户会话撤销」）：
     #: 过期超过保留期的行由调度器 `user-session-purge` 分批删除，只删不更新。
     user_session_retention_days: float = Field(default=7.0, ge=0)
     user_session_cleanup_interval_seconds: float = Field(default=3600.0, gt=0)

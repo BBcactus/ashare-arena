@@ -11,7 +11,7 @@ import { useUserMe } from "@/lib/user-queries";
  */
 export function RequireUser() {
   const token = useAuthStore((state) => state.token);
-  const logout = useAuthStore((state) => state.logout);
+  const clearLocal = useAuthStore((state) => state.clearLocal);
   const location = useLocation();
   const query = useUserMe();
 
@@ -35,7 +35,7 @@ export function RequireUser() {
     if (location.pathname !== "/login") {
       const message = (query.error as Error).message;
       if (message.includes("登录") || message.includes("凭证")) {
-        logout();
+        clearLocal();
         return (
           <Navigate to="/login" replace state={{ from: location.pathname }} />
         );

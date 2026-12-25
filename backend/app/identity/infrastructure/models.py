@@ -162,7 +162,7 @@ class UserAccount(Base):
 
 
 class UserSession(Base):
-    """用户会话撤销表（item 224，迁移 `20261316_user_session`）。
+    """用户会话撤销表（item 224，迁移 `20261317_user_session`）。
 
     一行 = 一张已签发的 access JWT 的撤销锚点：`id` 即 JWT 的 `jti`。同一次登录派生的
     轮换共享 `family_id`（刷新族）；refresh 明文**不落库**，只存 HMAC-SHA256

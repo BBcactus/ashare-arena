@@ -77,7 +77,7 @@ export function UserMenu({ collapsed = false }: { collapsed?: boolean }) {
         <DropdownMenuSeparator />
         <DropdownMenuItem
           onSelect={() => {
-            logout();
+            void logout();
             qc.clear();
             navigate("/login", { replace: true });
           }}

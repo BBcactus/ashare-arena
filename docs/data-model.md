@@ -1425,9 +1425,29 @@ created_at      timestamptz
 CREATE INDEX ix_user_account_status (status)
 ```
 
-> **双路身份**：用户走 `/auth/*`（账号密码换 JWT），agent 走 `/agent/*`（`sk-xxx` apikey）。
-> JWT 里只放 `sub`(principal_id)/`uid`(user_account.id)/`name`/`ver`/`iat`/`exp`/`typ=user`，**不放权限**——权限每次从库读。
+> **双路身份**：用户走 `/auth/*`（账号密码换短效 access + refresh Cookie，item 224），agent 走 `/agent/*`（`sk-xxx` apikey）。
+> JWT 里只放 `sub`(principal_id)/`uid`(user_account.id)/`name`/`ver`/`iat`/`exp`/`typ=access`/`jti`，**不放权限**——权限每次从库读。
 > `ver` = 签发时的 `user_account.token_version`；请求回库比对，改口令 / 管理员重置把版本 +1 后旧 token 全部 401（迁移 `20261293_user_token_version`）。agent 凭据（apikey / 配对码）用独立的 `user_account.credential_version`（迁移 `20261295_cred_version_split`），重置默认一起 +1，也可显式保留。
+> `jti` = 下面 `user_session.id`：每次认证回库查撤销锚点（登出 / 轮换 / 重用检测立即生效）；升级前签发的无 `jti` 旧 token（`typ=user`）跳过该检查、只受 `ver` 水位与自身 `exp` 约束（兼容窗口，见 `security.md` §一）。
+
+### user_session（用户会话撤销锚点 + refresh 摘要，迁移 `20261317_user_session`）
+```
+id              uuid PK        -- 即 access JWT 的 jti；一行=一张已签发 access
+user_id         uuid NOT NULL  -- user_account.id，FK ondelete=CASCADE（删用户连带清行）
+family_id       uuid NOT NULL  -- 刷新族：同一次登录派生的轮换共享
+refresh_hash    text NOT NULL  -- refresh 明文的 HMAC-SHA256 摘要（keyed by USER_JWT_SECRET，域前缀 arena.user_session.refresh.v1|），明文绝不落库
+device_label    text NOT NULL DEFAULT ''  -- 签发时 User-Agent 截断 200
+ip_token        text NULL      -- HMAC 化来源 IP（opaque_ip 口径），不落明文
+created_at      timestamptz
+last_used_at    timestamptz NULL  -- 最近一次轮换时刻
+expires_at      timestamptz NOT NULL  -- refresh 截止（USER_REFRESH_TTL_DAYS）；access 自身 exp 更短、由 JWT 把关
+revoked_at      timestamptz NULL
+revoke_reason   text NULL      -- logout / logout_all / rotated / reuse_detected / password_reset / admin_disabled
+CREATE INDEX ix_user_session_user_expires (user_id, expires_at)   -- 保留期批量回收扫描
+CREATE UNIQUE INDEX uq_user_session_refresh_active (refresh_hash) WHERE revoked_at IS NULL  -- 部分唯一：只约束未撤销行，轮换旧行留哈希供重用检测
+```
+
+> 语义：登录建族首行；`POST /auth/refresh` 轮换（旧行 `rotated`、新行同族）；出示已撤销行的 refresh → 整族 `reuse_detected`；登出撤族（`logout`/`logout_all`）；管理员重置口令 / 停用 → 整用户撤销（`password_reset`/`admin_disabled`），与 `token_version` 水位同事务。过期/撤销行按 `expires_at < now − USER_SESSION_RETENTION_DAYS` 由 `user-session-purge` 定时任务批量回收（见 `deployment.md`）。**不回填存量**：升级前的旧 token 没有 `jti`，本表对它们无约束力（兼容窗口）。
 
 ### agent（agent 身份 + mandate 授权对象）
 ```
@@ -3310,6 +3330,7 @@ oms_order 1─n oms_trade
 contest   1─n contest_entry / leaderboard_snapshot / violation / prize_payout
 contest_entry 1─1 capital_account(source='contest')
 user_account 1─n notification
+user_account 1─n user_session（撤销锚点，CASCADE）；user_session n─1 刷新族 family_id（逻辑分组，无独立表）
 ```
 
 > 对账不变量：未归档账户 `capital_account.cash = initial_capital + Σ(oms_ledger.delta_cash WHERE type NOT IN ('capital_in','capital_out'))`（`capital_in`/`capital_out` 会同步改 `initial_capital`，全量求和会重复计入）；`equity = cash + Σ(qty_total × last_price)`；完整口径、单行 CHECK 与跨行对账见 §12。

@@ -549,3 +549,29 @@ async def test_mcp_account_inherits_revocation(api_client: AsyncClient) -> None:
 
     denied = await api_client.post("/mcp/account", json=init, headers=headers)
     assert denied.status_code == 401
+
+
+@module_loop
+async def test_agent_channel_rejects_after_logout(api_client: AsyncClient) -> None:
+    """用户 JWT 的 agent 工具通道（`_resolve_agent → user_identity`，MCP 工具转 REST
+    走的正是这条路）：登出后必须立即 401，与 REST 用户通道同闸。
+
+    摘除点：删掉 `user_identity` 里的 `_ensure_access_session_live` → 本用例红
+    （登出后 `/wakes` 仍 200，agent 通道成了撤销的漏网入口）。
+    """
+    name = _tag()
+    user_id = await _seed_user(api_client, name)
+    access, _ = await _login(api_client, name)
+    agent_id = await _seed_agent(user_id, name)
+    headers = {**_bearer(access), "X-Arena-Agent": str(agent_id)}
+    ok = await api_client.get("/api/v1/wakes", headers=headers)
+    assert ok.status_code == 200, ok.text
+
+    logout = await api_client.post(
+        "/api/v1/auth/logout", json={}, headers=_bearer(access)
+    )
+    assert logout.status_code == 200, logout.text
+
+    blocked = await api_client.get("/api/v1/wakes", headers=headers)
+    assert blocked.status_code == 401
+    assert blocked.json()["data"]["code"] == "auth.token_invalid"
