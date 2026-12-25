@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-25
+updated: 2026-12-26
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,16 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+
+### ✅ 已落地：C 路线第 6 轮修复——共享选主非有限金额收口、指纹键长度前缀编码、读侧未取尽落 `(lhb, partial)` 缺口行（PR #472 第 6 轮，2026-12-26）
+
+- **P1 `abs_net` 放行非有限值 → 折叠抛穿（`marketdata/domain/lhb_primary.py`）**：`Decimal("NaN")` 可构造、`abs(Decimal("NaN"))` 返回 NaN 不报错，异常要等 `select_primary_trade_id` 元组比较 `key < best_key` 才炸 `decimal.InvalidOperation`——候选 net_buy 是上游行/库内值（外部输入），一条 NaN 就让整条读侧折叠抛穿；仓库其余金额判据（`analysis.scoring` / `strategy.rule_condition` / `agent.watch`）都先 `is_finite()` 挡。修：`abs_net` 转换后统一 `is_finite()` 判定，NaN/±Infinity 与「不可解析」同口径归 `Decimal(0)`，不引入第三种哨兵。用例 `tests/test_lhb_primary_selector.py` 9 条：NaN 混正常值两输入序恒选正常行、全非有限并列按 trade_id 升序确定、Infinity 按缺值判（正常值赢，含 float nan/inf 与字符串形态）、sNaN/`abs_net` 直测（摘守卫 8 条红 `decimal.InvalidOperation`）。诚实边界：真实上游/库内 NaN 发作面未对线上数据核实（本机测试库为空；PG `numeric` 可存 NaN），属防御性收口，复核查询登记 roadmap 三·六 11⑥。
+- **P2 兜底指纹键裸冒号拼接碰撞（`eastmoney._fetch_dragon_tiger`）**：第 4 轮行内容指纹按 `":".join` 拼段，值自带冒号即挪段边界——`(name="A:", reason="B")` 与 `(name="A", reason=":B")` 编码成同一个键，tie 时 `next(cid == chosen)` 退回输入序，注释宣称的「行内容不同键必不同」不成立。修：段间改长度前缀 `len:值`（段边界由长度自描述、单射），键稳定可复现（实测两行键 `#dt:6:6000002:A:1:B0:...` vs `#dt:6:6000001:A2::B0:...`）。`None`↔空串折叠为**有意口径**（列缺失与列给空串对业务列语义等价），写进注释与 roadmap 三·六 11⑤(b)。用例 `test_dragon_tiger_fallback_key_survives_colon_shifted_values`（注入回裸冒号拼接红：两序结果互反 `['A:','A']`）；N8 同步：全缺列用例注释更新为长度前缀实测键。
+- **P3 读侧未取尽对调用方不可见（`eastmoney.get_dragon_tiger` → `market_data_gap`）**：列表出口返回裸 list，「未取尽」此前只有日志能看见——owner 12-25 裁决「已登记不是不修的理由」。修（不改端口签名/REST 契约）：未取尽时按既有缺口机制写 `(data_point=lhb, code=partial)` 行，与采集侧 `SyncLhb._settle_partial_gap` 同键同幂等；**读侧只记不 resolve**，收口仍归窗口轮询的完整批次，避免一次侥幸取尽替采集侧提前合上缺口；记录器未装配的实例（探活自建等）退回仅日志旧形态。接线：`EastmoneyAdapter.__init__` 新增 `lhb_gap_recorder` + `attach_lhb_gap_recorder()`，`MarketDataContainer` 在 primary 赋值点与 `_source()` 记忆化装配点注入 `self.gap_recorder`。用例三条：假记录器断言第 2 页异常与触顶两条路径都发信号（摘掉写入红）、真库端到端 `test_dragon_tiger_read_side_lands_open_partial_gap_row`（完整落库 landed=True → 一次未取尽读 → 缺口行落库且 `lhb_landed` 翻 False）、container glue 用例。
+- **P3/N9 截断用例 pin 唯一性**：`test_dragon_tiger_truncation_is_visible_not_silent` 旧断言只查「任一 records 含未取尽+日期」，`get_lhb_detail` 列表入口的同款 warning 可能误救。改按 `rec.funcName == "_fetch_dragon_tiger"` 唯一锁定本条，并升级为「warning + 缺口行」双断言（摘 warning 红、摘缺口行红各留痕）。
+- **文档同步**：roadmap 三·六 11⑤(b)(c) 更新（编码口径、读侧开缺口行、只记不 resolve）并新增 11⑥（非有限金额复核查询）；`collection-schedule.md` lhb 窗口行与 `mcp-tools.md` landed 段补「读侧也可开 partial 行、判据口径不变」。
+- **验证**：定向套件全绿（test_lhb_pagination 14、test_lhb_primary_selector 9、test_lhb_partial_gap_db 4、test_scheduler/test_profile_lhb_primary/test_analysis_lhb_assembly/test_sync_usecases 110、test_lhb_key_unify_db 12）；P1/P2/P3/N9 逐项故障注入红→还原绿留痕；容器门禁与主机门禁台账见 worker 报告（一次性库 `c6r_r6`）。
 
 
 ### ✅ 已落地：C 路线第 4 轮复评修复——dragon-tiger 读侧翻页取尽与行内容指纹、已发布口径文档扫尾（PR #472 第 4 轮，2026-12-25）

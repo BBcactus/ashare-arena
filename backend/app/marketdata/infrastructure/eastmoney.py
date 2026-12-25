@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from app.marketdata.domain import index_catalog
+from app.marketdata.domain.gap import LHB_DATA_POINT, PARTIAL_GAP_CODE
 from app.marketdata.domain.lhb_primary import select_primary_trade_id
 from app.marketdata.domain.models import (
     DailyBar,
@@ -425,6 +426,7 @@ class EastmoneyAdapter:
         install_edge: bool = True,
         edge_pins: str | dict | None = None,
         edge_probe_ttl: float = 600.0,
+        lhb_gap_recorder: Any | None = None,
     ) -> None:
         self._client = client
         self._base = base_url.rstrip("/")
@@ -433,6 +435,10 @@ class EastmoneyAdapter:
         self._datacenter = datacenter_url.rstrip("/")
         self._raw = raw_store
         self._cache = cache if cache is not None else TTLCache()
+        # 第 6 轮评审 P3：dragon-tiger 列表读侧未取尽时写 `(lhb, partial)` 缺口行
+        # 用的记录器（`GapRecorderPort`）。默认 None：探活/测试自建实例保持旧「仅
+        # 日志」形态，生产装配由 container 在适配器建好后注入（attach）。
+        self._lhb_gap_recorder = lhb_gap_recorder
         self._quote_ttl = quote_ttl
         self._kline_ttl = kline_ttl
         self._snapshot_ttl = snapshot_ttl
@@ -1680,6 +1686,38 @@ class EastmoneyAdapter:
             lambda: self._fetch_dragon_tiger(trade_date),
         )
 
+    def attach_lhb_gap_recorder(self, recorder: Any) -> None:
+        """装配期注入缺口记录器（`GapRecorderPort`）；未注入时读侧保持仅日志。"""
+        self._lhb_gap_recorder = recorder
+
+    async def _record_dragon_tiger_partial_gap(self, trade_date: date, *, served_rows: int) -> None:
+        """dragon-tiger 列表读侧未取尽 → 写 `(lhb, partial)` 缺口行。
+
+        与 `SyncLhb._settle_partial_gap` 同一形态（同键幂等累加 attempts），
+        记录失败不拦读主流程、只点名——缺口是可见性，不能反过来成为新失败源
+        （`app/marketdata/domain/gap.py` 口径）。
+        """
+        recorder = self._lhb_gap_recorder
+        if recorder is None:
+            return
+        try:
+            await recorder.record(
+                trade_date=trade_date,
+                data_point=LHB_DATA_POINT,
+                error_type="insufficient_rows",
+                code=PARTIAL_GAP_CODE,
+                source="eastmoney",
+                detail={
+                    "partial_reports": ["RPT_DAILYBILLBOARD_DETAILSNEW"],
+                    "served_from": "dragon_tiger_read",
+                    "served_rows": served_rows,
+                    "note": "列表读侧未取尽（后续页失败或触翻页上限）；采集侧收口仍由 SyncLhb 窗口负责",
+                },
+                now=now_utc(),
+            )
+        except Exception:
+            logger.warning("dragon-tiger 读侧 %s partial 缺口行写入失败", trade_date, exc_info=True)
+
     async def _fetch_dragon_tiger(self, trade_date: date) -> list[DragonTiger]:
         # 第 4 轮评审 P2：旧实现写死 `pageNumber="1"`、`pageSize="500"`，首屏之后
         # 的行被静默当不存在——与 F1 同一条「把部分当全部」缺陷（东财对该榜没有
@@ -1708,6 +1746,13 @@ class EastmoneyAdapter:
                 trade_date,
                 len(rows),
             )
+            # 第 6 轮评审 P3：warning 只进日志，调用方（REST/MCP/用例）拿到的
+            # 仍是裸 list——补写既有缺口机制的 `(lhb, partial)` 行做跨进程可见性：
+            # `lhb_landed` 与评分侧「已发布」判据按未收口 partial 行判未发布，管理端
+            # 缺口列表点名，不改端口签名、不动 REST 契约。收口仍归采集侧
+            # （SyncLhb 窗口轮询完整批次后 resolve），读侧只记不解，避免
+            # 「一次侥幸取尽」把采集未收口的缺口提前合上。
+            await self._record_dragon_tiger_partial_gap(trade_date, served_rows=len(rows))
         as_of = snapshot_as_of(trade_date, dt_time(16, 0))
         ingested = now_utc()
         merged: dict[str, list[tuple[str, DragonTiger]]] = {}
@@ -1722,17 +1767,27 @@ class EastmoneyAdapter:
             # columns 的全部业务列，缺失值统一成空串占位、全 str 无 None 混排）：
             # 指纹相同 = 这些列全部字段等价，选中哪条在 DragonTiger 上不可分辨，
             # 结果仍确定；指纹不同 = 键不同，按 trade_id 位升序择一，与输入序无关。
-            candidate_id = tid or "#dt:" + ":".join(
-                str(row.get(key) if row.get(key) is not None else "").strip()
-                for key in (
-                    "SECURITY_CODE",
-                    "SECURITY_NAME_ABBR",
-                    "EXPLANATION",
-                    "BILLBOARD_NET_AMT",
-                    "BILLBOARD_BUY_AMT",
-                    "BILLBOARD_SELL_AMT",
-                    "CLOSE_PRICE",
-                    "CHANGE_RATE",
+            # 第 6 轮评审 P2：段间**裸冒号拼接**并不满足「行内容不同键必不同」——
+            # `("A:", "B")` 与 `("A", ":B")` 都拼成 `A::B`，值自带冒号就把段边界
+            # 挪位了。改为长度前缀编码 `len:值`：逐段先读数字再按长度取串，段边界
+            # 由长度自描述，任何值内容都无法伪造边界（单射）。None 与空串折叠成
+            # 同一空段是**有意口径**：上游「列缺失」与「列给空串」对 DragonTiger
+            # 业务列语义等价（name/reason 均归 ""、金额归 0），区分它们不会让
+            # 选中哪条产生可观察差异，登记见 docs/roadmap.md 三·六 11⑤(b)。
+            candidate_id = tid or "#dt:" + "".join(
+                f"{len(seg)}:{seg}"
+                for seg in (
+                    str(row.get(key) if row.get(key) is not None else "").strip()
+                    for key in (
+                        "SECURITY_CODE",
+                        "SECURITY_NAME_ABBR",
+                        "EXPLANATION",
+                        "BILLBOARD_NET_AMT",
+                        "BILLBOARD_BUY_AMT",
+                        "BILLBOARD_SELL_AMT",
+                        "CLOSE_PRICE",
+                        "CHANGE_RATE",
+                    )
                 )
             )
             merged.setdefault(item.code, []).append((candidate_id, item))

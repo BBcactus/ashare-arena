@@ -15,17 +15,28 @@ from decimal import Decimal, InvalidOperation
 
 
 def abs_net(value: object) -> Decimal:
-    """任意形态的金额（Decimal / int / float / 数字串 / None）→ |Decimal|；不可解析按 0。
+    """任意形态的金额（Decimal / int / float / 数字串 / None）→ |Decimal|；不可解析/非有限按 0。
 
     各消费方的 `net_buy` 形状不同（domain 对象是 Decimal、SQL 投影行是 Numeric、
     profile payload 是 `str(Decimal)`），判据必须先归一到同一数域再比大小。
+
+    第 6 轮评审 P1：NaN / ±Infinity 必须一并挡掉，不能进到比较步。
+    `abs(Decimal("NaN"))` 不报错、返回 NaN，异常要等 `select_primary_trade_id`
+    里 `key < best_key` 比较时才炸 `decimal.InvalidOperation`——候选是上游行/
+    库内值（外部输入），一条脏值就让整个读侧折叠抛穿。仓库对非有限金额的既有
+    口径就是「不可用」（`analysis.scoring`、`strategy.rule_condition`、
+    `agent.watch` 都 `is_finite()` 判空），这里同款：非有限值按不可解析返回 0，
+    不引入第三种哨兵值。
     """
     if value is None:
         return Decimal(0)
     try:
-        return abs(Decimal(str(value)))
+        amount = Decimal(str(value))
     except (InvalidOperation, ValueError):
         return Decimal(0)
+    if not amount.is_finite():
+        return Decimal(0)
+    return abs(amount)
 
 
 def select_primary_trade_id(candidates: Iterable[tuple[str, object]]) -> str:

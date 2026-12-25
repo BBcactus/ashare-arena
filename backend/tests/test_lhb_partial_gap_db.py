@@ -7,7 +7,9 @@
    「未完整落库」（注入：退回「有行即 landed」→ 本用例红）；
 2. 后续完整批次落库 → 缺口行 resolve、`lhb_landed` 转 True，skip_if_landed 命中
    后不再爬上游；
-3. 端口未实现 `get_lhb_batch`（完整性契约缺失）→ 保守按 partial，不声明完整落库。
+3. 端口未实现 `get_lhb_batch`（完整性契约缺失）→ 保守按 partial，不声明完整落库；
+4. 第 6 轮 P3：**列表读侧**（EastmoneyAdapter.get_dragon_tiger）未取尽同样落
+   `(lhb, partial)` 未收口行并翻转 `lhb_landed`（读侧只记不 resolve）。
 
 「库里原有行、下一轮覆盖」只有真库看得见，沿用 `test_lhb_derived_guard.py` 的
 2099 年探针日期 + 用例后清理。
@@ -33,15 +35,21 @@ from app.system.application.scheduler import _needs_another_round
 LOOP_SCOPE = "session"
 
 DAY = date(2099, 3, 4)  # 探针日：与真实行情永不撞日
+# 读侧探针日必须是**早于当下**的过去日：`snapshot_as_of` 拒未来交易日
+# （as_of 不能晚于当下）；2099 探针日只适用于不经 as_of 校验的采集路径。
+# 一次性空库（`c6r_*`）里该日无真实行情，不与其他用例撞日。
+READ_DAY = date(2025, 3, 4)
 NOW = datetime(2099, 3, 4, 17, 0, tzinfo=UTC)
 CODE = "600999"
 
 
-def _detail(trade_id: str, code: str = CODE, net: int = 1_000_000) -> LhbDetail:
+def _detail(
+    trade_id: str, code: str = CODE, net: int = 1_000_000, trade_date: date = DAY
+) -> LhbDetail:
     return LhbDetail(
         code=code,
         name="探针股",
-        trade_date=DAY,
+        trade_date=trade_date,
         close_price=Decimal("10.00"),
         change_pct=Decimal("0.0500"),
         turnover_rate=Decimal("0.0100"),
@@ -95,23 +103,26 @@ async def _cleanup() -> None:
         orm.LhbMarketStat,
     ):
         async with session_scope() as session:
-            await session.execute(delete(model).where(model.trade_date == DAY))
+            await session.execute(
+                delete(model).where(model.trade_date.in_([DAY, READ_DAY]))
+            )
     async with session_scope() as session:
         await session.execute(
             delete(orm.MarketDataGap).where(
                 orm.MarketDataGap.trade_date == DAY,
                 orm.MarketDataGap.data_point == LHB_DATA_POINT,
+                orm.MarketDataGap.trade_date.in_([DAY, READ_DAY]),
             )
         )
         await session.commit()
 
 
-async def _open_partial_gap() -> int:
+async def _open_partial_gap(day: date = DAY) -> int:
     async with session_scope() as session:
         rows = (
             await session.execute(
                 select(orm.MarketDataGap.id).where(
-                    orm.MarketDataGap.trade_date == DAY,
+                    orm.MarketDataGap.trade_date == day,
                     orm.MarketDataGap.data_point == LHB_DATA_POINT,
                     orm.MarketDataGap.code == PARTIAL_GAP_CODE,
                     orm.MarketDataGap.resolved_at.is_(None),
@@ -121,9 +132,75 @@ async def _open_partial_gap() -> int:
     return len(rows)
 
 
-async def _landed() -> bool:
+async def _landed(day: date = DAY) -> bool:
     async with session_scope() as session:
-        return await SqlSyncRepository(session).lhb_landed(DAY)
+        return await SqlSyncRepository(session).lhb_landed(day)
+
+
+async def test_dragon_tiger_read_side_lands_open_partial_gap_row():
+    """第 6 轮评审 P3：列表读侧未取尽 → 真库落未收口 `(lhb, partial)` 行并翻转已发布口径。
+
+    前几条用例验采集侧 SyncLhb 收口；本条验**读侧**（东财适配器直查，REST/MCP
+    列表入口同出口）经同一记录器落行：先完整落库（缺口零行、landed=True），
+    再来一次未取尽的读——首屏行照还、缺口行落库、`lhb_landed` 翻 False。
+    摘掉读侧缺口写入（`_record_dragon_tiger_partial_gap` 调用）时本用例红。
+    语义注记：读侧只记**不**自动 resolve——历史日若采集窗口已关，这行会留到
+    下一次该日重采收口，或在管理端人工处理；宁可把「读到过不完整」保守挂起，
+    也不让一次侥幸取尽替采集侧提前合上缺口。
+    """
+    await _require_db()
+    await _cleanup()
+    import httpx
+
+    from app.marketdata.infrastructure.eastmoney import EastmoneyAdapter
+    from app.shared.kernel.errors import DataUnavailable
+
+    recorder = SqlGapRecorder()
+    try:
+        # 底座：一个完整批次已落库——缺口零行、当天判已发布。
+        async with session_scope() as session:
+            await SyncLhb(
+                _BatchPort(LhbBatch(details=(_detail("L1", trade_date=READ_DAY),))),
+                SqlSyncRepository(session),
+                recorder,
+            ).execute(trade_date=READ_DAY)
+            await session.commit()
+        assert await _open_partial_gap(READ_DAY) == 0
+        assert await _landed(READ_DAY) is True
+
+        # 读侧一次未取尽（第 2 页失败）：首屏行仍返回，但缺口行必须落库。
+        adapter = EastmoneyAdapter(
+            httpx.AsyncClient(), install_edge=False, lhb_gap_recorder=SqlGapRecorder()
+        )
+
+        async def fake_get_json(url: str, params: dict[str, str], *, endpoint: str):
+            if int(params["pageNumber"]) == 1:
+                return {
+                    "result": {
+                        "count": 600,
+                        "data": [
+                            {
+                                "TRADE_ID": "R1",
+                                "SECURITY_CODE": CODE,
+                                "SECURITY_NAME_ABBR": "探针股",
+                                "BILLBOARD_NET_AMT": 100,
+                                "EXPLANATION": "探针原因",
+                                "CLOSE_PRICE": 10.0,
+                                "CHANGE_RATE": 0.05,
+                            }
+                        ],
+                    }
+                }
+            raise DataUnavailable("stub: 第 2 页失败")
+
+        adapter._get_json = fake_get_json  # type: ignore[method-assign]
+        rows = await adapter.get_dragon_tiger(READ_DAY)
+
+        assert len(rows) == 1  # 首屏行照还（不是整报失败）
+        assert await _open_partial_gap(READ_DAY) == 1  # 真库落行（假记录器用例只验调用）
+        assert await _landed(READ_DAY) is False  # 「已发布」判据随之翻转
+    finally:
+        await _cleanup()
 
 
 async def test_partial_batch_lands_rows_but_not_landed():

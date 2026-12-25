@@ -1049,7 +1049,7 @@ playbook_key 不存在报 `replay.invalid_request`。
   `lhb_landed`：库里该目标日**有 `lhb_record` 行，且没有未收口的 partial 缺口行**
   （`market_data_gap` 中 `data_point=lhb, code=partial, resolved_at IS NULL`；C 路线
   评审 F1 把「任意行即 landed」改成此口径——半页落库不算已采集，窗口轮询要继续补，
-  缺口行 resolve 后才恢复早退）。它读的是**库里**存在性（跨批次：手动补跑 / 历史回补
+  缺口行 resolve 后才恢复早退；第 6 轮评审 P3 起列表读侧未取尽也会开同款行，只记不 resolve，判据口径不变）。它读的是**库里**存在性（跨批次：手动补跑 / 历史回补
   也算），不是本批写入标记；该分支没有 `records` / `stats` 等其它字段。
 - `primary_anomalies`（P9 新增）：**目标日** `is_primary` 条数不为 1 的股票 → 条数映射。
   键是**归一化 code**（`normalize_code`，与 `replace_lhb_derived` 的去重键一致——

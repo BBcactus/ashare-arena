@@ -65,6 +65,21 @@ def _seat_row(trade_id: str, name: str) -> dict[str, Any]:
     }
 
 
+class _FakeGapRecorder:
+    """捕获 `record()` 入参的假缺口记录器（第 6 轮评审 P3）。
+
+    读侧「未取尽」的跨进程可见性靠 `(lhb, partial)` 缺口行；真库落行由
+    `test_lhb_partial_gap_db.py` 端到端验证，这里只断言信号确实发给了端口。
+    """
+
+    def __init__(self) -> None:
+        self.records: list[dict[str, Any]] = []
+
+    async def record(self, **kwargs: Any) -> bool:
+        self.records.append(kwargs)
+        return True
+
+
 class _Stub:
     """按 (报表, 页码) 编排返回的 `_get_json` 桩；`None` 页 = 抛 DataUnavailable。"""
 
@@ -74,6 +89,8 @@ class _Stub:
         self.calls: list[tuple[str, int]] = []
         # 第 3 轮评审 P2：断言请求参数本身（columns 是否带 TRADE_ID）要看 params。
         self.params: dict[tuple[str, int], dict[str, str]] = {}
+        # 第 6 轮评审 P3：默认挂假记录器，未取尽的缺口行断言直接读 stub.recorder。
+        self.recorder = _FakeGapRecorder()
 
     def serve(self, report: str, page: int, rows: list[dict] | None) -> None:
         self.pages[(report, page)] = rows
@@ -82,7 +99,9 @@ class _Stub:
         self.counts[report] = count
 
     def adapter(self) -> EastmoneyAdapter:
-        adapter = EastmoneyAdapter(httpx.AsyncClient(), install_edge=False)
+        adapter = EastmoneyAdapter(
+            httpx.AsyncClient(), install_edge=False, lhb_gap_recorder=self.recorder
+        )
 
         async def fake_get_json(
             url: str, params: dict[str, str], *, endpoint: str
@@ -239,10 +258,13 @@ async def test_dragon_tiger_entry_paginates_until_count() -> None:
 
 
 async def test_dragon_tiger_truncation_is_visible_not_silent(caplog) -> None:
-    """第 4 轮评审 P2：第 2 页失败 = 未取尽——保留首屏行但 warning 点名「未取尽」。
+    """第 4 轮 P2 + 第 6 轮 P3/N9：未取尽双通道点名——唯一钉住本入口 warning + 缺口行。
 
-    列表出口带不了 partial 元数据，至少要日志可查，不能给调用方一个
-    「看起来完整」的列表。（注入撤掉 exhausted 分支的 warning 时第二条断言红。）
+    列表出口带不了 partial 元数据：日志之外再写 `(lhb, partial)` 缺口行，让
+    跨进程的「当天不完整」持久可查（`lhb_landed`/评分已发布判据与管理端都读它）。
+    caplog 断言按 `funcName` 唯一锁定 `_fetch_dragon_tiger` 这条——`get_lhb_detail`
+    列表入口（R2）与其余链路也会喊「未取尽」，不 pin 就可能被别的 warning 误救。
+    摘掉 warning → 第二条断言红；摘掉缺口行写入 → 第三条断言红。
     """
     import logging
 
@@ -255,10 +277,57 @@ async def test_dragon_tiger_truncation_is_visible_not_silent(caplog) -> None:
         rows = await stub.adapter().get_dragon_tiger(TRADE_DATE)
 
     assert len(rows) == 1  # 首屏行保留（不是整报失败）
-    assert any(
-        "未取尽" in rec.getMessage() and str(TRADE_DATE) in rec.getMessage()
+    pinned = [
+        rec
         for rec in caplog.records
-    ), "dragon-tiger 入口未对未取尽点名（静默截断复发）"
+        if rec.funcName == "_fetch_dragon_tiger"
+        and "未取尽" in rec.getMessage()
+        and str(TRADE_DATE) in rec.getMessage()
+    ]
+    assert pinned, "dragon-tiger 入口未对本条未取尽点名（静默截断复发）"
+    gaps = [
+        rec
+        for rec in stub.recorder.records
+        if rec.get("data_point") == "lhb" and rec.get("code") == "partial"
+    ]
+    assert gaps and gaps[0]["trade_date"] == TRADE_DATE, (
+        "未取尽没写 `(lhb, partial)` 缺口行（跨进程完整性判据失守）"
+    )
+
+
+async def test_dragon_tiger_read_side_records_partial_gap_on_ceiling(
+    monkeypatch,
+) -> None:
+    """第 6 轮 P3：未取尽的第二条路径——触翻页上限同样写 `(lhb, partial)` 缺口行。
+
+    第 2 页异常路径由 `test_dragon_tiger_truncation_is_visible_not_silent` 覆盖；
+    本用例把上限压到 2 页、count 远超取满行数：`_lhb_rows` 触顶返回未取尽。
+    摘掉缺口行写入 → 本用例红。
+    """
+    monkeypatch.setattr("app.marketdata.infrastructure.eastmoney.LHB_MAX_PAGES", 2)
+    stub = _Stub()
+    for page in (1, 2):
+        stub.serve(
+            DETAIL_REPORT,
+            page,
+            [
+                _dt_row(f"T-{page}-{i}", f"6{page:01d}{i:04d}", "100", "理由")
+                for i in range(LHB_PAGE_SIZE)
+            ],
+        )
+    stub.total(DETAIL_REPORT, LHB_PAGE_SIZE * 5)  # 声称还有第 3~5 页
+
+    rows = await stub.adapter().get_dragon_tiger(TRADE_DATE)
+
+    assert len(rows) == LHB_PAGE_SIZE * 2  # 取满的两页保留
+    gaps = [
+        rec
+        for rec in stub.recorder.records
+        if rec.get("data_point") == "lhb" and rec.get("code") == "partial"
+    ]
+    assert gaps and gaps[0]["trade_date"] == TRADE_DATE, (
+        "触顶路径没写 `(lhb, partial)` 缺口行"
+    )
 
 
 async def test_dragon_tiger_fallback_key_survives_all_missing_columns() -> None:
@@ -288,10 +357,37 @@ async def test_dragon_tiger_fallback_key_survives_all_missing_columns() -> None:
         rows = await stub.adapter().get_dragon_tiger(TRADE_DATE)
         assert len(rows) == 1
         names.append(rows[0].name)
-    # 指纹同为空 reason/净额下的 name/close 串：NAME-A 行键更小（A<B）→ 恒选它。
+    # 指纹同为空 reason/净额下的 name/close 段：新编码逐段 `len:值`，实测两行键为
+    # `#dt:6:6000006:NAME-A0:0:0:0:4:10.06:0.0100` 与 `#dt:6:6000006:NAME-B0:0:0:0:4:10.56:0.0200`
+    # ——name 段 NAME-A < NAME-B → 恒选 NAME-A（旧裸冒号键例见第 6 轮 P2 用例注释）。
     assert names[0] == names[1] == "NAME-A", (
         f"全缺列兜底键碰撞退回输入序：{names}"
     )
+
+
+async def test_dragon_tiger_fallback_key_survives_colon_shifted_values() -> None:
+    """第 6 轮 P2：值自带冒号不得挪动段边界——旧裸冒号拼接在此碰撞、退回输入序。
+
+    两行只差冒号位置（name=`"A:"`/reason=`"B"` vs name=`"A"`/reason=`":B"`，
+    其余列一致、都缺 TRADE_ID、净额同缺→等值）：旧 `":".join` 把两组编码成
+    **同一个键**（`A::B`），tie 时 `next(cid == chosen)` 恒取组内首条=输入序，
+    颠倒行序选中行跟着翻。现长度前缀编码段边界自描述，两行键必不同、按候选键
+    升序择一。注入回裸冒号拼接时本用例红（两序结果互反）。
+    """
+    row_x = {"SECURITY_CODE": "600000", "SECURITY_NAME_ABBR": "A:", "EXPLANATION": "B"}
+    row_y = {"SECURITY_CODE": "600000", "SECURITY_NAME_ABBR": "A", "EXPLANATION": ":B"}
+    names: list[str] = []
+    for order in ([row_x, row_y], [row_y, row_x]):
+        stub = _Stub()
+        stub.serve(DETAIL_REPORT, 1, [dict(r) for r in order])
+        stub.total(DETAIL_REPORT, 2)
+        rows = await stub.adapter().get_dragon_tiger(TRADE_DATE)
+        assert len(rows) == 1
+        names.append(rows[0].name)
+    # 实测两行键：X=`#dt:6:6000002:A:1:B0:0:0:0:0:`、Y=`#dt:6:6000001:A2::B0:0:0:0:0:`；
+    # name 段 `1:A`（Y）< `2:A:`（X）→ 恒选 Y 行（name="A"）。旧裸冒号拼接两行同键
+    # `#dt:600000:A::B::::::`——那正是本用例摘掉新编码时要变红的碰撞。
+    assert names == ["A", "A"], f"兜底键被冒号挪位碰撞，折叠退回输入序依赖: {names}"
 
 
 async def test_dragon_tiger_requests_trade_id_and_folds_deterministically() -> None:
@@ -374,3 +470,32 @@ async def test_unpublished_day_still_raises_and_list_entry_preserved() -> None:
     stub2.total(DETAIL_REPORT, 1)
     details = await stub2.adapter().get_lhb_detail(TRADE_DATE)
     assert isinstance(details, list) and len(details) == 1
+
+
+def test_container_wiring_attaches_gap_recorder() -> None:
+    """第 6 轮 P3 接线面：container 装配 glue——有 attach 面的适配器注入记录器。
+
+    读侧缺口行只在**生产装配**后才会真落库（假记录器用例证明「会调」，DB 用例
+    证明「落得下」，本用例钉中间这段：`_source()`/primary 装配点把 `gap_recorder`
+    挂到新实例上）。记录器未装配时保持 None（仅日志旧形态）、无 attach 面的源
+    （ths/新浪等）跳过不抛——装配顺序早晚都不炸启动。
+    """
+    from types import SimpleNamespace
+
+    from app.marketdata.infrastructure.container import MarketDataContainer
+
+    recorder = object()
+    shim = SimpleNamespace(gap_recorder=recorder)
+    adapter = EastmoneyAdapter(httpx.AsyncClient(), install_edge=False)
+    MarketDataContainer._attach_lhb_gap_recorder(shim, adapter)
+    assert adapter._lhb_gap_recorder is recorder, "装配点没把记录器挂上（读侧永远静默）"
+
+    late = SimpleNamespace(gap_recorder=None)
+    fresh = EastmoneyAdapter(httpx.AsyncClient(), install_edge=False)
+    MarketDataContainer._attach_lhb_gap_recorder(late, fresh)
+    assert fresh._lhb_gap_recorder is None
+
+    class _NoAttach:
+        pass
+
+    MarketDataContainer._attach_lhb_gap_recorder(shim, _NoAttach())
