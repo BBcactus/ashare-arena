@@ -10,11 +10,11 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import replace
 from datetime import date, timedelta
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from app.marketdata.domain.models import (
     LhbAliasProfileRow,
@@ -173,29 +173,70 @@ def _ratio(numerator: Decimal | None, denominator: Decimal | None) -> Decimal | 
     return (numerator / denominator).quantize(_RATIO, rounding=ROUND_HALF_UP)
 
 
+def _abs_net(value: object) -> Decimal:
+    """任意形态的金额（Decimal / int / float / 数字串 / None）→ |Decimal|；不可解析按 0。
+
+    选择器三个消费方的 `net_buy` 形状不同（domain 对象是 Decimal、analysis 投影行是
+    Numeric、profile payload 是 `str(Decimal)`），判据必须先归一到同一数域再比大小。
+    """
+    if value is None:
+        return Decimal(0)
+    try:
+        return abs(Decimal(str(value)))
+    except (InvalidOperation, ValueError):
+        return Decimal(0)
+
+
+def select_primary_trade_id(candidates: Iterable[tuple[str, object]]) -> str:
+    """同票同日多条 primary 记录时确定性选主记录的 `trade_id`（C 路线评审 F4）。
+
+    判据：|net_buy| 最大者优先；并列按 `trade_id` 升序取最小（空串最小）。派生
+    （`_primary_details`）、评分（`analysis.SqlCandidateSource.load`）、展示
+    （`GetStockProfile._find`）三处共用本函数——旧实现分别是「批内第一条」「折叠取
+    最大 trade_id」「取最小 trade_id」，同一份异常数据在派生/评分/详情页给出不同
+    净买额与原因，属确定性缺口。异常本身仍由 `primary_count_anomalies` / profile
+    notes 点名，这里不静默。空输入返回空串。
+    """
+    best_key: tuple[Decimal, str] | None = None
+    best_id = ""
+    for trade_id, net_buy in candidates:
+        key = (-_abs_net(net_buy), str(trade_id))
+        if best_key is None or key < best_key:
+            best_key = key
+            best_id = str(trade_id)
+    return best_id
+
+
 def _primary_details(details: Sequence[LhbDetail]) -> list[LhbDetail]:
-    """按**归一 code** 去重的 primary 明细（保留第一条，批内顺序）。
+    """按**归一 code** 去重的 primary 明细（多条 primary 走共享确定性选择器）。
 
     一只票恰好一条 `is_primary` 是上游前提（东财按 code 的 |净额| 最大者标记）；
-    ≥2 条（含 `sh600000` / `600000` 混写）是异常，三个派生函数统一按归一 code
-    留第一条：与 `replace_lhb_derived` 的去重键一致，个股统计不再出现同一票两行、
-    市场家数与金额、营业部桶也不按混写重复计。0 条 primary 的票仍无统计（由
-    `primary_count_anomalies` 在用例层点名）。见 docs/roadmap.md 三·六。
+    ≥2 条（含 `sh600000` / `600000` 混写）是异常，三个派生函数统一按归一 code 折叠
+    后用 `select_primary_trade_id`（|净额| 降序 + trade_id 升序 tie-break）选定一条：
+    与评分/展示三处同一判据（C 路线评审 F4），派生结果不再依赖上游行序。0 条
+    primary 的票仍无统计（由 `primary_count_anomalies` 在用例层点名）。
+    见 docs/roadmap.md 三·六。
 
     **入参必须是单日明细**：三个派生函数只在 `derive_lhb` / `derive_lhb_by_day`
     的按日分组上调用；若把跨日的同 code 明细混在一批传入，会被当成同一票折叠
     （旧实现不会折叠跨日）。`SyncLhb` 自 P10 起只传目标日明细。
     """
-    seen: set[str] = set()
-    primaries: list[LhbDetail] = []
+    groups: dict[str, list[LhbDetail]] = {}
+    order: list[str] = []
     for detail in details:
         if not detail.is_primary:
             continue
         code = normalize_code(detail.code)
-        if code in seen:
-            continue
-        seen.add(code)
-        primaries.append(detail)
+        if code not in groups:
+            order.append(code)
+        groups.setdefault(code, []).append(detail)
+    primaries: list[LhbDetail] = []
+    for code in order:
+        group = groups[code]
+        chosen = select_primary_trade_id(
+            (detail.trade_id, detail.net_buy) for detail in group
+        )
+        primaries.append(next(d for d in group if str(d.trade_id) == chosen))
     return primaries
 
 
@@ -205,7 +246,8 @@ def stock_stats(details: list[LhbDetail]) -> list[LhbStockStatRow]:
     前提（P8 复审登记）：每只票恰好一条 `is_primary` 记录——东财适配器按 code 的
     |净额| 最大者标记。0 条让该票无个股统计、市场家数少算（只有**整批**都没有 primary
     时 `market_stat` 才返回 None）；≥2 条（含 `sh600000` / `600000` 混写）按归一 code
-    去重、只留第一条，与 `replace_lhb_derived` 的仓储去重键一致——个股统计不会再以
+    折叠、用共享选择器 `select_primary_trade_id`（|净额| 降序 + trade_id 升序）定一条
+    （C 路线评审 F4），与 `replace_lhb_derived` 的仓储去重键一致——个股统计不会再以
     同一票两行进入仓储被静默吞掉。异常本身由用例层在调用前用
     `primary_count_anomalies` 点名（P9）。见 docs/roadmap.md 三·六。
 
@@ -255,7 +297,7 @@ def stock_stats(details: list[LhbDetail]) -> list[LhbStockStatRow]:
 def market_stat(details: list[LhbDetail], trade_date: date) -> LhbMarketStatRow | None:
     """全市场龙虎榜资金面（上榜家数、净买入、机构净额、资金状态）。
 
-    聚合用按归一 code 去重的 primary（留第一条）：`lhb_count` 是上榜**家数**，
+    聚合用按归一 code 去重的 primary（多条走 `select_primary_trade_id`）：`lhb_count` 是上榜**家数**，
     混写（`sh600000` / `600000`）算一家，金额不按重复记录重复计。`record_count` /
     `metrics` 仍是原始输入计数（含非 primary 与重复记录），用于排障对照。
     `inst_net_amt` 与 `stock_stats` 同一口径（`seat_type_net`：跨两榜按完全相同
@@ -317,7 +359,7 @@ def org_stats(details: list[LhbDetail]) -> list[LhbOrgRow]:
     （P11 修复：旧实现两侧都累加 `seat.buy`，卖出桶装的是买列金额——该列为 0 时表现为
     `sell_amt=0`，非 0 时是错误非零值）；`net_amt = buy_amt - sell_amt`。
 
-    只统计按归一 code 去重后的 primary（留第一条），桶键与 `replace_lhb_derived`
+    只统计按归一 code 折叠、`select_primary_trade_id` 选定的 primary，桶键与 `replace_lhb_derived`
     的去重键一致：混写 `sh600000` / `600000` 不会出现同一票两桶、后一桶被仓储
     静默吞掉或金额重复计。普通营业部（`normal`）不进本表。
 
@@ -383,8 +425,8 @@ def primary_count_anomalies(details: Sequence[LhbDetail]) -> dict[str, int]:
     的非法 code 以前不进派生层，现在会更早失败。别读成「所有脏码都被静默处理」。
 
     `stock_stats` / `market_stat` / `org_stats` 假设每票恰好一条 primary：0 条让该票
-    无个股统计、市场家数少算；≥2 条按归一 code 去重、只留第一条（三个派生函数统一，
-    见 `_primary_details`），不会重复计家数/金额。本函数不改派生结果，只让用例层在写库前
+    无个股统计、市场家数少算；≥2 条按归一 code 折叠、`select_primary_trade_id` 定一条
+    （三个派生函数统一，见 `_primary_details`），不会重复计家数/金额。本函数不改派生结果，只让用例层在写库前
     把异常点名（warning + 返回 fact），不因此把整批判失败。空输入返回空对象。
     """
     counts = Counter(

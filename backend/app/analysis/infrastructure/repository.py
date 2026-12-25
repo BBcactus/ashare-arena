@@ -11,9 +11,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.analysis.application.scoring import LHB_BACKFILL_ANCHOR_TIME, CandidateSource
 from app.analysis.domain.scoring import is_scoring_concept
 from app.analysis.infrastructure.models import CandidateRow
+from app.marketdata.application.lhb_stats import select_primary_trade_id
 from app.marketdata.domain.gap import LHB_DATA_POINT, PARTIAL_GAP_CODE
 from app.shared.infra.columns import AMOUNT, RATIO, TEXT, TZ
+from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.time import combine_cn, to_cn
+from app.shared.kernel.trading_rules import normalize_code
 
 #: 概念成员上限：超过它的概念是「选股标签」而不是题材（专精特新 1253 只、
 #: 央国企改革 1451 只、新能源车 726 只仍算题材），不参与主线共振计分。
@@ -70,8 +73,8 @@ _LHB_STOCK_STAT = table(
 )
 # 龙虎榜计分信号（v6）：只取 primary 记录。同一 (trade_date, code) 可能有「日涨幅偏离」
 # 「连续三日」等多条记录，金额**不可跨 trade_id 相加**（见 marketdata 的 LhbRecord 注释），
-# primary 保证每票每日一条；`trade_id` 只用于 ORDER BY（primary 异常日 ≥2 条时取最后一条，
-# 即最大 trade_id，顺序确定、可复现——异常由派生层 warning 点名，见 roadmap）。多日榜的 net_buy / accum_amount
+# primary 保证每票每日一条；primary 异常日（每 (trade_date, code) ≥2 条）不再按行序折叠，
+# 与派生/展示共用 `select_primary_trade_id`（|净额| 降序 + trade_id 升序，C 路线评审 F4）。多日榜的 net_buy / accum_amount
 # 是同一条记录的区间累计（区间天数 1/2/3 不等），比值同窗可比。`reason` 只用于给评分
 # 理由标注窗口（连续榜累计 / 单日榜，判据见 analysis 域 `lhb_window_text`），不参与计分。
 _LHB_RECORD = table(
@@ -167,6 +170,23 @@ def _time_of(value: Any):
     return to_cn(value).time() if value is not None else None
 
 
+def _norm_code(code: str | None) -> str:
+    """读侧统一归一 code（C 路线评审 F2）。
+
+    `lhb_record.code` 是 raw 列（写入口按 `LhbDetail.code` 原样写、不做归一，见
+    docs/data-model.md），非东财导入 / 回放 / 未来适配器可能留下 `sh600000` /
+    `600000` 混写形态。评分装配的 join / dict 键必须统一过 `normalize_code`，
+    否则同票混写日候选命中失败按真 0 计。非法值（理论不该出现在库里）不抛，
+    按原样当 key——读侧不能因一行脏数据打挂整轮评分。
+    """
+    if not code:
+        return ""
+    try:
+        return normalize_code(code)
+    except InvalidArgument:
+        return code
+
+
 def _lhb_block(record: Any, stat: Any, *, published: bool) -> dict[str, Any] | None:
     """装配单票 LHB 块，三态与 ``score_lhb`` 的契约一致（不 import 对方 ORM，只碰投影行）。
 
@@ -213,7 +233,7 @@ class SqlCandidateSource:
             return None
 
         flows = {
-            row.code: row
+            _norm_code(row.code): row
             for row in (
                 await self._session.execute(
                     select(_STOCK_FLOW).where(_STOCK_FLOW.c.trade_date == trade_date)
@@ -221,7 +241,7 @@ class SqlCandidateSource:
             ).all()
         }
         themes = {
-            row.code: row
+            _norm_code(row.code): row
             for row in (
                 await self._session.execute(
                     select(_STOCK_THEME).where(_STOCK_THEME.c.trade_date == trade_date)
@@ -229,34 +249,39 @@ class SqlCandidateSource:
             ).all()
         }
         lhbs = {
-            row.code: row
+            _norm_code(row.code): row
             for row in (
                 await self._session.execute(
                     select(_LHB_STOCK_STAT).where(_LHB_STOCK_STAT.c.trade_date == trade_date)
                 )
             ).all()
         }
-        lhb_records = {
-            row.code: row
-            for row in (
-                await self._session.execute(
-                    select(
-                        _LHB_RECORD.c.code,
-                        _LHB_RECORD.c.net_buy,
-                        _LHB_RECORD.c.accum_amount,
-                        _LHB_RECORD.c.reason,
-                    )
-                    .where(
-                        _LHB_RECORD.c.trade_date == trade_date,
-                        _LHB_RECORD.c.is_primary.is_(True),
-                    )
-                    # primary 异常日（每 (trade_date, code) ≥2 条）下面的 dict 折叠会取最后一条
-                    # （= 最大 trade_id，因升序排序）；排序键固定，同一份数据重算结果可复现。
-                    # 正常链路每票每日恰一条（异常由派生层 warning 点名）。
-                    .order_by(_LHB_RECORD.c.trade_id)
+        # 读侧键口径（C 路线评审 F2/F4）：`lhb_record.code` 按原样存（raw 写入口不动），
+        # 这里统一过 `normalize_code` 再入 dict；同票同日 ≥2 条 primary 的异常日不再
+        # 「折叠取最大 trade_id」，改用与派生/展示同一个 `select_primary_trade_id`
+        # （|净额| 降序 + trade_id 升序），同一份数据三处选到同一条。
+        grouped: dict[str, list] = {}
+        for row in (
+            await self._session.execute(
+                select(
+                    _LHB_RECORD.c.trade_id,
+                    _LHB_RECORD.c.code,
+                    _LHB_RECORD.c.net_buy,
+                    _LHB_RECORD.c.accum_amount,
+                    _LHB_RECORD.c.reason,
                 )
-            ).all()
-        }
+                .where(
+                    _LHB_RECORD.c.trade_date == trade_date,
+                    _LHB_RECORD.c.is_primary.is_(True),
+                )
+                .order_by(_LHB_RECORD.c.trade_id)
+            )
+        ).all():
+            grouped.setdefault(_norm_code(row.code), []).append(row)
+        lhb_records: dict[str, Any] = {}
+        for code, rows in grouped.items():
+            chosen = select_primary_trade_id((r.trade_id, r.net_buy) for r in rows)
+            lhb_records[code] = next(r for r in rows if str(r.trade_id) == chosen)
         # 「当日榜单是否已完整发布」：存在 primary 记录 **且** 没有未收口的 partial
         # 缺口行。必须与「已发布但该票未上榜」分开传给评分（score_lhb 三态），否则
         # 15:35 的「还没落库」会被写成「没上榜所以 0 分」的无声 0（违反「缺数据不当
@@ -274,15 +299,18 @@ class SqlCandidateSource:
             {stock.code for stock in pool}, concept_as_of=concept_as_of
         )
         for stock in pool:
-            theme = themes.get(stock.code)
+            # 查找键与上面各 dict 的键同口径（F2）：zt_pool.code 若与 flows/themes/
+            # lhbs/lhb_records 存的形态不同（带后缀/大小写差异），裸 stock.code 会静默 miss。
+            nkey = _norm_code(stock.code)
+            theme = themes.get(nkey)
             # zt_pool.sector 缺失时用个股题材里的行业兜底（题材表按代码+交易日一一对应）。
             sector = stock.sector or (theme.industry if theme else None)
             if sector:
                 sector_counts[sector] = sector_counts.get(sector, 0) + 1
 
-            flow = flows.get(stock.code)
-            stat = lhbs.get(stock.code)
-            record = lhb_records.get(stock.code)
+            flow = flows.get(nkey)
+            stat = lhbs.get(nkey)
+            record = lhb_records.get(nkey)
             rows.append(
                 {
                     "code": stock.code,

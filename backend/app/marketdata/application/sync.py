@@ -365,7 +365,8 @@ class SyncLhb:
             stats, market, orgs = derive_lhb(target_details, target)
             # `stock_stats` / `market_stat` / `org_stats` 假设每票恰好一条 primary：
             # 0 条让该票无统计、市场家数少算，≥2 条（含 sh600000 / 600000 混写）按归一
-            # code 去重只留第一条——三个派生函数与仓储去重键一致，不会再出现同一票两行
+            # code 折叠、走共享选择器 `select_primary_trade_id`（|净额| 降序 + trade_id
+            # 升序，C 路线评审 F4）——三个派生函数与仓储去重键一致，不会再出现同一票两行
             # 被仓储静默吞掉、家数/金额/营业部桶重复计。派生结果本身不因异常校验改变，
             # 只在写库前把异常点名（warning + fact），不因此判整批失败。
             primary_anomalies = primary_count_anomalies(target_details)

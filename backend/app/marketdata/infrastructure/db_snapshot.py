@@ -73,6 +73,23 @@ def _cn_at(day: date, at: time) -> datetime:
     return combine_cn(day, at)
 
 
+def _norm_code(code: str | None) -> str:
+    """席位挂接/机构名归组的读侧 code 归一（C 路线评审 F2）。
+
+    `lhb_record.code` / `lhb_seat.code` 都是 raw 写入口（不做归一，保持 append 语义），
+    非东财导入 / 回放 / 未来适配器可能混写 `sh600000` / `600000` 两形态。读库挂接两侧
+    都过 `normalize_code` 才不会因形态差静默丢席位；非法值按原样回退（读侧不因脏行抛）。
+    """
+    from app.shared.kernel.errors import InvalidArgument
+    from app.shared.kernel.trading_rules import normalize_code
+
+    raw = str(code or "")
+    try:
+        return normalize_code(raw)
+    except InvalidArgument:
+        return raw
+
+
 def _seal_time(day: date, value) -> datetime | None:
     """库里首封/末封时间存的是 timestamptz（也兼容 time），统一还原成带时区 datetime。"""
     if value is None:
@@ -93,7 +110,7 @@ def _inst_seat_names(seats) -> dict[tuple[str, str, str], tuple[str, ...]]:
     for seat in seats:
         if seat.seat_type != "inst":
             continue
-        names = grouped.setdefault((seat.code, seat.trade_id or "", seat.side), [])
+        names = grouped.setdefault((_norm_code(seat.code), seat.trade_id or "", seat.side), [])
         if seat.seat_name and seat.seat_name not in names:
             names.append(seat.seat_name)
     return {key: tuple(names) for key, names in grouped.items()}
@@ -256,7 +273,9 @@ class DbSnapshotAdapter:
         # 否则「买一/卖一」与机构/北向合计会把另一条榜单的席位混进来。
         by_trade: dict[tuple[str, str], dict[str, list[LhbSeat]]] = {}
         for seat in seats:
-            bucket = by_trade.setdefault((seat.code, seat.trade_id or ""), {"buy": [], "sell": []})
+            bucket = by_trade.setdefault(
+                (_norm_code(seat.code), seat.trade_id or ""), {"buy": [], "sell": []}
+            )
             bucket.setdefault(seat.side, []).append(
                 LhbSeat(
                     name=seat.seat_name,
@@ -291,8 +310,12 @@ class DbSnapshotAdapter:
                 buy_amt=record.buy_amt or 0,
                 sell_amt=record.sell_amt or 0,
                 is_primary=bool(record.is_primary),
-                seats_buy=tuple(by_trade.get((record.code, record.trade_id), {}).get("buy", [])),
-                seats_sell=tuple(by_trade.get((record.code, record.trade_id), {}).get("sell", [])),
+                seats_buy=tuple(
+                    by_trade.get((_norm_code(record.code), record.trade_id), {}).get("buy", [])
+                ),
+                seats_sell=tuple(
+                    by_trade.get((_norm_code(record.code), record.trade_id), {}).get("sell", [])
+                ),
             )
             for record in records
         ]
@@ -333,7 +356,7 @@ class DbSnapshotAdapter:
         inst_names = _inst_seat_names(seats)
         merged: dict[str, DragonTiger] = {}
         for record in records:
-            key = (record.code, record.trade_id or "")
+            key = (_norm_code(record.code), record.trade_id or "")
             item = DragonTiger(
                 code=record.code,
                 name=record.name or record.code,

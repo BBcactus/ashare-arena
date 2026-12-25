@@ -12,10 +12,20 @@ from decimal import Decimal
 from app.marketdata.application.get_snapshot import GetLhbDetail, GetZtPool, GetZtReasons
 from app.marketdata.application.sector_flow_local import is_dynamic_board
 from app.marketdata.domain.ports import QuotePort, StockProfilePort, StockSectorPort
-from app.shared.kernel.errors import DataUnavailable
+from app.marketdata.application.lhb_stats import select_primary_trade_id
+from app.shared.kernel.errors import DataUnavailable, InvalidArgument
 from app.shared.kernel.result import ToolResult, missing, ok
 from app.shared.kernel.time import now_cn
 from app.shared.kernel.trading_rules import board_of, is_st, normalize_code
+
+
+def _row_code(value: object) -> str:
+    """payload 行 code 的读侧归一（C 路线评审 F2）；非法值按原样回退，不因脏行抛。"""
+    raw = str(value or "")
+    try:
+        return normalize_code(raw)
+    except InvalidArgument:
+        return raw
 
 
 class GetStockProfile:
@@ -130,7 +140,10 @@ class GetStockProfile:
             return None
         fact = result.fact or {}
         rows = fact.get("stocks") or []
-        matches = [row for row in rows if row.get("code") == code]
+        # 两侧都归一再比（C 路线评审 F2）：`code` 是入口归一后的 6 位码，而 payload
+        # 行（读库链路回放的 `lhb_record.code` 是 raw 列）可能混写 `sh600000` 形态，
+        # 精确比对会让个股详情在混写日静默 miss。
+        matches = [row for row in rows if _row_code(row.get("code")) == code]
         if not matches:
             return None
         # 命中才并入该 usecase 自己的 notes（如龙虎榜「席位画像装饰失败」、涨停池的
@@ -148,12 +161,19 @@ class GetStockProfile:
             if len(primaries) == 1:
                 chosen = primaries[0]
             elif len(primaries) > 1:
-                # ≥2 条 primary 是异常数据（上游前提是每票恰好一条）：按 trade_id
-                # 升序取行，保证同一份数据在任意 DB 行序 / 多次调用下展示一致，并点名。
-                chosen = min(primaries, key=lambda row: str(row.get("trade_id") or ""))
+                # ≥2 条 primary 是异常数据（上游前提是每票恰好一条）：走与派生/评分
+                # 同一个共享选择器（|净额| 降序 + trade_id 升序，C 路线评审 F4），
+                # 保证同一份数据三处选到同一条，并点名。
+                chosen_id = select_primary_trade_id(
+                    (str(row.get("trade_id") or ""), row.get("net_buy"))
+                    for row in primaries
+                )
+                chosen = next(
+                    row for row in primaries if str(row.get("trade_id") or "") == chosen_id
+                )
                 notes.append(
-                    f"{code} 同 code 多条 primary（数据异常），按 trade_id 升序取 "
-                    f"{chosen.get('trade_id') or '（无 trade_id）'}"
+                    f"{code} 同 code 多条 primary（数据异常），按 |净额| 降序、"
+                    f"并列 trade_id 升序取 {chosen_id or '（无 trade_id）'}"
                 )
             elif len(matches) > 1:
                 # 多行但没有 primary 也是异常：回退首条并在 notes 点名，不静默。
