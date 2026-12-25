@@ -33,19 +33,19 @@ from app.shared.kernel.time import is_continuous_trading, to_cn
 from app.strategy.domain.rule import StrategyRule, StrategyRuleVersion
 from app.strategy.domain.rule_condition import condition_outcome
 from app.strategy.domain.rule_features import (
-    FEATURE_CATALOG_VERSION,
     FeatureFrame,
     compute_features,
     feature_frame_from_ring_entry,
 )
 from app.strategy.domain.rule_gate import (
     SHADOW_SIGNAL_LEG,
+    build_market_ctx,
     build_shadow_snapshot,
     gate_is_active,
     signal_idempotency_key,
     truncate_skip_sample,
 )
-from app.strategy.domain.rule_spec import DSL_VERSION, in_entry_window
+from app.strategy.domain.rule_spec import in_entry_window
 
 logger = logging.getLogger(__name__)
 
@@ -511,6 +511,7 @@ class StrategyRuleRunner:
 
         if active_versions:
             await self._evaluate_live(
+                session=session,
                 repo=repo,
                 facts=facts,
                 stats=stats,
@@ -568,6 +569,7 @@ class StrategyRuleRunner:
     async def _evaluate_live(
         self,
         *,
+        session: Any,
         repo: Any,
         facts: Any,
         stats: TickStats,
@@ -585,41 +587,68 @@ class StrategyRuleRunner:
     ) -> None:
         """`active` 版本实盘路径（S3）：委托注入的 `StrategyRuleLiveExecutor`。
 
-        异常逐版本吞掉并计入 `invariant_errors`，不影响同拍其它版本与 S2 影子评估；
-        每拍实时回写 `strategy_daily_state.duration_ms_*`。本方法不直接引用任何交易用例。
+        逐版本 SAVEPOINT 隔离（§6.1）：一版本 DB 异常只回滚该版本、计入
+        `invariant_errors`，同拍其它版本与 S2 影子评估仍可提交；每拍实时回写
+        `strategy_daily_state.duration_ms_*`。本方法不直接引用任何交易用例。
         """
         executor = self._live_executor
         if executor is None:
             return
         settings = self._settings
+        begin_nested = getattr(session, "begin_nested", None)
         for rule, version in active_versions:
             if self._monotonic() > deadline:
                 stats.deferred_versions += 1
                 continue
             try:
-                live = await executor.evaluate_version(
-                    repo=repo,
-                    facts=facts,
-                    rule=rule,
-                    version=version,
-                    ring=ring,
-                    now=now,
-                    trade_date=trade_date,
-                    kill_switch=kill_switch,
-                    account_switch_cache=account_switch_cache,
-                    settings=settings,
-                    temperature=temperature,
-                    temperature_gaps=temperature_gaps,
-                    lookback=lookback,
-                    quote_max_age=quote_max_age,
-                    stats=stats,
-                    deadline=deadline,
-                    monotonic=self._monotonic,
-                )
+                if callable(begin_nested):
+                    async with begin_nested():
+                        live = await executor.evaluate_version(
+                            repo=repo,
+                            facts=facts,
+                            rule=rule,
+                            version=version,
+                            ring=ring,
+                            now=now,
+                            trade_date=trade_date,
+                            kill_switch=kill_switch,
+                            account_switch_cache=account_switch_cache,
+                            settings=settings,
+                            temperature=temperature,
+                            temperature_gaps=temperature_gaps,
+                            lookback=lookback,
+                            quote_max_age=quote_max_age,
+                            stats=stats,
+                            deadline=deadline,
+                            monotonic=self._monotonic,
+                        )
+                else:
+                    live = await executor.evaluate_version(
+                        repo=repo,
+                        facts=facts,
+                        rule=rule,
+                        version=version,
+                        ring=ring,
+                        now=now,
+                        trade_date=trade_date,
+                        kill_switch=kill_switch,
+                        account_switch_cache=account_switch_cache,
+                        settings=settings,
+                        temperature=temperature,
+                        temperature_gaps=temperature_gaps,
+                        lookback=lookback,
+                        quote_max_age=quote_max_age,
+                        stats=stats,
+                        deadline=deadline,
+                        monotonic=self._monotonic,
+                    )
                 for reason, count in (getattr(live, "skipped", None) or {}).items():
                     stats.skip(reason, count)
             except Exception:
                 stats.invariant_errors += 1
+                await self._record_invariant_error(
+                    repo, rule=rule, version=version, now=now
+                )
                 logger.exception(
                     "strategy_rule_runner.live_version_failed rule_id=%s version=%s",
                     rule.id,
@@ -918,39 +947,13 @@ class StrategyRuleRunner:
                 fire_seq=fire_seq,
                 leg=trigger_leg,
             )
-            market_value = (
-                _score_for(temperature.get("market_temperature_score"), code_str)
-                if temperature is not None
-                else None
+            market_ctx = build_market_ctx(
+                temperature=temperature,
+                code=code_str,
+                features=features,
+                temperature_gaps=temperature_gaps,
+                frame_lookback_seconds=float(settings.strategy_frame_lookback_seconds),
             )
-            sector_value = (
-                _score_for(temperature.get("sector_temperature_score"), code_str)
-                if temperature is not None
-                else None
-            )
-            stock_value = (
-                _score_for(temperature.get("stock_microstructure_score"), code_str)
-                if temperature is not None
-                else None
-            )
-            if stock_value is None:
-                # 无 633 provider 时个股微观分仍由回放/实时同源的可见帧纯函数算出
-                stock_value = features.get("stock_microstructure_score")
-                if isinstance(stock_value, Decimal):
-                    stock_value = str(stock_value)
-            market_ctx: dict[str, Any] = {
-                "market_temperature_score": market_value,
-                "sector_temperature_score": sector_value,
-                "stock_microstructure_score": stock_value,
-                "feature_catalog_version": FEATURE_CATALOG_VERSION,
-                "dsl_version": DSL_VERSION,
-                "frame_lookback_seconds": float(settings.strategy_frame_lookback_seconds),
-                "temperature_source": (
-                    (temperature.get("source") if isinstance(temperature, Mapping) else None)
-                    or ("unavailable" if temperature is None else "633")
-                ),
-                "temperature_gaps": list(temperature_gaps),
-            }
             snapshot = build_shadow_snapshot(
                 quote=_quote_snapshot(latest),
                 features=features,

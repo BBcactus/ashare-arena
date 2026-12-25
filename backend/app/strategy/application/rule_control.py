@@ -169,7 +169,8 @@ class PauseRule:
         _ensure_feature_enabled(self._settings)
         cleaned_reason = _clean_reason(reason)
         now = utcnow()
-        rule = await self._repo.fetch_rule(rule_id)
+        # 锁序统一 rule → （advisory）→ version，避免并发 pause/resume/activate/auto_stop 死锁
+        rule = await self._repo.fetch_rule(rule_id, for_update=True)
         if rule is None:
             raise RuleNotFound(f"策略规则 {rule_id} 不存在", detail={"rule_id": rule_id})
         await _authorize_control(self._facts, rule, viewer, admin_allowed=True)
@@ -264,10 +265,14 @@ class ResumeRule:
         _ensure_feature_enabled(self._settings)
         cleaned_reason = _clean_reason(reason)
         now = utcnow()
-        rule = await self._repo.fetch_rule(rule_id)
+        # 锁序 rule 行 FOR UPDATE → 全局 active 上限 advisory lock → version 行
+        rule = await self._repo.fetch_rule(rule_id, for_update=True)
         if rule is None:
             raise RuleNotFound(f"策略规则 {rule_id} 不存在", detail={"rule_id": rule_id})
         await _authorize_control(self._facts, rule, viewer, admin_allowed=False)
+        acquire_limit = getattr(self._repo, "acquire_active_limit_lock", None)
+        if callable(acquire_limit):
+            await acquire_limit()
         row = await self._repo.fetch_version(rule_id, version, for_update=True)
         if row is None:
             raise RuleVersionNotFound(
@@ -422,10 +427,13 @@ class RetireRule:
             )
         cleaned_reason = _clean_reason(reason)
         now = utcnow()
-        rule = await self._repo.fetch_rule(rule_id)
+        rule = await self._repo.fetch_rule(rule_id, for_update=True)
         if rule is None:
             raise RuleNotFound(f"策略规则 {rule_id} 不存在", detail={"rule_id": rule_id})
         await _authorize_control(self._facts, rule, viewer, admin_allowed=True)
+        if version is None:
+            # 整规则退役：已 retired（无未退役版本）再次整规则退役 → 409，不重复写审计
+            next_status(rule.status, "retire")
         if version is not None:
             target = await self._repo.fetch_version(rule_id, version, for_update=True)
             if target is None:

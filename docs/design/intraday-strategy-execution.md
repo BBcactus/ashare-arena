@@ -308,7 +308,7 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
 
 - `standby`：曾被 `active`，因同规则新版本被启用或被人工暂停后的旧活跃版本；不再评估、不再开新仓，**保留既有退出单与 OCO 保护腿**；可 `resume`（回 `active`，需满足 §5.5 总闸与预算 active）。
 - `auto_stopped`：自动停用终态之一（不是终点，只能转 `retired` 或经人工 `resume` 回 `active`——`resume` 需重新通过 §5.4 的预算/门槛检查）。
-- `strategy_rule.status` 是派生镜像：等于该规则当前 `current_version` 对应版本的状态；`retired` 为规则级终态（所有版本不可再激活）。`current_version` 为数值最大的版本。
+- `strategy_rule.status` 是派生镜像：等于该规则**数值最大的未 `retired` 版本**的状态；`current_version` 也是最大未 `retired` 版本号。只有规则下所有版本都已 `retired` 时 `strategy_rule.status='retired'`（此时 `current_version` 保留全部版本中的最大版本号），规则级终态（所有版本不可再激活）。**单版本退役只改该版本，不让其它未 retired 版本失效**；新版本编号 `n+1` 始终按全部版本（含 retired）最大版本号 +1，不复用已退役编号。
 
 ### 5.2 状态转换表（全部入口，别的路径一律 `state.invalid_transition`）
 
@@ -323,7 +323,7 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
 | 7 | 启用 | `shadow` / `standby` / `auto_stopped` / `paused` → `active` | owner / agent | 门槛仍有效；影子资格达标（仅从 `shadow` 进时校验）；§5.5 总闸允许（否则 409 `strategy.switch_blocked`）；预算 `active` 且 binding 一致；同规则其它 `active` 版本转 `standby` 并 best-effort 撤其未成交 BUY；≤ `strategy_max_active_versions(200)`；写 audit |
 | 8 | 暂停 | `active` → `paused`；或 `standby` → `paused`（规则级暂停时同规则所有 `active`/`standby` 一起） | owner / agent（admin 可紧急暂停，§9.3） | 仅停新开仓（drain-only，§5.6）；可选 `cancel_open_buys=true` 追加 best-effort 撤未成交 BUY；写 audit `strategy.rule.paused` |
 | 9 | 恢复 | `paused` → `active`（或回 `standby` 如启用的是别的版本） | owner / agent | 门槛仍有效；总闸允许；预算 active；写 audit `strategy.rule.resumed` |
-| 10 | 退役 | 任意非 `retired` → `retired`（单版本或整规则） | owner / agent（admin 可紧急退役，§9.3） | 终态；同 auto_stop 的撤离步骤（撤未成交 BUY + 成交前守卫拒 BUY）；`retired` 后不可恢复；写 audit `strategy.rule.retired` |
+| 10 | 退役 | 任意非 `retired` → `retired`（单版本或整规则） | owner / agent（admin 可紧急退役，§9.3） | 终态；同 auto_stop 的撤离步骤（撤未成交 BUY + 成交前守卫拒 BUY）；`retired` 后不可恢复；写 audit `strategy.rule.retired`；单版本退役只改该版本（规则镜像回最大未 retired 版本）；整规则退役要求规则尚未 `retired`，已 `retired` 再调整规则退役返回 409 `state.invalid_transition` 且不重复写审计 |
 | 11 | 自动停用 | `active` → `auto_stopped` | 系统 | §5.7 原因触发；写 audit `strategy.rule.auto_stopped` |
 | 12 | 账户策略开关 | `strategy_account_switch.enabled` 置 true/false | owner / admin | 不改变版本状态，只做执行闸与成交前守卫（§5.5）；写 audit `strategy.account_switch.set` |
 
@@ -381,13 +381,13 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
 | 原因码 | 触发点 | 计数方式 |
 |---|---|---|
 | `rejects_limit` | 当日 reject 达到 `spec.limits.max_rejects_per_day` 或默认 `strategy_default_max_rejects_per_day=5` | 发单拒单后 |
-| `trial_budget_inactive` | runner 发单前预查或 `place_order` 拒单码为 `strategy.trial_budget.{paused,exhausted,expired,retired,not_found}` | 立即 |
+| `trial_budget_inactive` | runner 发单前预查或 `place_order` 拒单码为 `strategy.trial_budget.{paused,exhausted,expired,retired,not_found,deadline_reached,not_active}` | 立即 |
 | `trial_budget_mismatch` | 拒单码 `strategy.trial_budget.{account_mismatch,agent_mismatch,playbook_mismatch,playbook_version_mismatch}` | 立即 |
-| `trial_budget_rejected` | 拒单码 `strategy.trial_budget.{daily_loss_limit,cumulative_loss_limit,drawdown_limit,trades_total_limit,trades_per_day_limit,per_trade_limit,position_limit}` | 立即 |
+| `trial_budget_rejected` | 拒单码 `strategy.trial_budget.{daily_loss_limit,cumulative_loss_limit,drawdown_limit,trades_total_limit,trades_per_day_limit,per_trade_limit,position_limit,metrics_unavailable}`（`deadline_reached`/`not_active` 归 `trial_budget_inactive`） | 立即 |
 | `autoexec_disabled` | runner 预检持有账户的 agent `autoexec_enabled=false` | 立即 |
 | `role_trading_disabled` | 发单前预检 agent 角色 `trading_enabled=false`（拒单码 `role.trading_disabled`） | 立即 |
 | `account_archived` | 发单前预检 `capital_account.archived_at` 非空 | 立即 |
-| `strategy_guard_unavailable` | 策略守卫或试验预算守卫未装配（fail-closed，拒单码 `strategy.guard_unavailable`） | 立即 |
+| `strategy_guard_unavailable` | 策略守卫或试验预算守卫未装配（fail-closed，拒单码 `strategy.guard_unavailable`、`strategy.trial_budget.guard_unavailable`、`strategy.trial_budget.not_persisted`） | 立即 |
 | `order_error` | `place_order` 抛出非 `DomainError` 的异常（记日志 + `strategy_signal.status='error'`） | 立即 |
 
 **不触发自动停用**（无状态变化，只记 skip 或 reject）：`kill_switch`、`account_switch`、`strategy_rules_enabled=false`、`no_quote`/`quote_stale`/`ring_unavailable`（行情缺口）、`t1_locked`、`limit_up`/`limit_down`、`risk.held_session_forbidden`（边界竞态）、`risk.autoexec_disabled`（已被预检提前拦截，不会走到发单）。
@@ -396,7 +396,7 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
 
 1. **短事务 A**：`SELECT ... FOR UPDATE` 锁版本行；仅当状态为 `active` 时改 `auto_stopped` + `auto_stop_reason` + `auto_stop_detail` + `auto_stopped_at`，写审计 `strategy.rule.auto_stopped`；提交。状态位先落，保证「停用」对并发中后续评估/下单立即可见。
 2. **撤离 B（best-effort，独立事务，不阻塞 A）**：列出 `oms_order` 中 `strategy_version_id = 该版本` 且 `status ∈ (pending, partial 未成交部分)` 的 BUY 订单，逐笔调用既有撤单用例（与 635 `_stop_budget` 相同的 `cancel_order_locked` 路径，释放冻结）。每笔失败记 `strategy_skip_stat(reason='auto_stop_cancel_failed')` 计数 + 结构化日志，接口不报错。
-3. **成交前守卫 C（不依赖 B 成功）**：`allow_strategy_fill` 在每次 BUY 成交落库前读版本状态（`active` 才放行），非 `active` 一律拒绝并同事务撤单、记 `fill_rejected` gap（fail-closed；版本行不存在也拒）。
+3. **成交前守卫 C（不依赖 B 成功）**：`allow_strategy_fill` 在每次 BUY 成交落库前读版本状态与账户开关（`active`/`paused` 且账户开关未启用才放行；账户开关启用**优先于**状态判定，即使 `paused` 也按 `account_switch` 拒绝）；其余一律拒绝并同事务撤单、记 `fill_rejected` gap（fail-closed；版本行不存在也拒）。守卫读取版本/规则/开关行加 `FOR SHARE` 锁，锁序 rule → version → switch，与自动停用/退役/开关写入互斥，避免「停用已提交但结算读到旧状态」。
 4. 已成交持仓由规则自身退出条件与新版本的退出规则管理（持仓不随版本停用消失）；OCO 保护腿继续有效。停用后的残余持仓在详情与 health 里显式列出（`orphan_positions`），提示 owner 手动处理或新建版本接管。
 
 ## 6. 执行机制
@@ -406,6 +406,7 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
 - 新增 `strategy/application/rule_runner.py` 的 `StrategyRuleRunner`，在 `backend/app/main.py` 当 `settings.strategy_rules_enabled` 为真时实例化并 `scheduler.add_interval_job("strategy-rule-runner", settings.strategy_rule_runner_interval_seconds, runner.run_tick)`；复用 `DataScheduler` 的冷却/防重入/`task_run` 留痕/异常兜底（不新建调度器、不加无界 `while` 轮询）。
 - 与 `matcher`（3s）同节拍：matcher 负责成交撮合，runner 只负责策略判定与发单；一张策略买单从入队到成交最坏经过「下一拍 matcher」。
 - **多实例/单飞**：每拍先取**事务级** `SELECT pg_try_advisory_xact_lock(hashtext('strategy-rule-runner'))`（常量 key；随本拍事务提交/回滚自动释放，异常回滚也不会把锁泄漏回连接池）；拿不到说明别的实例在跑，本拍跳过（记 `advisory_skipped` 计数，不写信号）。单进程部署下这个锁恒成功，无额外开销。
+- **状态变更并发与锁序**：`PauseRule`/`ResumeRule`/`RetireRule`/`ActivateRule`/`auto_stop_version` 统一先对 `strategy_rule` 行 `SELECT ... FOR UPDATE`，再取 `pg_advisory_xact_lock(hashtext('strategy-rule-active-limit'))`（启用/恢复），最后锁版本行（锁序 rule → advisory → version；`auto_stop_version` 为 rule → version）。同一规则并发 `resume` 两个版本最终恰一个 `active`、另一个 `standby`；跨规则 `strategy_max_active_versions` 上限由同一 advisory 锁串行保护。
 - **每拍时间预算** `strategy_rule_runner_tick_budget_seconds=1.0`：按版本顺序处理，超过 deadline 立即停手、剩余版本留到下一拍（不记 skip、记 `deadline_deferred` 计数）；`strategy_rule_runner_eval_budget_seconds=0.3` 为单个版本内特征计算的软上限（超出即停止剩余代码评估、记 `deferred_versions`，留到下一拍）。**逐版本 SAVEPOINT（`session.begin_nested()`）隔离**：某版本抛异常只回滚该版本 savepoint、继续后续版本，并把 `invariant_errors += 1` 持久化到该版本 `strategy_shadow_observation`（`qualified_at` 要求 `invariant_errors == 0`，因此不会再置位）；每版本评估耗时计入 `strategy_daily_state.duration_ms_total/duration_ms_max`。
 - 评估对象：`strategy_rule_version.status IN ('active', 'shadow')` 且规则未退役的版本。active 版本走完整闸门；shadow 只写信号与观测。
 
@@ -443,7 +444,7 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
 | 退出冷却 `last_exit_at` | `strategy_code_state` | 同上（条件退出）；时间退出另用幂等键 `x` leg 保证一天一次 |
 | 影子冷却 `last_shadow_at` | `strategy_code_state` | 仅影子触发写信号时更新 |
 | `entries_today`（代码级） | `strategy_code_state.trade_date` + `entries_today` | 进入新交易日时清零；只计入场 |
-| `entries` / `orders` / `rejects_autostop` / `rejects_other`（版本级当日） | `strategy_daily_state`（`(version_id, trade_date)` 唯一） | `entries`=入场 placed；`orders`=全部发单尝试（每次调 `place_order` 计 1，含被拒）；`rejects_autostop`=§5.7 可自动停用类拒单（含 `order_error`、`claim_unknown`、`strategy.guard_unavailable`）；`rejects_other`=非停用类拒单（如 `risk.held_session_forbidden`）；`orders` 在认领成功时 +1，`rejects_*` 在回写 reject/error 时 +1 |
+| `entries` / `orders` / `rejects_autostop` / `rejects_other`（版本级当日） | `strategy_daily_state`（`(version_id, trade_date)` 唯一） | `entries`=入场 placed；`orders`=全部发单尝试（每次调 `place_order` 计 1，含被拒）；`rejects_autostop`=§5.7 可自动停用类拒单（含 `order_error`、`claim_unknown`、`strategy.guard_unavailable`）；`rejects_other`=非停用类拒单（如 `risk.held_session_forbidden`）；`orders` 在认领成功时 +1，`rejects_*` 在回写 reject/error 时 +1；`account.busy` 可重试（见 §6.3）会回退 `orders`/`fire_seq` 并删除 claimed 信号，不落终态 |
 | 阈值口径 | `strategy_daily_state.rejects_autostop` | 只与 `max_rejects_per_day`（或默认值）比较；`rejects_other` 永不触发自动停用 |
 
 ### 6.5 时段、T+1、停牌、缺口处理
@@ -561,8 +562,8 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
 | `user_id` | `Uuid` | null | 归属用户；owner 创建=actor.user_id，agent 创建=`identity.user_id or agent.owner_user_id`（可为 null 的独立 agent），admin 不可创建 |
 | `created_by_type` | `TEXT` | not null；`CHECK IN ('owner','agent')` | **不含 `admin`** |
 | `created_by_actor_id` | `TEXT` | not null | `owner` 为 `user:<uuid>`；`agent` 为 agent uuid 串 |
-| `current_version` | `Integer` | not null default 1 | 最大版本号 |
-| `status` | `TEXT` | not null default `'draft'`；`CHECK IN ('draft','validated','replay_checked','shadow','active','paused','standby','auto_stopped','retired')` | 当前版本状态镜像 |
+| `current_version` | `Integer` | not null default 1 | 最大未 `retired` 版本号（全部 retired 时保留全部版本最大号） |
+| `status` | `TEXT` | not null default `'draft'`；`CHECK IN ('draft','validated','replay_checked','shadow','active','paused','standby','auto_stopped','retired')` | 最大未 `retired` 版本的状态镜像（全部 retired 时为 `retired`） |
 | `retired_at` / `created_at` / `updated_at` | `DateTime(timezone=True)` | | |
 
 索引：`ix_strategy_rule_account_status(account_id, status)`、`ix_strategy_rule_agent_id(agent_id)`、`ix_strategy_rule_user_id(user_id)`。
@@ -878,10 +879,16 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
 
 - **已落地**：§10 S3（执行 runner、自动停用与总闸、REST #14–#17、MCP 139–142、迁移 `20261316_strategy_execution`、`strategy_fill` / `strategy_position` / `oms_order` 策略三列、守卫与生命周期控制用例）。实现文件：`strategy/application/rule_live.py`（实盘三段式 `StrategyRuleLiveExecutor`）、`strategy/application/rule_control.py`（pause/resume/retire/health 用例）、`strategy/domain/rule_execution.py`（拒单→auto_stop 映射、成交成本纯函数）、`strategy/infrastructure/strategy_execution_guard.py`（下单/成交前/归因/撤单窄守卫）。
 - **口径澄清/实现偏差**：
-  1. **成交前守卫放行 `active` 与 `paused`**：§5.6 规定人工暂停是 drain-only（保留在途 BUY 可成交），因此 `allow_buy_settlement` 在版本状态 ∈ {`active`, `paused`} 且规则账户归属一致时放行；`auto_stopped`/`standby`/`retired`/缺失/账户开关启用一律 fail-closed（同事务撤单 + `fill_rejected` gap + 返回拒绝）。§6.7 表格写「`active` 才放行」按此口径理解。
+  1. **成交前守卫放行 `active` 与 `paused`（但账户开关优先）**：§5.6 规定人工暂停是 drain-only（保留在途 BUY 可成交），因此 `allow_buy_settlement` 在版本状态 ∈ {`active`, `paused`}、规则账户归属一致**且账户开关未启用**时放行；账户开关启用时无论 `active` 还是 `paused` 一律 `account_switch` fail-closed（同事务撤单 + `fill_rejected` gap + 返回拒绝）；`auto_stopped`/`standby`/`retired`/缺失同样 fail-closed。§6.7 表格写「`active` 才放行」按此口径理解。
   2. **自动停用后的 `standby` 撤单**：#7 激活新版本将同规则旧 active 降级为 `standby` 后，路由在激活成功后 best-effort 撤销被降级版本未成交 BUY（复用 `cancel_open_buy_orders`，失败记 `gap` 不阻塞激活）。
   3. **`rule_runner.py` 保持 S2 零下单边界**：实盘执行通过可注入的 `live_executor` 委托到 `rule_live.py`；`rule_runner.py` 不 import `trading.*`、不出现 `place_order` 等下单调用名（S2 AST 守卫继续通过）。
   4. **`strategy_signal` 认领失败时回滚而非提交**：A 段 `claim_live_trigger` 受并发/幂等影响返回空时，不提交 B/C 段外的事务；仅认领成功的信号进入独立下单事务。
   5. **`x` 腿一天一次按 `(version_id, code, trade_date, leg='x')` 查重**：同代码当日已发过时间退出单即 `exit_already_sent`；条件退出 `s` 受 `exit.cooldown_seconds` 约束。
+  6. **参考价分侧取盘口**：实盘入场 `ref_price` 取 frame book `best_ask`（缺失回退 `tick.price`），退出（`s`/`x`）取 `best_bid`（缺失回退 `tick.price`）；涨跌停边界判断、限价计算与 sizing 都使用同侧参考价。`market_ctx` 与影子共用 `build_market_ctx`（9 键：三温度分、`feature_catalog_version`、`dsl_version`、`frame_lookback_seconds`、`temperature_source`、`temperature_gaps`）；`strategy_signal.as_of` 取帧时间（`entry.as_of`→`tick.as_of`→`now`）而非评估时刻。
+  7. **每日上限不短路退出评估；skip 完整记录**：入场 `daily_limit`/`daily_orders_limit` 只聚合 skip 该入场腿，退出腿仍按 `exit.when`/`exit.time` 评估；`exit.when` 条件 unknown 且非 time exit 时记 `feature_unknown(stage=exit)` 不发单（time exit 到期即使条件 unknown 仍发 `x` 腿）。claim 失败原因全部映射为显式 skip（`version_inactive`/`exit_already_sent`/`cooldown`/`daily_limit`/`daily_orders_limit`/`order_in_flight`，未知原因保留原值或 `claim_skipped`），逐 reason 聚合写 `strategy_skip_stat`。
+  8. **`account.busy` 可重试不误停用**：`place_order` 抛 `DomainError(code="account.busy")` 时释放本次认领（`release_live_claim`：回退 `fire_seq`/`daily.orders` 并删 claimed 信号、独立事务），返回 `deferred`（`skip_reason="account_busy"`），不计 rejects、不落终态、不触发自动停用；下一拍重新认领发单。
+  9. **实盘逐版本 SAVEPOINT 与 invariant 持久化**：`StrategyRuleRunner._evaluate_live` 逐 active 版本用 `session.begin_nested()` 隔离；版本异常只回滚该 savepoint 并计 `invariant_errors`，再在独立短事务里把 `strategy_shadow_observation.invariant_errors += 1` 持久化，其它版本继续评估提交。
+  10. **账户开关撤单**：`SetAccountSwitch(enabled=true)` best-effort 撤销该账户下所有未成交策略 BUY（`cancel_account_open_buy_orders`，含 `paused`/`active` 各版本），在 savepoint/独立嵌套事务内执行，撤单异常只写 `gap`+WARNING+日志，不回滚开关状态落库（开关已落库，成交前守卫仍 fail-closed）；`fact.cancelled_orders` 回报撤销笔数。
+  11. **守卫缺失 fail-closed**：`SqlTradingRepository.allow_strategy_fill` 在 guard 或回调缺失时记 ERROR 日志并返回 `False`；`attribute_strategy_trade` 在 guard 或回调缺失时记 ERROR 并抛 `Conflict(code="strategy.guard_unavailable")`；`_authorize_strategy` 要求策略三列要么全空要么齐全，不全抛 `strategy.guard_unavailable`。
   6. **健康快照范围**：`GetStrategyHealth` 读全量版本用于权限收敛（agent 只计自己可见规则；owner/admin 全局），`orphan_positions` 仅统计 `qty>0` 且版本状态 ∈ {`auto_stopped`, `retired`, `standby`} 的 `strategy_position`。
   7. **`oms_order.origin` 增 `strategy` 值不加 DB CHECK**（与 §4.1 一致）。

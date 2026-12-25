@@ -143,6 +143,16 @@ def _facts(session: Any) -> SqlRuleFacts:
     return SqlRuleFacts(session)
 
 
+def _savepointed_cancel(session: Any, method):
+    """把撤单回调包进 SAVEPOINT：撤单异常只回滚撤单段，不污染外层状态/审计事务。"""
+
+    async def run(**kwargs):
+        async with session.begin_nested():
+            return await method(**kwargs)
+
+    return run
+
+
 def _repo(session: Any) -> SqlRuleRepository:
     return SqlRuleRepository(session)
 
@@ -396,7 +406,12 @@ async def set_account_switch(
     account_id: _AccountIdPath,
 ):
     """设置账户策略开关（owner 自己账户 / admin 任意账户；agent 403）。"""
-    result = await SetAccountSwitch(_repo(session), _facts(session)).execute(
+    guard = SqlStrategyExecutionGuard(session)
+    result = await SetAccountSwitch(
+        _repo(session),
+        _facts(session),
+        cancel_open_buys=guard.cancel_account_open_buy_orders,
+    ).execute(
         _journal_viewer(actor),
         account_id=account_id,
         enabled=body.enabled,
@@ -578,7 +593,7 @@ async def activate_rule_version(
         if demoted:
             guard = SqlStrategyExecutionGuard(session)
             cancelled, gaps, _failures = await _cancel_versions_best_effort(
-                cancel_open_buys=guard.cancel_open_buy_orders,
+                cancel_open_buys=_savepointed_cancel(session, guard.cancel_open_buy_orders),
                 rule=rule_row,
                 versions=demoted,
                 now=utcnow(),
@@ -672,7 +687,7 @@ async def pause_rule_version(
         _repo(session),
         _facts(session),
         settings=app_settings,
-        cancel_open_buys=guard.cancel_open_buy_orders,
+        cancel_open_buys=_savepointed_cancel(session, guard.cancel_open_buy_orders),
     ).execute(
         _journal_viewer(actor),
         rule_id=rule_id,
@@ -770,7 +785,7 @@ async def retire_rule(
         _repo(session),
         _facts(session),
         settings=app_settings,
-        cancel_open_buys=guard.cancel_open_buy_orders,
+        cancel_open_buys=_savepointed_cancel(session, guard.cancel_open_buy_orders),
     ).execute(
         _journal_viewer(actor),
         rule_id=rule_id,

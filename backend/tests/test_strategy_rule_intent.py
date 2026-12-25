@@ -96,6 +96,8 @@ def test_to_protect_sign_conversion() -> None:
         ("strategy.trial_budget.expired", "trial_budget_inactive"),
         ("strategy.trial_budget.retired", "trial_budget_inactive"),
         ("strategy.trial_budget.not_found", "trial_budget_inactive"),
+        ("strategy.trial_budget.deadline_reached", "trial_budget_inactive"),
+        ("strategy.trial_budget.not_active", "trial_budget_inactive"),
         ("strategy.trial_budget.account_mismatch", "trial_budget_mismatch"),
         ("strategy.trial_budget.agent_mismatch", "trial_budget_mismatch"),
         ("strategy.trial_budget.playbook_mismatch", "trial_budget_mismatch"),
@@ -107,8 +109,11 @@ def test_to_protect_sign_conversion() -> None:
         ("strategy.trial_budget.trades_per_day_limit", "trial_budget_rejected"),
         ("strategy.trial_budget.per_trade_limit", "trial_budget_rejected"),
         ("strategy.trial_budget.position_limit", "trial_budget_rejected"),
+        ("strategy.trial_budget.metrics_unavailable", "trial_budget_rejected"),
         ("role.trading_disabled", "role_trading_disabled"),
         ("strategy.guard_unavailable", "strategy_guard_unavailable"),
+        ("strategy.trial_budget.guard_unavailable", "strategy_guard_unavailable"),
+        ("strategy.trial_budget.not_persisted", "strategy_guard_unavailable"),
     ],
 )
 def test_auto_stop_reason_mapping(code: str, expected: str) -> None:
@@ -132,7 +137,7 @@ def test_auto_stop_reason_mapping(code: str, expected: str) -> None:
         "risk.held_session_forbidden",
         "risk.autoexec_disabled",
         "risk.insufficient_cash",
-        "strategy.trial_budget.guard_unavailable",
+        "strategy.version_inactive",
     ],
 )
 def test_no_auto_stop_codes(code: str | None) -> None:

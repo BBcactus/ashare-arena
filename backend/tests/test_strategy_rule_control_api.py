@@ -435,3 +435,73 @@ async def test_standby_versions_paused_together(
     assert {v1, v2} <= paused_versions
     assert (await _version_status(rule_id, v1))[0] == "paused"
     assert (await _version_status(rule_id, v2))[0] == "paused"
+
+
+async def test_single_version_retire_keeps_rule_active_and_repeat_whole_rule_409(
+    env: Env, api_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """单版本退役不让规则/其它未 retired 版本失效；整规则重复退役 409 且不重复审计。"""
+    _set_replay(monkeypatch, "pass")
+    tenant, headers = env.o, env.o_user_headers
+    rule_id, v1 = await _activate(api_client, headers, tenant)
+    # v2 建为草稿并单版本退役：规则镜像回到仍 active 的 v1
+    created = await api_client.post(
+        f"/api/v1/strategy/rules/{rule_id}/versions",
+        headers=headers,
+        json={"copy_from_version": v1},
+    )
+    assert created.status_code == 200, created.text
+    v2 = created.json()["data"]["fact"]["version"]["version"]
+    assert v2 == 2
+    retired_v2 = await api_client.post(
+        f"/api/v1/strategy/rules/{rule_id}/retire",
+        headers=headers,
+        json={"version": v2, "confirm": True},
+    )
+    assert retired_v2.status_code == 200, retired_v2.text
+    fact = retired_v2.json()["data"]["fact"]
+    assert fact["scope"] == "version"
+    assert fact["rule_status"] == "active"
+    assert (await _version_status(rule_id, v2))[0] == "retired"
+    assert (await _version_status(rule_id, v1)) == ("active", "active")
+
+    # 新建版本编号仍按全部版本最大值 +1（v3，不复用 v2）
+    created3 = await api_client.post(
+        f"/api/v1/strategy/rules/{rule_id}/versions",
+        headers=headers,
+        json={"copy_from_version": v1},
+    )
+    assert created3.status_code == 200, created3.text
+    v3 = created3.json()["data"]["fact"]["version"]["version"]
+    assert v3 == 3
+
+    # 整规则退役：v1 与 v3 一起 retired，rule retired
+    whole = await api_client.post(
+        f"/api/v1/strategy/rules/{rule_id}/retire",
+        headers=headers,
+        json={"confirm": True},
+    )
+    assert whole.status_code == 200, whole.text
+    assert whole.json()["data"]["fact"]["scope"] == "rule"
+    assert whole.json()["data"]["fact"]["rule_status"] == "retired"
+    assert (await _version_status(rule_id, v1))[0] == "retired"
+    assert (await _version_status(rule_id, v3))[0] == "retired"
+    actions = await _audit_actions("strategy.rule.retired")
+    before = actions.count("strategy.rule.retired")
+
+    # 重复整规则退役 → 409 state.invalid_transition，不新增审计；单版本已 retired 仍 409
+    again = await api_client.post(
+        f"/api/v1/strategy/rules/{rule_id}/retire",
+        headers=headers,
+        json={"confirm": True},
+    )
+    assert again.status_code == 409, again.text
+    assert again.json()["data"]["code"] == "state.invalid_transition"
+    again_v = await api_client.post(
+        f"/api/v1/strategy/rules/{rule_id}/retire",
+        headers=headers,
+        json={"version": v1, "confirm": True},
+    )
+    assert again_v.status_code == 409, again_v.text
+    after = await _audit_actions("strategy.rule.retired")
+    assert after.count("strategy.rule.retired") == before

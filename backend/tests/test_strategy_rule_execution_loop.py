@@ -236,8 +236,41 @@ class FakeRepo:
         self.auto_stops: list[dict[str, Any]] = []
         self.skips: list[dict[str, Any]] = []
         self.daily_stats: list[dict[str, Any]] = []
+        self.released: list[dict[str, Any]] = []
+        self.observations: list[Any] = []
         self.next_signal_id = 90
         self.version_status = version.status
+
+    async def release_live_claim(self, *, version_id: int, signal_id: int, now: datetime) -> bool:
+        self.released.append({"version_id": version_id, "signal_id": signal_id, "now": now})
+        return True
+
+    async def fetch_shadow_observation(self, version_id: int) -> Any:
+        return getattr(self, "_observation", None)
+
+    async def start_shadow_observation(self, *, rule_id: int, version_id: int, now: datetime) -> Any:
+        obs = SimpleNamespace(
+            covered_seconds=0,
+            evaluations=0,
+            triggers=0,
+            triggers_today=0,
+            trade_date=now.date(),
+            gaps_count=0,
+            invariant_errors=0,
+            qualified_at=None,
+            last_eval_at=None,
+            last_code_tick_at=None,
+        )
+        self._observation = obs
+        return obs
+
+    async def update_shadow_observation(self, **kwargs: Any) -> None:
+        obs = getattr(self, "_observation", None)
+        if obs is not None:
+            for key in ("invariant_errors", "covered_seconds", "evaluations"):
+                if key in kwargs:
+                    setattr(obs, key, kwargs[key])
+        self.observations.append(kwargs)
 
     async def get_account_switch(self, account_id: Any) -> Any:
         return self.account_switch
@@ -465,6 +498,7 @@ async def _evaluate(
     now: datetime = NOW,
     kill_switch: bool = False,
     settings: Settings | None = None,
+    temperature: dict[str, Any] | None = None,
 ) -> tuple[Any, Any]:
     stats = _stats()
     live = await ex.evaluate_version(
@@ -478,7 +512,7 @@ async def _evaluate(
         kill_switch=kill_switch,
         account_switch_cache={},
         settings=settings or Settings(strategy_rules_enabled=True, quote_stream_enabled=True),
-        temperature=None,
+        temperature=temperature,
         temperature_gaps=[],
         lookback=360,
         quote_max_age=15.0,
@@ -1077,3 +1111,457 @@ async def test_runner_delegates_active_versions_to_live_executor(
     snap = runner.runtime_snapshot()
     assert snap["last_status"] == "ok"
     assert snap["last_tick_at"] is not None
+
+
+# ------------------------------------------------------------------- 复核回归（PR #473）
+
+
+async def test_daily_limits_do_not_skip_exit_evaluation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """复核 A：顶层入场每日上限不得早退退出评估；限类 skip 按拍聚合落库。"""
+    rule = _rule()
+    version = _version(
+        spec=_spec(codes=["600000"], window={"start": "09:35", "end": "14:55"}, exit_time="09:50", protect=None)
+    )
+    repo = FakeRepo(
+        rule=rule,
+        version=version,
+        position={"version_id": version.id, "code": "600000", "qty": 100, "avg_cost": "9.5"},
+    )
+    repo.daily.entries = 3
+    repo.daily.orders = 3
+    facts = FakeFacts()
+    facts.trading_pos = {"qty_total": 100, "sellable_qty": 100}
+    ex = _executor(repo, facts)
+    ring = FakeRing({"600000": _prev_entry(NOW)})
+    captured: list[Any] = []
+
+    async def fake_place_order(*args: Any, **kwargs: Any) -> Any:
+        captured.append(args[3])
+        return ok({"id": 701}, evidence="t", as_of=NOW)
+
+    monkeypatch.setattr("app.strategy.application.rule_live.place_order", fake_place_order)
+
+    live, stats = await _evaluate(ex, repo, facts, ring=ring)
+
+    # 入场达 daily_limit 跳过（聚合 skip 落一行），但退出仍评估并发出时间退出卖单
+    assert live.skipped.get("daily_limit") == 1
+    assert captured and captured[0].side == "sell" and captured[0].qty == 100
+    assert repo.claims[0]["leg"] == "x"
+    assert repo.finalized[-1]["status"] == "placed"
+    assert live.placed == 1 and stats.placed == 1
+    agg = [
+        s
+        for s in repo.skips
+        if s["reason"] == "daily_limit" and s.get("count") == 1
+    ]
+    assert agg and agg[-1]["sample"]["code"] == "600000"
+
+
+async def test_account_busy_releases_claim_and_defers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """复核 C：account.busy 可重试 → 释放认领、不落终态/不计 rejects/不自动停用。"""
+    rule = _rule()
+    version = _version()
+    repo = FakeRepo(rule=rule, version=version)
+    facts = FakeFacts()
+    ex = _executor(repo, facts)
+    ring = FakeRing({"600000": _prev_entry(NOW)})
+
+    async def fake_place_order(*args: Any, **kwargs: Any) -> Any:
+        raise Conflict("账户忙", code="account.busy")
+
+    monkeypatch.setattr("app.strategy.application.rule_live.place_order", fake_place_order)
+
+    live, stats = await _evaluate(ex, repo, facts, ring=ring)
+
+    assert live.deferred == 1
+    assert live.rejected == 0 and live.auto_stopped == 0
+    assert stats.rejected == 0 and stats.auto_stopped == 0
+    assert not repo.finalized
+    assert not repo.auto_stops
+    assert repo.released and repo.released[0]["signal_id"] == 90
+    assert repo.released[0]["version_id"] == version.id
+    assert repo.daily.orders == 0
+    # 下一拍可重新认领同一幂等键（fake 不校验 daily）
+    assert repo.claims[0]["leg"] == "b"
+
+
+async def test_signal_as_of_uses_frame_timestamp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """复核 D：signal.as_of 取行情帧 as_of（不是评估 now）；snapshot 帧时间一致。"""
+    rule = _rule()
+    version = _version()
+    repo = FakeRepo(rule=rule, version=version)
+    facts = FakeFacts()
+    ex = _executor(repo, facts)
+    # 帧时间 = NOW，评估时间 = NOW+5s（仍在 quote_max_age 内）
+    ring = FakeRing({"600000": _prev_entry(NOW)})
+    now = NOW + timedelta(seconds=5)
+
+    async def fake_place_order(*args: Any, **kwargs: Any) -> Any:
+        return ok({"id": 801}, evidence="t", as_of=now)
+
+    monkeypatch.setattr("app.strategy.application.rule_live.place_order", fake_place_order)
+
+    live, _stats = await _evaluate(ex, repo, facts, ring=ring, now=now)
+
+    assert live.placed == 1
+    assert repo.claims[0]["as_of"] == NOW
+    assert repo.claims[0]["now"] == now
+    assert repo.claims[0]["snapshot"]["quote"]["as_of"] == NOW.isoformat()
+
+
+async def test_live_market_ctx_matches_shadow_shape(monkeypatch: pytest.MonkeyPatch) -> None:
+    """复核 E：实盘 market_ctx 键集与影子 helper 同源（含 dsl_version/temperature_source）。"""
+    rule = _rule()
+    version = _version()
+    repo = FakeRepo(rule=rule, version=version)
+    facts = FakeFacts()
+    ex = _executor(repo, facts)
+    ring = FakeRing({"600000": _prev_entry(NOW)})
+
+    async def fake_place_order(*args: Any, **kwargs: Any) -> Any:
+        return ok({"id": 802}, evidence="t", as_of=NOW)
+
+    monkeypatch.setattr("app.strategy.application.rule_live.place_order", fake_place_order)
+
+    await _evaluate(ex, repo, facts, ring=ring)
+    ctx = repo.claims[0]["snapshot"]["market_ctx"]
+    assert set(ctx) == {
+        "market_temperature_score",
+        "sector_temperature_score",
+        "stock_microstructure_score",
+        "feature_catalog_version",
+        "dsl_version",
+        "frame_lookback_seconds",
+        "temperature_source",
+        "temperature_gaps",
+    }
+    assert ctx["dsl_version"] == DSL_VERSION
+    assert ctx["feature_catalog_version"] == "strategy-features.v1"
+    assert ctx["frame_lookback_seconds"] == 360.0
+    assert ctx["temperature_source"] == "unavailable"
+    assert ctx["temperature_gaps"] == []
+
+
+@pytest.mark.parametrize("reason", ["version_inactive", "exit_already_sent", "unknown_future"])
+async def test_claim_skip_reasons_never_silently_drop(
+    reason: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """复核 6：所有 claim 失败 reason（含未知）都写 skip 统计与 live.skip。"""
+    rule = _rule()
+    version = _version()
+    repo = FakeRepo(rule=rule, version=version, claim_reason=reason)
+    facts = FakeFacts()
+    ex = _executor(repo, facts)
+    ring = FakeRing({"600000": _prev_entry(NOW)})
+    called = False
+
+    async def fake_place_order(*args: Any, **kwargs: Any) -> Any:
+        nonlocal called
+        called = True
+        return ok({"id": 1}, evidence="t", as_of=NOW)
+
+    monkeypatch.setattr("app.strategy.application.rule_live.place_order", fake_place_order)
+
+    live, _stats = await _evaluate(ex, repo, facts, ring=ring)
+
+    assert not called
+    mapped = reason if reason != "unknown_future" else "unknown_future"
+    assert live.skipped.get(mapped) == 1
+    assert any(s["reason"] == mapped for s in repo.skips)
+
+
+async def test_exit_unknown_records_feature_unknown_without_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """复核 6：exit.when Unknown 且未到 time exit → feature_unknown(stage=exit)，不发退出单。"""
+    rule = _rule()
+    version = _version(
+        spec=_spec(
+            entry_when={"feature": "ret_30s", "op": "lt", "value": -99},
+            exit_when={"feature": "market_temperature_score", "op": "gt", "value": 0},
+            exit_time="14:50",
+            protect=None,
+        )
+    )
+    repo = FakeRepo(
+        rule=rule,
+        version=version,
+        position={"version_id": version.id, "code": "600000", "qty": 100, "avg_cost": "9.5"},
+    )
+    facts = FakeFacts()
+    facts.trading_pos = {"qty_total": 100, "sellable_qty": 100}
+    ex = _executor(repo, facts)
+    ring = FakeRing({"600000": _prev_entry(NOW)})
+    called = False
+
+    async def fake_place_order(*args: Any, **kwargs: Any) -> Any:
+        nonlocal called
+        called = True
+        return ok({"id": 1}, evidence="t", as_of=NOW)
+
+    monkeypatch.setattr("app.strategy.application.rule_live.place_order", fake_place_order)
+
+    _live, _stats = await _evaluate(ex, repo, facts, ring=ring)
+
+    assert not called and not repo.claims
+    unknown = [s for s in repo.skips if s["reason"] == "feature_unknown"]
+    assert unknown and unknown[-1]["sample"]["stage"] == "exit"
+    assert not repo.finalized
+
+
+async def test_exit_unknown_still_runs_time_exit_leg_x(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """复核 6：time exit 到期即使 exit.when Unknown 仍按 x 腿执行。"""
+    rule = _rule()
+    exit_spec = _spec(
+        entry_when={"feature": "ret_30s", "op": "lt", "value": -99},
+        exit_when={"feature": "market_temperature_score", "op": "gt", "value": 0},
+        protect=None,
+    )
+    # 同时带条件退出与时间退出（time 到期按 x 腿执行，即使 cond 为 Unknown）
+    exit_spec["exit"]["time"] = "09:50"
+    version = _version(spec=exit_spec)
+    repo = FakeRepo(
+        rule=rule,
+        version=version,
+        position={"version_id": version.id, "code": "600000", "qty": 100, "avg_cost": "9.5"},
+    )
+    facts = FakeFacts()
+    facts.trading_pos = {"qty_total": 100, "sellable_qty": 100}
+    ex = _executor(repo, facts)
+    ring = FakeRing({"600000": _prev_entry(NOW)})
+    captured: list[Any] = []
+
+    async def fake_place_order(*args: Any, **kwargs: Any) -> Any:
+        captured.append(args[3])
+        return ok({"id": 811}, evidence="t", as_of=NOW)
+
+    monkeypatch.setattr("app.strategy.application.rule_live.place_order", fake_place_order)
+
+    live, _stats = await _evaluate(ex, repo, facts, ring=ring)
+
+    assert live.placed == 1
+    assert repo.claims and repo.claims[0]["leg"] == "x"
+    assert captured and captured[0].side == "sell" and captured[0].qty == 100
+
+
+async def test_runner_live_savepoint_isolates_version_failure() -> None:
+    """复核 G：一版本异常只回滚该版本并持久化 invariant_error，另一版本仍评估提交。"""
+    rule_a = _rule(11)
+    version_a = _version(21)
+    rule_b = _rule(12)
+    version_b = _version(22)
+    repo = FakeRepo(rule=rule_a, version=version_a)
+
+    class _Executor:
+        async def evaluate_version(self, *, version: StrategyRuleVersion, **_kwargs: Any) -> Any:
+            if version.id == version_a.id:
+                raise RuntimeError("boom-version")
+            return SimpleNamespace(skipped={"ok": 1})
+
+    class _Session:
+        async def commit(self) -> None:
+            return None
+
+        async def rollback(self) -> None:
+            return None
+
+        def begin_nested(self) -> Any:
+            @asynccontextmanager
+            async def _sp() -> Any:
+                yield self
+
+            return _sp()
+
+    @asynccontextmanager
+    async def session_scope():
+        yield _Session()
+
+    runner = StrategyRuleRunner(
+        session_scope,
+        ring_provider=lambda: FakeRing({}),
+        settings=Settings(strategy_rules_enabled=True, quote_stream_enabled=True),
+        clock=lambda: NOW,
+        repo_factory=lambda _s: repo,
+        facts_factory=lambda _s: _RunnerFacts(),
+        live_executor=_Executor(),
+    )
+    stats = SimpleNamespace(
+        invariant_errors=0,
+        deferred_versions=0,
+        versions=0,
+        evaluations=0,
+        placed=0,
+        rejected=0,
+        auto_stopped=0,
+        skipped_reasons={},
+        skip=lambda reason, count=1: None,
+        status="ok",
+    )
+    await runner._evaluate_live(
+        session=_Session(),
+        repo=repo,
+        facts=_RunnerFacts(),
+        stats=stats,
+        active_versions=[(rule_a, version_a), (rule_b, version_b)],
+        ring=FakeRing({}),
+        now=NOW,
+        trade_date=TRADE_DATE,
+        kill_switch=False,
+        account_switch_cache={},
+        temperature=None,
+        temperature_gaps=[],
+        lookback=360,
+        quote_max_age=15.0,
+        deadline=1e12,
+    )
+    assert stats.invariant_errors == 1
+    assert repo.observations and repo.observations[-1]["version_id"] == version_a.id
+    assert repo.observations[-1]["invariant_errors"] == 1
+
+
+async def test_authorize_strategy_requires_complete_attribution() -> None:
+    """复核附项：策略三列要么全空要么齐全，不全 → strategy.guard_unavailable。"""
+    from app.shared.kernel.errors import InvalidArgument
+    from app.trading.application.orders import _authorize_strategy
+
+    with pytest.raises(InvalidArgument) as exc:
+        await _authorize_strategy(
+            SimpleNamespace(authorize_order=None),
+            account_id=ACCOUNT_ID,
+            agent_id=AGENT_ID,
+            side="buy",
+            code="600000",
+            strategy_rule_id=11,
+            strategy_version_id=None,
+            strategy_signal_id=90,
+            now=NOW,
+        )
+    assert exc.value.code == "strategy.guard_unavailable"
+
+
+def _book(bid: str, ask: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        best_bid=SimpleNamespace(price=Decimal(bid)),
+        best_ask=SimpleNamespace(price=Decimal(ask)),
+        imbalance=None,
+        spread_bps=None,
+        bids=(),
+        asks=(),
+    )
+
+
+def _entries_with_book(
+    bid: str, ask: str, *, price: str = "10.00", exit_time: str | None = None
+) -> list[Any]:
+    entries = _prev_entry(NOW, price=price)
+    book = _book(bid, ask)
+    for entry in entries:
+        entry.book = book
+    return entries
+
+
+async def test_entry_ref_price_uses_best_ask_and_exit_uses_best_bid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """设计 §4.4：买用 best_ask、卖用 best_bid（缺才回退 tick.price）。"""
+    # 入场：tick.price=10.00，but best_ask=10.01 → 限价按 10.01
+    rule = _rule()
+    version = _version(spec=_spec(protect=None))
+    repo = FakeRepo(rule=rule, version=version)
+    facts = FakeFacts()
+    ex = _executor(repo, facts)
+    ring = FakeRing({"600000": _entries_with_book("9.99", "10.01")})
+    captured: list[Any] = []
+
+    async def fake_place_order(*args: Any, **kwargs: Any) -> Any:
+        captured.append(args[3])
+        return ok({"id": 701}, evidence="t", as_of=NOW)
+
+    monkeypatch.setattr("app.strategy.application.rule_live.place_order", fake_place_order)
+    live, _stats = await _evaluate(ex, repo, facts, ring=ring)
+    assert live.placed == 1
+    assert repo.claims[0]["ref_price"] == Decimal("10.01")
+    assert captured[0].price == Decimal("10.01")
+
+    # 退出：position 100、exit.time 到期，best_bid=9.99 → 卖出限价按 9.99
+    exit_spec = _spec(entry_when={"feature": "ret_30s", "op": "lt", "value": -99}, exit_time="09:50", protect=None)
+    repo2 = FakeRepo(
+        rule=rule,
+        version=_version(spec=exit_spec),
+        position={"version_id": 21, "code": "600000", "qty": 100, "avg_cost": "9.5"},
+    )
+    facts2 = FakeFacts()
+    facts2.trading_pos = {"qty_total": 100, "sellable_qty": 100}
+    ex2 = _executor(repo2, facts2)
+    captured2: list[Any] = []
+
+    async def fake_place_order2(*args: Any, **kwargs: Any) -> Any:
+        captured2.append(args[3])
+        return ok({"id": 702}, evidence="t", as_of=NOW)
+
+    monkeypatch.setattr("app.strategy.application.rule_live.place_order", fake_place_order2)
+    live2, _ = await _evaluate(ex2, repo2, facts2, ring=ring)
+    assert live2.placed == 1
+    assert repo2.claims[0]["leg"] == "x"
+    assert repo2.claims[0]["ref_price"] == Decimal("9.99")
+    assert captured2[0].price == Decimal("9.99")
+
+
+async def test_limit_band_checks_use_side_reference_price(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """涨跌停边界按侧参考价：买看 best_ask ≥ 涨停、卖看 best_bid ≤ 跌停。"""
+    rule = _rule()
+    version = _version(spec=_spec(protect=None))
+    # tick.price=10.90 < 11.00，但 best_ask=11.01 ≥ 涨停 → limit_up skip
+    repo = FakeRepo(rule=rule, version=version)
+    facts = FakeFacts()
+    ex = _executor(repo, facts)
+    ring = FakeRing({"600000": _entries_with_book("10.89", "11.01", price="10.90")})
+    live, _ = await _evaluate(ex, repo, facts, ring=ring)
+    assert live.placed == 0
+    assert any(s["reason"] == "limit_up" for s in repo.skips)
+    assert repo.claims == []
+
+    # tick.price=9.10 > 9.00，但 best_bid=8.99 ≤ 跌停 → limit_down skip（卖侧）
+    exit_spec = _spec(entry_when={"feature": "ret_30s", "op": "lt", "value": -99}, exit_time="09:50", protect=None)
+    repo2 = FakeRepo(
+        rule=rule,
+        version=_version(spec=exit_spec),
+        position={"version_id": 21, "code": "600000", "qty": 100, "avg_cost": "9.5"},
+    )
+    facts2 = FakeFacts()
+    facts2.trading_pos = {"qty_total": 100, "sellable_qty": 100}
+    ex2 = _executor(repo2, facts2)
+    ring2 = FakeRing({"600000": _entries_with_book("8.99", "9.11", price="9.10")})
+    live2, _ = await _evaluate(ex2, repo2, facts2, ring=ring2)
+    assert live2.placed == 0
+    assert any(s["reason"] == "limit_down" for s in repo2.skips)
+    assert repo2.claims == []
+
+    # 无 book 时回退 tick.price（既有行为）：9.10 > 9.00 允许发单
+    repo3 = FakeRepo(
+        rule=rule,
+        version=_version(spec=exit_spec,),
+        position={"version_id": 21, "code": "600000", "qty": 100, "avg_cost": "9.5"},
+    )
+    facts3 = FakeFacts()
+    facts3.trading_pos = {"qty_total": 100, "sellable_qty": 100}
+    ex3 = _executor(repo3, facts3)
+    ring3 = FakeRing({"600000": _prev_entry(NOW, prev_price="9.00", price="9.10")})
+
+    async def fake_place_order(*args: Any, **kwargs: Any) -> Any:
+        return ok({"id": 703}, evidence="t", as_of=NOW)
+
+    monkeypatch.setattr("app.strategy.application.rule_live.place_order", fake_place_order)
+    live3, _ = await _evaluate(ex3, repo3, facts3, ring=ring3)
+    assert live3.placed == 1
+    assert repo3.claims[0]["ref_price"] == Decimal("9.10")

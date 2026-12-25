@@ -46,6 +46,7 @@ from app.strategy.domain.rule_features import (
     feature_frame_from_ring_entry,
 )
 from app.strategy.domain.rule_gate import (
+    build_market_ctx,
     build_shadow_snapshot,
     feature_payload,
     truncate_skip_sample,
@@ -118,6 +119,18 @@ def _tick_value(tick: Any, name: str) -> Decimal | None:
     return _dec(getattr(tick, name, None))
 
 
+def _book_side_price(entry: Any, side_attr: str, fallback: Decimal) -> Decimal:
+    """实盘参考价（§4.4）：买用 `best_ask`、卖用 `best_bid`；缺档/无效回退 `tick.price`。"""
+    book = getattr(entry, "book", None)
+    level: Any = None
+    if book is not None:
+        level = book.get(side_attr) if isinstance(book, Mapping) else getattr(book, side_attr, None)
+    price = _dec(getattr(level, "price", None)) if level is not None else None
+    if price is not None and price > 0:
+        return price
+    return fallback
+
+
 def _score_for(value: Any, code: str) -> Any:
     if value is None:
         return None
@@ -184,6 +197,18 @@ def _quote_snapshot(entry: Any) -> dict[str, Any]:
     }
 
 
+def _asset_as_of(entry: Any, tick: Any, fallback: datetime) -> datetime:
+    """信号 as_of 取行情帧自带的采集时点（entry.as_of → tick.as_of → entry.ts），不冒充 now。"""
+    for value in (
+        getattr(entry, "as_of", None),
+        getattr(tick, "as_of", None),
+        getattr(entry, "ts", None),
+    ):
+        if isinstance(value, datetime):
+            return _aware(value)
+    return fallback
+
+
 def _missing_temperature_names(features: Mapping[str, Any]) -> list[str]:
     return sorted(
         name
@@ -194,7 +219,7 @@ def _missing_temperature_names(features: Mapping[str, Any]) -> list[str]:
 
 @dataclass
 class _FireResult:
-    status: str  # placed / rejected / error / skipped / auto_stopped
+    status: str  # placed / rejected / error / skipped / auto_stopped / deferred
     reject_code: str | None = None
     skip_reason: str | None = None
     order_id: int | None = None
@@ -586,6 +611,7 @@ class StrategyRuleLiveExecutor:
         trade_date: date,
         max_rejects_per_day: int,
         now: datetime,
+        as_of: datetime | None = None,
     ) -> _FireResult:
         limits = spec.get("limits") or {}
         entry = spec.get("entry") or {}
@@ -616,7 +642,7 @@ class StrategyRuleLiveExecutor:
                 sizing_pct=sizing_pct,
                 features=feature_payload(features),
                 snapshot=snapshot,
-                as_of=now,
+                as_of=as_of or now,
             )
             if signal is not None:
                 await session.commit()
@@ -630,10 +656,13 @@ class StrategyRuleLiveExecutor:
                 "daily_limit": "daily_limit",
                 "daily_orders_limit": "daily_orders_limit",
                 "duplicate": "order_in_flight",
+                "version_inactive": "version_inactive",
+                "exit_already_sent": "exit_already_sent",
             }
+            raw_reason = reason or "claim_skipped"
             return _FireResult(
                 status="skipped",
-                skip_reason=skip_map.get(reason or ""),
+                skip_reason=skip_map.get(raw_reason, raw_reason),
             )
 
         # ---- B 独立事务下单（既有 place_order；风控/撮合/账本/审计不旁路） ----
@@ -685,6 +714,26 @@ class StrategyRuleLiveExecutor:
                 raw_id = fact.get("id")
                 order_id = int(raw_id) if raw_id is not None else None
         except DomainError as exc:
+            if exc.code == "account.busy":
+                # 可重试锁竞争（非业务拒单）：释放认领、不落终态/不计 rejects/不自动停用，
+                # 下一拍用同一幂等键口径重新认领发单。
+                await self._release_claim(
+                    version_id=version.id, signal_id=signal.id, now=now
+                )
+                logger.info(
+                    "strategy.rule.live_retryable reason=account.busy rule_id=%s version=%s code=%s leg=%s signal_id=%s",
+                    rule.id,
+                    version.version,
+                    code,
+                    leg,
+                    signal.id,
+                )
+                return _FireResult(
+                    status="deferred",
+                    reject_code="account.busy",
+                    skip_reason="account_busy",
+                    order_id=None,
+                )
             status = "rejected"
             reject_code = exc.code or "error.unknown"
         except Exception:
@@ -762,6 +811,26 @@ class StrategyRuleLiveExecutor:
                 reject_code=reject_code,
             )
         return _FireResult(status=status, reject_code=reject_code, order_id=order_id)
+
+    async def _release_claim(
+        self, *, version_id: int, signal_id: int, now: datetime
+    ) -> None:
+        """释放可重试失败（`account.busy`）的认领；失败只告警（超时恢复会兜底）。"""
+        try:
+            async with self._session_scope() as session:
+                repo = self._make_repo(session)
+                release = getattr(repo, "release_live_claim", None)
+                if callable(release):
+                    await release(
+                        version_id=version_id, signal_id=signal_id, now=now
+                    )
+                await session.commit()
+        except Exception:
+            logger.exception(
+                "strategy.rule.claim_release_failed version_id=%s signal_id=%s",
+                version_id,
+                signal_id,
+            )
 
     # ------------------------------------------------------------------ 单版本评估
 
@@ -911,20 +980,6 @@ class StrategyRuleLiveExecutor:
         daily = await repo.fetch_daily_state(version_id, trade_date)
         entries_today = int(daily.entries) if daily is not None else 0
         orders_today = int(daily.orders) if daily is not None else 0
-        if entries_today >= max_entries or orders_today >= max_orders:
-            # 日限已达：不再逐代码触发（claim 也会再查；这里只记 skip 保持可观测）
-            live.skip("daily_limit" if entries_today >= max_entries else "daily_orders_limit", codes_n)
-            await repo.add_skip_stat(
-                version_id=version_id,
-                trade_date=trade_date,
-                reason="daily_limit" if entries_today >= max_entries else "daily_orders_limit",
-                count=codes_n,
-                first_at=now,
-                last_at=now,
-                sample=truncate_skip_sample({"entries": entries_today, "orders": orders_today}),
-                now=now,
-            )
-            return live
 
         evaluations = 0
         evaluated_codes = 0
@@ -932,8 +987,27 @@ class StrategyRuleLiveExecutor:
         deferred = False
         stop_version = False
 
-        async def _skip(skip_reason: str, code: str | None = None, extra: Mapping[str, Any] | None = None) -> None:
+        aggregated_skips: dict[str, int] = {}
+        aggregated_samples: dict[str, dict[str, Any]] = {}
+
+        async def _skip(
+            skip_reason: str,
+            code: str | None = None,
+            extra: Mapping[str, Any] | None = None,
+            *,
+            aggregate: bool = False,
+        ) -> None:
             live.skip(skip_reason)
+            if aggregate:
+                # 日限类按拍聚合写一次 skip 统计，避免逐码重复落库
+                aggregated_skips[skip_reason] = aggregated_skips.get(skip_reason, 0) + 1
+                sample_agg = aggregated_samples.setdefault(skip_reason, {})
+                if code is not None and "code" not in sample_agg:
+                    sample_agg["code"] = code
+                if extra:
+                    for k, v in extra.items():
+                        sample_agg.setdefault(k, v)
+                return
             sample: dict[str, Any] | None = None
             if code is not None:
                 sample = {"code": code}
@@ -968,10 +1042,13 @@ class StrategyRuleLiveExecutor:
                 continue
             evaluated_codes += 1
             tick = getattr(latest, "tick", None)
-            ref_price = _tick_value(tick, "price")
-            if ref_price is None or ref_price <= 0:
+            tick_price = _tick_value(tick, "price")
+            if tick_price is None or tick_price <= 0:
                 await _skip("no_quote", code)
                 continue
+            # §4.4 实盘参考价分侧：买用 best_ask（回退 tick.price）、卖用 best_bid（回退 tick.price）
+            buy_ref = _book_side_price(latest, "best_ask", tick_price)
+            sell_ref = _book_side_price(latest, "best_bid", tick_price)
             limit_up = _tick_value(tick, "limit_up")
             limit_down = _tick_value(tick, "limit_down")
 
@@ -994,21 +1071,15 @@ class StrategyRuleLiveExecutor:
                 if exit_when is not None
                 else "false"
             )
-            market_ctx = {
-                "market_temperature_score": _score_for(
-                    (temperature or {}).get("market_temperature_score"), code
-                ),
-                "sector_temperature_score": _score_for(
-                    (temperature or {}).get("sector_temperature_score"), code
-                ),
-                "stock_microstructure_score": _score_for(
-                    (temperature or {}).get("stock_microstructure_score"), code
-                ),
-                "temperature_gaps": list(temperature_gaps or ()),
-                "feature_catalog_version": "strategy-features.v1",
-                "frame_lookback_seconds": int(settings.strategy_frame_lookback_seconds),
-            }
+            market_ctx = build_market_ctx(
+                temperature=temperature,
+                code=code,
+                features=features,
+                temperature_gaps=temperature_gaps or (),
+                frame_lookback_seconds=float(settings.strategy_frame_lookback_seconds),
+            )
             quote_snap = _quote_snapshot(latest)
+            frame_as_of = _asset_as_of(latest, tick, now)
 
             # ---- 入场评估（leg b） ----
             if entry_when is not None and not in_window:
@@ -1019,14 +1090,24 @@ class StrategyRuleLiveExecutor:
                 )
             if in_window and entry_when is not None and entry_outcome == "true":
                 if entries_today >= max_entries:
-                    await _skip("daily_limit", code)
+                    await _skip(
+                        "daily_limit",
+                        code,
+                        {"entries": entries_today, "max_entries": max_entries},
+                        aggregate=True,
+                    )
                 elif orders_today >= max_orders:
-                    await _skip("daily_orders_limit", code)
-                elif limit_up is not None and ref_price >= limit_up:
+                    await _skip(
+                        "daily_orders_limit",
+                        code,
+                        {"orders": orders_today, "max_orders": max_orders},
+                        aggregate=True,
+                    )
+                elif limit_up is not None and buy_ref >= limit_up:
                     await _skip(
                         "limit_up",
                         code,
-                        {"price": str(ref_price), "limit_up": str(limit_up)},
+                        {"price": str(buy_ref), "limit_up": str(limit_up)},
                     )
                 elif await facts.has_open_strategy_order(
                     rule.account_id, version_id, code=code, side="buy"
@@ -1034,7 +1115,7 @@ class StrategyRuleLiveExecutor:
                     await _skip("order_in_flight", code)
                 else:
                     intent_price = resolve_limit_price(
-                        Side.BUY, ref_price, entry_offset, limit_up, limit_down
+                        Side.BUY, buy_ref, entry_offset, limit_up, limit_down
                     )
                     if intent_price <= 0:
                         await _skip("limit_up", code)
@@ -1071,15 +1152,20 @@ class StrategyRuleLiveExecutor:
                                 spec=spec,
                                 features=features,
                                 snapshot=snapshot,
-                                ref_price=ref_price,
+                                ref_price=buy_ref,
                                 intent_price=intent_price,
                                 intent_qty=qty,
                                 sizing_pct=sizing_pct,
                                 trade_date=trade_date,
                                 max_rejects_per_day=max_rejects,
                                 now=now,
+                                as_of=frame_as_of,
                             )
-                            orders_today += 1 if result.status != "skipped" else 0
+                            orders_today += (
+                                1
+                                if result.status not in ("skipped", "deferred")
+                                else 0
+                            )
                             if result.status == "placed":
                                 entries_today += 1
                                 live.placed += 1
@@ -1093,12 +1179,15 @@ class StrategyRuleLiveExecutor:
                             elif result.status in ("rejected", "error"):
                                 live.rejected += 1
                                 self._bump(stats, "rejected")
-                            elif result.skip_reason:
-                                live.skip(result.skip_reason)
+                            elif result.status == "deferred":
+                                live.deferred += 1
+                            elif result.status == "skipped":
+                                skipped_reason = result.skip_reason or "claim_skipped"
+                                live.skip(skipped_reason)
                                 await repo.add_skip_stat(
                                     version_id=version_id,
                                     trade_date=trade_date,
-                                    reason=result.skip_reason,
+                                    reason=skipped_reason,
                                     count=1,
                                     first_at=now,
                                     last_at=now,
@@ -1111,10 +1200,11 @@ class StrategyRuleLiveExecutor:
             # ---- 退出评估（leg s 条件退出 / leg x 时间退出） ----
             cond_exit = exit_when is not None and exit_outcome == "true"
             time_exit = exit_time_due and exit_time is not None
-            if not (cond_exit or time_exit):
-                continue
             if exit_when is not None and exit_outcome == "unknown" and not time_exit:
+                # 条件未知且未到时间退出 → 记 feature_unknown(stage=exit)，不触发退出
                 await _skip("feature_unknown", code, {"stage": "exit"})
+                continue
+            if not (cond_exit or time_exit):
                 continue
             leg = "s" if cond_exit else "x"
             position = await repo.fetch_position(version_id, code)
@@ -1134,15 +1224,20 @@ class StrategyRuleLiveExecutor:
                     code,
                 )
                 continue
-            if limit_down is not None and ref_price <= limit_down:
+            if limit_down is not None and sell_ref <= limit_down:
                 await _skip(
                     "limit_down",
                     code,
-                    {"price": str(ref_price), "limit_down": str(limit_down)},
+                    {"price": str(sell_ref), "limit_down": str(limit_down)},
                 )
                 continue
             if orders_today >= max_orders:
-                await _skip("daily_orders_limit", code)
+                await _skip(
+                    "daily_orders_limit",
+                    code,
+                    {"orders": orders_today, "max_orders": max_orders},
+                    aggregate=True,
+                )
                 continue
             if await facts.has_open_strategy_order(
                 rule.account_id, version_id, code=code, side="sell"
@@ -1150,7 +1245,7 @@ class StrategyRuleLiveExecutor:
                 await _skip("order_in_flight", code)
                 continue
             exit_price = resolve_limit_price(
-                Side.SELL, ref_price, exit_offset, limit_up, limit_down
+                Side.SELL, sell_ref, exit_offset, limit_up, limit_down
             )
             exit_qty = plan_sell_qty(int(position["qty"]), sellable)
             if exit_price <= 0 or exit_qty <= 0:
@@ -1177,15 +1272,16 @@ class StrategyRuleLiveExecutor:
                 spec=spec,
                 features=features,
                 snapshot=snapshot,
-                ref_price=ref_price,
+                ref_price=sell_ref,
                 intent_price=exit_price,
                 intent_qty=exit_qty,
                 sizing_pct=sizing_pct,
                 trade_date=trade_date,
                 max_rejects_per_day=max_rejects,
                 now=now,
+                as_of=frame_as_of,
             )
-            if result.status != "skipped":
+            if result.status not in ("skipped", "deferred"):
                 orders_today += 1
             if result.status == "placed":
                 live.placed += 1
@@ -1199,12 +1295,15 @@ class StrategyRuleLiveExecutor:
             elif result.status in ("rejected", "error"):
                 live.rejected += 1
                 self._bump(stats, "rejected")
-            elif result.skip_reason:
-                live.skip(result.skip_reason)
+            elif result.status == "deferred":
+                live.deferred += 1
+            elif result.status == "skipped":
+                skipped_reason = result.skip_reason or "claim_skipped"
+                live.skip(skipped_reason)
                 await repo.add_skip_stat(
                     version_id=version_id,
                     trade_date=trade_date,
-                    reason=result.skip_reason,
+                    reason=skipped_reason,
                     count=1,
                     first_at=now,
                     last_at=now,
@@ -1212,6 +1311,21 @@ class StrategyRuleLiveExecutor:
                     now=now,
                 )
 
+        for reason, count in aggregated_skips.items():
+            if count <= 0:
+                continue
+            sample_agg = dict(aggregated_samples.get(reason, {}))
+            sample_agg["count"] = count
+            await repo.add_skip_stat(
+                version_id=version_id,
+                trade_date=trade_date,
+                reason=reason,
+                count=count,
+                first_at=now,
+                last_at=now,
+                sample=truncate_skip_sample(sample_agg),
+                now=now,
+            )
         if deferred:
             live.deferred += 1
             self._bump(stats, "deferred_versions")

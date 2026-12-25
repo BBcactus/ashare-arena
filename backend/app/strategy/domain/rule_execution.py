@@ -21,7 +21,15 @@ _Q4 = Decimal("0.0001")
 #: 试验预算拒单码 → 自动停用原因（§5.7）。
 _TRIAL_PREFIX = "strategy.trial_budget."
 _TRIAL_INACTIVE_CODES = frozenset(
-    {"paused", "exhausted", "expired", "retired", "not_found"}
+    {
+        "paused",
+        "exhausted",
+        "expired",
+        "retired",
+        "not_found",
+        "deadline_reached",
+        "not_active",
+    }
 )
 _TRIAL_MISMATCH_CODES = frozenset(
     {"account_mismatch", "agent_mismatch", "playbook_mismatch", "playbook_version_mismatch"}
@@ -35,8 +43,11 @@ _TRIAL_REJECTED_CODES = frozenset(
         "trades_per_day_limit",
         "per_trade_limit",
         "position_limit",
+        "metrics_unavailable",
     }
 )
+#: 试验预算守卫未装配/未持久化 → 同 `strategy.guard_unavailable`（fail-closed，§5.7）。
+_TRIAL_GUARD_CODES = frozenset({"guard_unavailable", "not_persisted"})
 
 #: 非拒单码的自动停用信号：内部异常 / 守卫不可用（§6.3）。
 ORDER_ERROR_CODE = "strategy.internal_error"
@@ -62,6 +73,8 @@ def auto_stop_reason_for_reject(code: str | None) -> str | None:
             return "trial_budget_mismatch"
         if suffix in _TRIAL_REJECTED_CODES:
             return "trial_budget_rejected"
+        if suffix in _TRIAL_GUARD_CODES:
+            return "strategy_guard_unavailable"
     # kill_switch / account_switch / feature_disabled / no_quote / quote_stale /
     # ring_unavailable / t1_locked / limit_up / limit_down / risk.held_session_forbidden /
     # risk.autoexec_disabled 等均不触发自动停用。

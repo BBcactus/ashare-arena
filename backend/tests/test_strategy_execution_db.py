@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import pathlib
 import uuid
@@ -800,3 +801,408 @@ async def test_guard_allocate_trade_attribution_and_idempotency() -> None:
             await session.execute(sa.text("SELECT count(*) FROM strategy_fill"))
         ).scalar_one()
         assert int(count) == 4
+
+
+# --------------------------------------------------------------------------- 复核回归（PR #473）
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_guard_paused_with_account_switch_fails_closed() -> None:
+    """复核 #1：paused drain-only + 账户开关启用 → 成交前守卫必须 fail-closed。"""
+    async with _seeded_schema() as (session, _engine, _schema):
+        await session.execute(
+            sa.text("UPDATE strategy_rule_version SET status = 'paused' WHERE id = 21")
+        )
+        await session.execute(
+            sa.text(
+                "INSERT INTO strategy_account_switch "
+                "(account_id, enabled, reason, by_type, by_actor_id, updated_at) "
+                "VALUES (:acc, true, '止血', 'owner', 'user:x', now())"
+            ),
+            {"acc": ACCOUNT_ID},
+        )
+        await session.commit()
+        guard = SqlStrategyExecutionGuard(session, protection_enabled=False)
+
+        # 开关启用后 paused 版本的新 BUY 拒（account_switch 优先于版本状态）
+        with pytest.raises(Conflict) as exc:
+            await guard.authorize_order(
+                account_id=ACCOUNT_ID,
+                agent_id=AGENT_ID,
+                side="buy",
+                code="600000",
+                strategy_rule_id=11,
+                strategy_version_id=21,
+                strategy_signal_id=90,
+                now=NOW,
+            )
+        assert exc.value.code == "strategy.account_switch_enabled"
+
+        cancelled: list[dict[str, Any]] = []
+
+        async def fake_cancel(**kwargs: Any) -> list[int]:
+            cancelled.append(kwargs)
+            return [501]
+
+        guard.cancel_open_buy_orders = fake_cancel  # type: ignore[method-assign]
+        order = _order()
+        assert (
+            await guard.allow_buy_settlement(
+                repo=None, order=order, account=None, position=None, now=NOW
+            )
+            is False
+        )
+        assert len(cancelled) == 1
+        assert cancelled[0]["strategy_version_id"] == 21
+        assert cancelled[0]["account_id"] == ACCOUNT_ID
+        assert cancelled[0]["prefer_order"] is order
+        await session.commit()
+        row = (
+            await session.execute(
+                sa.text(
+                    "SELECT count, reason FROM strategy_skip_stat "
+                    "WHERE version_id = 21 AND reason = 'fill_rejected'"
+                )
+            )
+        ).one()
+        assert int(row[0]) == 1 and row[1] == "fill_rejected"
+
+        # 开关关闭后 paused（人工 drain-only）恢复放行
+        await session.execute(
+            sa.text("DELETE FROM strategy_account_switch WHERE account_id = :acc"),
+            {"acc": ACCOUNT_ID},
+        )
+        await session.commit()
+        guard2 = SqlStrategyExecutionGuard(session, protection_enabled=False)
+        assert (
+            await guard2.allow_buy_settlement(
+                repo=None, order=order, account=None, position=None, now=NOW
+            )
+            is True
+        )
+
+        # active + 开关启用：新 BUY 拒 + 成交前 fail-closed
+        await session.execute(
+            sa.text("UPDATE strategy_rule_version SET status = 'active' WHERE id = 21")
+        )
+        await session.execute(
+            sa.text(
+                "INSERT INTO strategy_account_switch "
+                "(account_id, enabled, reason, by_type, by_actor_id, updated_at) "
+                "VALUES (:acc, true, NULL, 'owner', 'user:x', now())"
+            ),
+            {"acc": ACCOUNT_ID},
+        )
+        await session.commit()
+        guard3 = SqlStrategyExecutionGuard(session, protection_enabled=False)
+        with pytest.raises(Conflict) as exc2:
+            await guard3.authorize_order(
+                account_id=ACCOUNT_ID,
+                agent_id=AGENT_ID,
+                side="buy",
+                code="600000",
+                strategy_rule_id=11,
+                strategy_version_id=21,
+                strategy_signal_id=90,
+                now=NOW,
+            )
+        assert exc2.value.code == "strategy.account_switch_enabled"
+        cancelled.clear()
+        guard3.cancel_open_buy_orders = fake_cancel  # type: ignore[method-assign]
+        assert (
+            await guard3.allow_buy_settlement(
+                repo=None, order=order, account=None, position=None, now=NOW
+            )
+            is False
+        )
+        assert cancelled and cancelled[0]["strategy_version_id"] == 21
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_single_version_retire_keeps_rule_active_and_next_version() -> None:
+    """复核 #2：单版本退役最大版本不搁死旧 active 版本；全部退役才 rule retired。"""
+    async with _seeded_schema() as (session, _engine, _schema):
+        repo = SqlRuleRepository(session)
+        await session.execute(
+            sa.text(
+                "INSERT INTO strategy_rule_version "
+                "(id, rule_id, version, status, spec, spec_hash, trial_budget_id, "
+                "playbook_key, playbook_version, created_at, updated_at) "
+                "VALUES (22, 11, 2, 'paused', '{}'::jsonb, :h, 7, 'daban', 2, now(), now())"
+            ),
+            {"h": "d" * 64},
+        )
+        await session.commit()
+        rule = await repo.update_rule_mirror(11, now=NOW)
+        await session.commit()
+        assert rule.current_version == 2 and rule.status == "paused"
+
+        rule2, retired = await repo.retire_versions(rule_id=11, version=2, now=NOW)
+        await session.commit()
+        assert [item.version for item in retired] == [2]
+        assert retired[0].status == "retired"
+        assert rule2.current_version == 1
+        assert rule2.status == "active"
+        assert rule2.retired_at is None
+
+        active = await repo.list_active_versions()
+        assert [(r.id, v.id) for r, v in active] == [(11, 21)]
+
+        # 旧 active 版本仍可被守卫放行成交
+        guard = SqlStrategyExecutionGuard(session, protection_enabled=False)
+        attribution = await guard.authorize_order(
+            account_id=ACCOUNT_ID,
+            agent_id=AGENT_ID,
+            side="buy",
+            code="600000",
+            strategy_rule_id=11,
+            strategy_version_id=21,
+            strategy_signal_id=90,
+            now=NOW,
+        )
+        assert attribution["strategy_version_id"] == 21
+
+        # 新版本编号按最大版本（含 retired）+1 → v3
+        v3 = await repo.insert_version(
+            rule_id=11, version=3, spec={}, spec_hash="e" * 64, now=NOW
+        )
+        await session.commit()
+        assert v3.version == 3 and v3.status == "draft"
+        rule3 = await repo.fetch_rule(11)
+        assert rule3 is not None
+        assert rule3.current_version == 3 and rule3.status == "draft"
+        # v3 draft 不影响 v1 仍被 runner 评估
+        active2 = await repo.list_active_versions()
+        assert [(r.id, v.id) for r, v in active2] == [(11, 21)]
+
+        # 整规则退役（version=None）→ 其余非 retired 全部 retired，rule 终态
+        rule4, retired_all = await repo.retire_versions(
+            rule_id=11, version=None, now=NOW
+        )
+        await session.commit()
+        assert rule4.status == "retired" and rule4.retired_at is not None
+        assert sorted(v.version for v in retired_all) == [1, 3]
+        assert all(v.status == "retired" for v in retired_all)
+        assert await repo.list_active_versions() == []
+        guard2 = SqlStrategyExecutionGuard(session, protection_enabled=False)
+        with pytest.raises(Conflict) as exc:
+            await guard2.authorize_order(
+                account_id=ACCOUNT_ID,
+                agent_id=AGENT_ID,
+                side="buy",
+                code="600000",
+                strategy_rule_id=11,
+                strategy_version_id=21,
+                strategy_signal_id=90,
+                now=NOW,
+            )
+        assert exc.value.code == "strategy.version_inactive"
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_guard_settlement_locks_race_auto_stop_and_switch() -> None:
+    """复核 B：成交前守卫行锁与 auto_stop / 账户开关竞态，切换后 fail-closed。"""
+    async with _seeded_schema() as (session, _engine, _schema):
+        factory = async_sessionmaker(session.bind, expire_on_commit=False)
+
+        # 1) auto_stop 未提交（持 rule+version 行锁）→ 守卫 FOR SHARE 等待；提交后拒成交
+        async with factory() as s1, factory() as s2:
+            repo1 = SqlRuleRepository(s1)
+            stopped = await repo1.auto_stop_version(
+                version_id=21, reason="order_error", detail={"x": 1}, now=NOW
+            )
+            assert stopped is not None
+            guard2 = SqlStrategyExecutionGuard(s2, protection_enabled=False)
+            cancelled: list[dict[str, Any]] = []
+
+            async def fake_cancel(**kwargs: Any) -> list[int]:
+                cancelled.append(kwargs)
+                return []
+
+            guard2.cancel_open_buy_orders = fake_cancel  # type: ignore[method-assign]
+            order = _order()
+            task = asyncio.create_task(
+                guard2.allow_buy_settlement(
+                    repo=None, order=order, account=None, position=None, now=NOW
+                )
+            )
+            await asyncio.sleep(0.25)
+            assert not task.done()
+            await s1.commit()
+            assert await task is False
+            assert cancelled and cancelled[0]["strategy_version_id"] == 21
+            await s2.commit()
+
+        # 2) 账户开关 UPDATE 未提交 → 守卫等待；提交后 account_switch fail-closed
+        async with factory() as s0:
+            await s0.execute(
+                sa.text("UPDATE strategy_rule_version SET status = 'paused' WHERE id = 21")
+            )
+            await s0.execute(
+                sa.text(
+                    "INSERT INTO strategy_account_switch "
+                    "(account_id, enabled, reason, by_type, by_actor_id, updated_at) "
+                    "VALUES (:acc, false, NULL, 'owner', 'user:x', now())"
+                ),
+                {"acc": ACCOUNT_ID},
+            )
+            await s0.commit()
+        async with factory() as s1, factory() as s2:
+            await s1.execute(
+                sa.text(
+                    "UPDATE strategy_account_switch SET enabled = true "
+                    "WHERE account_id = :acc"
+                ),
+                {"acc": ACCOUNT_ID},
+            )
+            guard3 = SqlStrategyExecutionGuard(s2, protection_enabled=False)
+            cancelled2: list[dict[str, Any]] = []
+
+            async def fake_cancel2(**kwargs: Any) -> list[int]:
+                cancelled2.append(kwargs)
+                return []
+
+            guard3.cancel_open_buy_orders = fake_cancel2  # type: ignore[method-assign]
+            order = _order()
+            task2 = asyncio.create_task(
+                guard3.allow_buy_settlement(
+                    repo=None, order=order, account=None, position=None, now=NOW
+                )
+            )
+            await asyncio.sleep(0.25)
+            assert not task2.done()
+            await s1.commit()
+            assert await task2 is False
+            assert cancelled2 and cancelled2[0]["strategy_version_id"] == 21
+            await s2.commit()
+        async with factory() as s3:
+            stats = (
+                await s3.execute(
+                    sa.text(
+                        "SELECT count FROM strategy_skip_stat "
+                        "WHERE version_id = 21 AND reason = 'fill_rejected'"
+                    )
+                )
+            ).one()
+            assert int(stats[0]) >= 2
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_concurrent_resume_same_rule_keeps_single_active() -> None:
+    """复核 #5：两连接并发 resume 同规则两版本 → 恰一个 active，另一个 standby。"""
+    async with _seeded_schema() as (session, _engine, _schema):
+        await session.execute(
+            sa.text("UPDATE strategy_rule_version SET status = 'paused' WHERE id = 21")
+        )
+        await session.execute(
+            sa.text(
+                "INSERT INTO strategy_rule_version "
+                "(id, rule_id, version, status, spec, spec_hash, trial_budget_id, "
+                "playbook_key, playbook_version, created_at, updated_at) "
+                "VALUES (22, 11, 2, 'paused', '{}'::jsonb, :h, 7, 'daban', 2, now(), now())"
+            ),
+            {"h": "d" * 64},
+        )
+        await session.commit()
+        factory = async_sessionmaker(session.bind, expire_on_commit=False)
+
+        async def _resume(version_id: int) -> str:
+            async with factory() as s:
+                repo = SqlRuleRepository(s)
+                row = await repo.resume_version(version_id=version_id, now=NOW)
+                await s.commit()
+                return row.status
+
+        statuses = await asyncio.gather(_resume(21), _resume(22))
+        assert sorted(statuses) == ["active", "standby"]
+        async with factory() as s:
+            rows = (
+                await s.execute(
+                    sa.text(
+                        "SELECT version, status FROM strategy_rule_version "
+                        "WHERE rule_id = 11 ORDER BY version"
+                    )
+                )
+            ).all()
+            mirror = (
+                await s.execute(
+                    sa.text(
+                        "SELECT status, current_version FROM strategy_rule WHERE id = 11"
+                    )
+                )
+            ).one()
+        assert [(int(r[0]), r[1]) for r in rows] == [(1, statuses[0]), (2, statuses[1])]
+        assert sum(1 for r in rows if r[1] == "active") == 1
+        # 镜像恒等：current_version 指向数值最大未 retired 版本（v2），status 随其状态
+        assert mirror[0] == statuses[1] and int(mirror[1]) == 2
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_active_limit_advisory_lock_cross_rule() -> None:
+    """复核 #5：全局 active 上限用事务级 advisory lock 跨规则串行化。"""
+    async with _seeded_schema() as (session, _engine, _schema):
+        factory = async_sessionmaker(session.bind, expire_on_commit=False)
+        async with factory() as s1, factory() as s2:
+            repo1 = SqlRuleRepository(s1)
+            await repo1._lock_rule_row(11)
+            await repo1.acquire_active_limit_lock()
+            locked = (
+                await s2.execute(
+                    sa.text(
+                        "SELECT pg_try_advisory_xact_lock(hashtext('strategy-rule-active-limit'))"
+                    )
+                )
+            ).scalar_one()
+            assert locked is False
+            await s1.commit()
+            free = (
+                await s2.execute(
+                    sa.text(
+                        "SELECT pg_try_advisory_xact_lock(hashtext('strategy-rule-active-limit'))"
+                    )
+                )
+            ).scalar_one()
+            assert free is True
+            await s2.rollback()
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_release_live_claim_restores_counters_for_retry() -> None:
+    """复核 C：account.busy 可重试 → 释放认领回滚 fire_seq/orders 并删信号。"""
+    async with _seeded_schema() as (session, _engine, _schema):
+        repo = SqlRuleRepository(session)
+        signal, reason = await repo.claim_live_trigger(**_claim_kwargs(leg="b"))
+        assert reason is None and signal is not None
+        await session.commit()
+        assert signal.idempotency_key.startswith("srule:21:600000:")
+        req_row = (
+            await session.execute(
+                sa.text("SELECT fire_seq FROM strategy_code_state WHERE version_id = 21")
+            )
+        ).one()
+        assert int(req_row[0]) == 1
+        daily = await repo.fetch_daily_state(21, TRADE_DATE)
+        assert daily is not None and int(daily.orders) == 1
+
+        released = await repo.release_live_claim(
+            version_id=21, signal_id=signal.id, now=NOW
+        )
+        assert released is True
+        await session.commit()
+        assert await repo.fetch_signal(signal.id) is None
+        req_after = (
+            await session.execute(
+                sa.text("SELECT fire_seq FROM strategy_code_state WHERE version_id = 21")
+            )
+        ).one()
+        assert int(req_after[0]) == 0
+        daily_after = await repo.fetch_daily_state(21, TRADE_DATE)
+        assert daily_after is not None and int(daily_after.orders) == 0
+
+        # 释放后可重新认领（下一拍重发）
+        signal2, reason2 = await repo.claim_live_trigger(**_claim_kwargs(leg="b"))
+        assert reason2 is None and signal2 is not None
+        await session.commit()
+        assert signal2.id != signal.id
+        # fire_seq 已回退 → 同一幂等键口径重发（前一拍未落单）
+        assert signal2.idempotency_key == signal.idempotency_key

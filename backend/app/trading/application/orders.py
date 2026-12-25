@@ -158,6 +158,20 @@ async def _authorize_strategy(
             "strategy_version_id": None,
             "strategy_signal_id": None,
         }
+    if (
+        strategy_rule_id is None
+        or strategy_version_id is None
+        or strategy_signal_id is None
+    ):
+        raise InvalidArgument(
+            "策略订单归属字段不完整（strategy_rule_id/strategy_version_id/strategy_signal_id 需同时提供）",
+            code="strategy.guard_unavailable",
+            detail={
+                "strategy_rule_id": strategy_rule_id,
+                "strategy_version_id": strategy_version_id,
+                "strategy_signal_id": strategy_signal_id,
+            },
+        )
     if strategy_guard is None:
         raise InvalidArgument(
             "策略执行守卫未装配，不能下策略归属单",

@@ -88,50 +88,74 @@ class SqlStrategyExecutionGuard:
     # ------------------------------------------------------------------ 版本状态
 
     async def _version_row(
-        self, version_id: int, *, for_update: bool = False
+        self,
+        version_id: int,
+        *,
+        for_update: bool = False,
+        for_share: bool = False,
     ) -> StrategyRuleVersionRow | None:
         stmt = select(StrategyRuleVersionRow).where(
             StrategyRuleVersionRow.id == version_id
         )
         if for_update:
             stmt = stmt.with_for_update()
+        elif for_share:
+            stmt = stmt.with_for_update(read=True)
         stmt = stmt.execution_options(populate_existing=True)
         return (await self._session.execute(stmt)).scalar_one_or_none()
 
-    async def _rule_row(self, rule_id: int) -> StrategyRuleRow | None:
-        stmt = (
-            select(StrategyRuleRow)
-            .where(StrategyRuleRow.id == rule_id)
-            .execution_options(populate_existing=True)
-        )
+    async def _rule_row(
+        self, rule_id: int, *, for_update: bool = False, for_share: bool = False
+    ) -> StrategyRuleRow | None:
+        stmt = select(StrategyRuleRow).where(StrategyRuleRow.id == rule_id)
+        if for_update:
+            stmt = stmt.with_for_update()
+        elif for_share:
+            stmt = stmt.with_for_update(read=True)
+        stmt = stmt.execution_options(populate_existing=True)
         row = (await self._session.execute(stmt)).scalar_one_or_none()
         if row is not None:
             return row
         return await self._session.get(StrategyRuleRow, rule_id)
 
-    async def _switch_enabled(self, account_id: UUID) -> bool:
-        stmt = (
-            select(StrategyAccountSwitchRow.enabled)
-            .where(StrategyAccountSwitchRow.account_id == account_id)
-            .execution_options(populate_existing=True)
+    async def _switch_enabled(
+        self, account_id: UUID, *, for_share: bool = False
+    ) -> bool:
+        stmt = select(StrategyAccountSwitchRow.enabled).where(
+            StrategyAccountSwitchRow.account_id == account_id
         )
+        if for_share:
+            stmt = stmt.with_for_update(read=True)
+        stmt = stmt.execution_options(populate_existing=True)
         value = (await self._session.execute(stmt)).scalar_one_or_none()
         return bool(value)
 
     async def _version_state(
         self, version_id: int
     ) -> tuple[StrategyRuleVersionRow | None, StrategyRuleRow | None, str]:
-        """返回 (version, rule, state)；state ∈ active/missing/retired/account_switch/<status>。"""
+        """返回 (version, rule, state)；state ∈ active/missing/retired/account_switch/<status>。
+
+        行锁（与 `SqlRuleRepository` 生命周期写一致）：先锁规则行再锁版本行（FOR SHARE，
+        阻止并发的镜像更新/状态迁移），最后对账户开关行加 FOR SHARE。若 `auto_stop`/
+        `pause`/`retire` 先持有版本行排他锁，本查询等待其提交后按提交后的终态判定
+        （fail-closed）；若本结算先持锁，则状态变更等待结算提交后再撤剩余未成交 BUY。
+        """
         row = await self._version_row(version_id)
         if row is None:
             return None, None, "missing"
-        rule = await self._rule_row(row.rule_id)
+        rule = await self._rule_row(row.rule_id, for_share=True)
+        # 规则行锁等待期间版本状态可能已被同规则写事务改写：锁后再读一次版本
+        row = await self._version_row(version_id, for_share=True)
+        if row is None:
+            return None, None, "missing"
         if rule is None or rule.status == "retired":
             return row, rule, "retired"
+        # §5.5：账户策略开关启用后一律 fail-closed（含人工暂停 drain-only 的在途 BUY）——
+        # 必须在版本状态判断之前检查，否则 paused 会绕过开关仍放行成交。
+        if await self._switch_enabled(rule.account_id, for_share=True):
+            return row, rule, "account_switch"
         if row.status != "active":
             return row, rule, str(row.status)
-        if await self._switch_enabled(rule.account_id):
-            return row, rule, "account_switch"
         return row, rule, "active"
 
     # ------------------------------------------------------------------ 下单前置
@@ -150,16 +174,20 @@ class SqlStrategyExecutionGuard:
         account: Account | None = None,
     ) -> dict[str, Any]:
         """策略归属校验（在 `_authorize_trial` 之后）：SELL 一律放行，BUY 需 active。"""
-        if strategy_version_id is None:
+        if (
+            strategy_rule_id is None
+            and strategy_version_id is None
+            and strategy_signal_id is None
+        ):
             return {
-                "strategy_rule_id": strategy_rule_id,
-                "strategy_version_id": strategy_version_id,
-                "strategy_signal_id": strategy_signal_id,
+                "strategy_rule_id": None,
+                "strategy_version_id": None,
+                "strategy_signal_id": None,
             }
         if (
             strategy_rule_id is None
-            or strategy_signal_id is None
             or strategy_version_id is None
+            or strategy_signal_id is None
         ):
             raise InvalidArgument(
                 "策略订单归属字段不完整（strategy_rule_id/strategy_version_id/strategy_signal_id 需同时提供）",
@@ -466,6 +494,57 @@ class SqlStrategyExecutionGuard:
                 prefer_order.status = target.status
                 prefer_order.cancelled_at = target.cancelled_at
                 prefer_order.reason = target.reason
+        if cancelled:
+            await trading_repo.save_account(account_obj)
+        return cancelled
+
+    async def cancel_account_open_buy_orders(
+        self,
+        *,
+        account_id: UUID,
+        now: Any,
+        reason: str,
+        protection_enabled: bool | None = None,
+        account: Account | None = None,
+    ) -> list[int]:
+        """撤销该账户下**所有**未成交策略 BUY（含 paused/standby/auto_stopped 版本，§5.5 第 3 层）。
+
+        账户开关开启（账户止血）时使用：不区分版本状态，只动带 `strategy_version_id` 的
+        `submitted/partial` 买单；不触碰 SELL/保护腿。同事务执行，不 commit。
+        """
+        trading_repo = SqlTradingRepository(self._session, strategy_guard=self)
+        if not await trading_repo.try_lock_account(account_id):
+            raise Conflict("账户正在记账，稍后重试", code="account.busy")
+        account_obj = account
+        if account_obj is None:
+            account_obj = await trading_repo.get_account_for_update(account_id)
+        if account_obj is None:
+            return []
+        open_orders = await trading_repo.list_open_strategy_account_buy_orders(account_id)
+        if not open_orders:
+            return []
+        protection_on = self._protection_flag(protection_enabled)
+        cancelled: list[int] = []
+        for candidate in open_orders:
+            order_id = candidate.id
+            if order_id is None:
+                continue
+            fresh = await trading_repo.get_order_for_update(order_id)
+            if fresh is None or fresh.strategy_version_id is None:
+                continue
+            if fresh.status not in _CN_OPEN_STATUSES or fresh.remaining_qty <= 0:
+                continue
+            await cancel_order_locked(
+                trading_repo,
+                fresh,
+                account_obj,
+                now=now,
+                row_reason=reason,
+                event_reason=reason,
+                protection_enabled=protection_on,
+                save_account_row=False,
+            )
+            cancelled.append(order_id)
         if cancelled:
             await trading_repo.save_account(account_obj)
         return cancelled

@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from datetime import date, datetime, time, timedelta
@@ -30,7 +31,7 @@ from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.infra.models import ConfigEntry
 from app.shared.kernel.capabilities import effective_capabilities
-from app.shared.kernel.errors import Forbidden, NotFound
+from app.shared.kernel.errors import Conflict, Forbidden, NotFound
 from app.shared.kernel.time import CN_TZ, MARKET_CLOSE, combine_cn, now_utc, to_utc
 from app.shared.kernel.trading_rules import Side
 from app.trading.domain.account_rules import AccountRules, normalize_allowed_boards
@@ -97,6 +98,8 @@ from app.trading.infrastructure.models import (
 from app.trading.infrastructure.models import (
     UserCapital as UserCapitalRow,
 )
+
+logger = logging.getLogger(__name__)
 
 # 咨询锁命名空间，避免和别的模块的 advisory lock 撞 key
 _LOCK_NS = 0x5452  # "TR"
@@ -589,9 +592,17 @@ class SqlTradingRepository:
             return True
         guard = self.strategy_guard
         if guard is None:
+            logger.error(
+                "strategy.guard_unavailable: allow_strategy_fill without strategy_guard order_id=%s",
+                order.id,
+            )
             return False
         callback = getattr(guard, "allow_buy_settlement", None)
         if not callable(callback):
+            logger.error(
+                "strategy.guard_unavailable: allow_buy_settlement missing order_id=%s",
+                order.id,
+            )
             return False
         return bool(
             await callback(
@@ -612,7 +623,18 @@ class SqlTradingRepository:
         guard = self.strategy_guard
         callback = getattr(guard, "allocate_trade", None)
         if guard is None or not callable(callback):
-            return trade
+            # fail-closed：带策略归属的成交必须能归因，守卫缺失时拒绝整笔结算
+            logger.error(
+                "strategy.guard_unavailable: attribute_strategy_trade without strategy_guard "
+                "order_id=%s trade_id=%s",
+                order.id,
+                trade.id,
+            )
+            raise Conflict(
+                "策略执行守卫未装配，无法归因策略成交",
+                code="strategy.guard_unavailable",
+                detail={"order_id": order.id, "trade_id": trade.id},
+            )
         await callback(order=order, trade=trade, now=now)
         return trade
 
@@ -650,6 +672,25 @@ class SqlTradingRepository:
                 .where(
                     OmsOrder.account_id == account_id,
                     OmsOrder.strategy_version_id == strategy_version_id,
+                    OmsOrder.side == "buy",
+                    OmsOrder.status.in_(["submitted", "partial"]),
+                )
+                .order_by(OmsOrder.id.asc())
+                .with_for_update()
+            )
+        ).scalars().all()
+        return [_order(row) for row in rows]
+
+    async def list_open_strategy_account_buy_orders(
+        self, account_id: UUID
+    ) -> list[Order]:
+        """该账户下所有策略归属的未成交买单（不区分版本，按 id 升序并加行锁）。"""
+        rows = (
+            await self.session.execute(
+                select(OmsOrder)
+                .where(
+                    OmsOrder.account_id == account_id,
+                    OmsOrder.strategy_version_id.is_not(None),
                     OmsOrder.side == "buy",
                     OmsOrder.status.in_(["submitted", "partial"]),
                 )
