@@ -54,6 +54,7 @@ from app.competition.domain.ports import (
     AgentBrief,
     ContestAccountRelease,
     ContestAnnouncement,
+    PoolFeeRefund,
     PositionSnapshot,
 )
 from app.competition.domain.subscription import CONTEST_SUBSCRIPTION_EVENTS
@@ -429,12 +430,13 @@ class FakeTrading:
         *,
         note: str = "",
         dedupe_key: str | None = None,
-    ) -> bool:
+    ) -> PoolFeeRefund:
+        # 与真 adapter 同口径的三态（评审 F-A10）：净额已零=NOOP，动了钱=MOVED。
         if amount <= 0:
-            return True
+            return PoolFeeRefund.NOOP
         net = self.pool_fee_net.get(dedupe_key, Decimal("0.00")) if dedupe_key else Decimal(0)
         if dedupe_key and net <= 0:
-            return True
+            return PoolFeeRefund.NOOP
         move = net if dedupe_key else amount
         available = self.pools.setdefault(principal_id, Decimal("1000000.00"))
         self.pools[principal_id] = available + move
@@ -442,7 +444,7 @@ class FakeTrading:
         self.moved.append({"kind": "refund_pool_fee", "dedupe_key": dedupe_key, "type": "refund"})
         if dedupe_key:
             self.pool_fee_net[dedupe_key] = Decimal("0.00")
-        return True
+        return PoolFeeRefund.MOVED
 
     async def charge(
         self,

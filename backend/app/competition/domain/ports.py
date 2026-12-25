@@ -7,6 +7,7 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
+from enum import StrEnum
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -303,6 +304,14 @@ class AgentDirectoryPort(Protocol):
         ...
 
 
+class PoolFeeRefund(StrEnum):
+    """报名费退款的三态结果（四轮评审 F-A10）。"""
+
+    MOVED = "moved"  # 本次真写了一条退款流水
+    NOOP = "noop"  # 业务键净额已为零（先前已退/从未扣过）：幂等空操作
+    FAILED = "failed"  # 钱动不了（本金池取不到）
+
+
 class TradingAccountPort(Protocol):
     """账户与净值读写（trading 领域提供，竞技只读 + 报名时建账户）。"""
 
@@ -404,10 +413,12 @@ class TradingAccountPort(Protocol):
         *,
         note: str = "",
         dedupe_key: str | None = None,
-    ) -> bool:
+    ) -> PoolFeeRefund:
         """开赛前取消报名：把报名费原路退回**用户本金池**（item 371）。
 
-        本金池取不到返回 False。`dedupe_key` 非空时与扣费共用业务键按净额幂等；
+        返回三态（四轮评审 F-A10）：旧 bool 把「净额已零的幂等空操作」与「本次真的
+        退了钱」混在 True 里，取消补偿回执/审计会把没发生的退款重复计数。
+        本金池取不到返回 FAILED。`dedupe_key` 非空时与扣费共用业务键按净额幂等；
         为空时按 `amount` 直接退回（不再静默空操作），幂等由调用方保证。
         """
         ...

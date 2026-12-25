@@ -53,6 +53,7 @@ from app.competition.domain.ports import (
     AgentDirectoryPort,
     ContestAccountRelease,
     ContestRepositoryPort,
+    PoolFeeRefund,
     TradingAccountPort,
 )
 from app.competition.domain.ranking import contest_rank_key
@@ -546,7 +547,9 @@ class CancelContest:
 
         # 第三遍：逐笔退费。单笔失败/无归属池不抛错——记失败并继续，避免一个坏报名把
         # 整场取消卡死在半途（缺口 = 「已扣未退」，由重试取消的补偿段与对账兜底）。
-        refunded, refund_failed = await self._refund_entry_fees(contest, refund_targets)
+        refunded, already_refunded, refund_failed = await self._refund_entry_fees(
+            contest, refund_targets
+        )
         gaps.extend(f"agent:{agent_id}.refund_failed" for agent_id in refund_failed)
         await self.repo.emit(
             NewEvent(
@@ -557,6 +560,7 @@ class CancelContest:
                     "contest_id": contest_id,
                     "reason": reason or "赛事取消",
                     "refunded": refunded,
+                    "already_refunded": already_refunded,
                     "refund_failed": [str(agent_id) for agent_id in refund_failed],
                 },
                 dedupe_key=f"contest:{contest_id}:cancelled",
@@ -570,6 +574,8 @@ class CancelContest:
             "refunded": refunded,
             "released": released,
         }
+        if already_refunded:
+            payload["already_refunded"] = already_refunded
         if refund_failed:
             payload["refund_failed"] = [str(agent_id) for agent_id in refund_failed]
         if gaps:
@@ -578,9 +584,15 @@ class CancelContest:
 
     async def _refund_entry_fees(
         self, contest: Contest, entries: list[ContestEntry]
-    ) -> tuple[int, list[UUID]]:
-        """逐笔按业务键净额退报名费；单笔失败跳过并返回失败的 agent，不抛错（P2-1）。"""
+    ) -> tuple[int, int, list[UUID]]:
+        """逐笔按业务键净额退报名费；单笔失败跳过并返回失败的 agent，不抛错（P2-1）。
+
+        返回 `(本次实退, 已退空操作, 失败)`——「已退空操作」单列（四轮评审 F-A10）：
+        旧 bool 口径里 NOOP 也算成功，重试取消的补偿段会把没发生的退款计进
+        `refunded`，回执与审计凭空多笔数，对账时「退了两次」的假象比缺口更难查。
+        """
         refunded = 0
+        already = 0
         failed: list[UUID] = []
         for entry in entries:
             try:
@@ -588,15 +600,17 @@ class CancelContest:
                 if principal_id is None:
                     failed.append(entry.agent_id)
                     continue
-                paid = await self.trading.refund_pool_fee(
+                outcome = await self.trading.refund_pool_fee(
                     principal_id,
                     contest.entry_fee,
                     note=f"contest:{contest.id}:entry:refund",
                     # 扣费/退款共用业务键：退款后重试必须重新扣费（审计 P1-06）
                     dedupe_key=f"contest:{contest.id}:entry:{entry.agent_id}",
                 )
-                if paid:
+                if outcome is PoolFeeRefund.MOVED:
                     refunded += 1
+                elif outcome is PoolFeeRefund.NOOP:
+                    already += 1
                 else:
                     failed.append(entry.agent_id)
             except Exception:  # 单笔退费失败不盖住整场，记失败继续
@@ -604,7 +618,7 @@ class CancelContest:
                     "取消赛事退费失败 contest=%s agent=%s", contest.id, entry.agent_id
                 )
                 failed.append(entry.agent_id)
-        return refunded, failed
+        return refunded, already, failed
 
     async def _reconcile_cancelled(self, contest: Contest, reason: str) -> dict:
         """已取消赛事的退费补偿（P2-1）：对「取消态且带账户」的报名按净额重试退费。
@@ -621,7 +635,9 @@ class CancelContest:
             and entry.account_id is not None
             and contest.entry_fee > 0
         ]
-        refunded, failed = await self._refund_entry_fees(contest, targets)
+        refunded, already_refunded, failed = await self._refund_entry_fees(
+            contest, targets
+        )
         # 补发取消事件（PR #312 评审 P3-i）：正常路径在退费段之后才 emit `contest.cancelled`，
         # 若那次在「终态+清池已提交、emit 之前」崩溃，重试只会进到这里、事件永久缺失。
         # 与首次取消共用 dedupe_key，重复补发被事件中枢幂等拦掉——这里无条件补投，
@@ -636,6 +652,7 @@ class CancelContest:
                     "contest_id": contest.id,
                     "reason": reason or "赛事取消",
                     "refunded": refunded,
+                    "already_refunded": already_refunded,
                     "refund_failed": [str(agent_id) for agent_id in failed],
                 },
                 dedupe_key=f"contest:{contest.id}:cancelled",
@@ -654,6 +671,7 @@ class CancelContest:
                         "cancelled_entries": 0,
                         "refund_targets": len(targets),
                         "refunded": refunded,
+                        "already_refunded": already_refunded,
                         "refund_failed": [str(agent_id) for agent_id in failed],
                         "already_cancelled": True,
                     }
@@ -665,6 +683,7 @@ class CancelContest:
         payload = {
             **contest.to_payload(trade_date_of(now_cn())),
             "refunded": refunded,
+            "already_refunded": already_refunded,
             "already_cancelled": True,
             "reason": reason or "赛事取消",
             "cancel_event_backfilled": created,
@@ -1141,14 +1160,16 @@ class CancelEntry:
                         "该 agent 没有归属用户本金池，报名费无法退回",
                         code="contest.refund_failed",
                     )
-                refunded = await self.trading.refund_pool_fee(
+                outcome = await self.trading.refund_pool_fee(
                     principal_id,
                     fee,
                     note=f"contest:{contest_id}:entry:refund",
                     # 扣费/退款共用业务键：adapter 按净额判重（审计 P1-06）
                     dedupe_key=f"contest:{contest_id}:entry:{agent_id}",
                 )
-                if not refunded:
+                # NOOP（上次崩溃前已退过、赛事侧状态回滚了）对取消是安全成功：
+                # 钱已在池里，继续收状态即可；只有真失败才中止（评审 F-A10 三态）。
+                if outcome is PoolFeeRefund.FAILED:
                     raise Conflict("报名费退款失败，取消未生效", code="contest.refund_failed")
             # 2) 比赛本金回流本金池（item 373）：撤单 → 折算 → 归档
             if entry.account_id is not None:

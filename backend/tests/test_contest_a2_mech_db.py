@@ -1720,3 +1720,41 @@ async def test_agent_exit_closeout_does_not_overwrite_settled_entry() -> None:
         assert await _entry_status(contest_id, seeded.agent_id) == "finished"
     finally:
         await _drop([contest_id], seeded)
+
+
+# ---------------- 四轮评审 F-A10：重试取消回执不得把空操作计成实退
+
+
+async def test_retry_cancel_receipt_separates_noop_refunds() -> None:
+    """F-A10：补偿段对「净额已零」的空操作必须报 `already_refunded`，不进 `refunded`。
+
+    第一次取消实退 1 笔；第二次取消（已取消态走补偿路径）对同一报名再退——业务键
+    净额已零，一分钱都没动。旧 bool 口径下两次都记 `refunded=1`：回执与审计凭空
+    多出退款笔数，「退了两次」的假象比真缺口更难对账。
+    """
+    joiner = await _seed_agent(pool_available=INITIAL + FEE)
+    contest_id = 0
+    try:
+        contest_id = await _create_fee_contest(started=False)
+        async with session_scope() as session:
+            await JoinContest(
+                SqlContestRepository(session), SqlAgentDirectory(), _trading()
+            ).execute(contest_id=contest_id, agent_id=joiner.agent_id)
+        async with session_scope() as session:
+            first = await CancelContest(
+                SqlContestRepository(session), _trading()
+            ).execute(contest_id=contest_id, reason="首轮取消")
+        assert first["refunded"] == 1, "第一次取消必须实退一笔"
+        assert "already_refunded" not in first or first.get("already_refunded", 0) == 0
+
+        async with session_scope() as session:
+            second = await CancelContest(
+                SqlContestRepository(session), _trading()
+            ).execute(contest_id=contest_id, reason="重试取消")
+        assert second["already_cancelled"] is True
+        assert second["refunded"] == 0, (
+            "补偿段一分钱都没退：refunded 必须为 0，不得把幂等空操作计成实退（F-A10）"
+        )
+        assert second["already_refunded"] == 1, "空操作笔数要单独可见"
+    finally:
+        await _drop([contest_id], joiner)

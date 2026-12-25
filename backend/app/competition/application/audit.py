@@ -38,6 +38,7 @@ _SETTLE_DETAIL_KEYS = (
 #: 取消审计里按存在性带的键：只有补偿（重试取消）路径才知道退费结果。
 _CANCEL_DETAIL_KEYS = (
     "refunded",
+    "already_refunded",
     "refund_failed",
     "already_cancelled",
 )
