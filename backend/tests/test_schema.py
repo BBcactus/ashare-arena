@@ -138,6 +138,8 @@ EXPECTED_TABLES = {
     "principal_session",
     "bridge_channel",
     "user_account",
+    # 用户会话撤销锚点 + refresh 摘要（item 224）
+    "user_session",
     # 认证节流（VULN-05：登录失败锁定 / 注册限流）
     "auth_throttle",
     # 管理后台（identity 领域扩展）
@@ -246,6 +248,7 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "principal_session",
     "bridge_channel",
     "user_account",
+    "user_session",
     "auth_throttle",
     "admin_role",
     "admin_user",
