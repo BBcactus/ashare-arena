@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-25
+updated: 2026-12-26
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -37,6 +37,15 @@ code_anchor: []
 - **N5（P3）`.env.example` 补齐本片新增配置**：`USER_ACCESS_TTL_MINUTES` / `USER_REFRESH_TTL_DAYS` / `USER_SESSION_RETENTION_DAYS` / `USER_SESSION_CLEANUP_INTERVAL_SECONDS` / `USER_SESSION_CLEANUP_BATCH_SIZE` / `USER_SESSION_CLEANUP_MAX_BATCHES` 六项此前只在 `docs/deployment.md` §五 有说明、模板里查不到（同文件已把 `USER_JWT_TTL_HOURS` 与 `AUTH_THROTTLE_*` 在册），注释口径与 deployment 对齐（保留期 0 的语义、purge 分批与「不新增常驻协程」）。
 - **N6（P3）PR #477 描述的用例条数**：写的是「11 条真库回归」，代码与 changelog 都是 12 条；本轮加到 21 条后按实际重报。
 - **测试与门禁**：`tests/test_user_session_db.py` 23 passed；回归面 `test_user_session_db + test_user_auth + test_user_token_version + test_sse_auth_recheck + test_auth_config + test_admin_auth` = **230 passed**（真库 `jwt_fix_p1`，一次性库名）。注入用的临时脚本用毕删除，三个被注入文件事后按 sha256 核对与注入前一致。
+### ✅ 已落地：PR #477 评审第 3 轮复评收口四条 P3（item 224 收口，2026-12-26）
+
+- **P3-1 一次盗用只告警一次**：`RefreshUserSession.execute` 的重用分支里 `revoke_family()` 返回 0 行（族已被前一次重放撤空）时仍抛 `RefreshReuseDetected(revoked_rows=0)`，于是 N 路并发重放同一张 `rotated` 票会落 N 条 `auth.session.reuse_detected` 审计，其中 N-1 条 `detail.revoked_rows` 为 0 —— 而 `docs/deployment.md` §五 把这条指标当盗用告警看，重复计数会把一次攻击写成一场事故。改为两处 `revoked == 0` 分支（`row.revoked` 重用支与 `not rotated` 重读支）直接抛普通 `TokenError`：不签发、不 `mark_used`、不再写审计，**真撤到行的那一路仍然告警**（没把「不告警」当修法）。`_is_rotated_reuse` 的 N2 分流不动。
+- **P3-2 刷新节流改独立预算，且只拦失败尝试**：`_user_refresh_policy()` 原先蹭登录那组 `USER_LOGIN_IP_*` 数值，并把 `locked_until` 预检排在票据校验**之前**——同一出口 IP（办公网 NAT / CGNAT）上有人乱试攒满计数后，所有人的静默续期一起 429 十五分钟。新增独立配置 `USER_REFRESH_IP_MAX_ATTEMPTS`（20）/ `USER_REFRESH_IP_WINDOW_MINUTES`（15.0）/ `USER_REFRESH_IP_LOCK_MINUTES`（15.0），`Field(ge=1)` / `gt=0` 启动期拒绝非正数（进 `test_throttle_config_rejects_non_positive` 参数组）；预检挪到票据判定之后，锁定期内持有效票照常轮换 200，被挡的只剩无效 / 重放尝试。key 命名空间本就与登录分开（`user-refresh:ip:*`），不新增表。`.env.example`、`docs/security.md` §一、`docs/deployment.md` §五、`docs/api-reference.md` 同步。
+- **P3-3 失败计数不再撕裂重用事务**：`SqlAuthThrottle.record_failure()` 内部的机会式 `cleanup_expired()` 会 `commit()`，而 refresh 路由是在 `revoke_family` / `audit_record` **之后**才计数——清扫一旦触发就把半截业务事务提前提交，计数随后失败就留下「撤销已落库、计数没落」的分裂态，与该文件「撤销与审计同一事务」的口径相反。给构造器加 `defer_cleanup: bool = False`，refresh 的 throttle 实例传 `True` 关掉清扫（login / register 进路由时尚无业务写入，清扫照常），调用方约定写进 `cleanup_expired` 的 docstring。这是显式改契约，不是加注释。
+- **P3-4 文档口径与代码对齐**：`docs/security.md` §一 写「无 Bearer 时按 `auth.missing_token`」，实际三条失败路径（缺 Cookie / 未知票 / 已换发旧票）都回 `auth.token_invalid`（`auth.missing_token` 只出现在 `/auth/logout` 两条凭证都缺的形态）。按代码真实行为改文档，并在 `test_refresh_failure_clears_refresh_cookie` 里逐分支断言 `data.code == "auth.token_invalid"`，把口径钉住而不是只改文字。
+- **测试**：`backend/tests/test_user_session_db.py` 增至 **24 条用例函数（收集 26 个用例）**，三条新用例都有红→绿证据——`test_repeated_replay_of_rotated_ticket_alerts_only_once`（修前红：`assert 3 == (0 + 1)`）、`test_valid_refresh_rotates_while_ip_locked`（修前红：`assert 429 == 200`，响应体 `auth.rate_limited` / `retry_after_seconds: 900`）、`test_reuse_transaction_not_split_by_throttle_cleanup`（把 `_locked_row` 注入成抛错：修前红 `assert 1 == 0`，即审计留在库里；修后 500 且撤销与审计一起回滚、过期行未被清扫提交）。顺序回退守卫：P3-3 用例把 `defer_cleanup` 改回 `False` 即红。
+- **门禁**：本文件 26 passed、`test_auth_config + test_user_auth` 165 passed、回归面 8 文件（含 `test_user_token_version / test_sse_auth_recheck / test_route_auth_guard / test_route_auth_precheck / test_admin_user_delete / test_audit_enums / test_schema / test_migrations`）175 passed，全部 rc=0（真库 `jwt_fix3_r3`）；`ruff check app tests`、`check-layering.py`（0 新增 / 4 存量）、`check_docs.py`（0 error 0 warning）、`git diff --check` rc=0；`alembic heads` 仍单头 `20261317_user_session`，一次性新库 `alembic upgrade head` rc=0，**本轮不新增迁移**；`alembic check` 修前（`c4d4191c` 独立检出）与修后同为 1 条既有漂移 `uq_trial_budget_terminal_event`（issue #459，未触碰）。
+
 ### ✅ 已落地：全量测试静态契约回归修复（item 643，2026-12-25）
 
 - **表注册清单**：`backend/tests/test_schema.py` 的 `EXPECTED_TABLES` 补齐近期 18 张新表（策略规则 12 张、交易日志/复盘 2 张、试验预算 3 张、`agent_capability_upgrade`、`playbook_version`），并全部列入 `MARKETDATA_TABLES` 排除集（策略/日志/预算按业务时间，能力台账按 `observed_at`，均无 `ingested_at`）；未删表、未放宽断言。
