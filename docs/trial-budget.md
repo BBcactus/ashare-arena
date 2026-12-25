@@ -84,6 +84,7 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
 - **期限**：`deadline_at` 到期在下单/结算校验及查询/评价/更新/状态迁移入口惰性生效（GET/List/Evaluate/Pause/Resume/Retire/Update 均先过期再读写并提交事件）；到期后不可再改预算或复活，仍可卖出。
 - **人工暂停/退役/恢复**：`pause`/`retire` 必填原因（空白返回 `strategy.trial_budget.reason_required`），同一事务撤销该试验未成交买单并释放冻结；`resume` 不重置已消耗亏损/次数（仍受原上限约束）。重复同状态幂等不重复追加事件。
 - **被拒请求不产生跨单撤单（A1 第 4 轮 P2-A）**：`authorize_order` 的状态非 active 分支只撤「本次请求对应的那条在途买单」——改单经 `current_order` 传入被改的原单（该单被撤、冻结释放），下单路径尚无订单故一条都不撤；**不再按 `trial_budget_id` 批量撤同预算其它在途买单**（此前一次被拒的改单会把兄弟单一起撤掉，并随 `replace_order rejected` 审计提交）。预算整体撤单的责任始终在状态迁移入口：手动 `pause`/`retire`、自动停用 `_stop_budget`、到期 `expire_if_due`、成交前 fail-closed `allow_buy_settlement`。另：改量到已成交量的**零剩余收口**（`new_remaining=0`，只取消剩余敞口、零新增买入）不进本闸的暂停/耗尽/限额判定，试验归属随单透传（口径与策略闸一致，见 `docs/trading-engine.md` §9.4）。用例 `backend/tests/test_trading_replace_trial_close_db.py`。
+- **归属的来源分两路（A1 第 6 轮 P3-3）**：新单与 `new_remaining > 0` 的改单按预算行**现值**取试验归属——`SqlTrialBudgetGuard.authorize_order` 组装 `attribution`（非买单在校验归属后也从同一处返回，`trial_budget_guard.py:540-547`）；改量的**零剩余收口**（`new_remaining == 0`）不调守卫，透传**挂单时的订单快照**（`orders.py` `replace_order` 零剩余分支）。差异是有意的：收口不涉及资金与敞口，成交归属应锚定下单那一刻所属的试验轮次，若回填预算行现值、而预算在挂单后已暂停/耗尽/停用，反而篡改历史归属。代价：挂单后预算行的打法版本若推进，收口新单的 `playbook_version` 会滞后于预算行现值——评价聚合仍以订单快照为准，两种来源都可经审计与 `trial_budget_trade` 分片回查。
 - **创建幂等优先**：权限通过后先按 `(account_id, idempotency_key)` 查重放（原 key 重试不因环境变化失败），再做动态校验；并发同 key 触发唯一约束冲突时回滚重查返回同一预算（`replayed=true`，`baseline.source="account_snapshot"`）。
 
 ## 4. 评价、晋级/退役（只给建议）

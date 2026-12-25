@@ -544,6 +544,9 @@ class SqlTrialBudgetGuard:
         }
         side_value = str(getattr(side, "value", side)).lower()
         if side_value != "buy":
+            # 非买单的归属返回 = 预算行**现值**（本方法组装 attribution 的口径）；
+            # `replace_order` 的零剩余收口不调本方法、改为透传订单自身快照，两者
+            # 来源不同是有意的（A1 第 6 轮 P3-3，见 `docs/trial-budget.md` §3）。
             return attribution
 
         metrics = await self._metrics(budget, now)

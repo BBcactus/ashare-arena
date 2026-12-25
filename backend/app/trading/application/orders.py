@@ -1975,6 +1975,13 @@ async def replace_order(
         # `new_remaining > 0` 仍完整过两道闸（fail-closed 语义不变）。
         if new_remaining == 0:
             strategy_attribution = _strategy_attribution_for_closeout(order)
+            # 归属来源口径（A1 第 6 轮 P3-3）：正常出单/改单（`new_remaining > 0`）
+            # 时试验归属由守卫按预算行**现值**组装（含非买单早返回分支，见
+            # `SqlTrialBudgetGuard.authorize_order` 的 attribution）；零剩余收口
+            # 不过预算校验、不重读预算行，透传的是**挂单时的订单快照**。收口不产生
+            # 资金/敞口变化，成交归因本就应锚定下单那一刻所属的试验轮次——预算在
+            # 挂单后被暂停/耗尽/停用时会带终态注记，现值回填反而会篡改历史归属，
+            # 故取快照。口径详见 `docs/trial-budget.md` §3。
             trial_attribution = {
                 "trial_budget_id": order.trial_budget_id,
                 "playbook_key": order.playbook_key,
