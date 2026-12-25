@@ -19,8 +19,10 @@ from app.identity.application.users import MIN_PASSWORD_LEN, RegisterUser
 from app.identity.domain.models import UserAccount
 from app.identity.domain.password import hash_password
 from app.identity.domain.ports import IdentityRepositoryPort
+from app.identity.domain.session import SessionRevokeReason, UserSessionPort
 from app.identity.domain.throttle import AuthThrottlePort, user_login_username_key
 from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
+from app.shared.kernel.time import now_utc
 
 USER_STATUSES = ("active", "disabled")
 
@@ -66,6 +68,11 @@ class CreateUser:
 @dataclass(slots=True)
 class ResetUserPassword:
     repo: IdentityRepositoryPort
+    #: 会话撤销表（item 224）：给了就在**同一事务**里把该用户全部 `user_session`
+    #: 行置终态（`password_reset`），与 `token_version` 自增一起提交——两道机制
+    #: 对「改口令踢会话」的行为必须一致，不允许出现「水位推了、撤销表还是活的」。
+    #: 不传（单测 Fake）时仅靠水位，行为同改前。
+    sessions: UserSessionPort | None = None
 
     async def execute(
         self,
@@ -87,6 +94,10 @@ class ResetUserPassword:
         await self.repo.update_user_password(user.id, password_hash=hash_password(plain))
         # 改口令总是踢掉用户会话：token_version +1（与密码更新同一事务），旧 JWT / SSE 立即失效。
         await self.repo.bump_user_token_version(user.id)
+        if self.sessions is not None:
+            await self.sessions.revoke_all_for_user(
+                user.id, reason=SessionRevokeReason.PASSWORD_RESET, now=now_utc()
+            )
         if revoke_agent_credentials:
             # 默认全量轮换：该用户名下所有 apikey 与未兑换配对码一并失效。
             # 显式保留时只动 token_version，agent 凭据继续可用。
@@ -103,6 +114,9 @@ class ResetUserPassword:
 @dataclass(slots=True)
 class SetUserStatus:
     repo: IdentityRepositoryPort
+    #: 同 `ResetUserPassword.sessions`：停用（`disabled`）时在**同一事务**撤销该用户
+    #: 全部会话行（`admin_disabled`）。启用不会复活已撤销的会话——重新登录即可。
+    sessions: UserSessionPort | None = None
 
     async def execute(self, user_id: UUID, *, status: str) -> UserAccount:
         status = status.strip().lower()
@@ -113,6 +127,10 @@ class SetUserStatus:
         user = await self.repo.update_user_status(user_id, status=status)
         if user is None:
             raise NotFound("用户不存在", code="user.not_found")
+        if status == "disabled" and self.sessions is not None:
+            await self.sessions.revoke_all_for_user(
+                user.id, reason=SessionRevokeReason.ADMIN_DISABLED, now=now_utc()
+            )
         await self.repo.commit()
         return user
 

@@ -102,6 +102,15 @@ def admin_cookie_secure_effective(settings: Settings) -> bool:
     return _public_base_is_https(settings)
 
 
+def user_refresh_cookie_secure_effective(settings: Settings) -> bool:
+    """用户 refresh Cookie 的 Secure 生效值（item 224，与 `ADMIN_COOKIE_SECURE` 同口径）。"""
+    if settings.user_refresh_cookie_secure is not None:
+        return settings.user_refresh_cookie_secure
+    if insecure_dev_defaults_allowed(settings):
+        return False
+    return _public_base_is_https(settings)
+
+
 def cors_allow_credentials(origins: list[str]) -> bool:
     """CORS 是否允许浏览器携带凭据：`*` / `null` 与 `allow_credentials=True` 互斥。
 

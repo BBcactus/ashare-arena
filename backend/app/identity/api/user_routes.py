@@ -12,7 +12,7 @@ from datetime import date, datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -62,12 +62,15 @@ from app.analysis.infrastructure.limit_up_history_repository import SqlLimitUpHi
 from app.competition.application.agent_exit import ReleaseContestAccountsOnAgentExit
 from app.competition.infrastructure.adapters import TradingAccountAdapter
 from app.competition.infrastructure.sql_repository import SqlContestRepository
+from app.core.auth_config import user_refresh_cookie_secure_effective
 from app.core.config import settings
 from app.identity.api.deps import (
     AgentIdentityDep,
     UserDep,
+    extract_key,
     owner_key_matches,
     require_owner_when_registration_closed,
+    user_from_token,
 )
 from app.identity.application.agents import (
     APIKEY_TTL_DAYS,
@@ -103,6 +106,12 @@ from app.identity.application.presence import (
     presence_map,
 )
 from app.identity.application.preset_subscriptions import ApplyRolePresetSubscriptions
+from app.identity.application.user_sessions import (
+    REFRESH_FAILED_MESSAGE,
+    LogoutUserSession,
+    RefreshReuseDetected,
+    RefreshUserSession,
+)
 from app.identity.application.users import (
     GetMyAgent,
     ListMyAgents,
@@ -128,6 +137,7 @@ from app.identity.infrastructure.config_request_repository import (
     SqlAgentConfigRequestRepository,
 )
 from app.identity.infrastructure.role_catalog import SqlRoleCatalog
+from app.identity.infrastructure.session_repository import SqlUserSession
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.identity.infrastructure.throttle import SqlAuthThrottle
 from app.shared.agent_purge.sql_store import SqlAgentPurge
@@ -145,7 +155,8 @@ from app.shared.kernel.capabilities import (
     effective_capabilities,
 )
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.errors import InvalidArgument, NotFound
+from app.shared.kernel.errors import InvalidArgument, NotFound, Unauthorized
+from app.shared.kernel.jwt import TokenError, decode_token
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
 from app.shared.kernel.proxy_trust import trusts_forwarded_headers
 from app.shared.kernel.query import reject_unknown_query_params
@@ -201,6 +212,32 @@ def _user_login_policy() -> LoginThrottlePolicy:
 class LoginBody(BaseModel):
     username: str = Field(..., min_length=1, max_length=32)
     password: str = Field(..., min_length=1, max_length=128)
+
+
+class LogoutBody(BaseModel):
+    """登出范围：默认只撤当前会话（当前刷新族）；`all=true` 撤该用户全部会话。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    all: StrictBool = False
+
+
+#: 用户 refresh Cookie（item 224）：HttpOnly + `Path=/api/v1/auth`，
+#: 只随登录/刷新/登出三个端点上行，普通 API 请求带不到它（泄面收窄）。
+REFRESH_COOKIE_NAME = "arena_refresh"
+REFRESH_COOKIE_PATH = "/api/v1/auth"
+
+
+def _refresh_cookie_kwargs() -> dict:
+    """refresh Cookie 属性统一在这里定：轮换与登录共用，避免两处漂移。"""
+    return {
+        "key": REFRESH_COOKIE_NAME,
+        "max_age": int(settings.user_refresh_ttl_days * 86400),
+        "httponly": True,
+        "secure": user_refresh_cookie_secure_effective(settings),
+        "samesite": "lax",
+        "path": REFRESH_COOKIE_PATH,
+    }
 
 
 class MyAgentBody(BaseModel):
@@ -259,27 +296,170 @@ async def register(request: Request, body: RegisterBody):
 
 
 @router.post("/auth/login")
-async def login(request: Request, body: LoginBody):
+async def login(request: Request, response: Response, body: LoginBody):
+    """账号密码 → 短效 access（响应体）+ refresh（HttpOnly Cookie，item 224）。
+
+    新登录同时登记一个刷新族（`user_session` 行）：access 默认 15 分钟
+    （`USER_ACCESS_TTL_MINUTES`），refresh 默认 30 天（`USER_REFRESH_TTL_DAYS`）。
+    升级前签发的无 `jti` 旧 token 不受影响（兼容窗口见 `docs/security.md` §一）。
+    """
     ip = rate_limit_client_ip(
         request, trust_proxy_headers=trusts_forwarded_headers(request)
     )
     async with session_scope() as session:
-        token, expires_at, user = await LoginUser(
+        outcome = await LoginUser(
             SqlIdentityRepository(session),
             jwt_secret=settings.user_jwt_secret,
             ttl_hours=settings.user_jwt_ttl_hours,
             throttle=_auth_throttle(session),
             policy=_user_login_policy(),
             ip_hash_secret=settings.auth_throttle_ip_secret,
+            sessions=SqlUserSession(session),
+            access_ttl_minutes=settings.user_access_ttl_minutes,
+            refresh_ttl_days=settings.user_refresh_ttl_days,
+            device_label=(request.headers.get("user-agent") or "")[:200],
         ).execute(username=body.username, password=body.password, ip=ip)
+        session_outcome = outcome.session
+    assert session_outcome is not None  # 本路由必定传入会话仓储
+    response.set_cookie(
+        value=session_outcome.refresh_token, **_refresh_cookie_kwargs()
+    )
     return api_ok(
         {
-            "access_token": token,
+            "access_token": outcome.token,
             "token_type": "Bearer",
-            "expires_at": to_beijing_iso(expires_at),
-            "user": user.to_payload(),
+            "expires_at": to_beijing_iso(outcome.expires_at),
+            "user": outcome.user.to_payload(),
         }
     )
+
+
+@router.post("/auth/refresh")
+async def refresh(request: Request, response: Response):
+    """refresh 轮换（同族继承）；已作废票被再次出示 → 整族撤销 + 审计（盗用信号）。
+
+    审计与撤销**同一事务**：`RefreshReuseDetected` 抛出时撤销已 flush 未提交，
+    这里补审计后一起 commit；审计写失败则撤销一起回滚（宁可没撤成，不能撤了没账）。
+    """
+    plain = request.cookies.get(REFRESH_COOKIE_NAME, "").strip()
+    if not plain:
+        raise TokenError(REFRESH_FAILED_MESSAGE)
+    ip = rate_limit_client_ip(
+        request, trust_proxy_headers=trusts_forwarded_headers(request)
+    )
+    async with session_scope() as session:
+        uc = RefreshUserSession(
+            SqlUserSession(session),
+            SqlIdentityRepository(session),
+            jwt_secret=settings.user_jwt_secret,
+            access_ttl_minutes=settings.user_access_ttl_minutes,
+            refresh_ttl_days=settings.user_refresh_ttl_days,
+        )
+        try:
+            issued = await uc.execute(refresh_token=plain)
+        except RefreshReuseDetected as ev:
+            await audit_record(
+                session,
+                AuditRecord(
+                    actor_type="user",
+                    actor_id=str(ev.user_id),
+                    action="auth.session.reuse_detected",
+                    subject_type="user_session",
+                    subject_id=str(ev.family_id),
+                    result="rejected",
+                    detail={
+                        "family_id": str(ev.family_id),
+                        "revoked_rows": ev.revoked_rows,
+                        "ip_token": (
+                            opaque_ip(ip, secret=settings.auth_throttle_ip_secret)
+                            if ip
+                            else None
+                        ),
+                    },
+                ),
+            )
+            await session.commit()
+            response.delete_cookie(
+                key=REFRESH_COOKIE_NAME, path=REFRESH_COOKIE_PATH
+            )
+            raise TokenError(REFRESH_FAILED_MESSAGE)
+        await session.commit()
+    response.set_cookie(value=issued.refresh_token, **_refresh_cookie_kwargs())
+    return api_ok(
+        {
+            "access_token": issued.access_token,
+            "token_type": "Bearer",
+            "expires_at": to_beijing_iso(issued.access_expires_at),
+        }
+    )
+
+
+@router.post("/auth/logout")
+async def logout(request: Request, response: Response, body: LogoutBody | None = None):
+    """登出：撤销当前刷新族（`all=true` 撤销该用户全部会话），并清 Cookie。
+
+    两条凭证支路，判据都复用既有闸：
+
+    - 带有效 access JWT：`user_from_token` 全量校验后撤其 `jti` 所在族；
+    - JWT 已过期/已撤销（幂等重登出、或「登出前 access 恰好过期」）：退到
+      refresh Cookie 支路——Cookie 本身就是族属证明，出示已撤销的票同样幂等成功。
+
+    两条支路都没有 → 401（没有任何可撤的对象，也不接受匿名清场）。
+    审计与撤销同一事务；原因只进审计 detail，不进日志明文。
+    """
+    all_sessions = bool(body.all) if body is not None else False
+    plain = request.cookies.get(REFRESH_COOKIE_NAME, "").strip()
+    token = extract_key(request)
+    user_id: UUID | None = None
+    session_id: UUID | None = None
+    if token and token.count(".") == 2:
+        try:
+            user_ctx = await user_from_token(token)
+            payload = decode_token(token, secret=settings.user_jwt_secret)
+            raw_jti = payload.get("jti")
+            user_id = user_ctx.user.id
+            session_id = UUID(raw_jti) if isinstance(raw_jti, str) and raw_jti else None
+        except Unauthorized:
+            # access 已失效不是错误：继续试 Cookie 支路（登出要能幂等完成）。
+            user_id = session_id = None
+    channel = "access_token"
+    async with session_scope() as session:
+        uc = LogoutUserSession(SqlUserSession(session))
+        if user_id is None and plain:
+            issued_user = await uc.execute_from_cookie(
+                refresh_plain=plain, all_sessions=all_sessions,
+                jwt_secret=settings.user_jwt_secret,
+            )
+            if issued_user is None:
+                raise TokenError("缺少有效登录凭证或刷新凭证", code="auth.missing_token")
+            reason, rows, user_id = issued_user
+            channel = "refresh_cookie"
+        else:
+            if user_id is None:
+                raise TokenError("缺少有效登录凭证", code="auth.missing_token")
+            reason, rows = await uc.execute(
+                user_id=user_id, session_id=session_id, all_sessions=all_sessions
+            )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="user",
+                actor_id=str(user_id),
+                action="auth.session.logout",
+                subject_type="user_session",
+                subject_id=str(session_id or user_id),
+                result="success",
+                detail={
+                    "channel": channel,
+                    "reason": reason,
+                    "all_sessions": all_sessions,
+                    "revoked_rows": rows,
+                },
+            ),
+        )
+        await session.commit()
+    response.delete_cookie(key=REFRESH_COOKIE_NAME, path=REFRESH_COOKIE_PATH)
+    return api_ok({"revoked": rows})
 
 
 @router.get("/auth/me")

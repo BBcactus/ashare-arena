@@ -134,7 +134,9 @@ from app.identity.api.user_routes import router as user_router
 from app.identity.application.admin_auth import AdminAuthPolicy, ensure_bootstrap_admin
 from app.identity.application.listener_watch import WatchListeners
 from app.identity.application.proactive_glance import ProactiveGlance
+from app.identity.application.user_sessions import PurgeExpiredUserSessions
 from app.identity.infrastructure.admin_repository import SqlAdminRepository
+from app.identity.infrastructure.session_repository import SqlUserSession
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.marketdata.api.routes import router as market_router
 from app.marketdata.application.collect_auction import CollectAuction
@@ -663,6 +665,24 @@ async def lifespan(app: FastAPI):
             "watch-evaluate", settings.watch_eval_interval_seconds, _evaluate_watches
         )
     scheduler.add_interval_job("watch-purge-expired", 3600.0, _purge_expired_watches)
+
+    # 用户会话回收（item 224）：过期超过保留期（默认 7 天）的 `user_session` 行分批删除。
+    # 注册成普通 interval job（复用 DataScheduler 的冷却/防重入/task_run 留痕），
+    # 不新造常驻协程；保留期与批量口径见 `PurgeExpiredUserSessions` 与 deployment.md。
+    async def _purge_user_sessions() -> int:
+        async with session_scope() as session:
+            return await PurgeExpiredUserSessions(
+                SqlUserSession(session),
+                retention_days=settings.user_session_retention_days,
+                batch_size=settings.user_session_cleanup_batch_size,
+                max_batches=settings.user_session_cleanup_max_batches,
+            ).execute()
+
+    scheduler.add_interval_job(
+        "user-session-purge",
+        settings.user_session_cleanup_interval_seconds,
+        _purge_user_sessions,
+    )
 
     # 随机主动唤醒（item 265）：非静默时段对每个在册 agent 抽签，抽中就投
     # `agent.proactive_glance`（P2）叫它「主动看盘」。与 watch-evaluate 同一套

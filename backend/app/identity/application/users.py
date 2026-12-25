@@ -16,13 +16,14 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, NoReturn
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from app.identity.application.agents import (
     SetAgentStatus,
     raise_agent_access_blocked,
 )
 from app.identity.application.auth_guard import rate_limited_error
+from app.identity.application.user_sessions import IssuedSession, issue_session
 from app.identity.domain.models import Agent, AgentStatus, PrincipalKind, UserAccount
 from app.identity.domain.password import hash_password, verify_password_constant_work
 from app.identity.domain.ports import IdentityRepositoryPort
@@ -31,6 +32,7 @@ from app.identity.domain.registration import (
     REGISTRATION_FAILED_MESSAGE,
     DuplicateUserAccountError,
 )
+from app.identity.domain.session import UserSessionPort
 from app.identity.domain.throttle import (
     AuthThrottlePort,
     LoginThrottlePolicy,
@@ -143,9 +145,28 @@ class RegisterUser:
         return hmac.compare_digest(raw.encode("utf-8"), expected.encode("utf-8"))
 
 
+@dataclass(frozen=True, slots=True)
+class LoginOutcome:
+    """一次成功登录的产物。
+
+    `session` 为 None 仅出现在未接会话仓储的旧构造路径（单测 Fake）；
+    生产路由必定传入 `sessions`，新签的都是带 `jti` 的短效 access + refresh。
+    """
+
+    token: str
+    expires_at: datetime
+    user: UserAccount
+    session: IssuedSession | None = None
+
+
 @dataclass(slots=True)
 class LoginUser:
     """账号密码 → JWT。失败一律同一句话，不泄露「用户名是否存在」。
+
+    会话撤销片（item 224）起，传了 `sessions` 就在**同一事务**里签发
+    短效 access（`typ=access` + `jti`，`USER_ACCESS_TTL_MINUTES`）+ 一次性
+    refresh（`USER_REFRESH_TTL_DAYS`，库里只存 HMAC），登录成功即一个刷新族；
+    口令校验、节流与 `touch_user_login` 的顺序纪律不变，会话行与它们一起提交。
 
     已停用账号即使口令正确也返回与未知用户/错口令完全一致的 403
     `auth.bad_credentials`（评审 B 路线 BF2：停用原因只进服务端日志，
@@ -169,6 +190,12 @@ class LoginUser:
     #: IP key 的 HMAC 密钥（留空 = 不配密钥的纯 hash，仅测试/本地兜底）。
     #: 生产由 `AUTH_THROTTLE_IP_HASH_SECRET` 或 `USER_JWT_SECRET` 兜底，库里不落明文 IP。
     ip_hash_secret: str = ""
+    #: 会话仓储（item 224）：给了就走「access+refresh」新形态；None 仅兼容单测 Fake。
+    sessions: UserSessionPort | None = None
+    access_ttl_minutes: float = 15.0
+    refresh_ttl_days: float = 30.0
+    #: 设备标记（登录路由从 `User-Agent` 截断填入）；仅展示/取证，不做判定。
+    device_label: str = ""
 
     async def execute(
         self,
@@ -177,7 +204,7 @@ class LoginUser:
         password: str,
         ip: str | None = None,
         now: datetime | None = None,
-    ) -> tuple[str, datetime, UserAccount]:
+    ) -> LoginOutcome:
         now = now or now_utc()
         normalized = username.strip().lower()
         account_key = user_login_username_key(normalized)
@@ -215,17 +242,35 @@ class LoginUser:
         await self._ensure_unlocked(account_key, now=now)
         if ip_key is not None:
             await self._ensure_unlocked(ip_key, now=now)
-        token, expires_at = encode_token(
-            subject=user.principal_id,
-            # `ver` = 账号当前 token_version：改口令/重置会把它 +1，旧 token 随即失效。
-            claims={"uid": str(user.id), "name": user.username, "ver": user.token_version},
-            secret=self.jwt_secret,
-            ttl_hours=self.ttl_hours,
-        )
+        session: IssuedSession | None = None
+        if self.sessions is None:
+            token, expires_at = encode_token(
+                subject=user.principal_id,
+                # `ver` = 账号当前 token_version：改口令/重置会把它 +1，旧 token 随即失效。
+                claims={"uid": str(user.id), "name": user.username, "ver": user.token_version},
+                secret=self.jwt_secret,
+                ttl_hours=self.ttl_hours,
+            )
+        else:
+            session = await issue_session(
+                self.sessions,
+                jwt_secret=self.jwt_secret,
+                access_ttl_minutes=self.access_ttl_minutes,
+                refresh_ttl_days=self.refresh_ttl_days,
+                user_id=user.id,
+                principal_id=user.principal_id,
+                username=user.username,
+                token_version=user.token_version,
+                family_id=uuid4(),
+                device_label=self.device_label,
+                ip_token=opaque_ip(ip, secret=self.ip_hash_secret) if ip else None,
+                now=now,
+            )
+            token, expires_at = session.access_token, session.access_expires_at
         await self.repo.touch_user_login(user.id, at=now)
         await self.throttle.clear(account_key)
         await self.repo.commit()
-        return token, expires_at, user
+        return LoginOutcome(token=token, expires_at=expires_at, user=user, session=session)
 
     async def _ensure_unlocked(self, key: str, *, now: datetime) -> None:
         locked_until = await self.throttle.locked_until(key, now=now)
