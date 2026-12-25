@@ -10,7 +10,7 @@ import logging
 import unicodedata
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from uuid import UUID
 
@@ -173,6 +173,33 @@ def _validate_prize_split(prize_split: list[float], *, existing_tiers: int = 0) 
         )
 
 
+def _validated_amount(value: object, *, field: str) -> Decimal:
+    """金额输入必须落进存储精度 `AMOUNT = Numeric(18,2)`（四轮补单 P2）。
+
+    旧入口接受任意小数位（`entry_fee=100.005`），落库由数据库静默舍入，而回执拿
+    的是内存 Decimal——「看到的金额」与「存下的金额」可能不是一个数。入口统一
+    改精确口径：小数位超过 2 位直接 422（不静默舍入，钱不让数据库改写法），
+    合格值归一到分位量化（100.1 → 100.10，值不变、形态进库即所见）。
+    """
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, ValueError) as exc:
+        raise InvalidArgument(
+            f"{field}不是合法数字（{value!r}）", code="contest.amount_invalid"
+        ) from exc
+    if not amount.is_finite():
+        raise InvalidArgument(f"{field}必须是有限数字", code="contest.amount_invalid")
+    quantized = amount.quantize(Decimal("0.01"))
+    if quantized != amount:
+        # 按数值判定而非写法判定：100.500 只是尾零写法，归一放行；100.005 是真实的
+        # 亚分位金额，落库必被舍入，直接拒。
+        raise InvalidArgument(
+            f"{field}小数位超过 2 位（{amount}）：金额按分记账（Numeric(18,2)），请改到分位",
+            code="contest.amount_precision",
+        )
+    return quantized
+
+
 class CreateContest:
     """owner 建赛事：赛制参数全字段可配，未给的取默认值。"""
 
@@ -208,6 +235,14 @@ class CreateContest:
         # 传了空列表 = 明确的非法输入（0 档），不再静默换默认三档；未传才用默认。
         split = list(prize_split) if prize_split is not None else [0.5, 0.3, 0.2]
         _validate_prize_split(split, existing_tiers=0)
+        # 金额入口精度（四轮补单 P2）：超两位小数直接 422，合格值归一到分位。
+        fee = _validated_amount(entry_fee, field="报名费")
+        capital = _validated_amount(initial_capital, field="初始资金")
+        pool = (
+            _validated_amount(prize_pool, field="奖金池")
+            if prize_pool is not None
+            else Decimal("0.00")
+        )
         try:
             contest = Contest(
                 id=None,
@@ -216,10 +251,10 @@ class CreateContest:
                 end_date=end,
                 duration=dur,
                 status=ContestStatus.APPLYING,
-                entry_fee=entry_fee,
+                entry_fee=fee,
                 eligibility=Eligibility(eligibility),
-                initial_capital=initial_capital,
-                prize_pool=prize_pool if prize_pool is not None else Decimal("0.00"),
+                initial_capital=capital,
+                prize_pool=pool,
                 prize_split=split,
                 params=merged,
             )
@@ -235,7 +270,14 @@ class CreateContest:
         )
         await self.repo.save_contest(created)
         await self.repo.commit()
-        return created.to_payload(trade_date_of(now_cn()))
+        # 回执读回持久化行（补单 P2）：金额不再从内存对象抄——「看到的 = 库里存的」
+        # 从口头承诺变成可测承诺（入口已按分位量化，这里防的是未来入口再变宽）。
+        stored = (
+            await self.repo.get_contest(created.id)
+            if created.id is not None
+            else None
+        )
+        return (stored or created).to_payload(trade_date_of(now_cn()))
 
 
 class UpdateContest:
@@ -325,6 +367,15 @@ class UpdateContest:
                     detail={"locked": locked or sorted(params.keys())},
                 )
 
+        # 金额入口精度（四轮补单 P2）：同 CreateContest，超两位小数 422、合格值归一分位。
+        fee_new = (
+            _validated_amount(entry_fee, field="报名费") if entry_fee is not None else None
+        )
+        capital_new = (
+            _validated_amount(initial_capital, field="初始资金")
+            if initial_capital is not None
+            else None
+        )
         # 只在本次确实要改奖档时校验新值（评审 P2-1：不传 prize_split 时别再拿库里的存量值拦人，
         # 否则历史 >200 档赛事开赛后连改名都被 422 锁死、缩短又被费用锁定挡回，无出口）。
         if prize_split is not None:
@@ -340,12 +391,16 @@ class UpdateContest:
                 end_date=end_date or contest.end_date,
                 duration=contest.duration,
                 status=contest.status,
-                entry_fee=entry_fee if entry_fee is not None else contest.entry_fee,
+                entry_fee=(
+                    fee_new if fee_new is not None else contest.entry_fee
+                ),
                 eligibility=(
                     Eligibility(eligibility) if eligibility is not None else contest.eligibility
                 ),
                 initial_capital=(
-                    initial_capital if initial_capital is not None else contest.initial_capital
+                    capital_new
+                    if capital_new is not None
+                    else contest.initial_capital
                 ),
                 prize_pool=contest.prize_pool,
                 prize_split=(
@@ -372,7 +427,9 @@ class UpdateContest:
             contest.prompt_text = prompt_text
         await self.repo.save_contest(contest)
         await self.repo.commit()
-        return contest.to_payload(trade_date_of(now_cn()))
+        # 回执读回持久化行（同 CreateContest，补单 P2）。
+        stored = await self.repo.get_contest(contest_id)
+        return (stored or contest).to_payload(trade_date_of(now_cn()))
 
 
 class CancelContest:

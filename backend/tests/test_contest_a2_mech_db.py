@@ -50,6 +50,7 @@ from app.competition.application.contests import (
     SetContestPrompt,
     SettleContest,
     TransitionContest,
+    UpdateContest,
     _live_rank_key,
 )
 from app.competition.domain.models import Contest, ContestStatus, Duration
@@ -1456,5 +1457,67 @@ async def test_settlement_blocks_quantized_overpay_before_any_credit() -> None:
         assert await _prize_ledger(contest_id) == [], (
             "硬闸必须发生在任何 credit 之前——超发哪怕一档也不允许先钱后判"
         )
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+# --------------------------- 四轮补单 P2：金额入口精度与回执读回持久值
+
+
+async def test_amount_input_rejects_beyond_fen_precision() -> None:
+    """补单 P2：`entry_fee=100.005` 必须 422，100.500 归一成 100.50，回执=库里存的数。
+
+    旧入口只判非负：亚分位金额由数据库静默舍入，而 CreateContest 的回执用内存
+    Decimal 组装——调用方看到的钱和落库的钱可能不是同一个数。现在入口按数值
+    判分位（尾零写法归一放行）、超两位 422，回执统一从库里读回。
+    """
+    tag = f"faamt-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        async with session_scope() as session:
+            with pytest.raises(InvalidArgument) as exc:
+                await CreateContest(SqlContestRepository(session)).execute(
+                    name=f"{tag}-fee",
+                    start_date=now_cn().date(),
+                    entry_fee=Decimal("100.005"),
+                )
+            assert exc.value.code == "contest.amount_precision"
+            with pytest.raises(InvalidArgument) as exc2:
+                await CreateContest(SqlContestRepository(session)).execute(
+                    name=f"{tag}-pool",
+                    start_date=now_cn().date(),
+                    prize_pool=Decimal("0.001"),
+                )
+            assert exc2.value.code == "contest.amount_precision"
+
+        async with session_scope() as session:
+            payload = await CreateContest(SqlContestRepository(session)).execute(
+                name=tag,
+                # 未开赛（未来日）：后面还要走 UpdateContest 的结构性修改门。
+                start_date=now_cn().date() + timedelta(days=7),
+                entry_fee=Decimal("100.500"),  # 尾零写法：归一放行
+                prize_pool=Decimal("50"),
+            )
+        contest_id = payload["id"]
+        assert payload["entry_fee"] == "100.50"
+        assert payload["prize_pool"] == "50.00"
+        async with session_scope() as session:
+            row = (
+                await session.execute(
+                    text("SELECT entry_fee, prize_pool FROM contest WHERE id = :c"),
+                    {"c": contest_id},
+                )
+            ).one()
+        assert str(Decimal(str(row[0]))) == "100.50" and str(
+            Decimal(str(row[1]))
+        ) == "50.00", "回执必须等于持久化值"
+
+        async with session_scope() as session:
+            with pytest.raises(InvalidArgument) as exc3:
+                await UpdateContest(SqlContestRepository(session)).execute(
+                    contest_id=contest_id,
+                    initial_capital=Decimal("100000.001"),
+                )
+        assert exc3.value.code == "contest.amount_precision"
     finally:
         await _cleanup(tag, [contest_id] if contest_id else [])
