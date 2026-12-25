@@ -10,9 +10,9 @@ from datetime import datetime
 from decimal import Decimal
 
 from app.marketdata.application.get_snapshot import GetLhbDetail, GetZtPool, GetZtReasons
+from app.marketdata.application.lhb_stats import select_primary_trade_id
 from app.marketdata.application.sector_flow_local import is_dynamic_board
 from app.marketdata.domain.ports import QuotePort, StockProfilePort, StockSectorPort
-from app.marketdata.application.lhb_stats import select_primary_trade_id
 from app.shared.kernel.errors import DataUnavailable, InvalidArgument
 from app.shared.kernel.result import ToolResult, missing, ok
 from app.shared.kernel.time import now_cn

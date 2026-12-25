@@ -143,6 +143,38 @@ async def test_sector_flow_history_weekend_target_falls_back_to_friday():
 
 
 @pytest.mark.asyncio
+async def test_sector_flow_history_partial_failure_is_recognized_as_open_round():
+    """F7（C 路线评审）：部分板块失败必须回「调度器可识别」形态，不能静默 ok。
+
+    判据用调度器自己的 `_needs_another_round`（budget 形态：stopped=="budget" 且
+    inserted>0），保证用例与调度器两边口径锁死：有落库进展的部分失败 → 续跑；
+    全成功/全部已回填 → 当天记 done。
+    """
+    from app.system.application.scheduler import _needs_another_round
+
+    repo = _Repo(["BK0475", "BK0816"])
+    port = _SnapPort(flow=[_point(date(2026, 11, 20))], fail_boards={"BK0816"})
+    result = await SyncSectorFlowHistory(port, repo).execute(trade_date=date(2026, 11, 20))
+    assert result.fact["gap_count"] == 1
+    assert result.fact["inserted"] == 1
+    assert result.fact["stopped"] == "budget"
+    assert _needs_another_round(result.fact) is True
+
+    ok_repo = _Repo(["BK0475", "BK0816"])
+    ok_port = _SnapPort(flow=[_point(date(2026, 11, 20))])
+    ok_result = await SyncSectorFlowHistory(ok_port, ok_repo).execute(trade_date=date(2026, 11, 20))
+    assert ok_result.fact["stopped"] is None
+    assert _needs_another_round(ok_result.fact) is False
+
+    done_repo = _Repo(["BK0475"], latest={"BK0475": date(2026, 11, 20)})
+    done_port = _SnapPort(flow=[_point(date(2026, 11, 20))])
+    done_result = await SyncSectorFlowHistory(done_port, done_repo).execute(
+        trade_date=date(2026, 11, 20)
+    )
+    assert _needs_another_round(done_result.fact) is False
+
+
+@pytest.mark.asyncio
 async def test_sector_flow_history_reports_gap_when_all_fail():
     repo = _Repo(["BK0475"])
     port = _SnapPort(fail_boards={"BK0475"})

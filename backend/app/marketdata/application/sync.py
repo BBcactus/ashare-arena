@@ -594,7 +594,7 @@ class SyncSectorFlowHistory:
                         "trade_date": target.isoformat(),
                         "gaps": [],
                         "gap_count": 0,
-                        "stopped": False,
+                        "stopped": None,  # 全部板块已回填到目标日，本轮即终态（F7 口径）
                     },
                     evidence=(
                         "东财 push2his fflow/daykline"
@@ -641,11 +641,18 @@ class SyncSectorFlowHistory:
             {
                 "boards": len(codes),
                 "rows": total,
+                # F7（C 路线评审）：部分板块拉取失败（gaps 非空）时本轮**没干完**，
+                # 不能只把 gap 写进 fact 就返回 ok——调度器按 `stopped=="budget" 且
+                # inserted>0` 判「下一 tick 续跑」（日线回补同形态，见 scheduler
+                # `_needs_another_round`），下一轮只重取未落库板块（已回填的被 skip
+                # 过滤挡住），零进展时走 total==0 的 missing 分支自然收敛，不会
+                # 20s 死循环。全部板块成功时 stopped=None，当天记 done。
+                "inserted": total,
                 "skipped": len(skipped),
                 "trade_date": target.isoformat(),
                 "gaps": gaps[:5],
                 "gap_count": len(gaps),
-                "stopped": stopped,
+                "stopped": "budget" if gaps else None,
             },
             evidence="东财 push2his fflow/daykline",
             as_of=ingested_at,

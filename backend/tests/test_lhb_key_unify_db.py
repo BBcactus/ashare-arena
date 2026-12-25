@@ -195,7 +195,7 @@ def test_profile_matches_mixed_forms_and_selects_same_primary():
             return Quote(
                 code=code,
                 name="探针股",
-                price=Decimal("10"),
+                price=Decimal(10),
                 change_pct=Decimal("0.05"),
                 prev_close=Decimal("9.5"),
                 limit_up=None,

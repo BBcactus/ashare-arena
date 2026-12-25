@@ -15,7 +15,7 @@ code_anchor: [backend/app, backend/alembic/versions]
 
 - 主键默认 `id bigint`（自增）；业务幂等键用 `UNIQUE`。
   **例外**：时序大表（`kline_daily` / `index_kline` / `quote_tick` / `quote_book` / `zt_pool` / `zb_pool` / `dt_pool` / `sprint_pool` / `auction_daily` / `sector_daily`）直接用业务唯一键做**复合主键**，不加 `id`——
-  `kline_daily` 单表 1800 万行级、`quote_tick` 每天 500 万行，多一个 `id` 代理主键就多养一棵同量级索引 + 每行 8 字节，纯浪费。事件流类（`event` / `audit_log` / `wake_queue` / `run_record`）保留 `id`，因为消费方按自增序做游标翻页。
+  `kline_daily` 单表 1800 万行级；`quote_tick` 按配置上限约 9.6 万行/天（`SNAPSHOT_MAX_SYMBOLS=200` × 30s × 4h；全市场理论值约 240 万行/天，口径与算法唯一定义在 `collection-schedule.md`「盘中行情快照采集」，本文与 `domain/snapshot.py` 只引用不另立数字——C 路线评审 F8）。多一个 `id` 代理主键就多养一棵同量级索引 + 每行 8 字节，纯浪费。事件流类（`event` / `audit_log` / `wake_queue` / `run_record`）保留 `id`，因为消费方按自增序做游标翻页。
 - 时间戳 `timestamptz`；「事实时点」用 `as_of`、「入库时点」用 `ingested_at`（见 `time-semantics.md`）。
 - 金额 `Decimal(18,2)`（按分 ROUND_HALF_UP）；价格 `Decimal(10,3)`；数量 `int`（股）；比例 `Decimal(5,4)`（20% = 0.2000）。
   **涨跌幅 `change_pct` 一律存小数**（+9.99% → `0.0999`），不存百分数；数据源给的是百分数时先 ÷100。
@@ -934,8 +934,11 @@ updated_at / ingested_at        timestamptz
 > 适配器 `EastmoneyAdapter.parse_lhb_detail` 解析时已 `normalize_code`（`eastmoney.py:1412`），
 > 正常采集链路 raw 也是 6 位。混写只可能来自非东财导入 / `db_snapshot` 回放 / 未来适配器。
 > 派生表（`lhb_stock_stat` / `lhb_org`）的 `code` 与去重键统一按 `normalize_code`——同一票混写
-> `sh600000` / `600000` 在派生统计里算一家，家数 / 金额 / 营业部桶只留第一条 primary、不重复计；
-> 这是**防御性契约**，不是修复线上可观测的混写。
+> `sh600000` / `600000` 在派生统计里算一家；多条 primary 不再「留第一条」，走共享确定性选择器
+> `select_primary_trade_id`（|净额| 降序 + trade_id 升序 tie-break，C 路线评审 F4），评分装配、
+> 个股档案、席位挂接三处读侧同判据。读侧挂接键一律先 `normalize_code` 再匹配（raw 写入口不动，
+> F2）；筛选席位聚合按 `(trade_date, trade_id)` 复合键挂接，跨日复用 TRADE_ID 不串日互染（F5）；
+> 家数 / 金额 / 营业部桶不重复计。这是**防御性契约**，不是修复线上可观测的混写。
 
 `lhb_seat_stats` / `lhb_alias_profile` 的刷新口径（jobs `seat-stats`，每日 20:05；回填
 `backend/scripts/backfill_lhb_seat_stats.py`）：
@@ -1038,6 +1041,16 @@ updated_at / ingested_at        timestamptz
 与日终新鲜度守卫只扫未解决行。保留期 `MARKETDATA_GAP_RETENTION_DAYS`（默认 30 天），每天 04:20
 `gap-purge` 只删已解决且超期的行；写入/解决由 `SqlGapRecorder` 独立 session 完成，失败只 warning，
 不影响采集主链路。
+
+**完整性判据行（C 路线评审 F1/F3）**：龙虎榜三报表（明细/买席/卖席）任一未翻页取尽时
+`SyncLhb` 落库前记一行 `(data_point="lhb", code="partial", error_type="insufficient_rows",
+detail.partial_reports=[…])`；竞价分页有单页失败或触顶截断时 `CollectAuction` 记
+`(data_point="auction", code="partial")`，fact 带 `auction:pages_failed:n` / `auction:truncated`。
+这些 partial 行是下游「当天数据是否完整」的唯一判据——`lhb_landed`（重采跳过）、评分
+`lhb_published`、重评补扫 `recent_lhb_dates` 与 `lhb_primary_published_at` 都要求「有落库行
+**且**无未收口 partial 行」；下一轮采集完整后由用例 `resolve` 收口（F3：窗口关闭仍有未收口
+partial 时按 `window_missed` 末态失败点名，不再当已采齐）。「任一行即已落库/已发布」的旧判据
+已废——那会把 16:00 只落第一页的半张榜当完整，缺票按「没上榜」给真 0。
 
 ### 来源标记列（source，P3.1）
 
