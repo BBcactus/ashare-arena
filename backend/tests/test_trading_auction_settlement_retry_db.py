@@ -16,6 +16,18 @@ account_busy / settle_failed / settle_no_fill 缺口时台账写 `partial`，重
 
 时序全部用 advisory 持锁 / 计数注入编排，不靠 sleep 碰运气。
 **必须真库**：advisory 锁、事务边界与唯一索引只有真 Postgres 能给。
+
+返工追加（A1 delta 复评 R1/R2）：
+
+- R1：`settle_fills` 内试验预算守卫（item 635 `allow_trial_fill →
+  cancel_open_buy_orders(prefer_order=...)`）复用同一领域对象把委托终止时，
+  零成交回写不得把 `auction_pending` 写回终态行（`enter_terminal` 不变式
+  「auction_pending=true ⇒ status 在途」；`clear_auction_pending` 有意不清
+  终态行，回写即永久污染竞价池索引），该缺口也不可记成可重试的
+  `settle_no_fill`；
+- R2：`trading.auction_settled` 的 dedupe key 在 status 之外再带内容版本
+  （累计计数 / 本轮账户结果 / gap 集合的指纹）：partial→partial 但计数有
+  变化要再叫醒，内容完全不变的重跑仍去重。
 """
 from __future__ import annotations
 
@@ -26,10 +38,13 @@ from datetime import datetime
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text
 
+from app.shared.events.infrastructure.models import Event
 from app.shared.infra.db import session_scope
 from app.shared.kernel.trading_rules import Side
+from app.strategy.infrastructure.models import TrialBudgetRow
+from app.strategy.infrastructure.trial_budget_guard import SqlTrialBudgetGuard
 from app.trading.application.auction import (
     GAP_ACCOUNT_BUSY,
     GAP_SETTLE_FAILED,
@@ -86,7 +101,13 @@ async def _seed_buyer(principal_id: uuid.UUID, *, frozen: str) -> uuid.UUID:
         return account.id
 
 
-async def _seed_auction_buy(account_id: uuid.UUID, *, at: datetime) -> int:
+async def _seed_auction_buy(
+    account_id: uuid.UUID,
+    *,
+    at: datetime,
+    trial_budget_id: int | None = None,
+    est_fee: str = "0.00",
+) -> int:
     async with session_scope() as session:
         order = await SqlTradingRepository(session).add_order(
             Order(
@@ -97,6 +118,8 @@ async def _seed_auction_buy(account_id: uuid.UUID, *, at: datetime) -> int:
                 qty=100,
                 submitted_at=at,
                 auction_pending=True,
+                trial_budget_id=trial_budget_id,
+                est_fee=Decimal(est_fee),
             )
         )
         assert order.id is not None
@@ -287,3 +310,271 @@ async def test_auction_batch_failure_leaves_no_partial_commit() -> None:
     finally:
         await _cleanup_settlements((CODE,), trade_date=AUCTION_DAY)
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+# ------------------------------------------------------------------ R1 返工
+
+
+async def _seed_trial_budget(
+    account_id: uuid.UUID, *, status: str = "paused"
+) -> int:
+    async with session_scope() as session:
+        row = TrialBudgetRow(
+            account_id=account_id,
+            agent_id=uuid.uuid4(),
+            playbook_key="pb_a1_rev",
+            name="A1 返工试验",
+            status=status,
+            baseline_equity=Decimal("100000.00"),
+            baseline_as_of=AUCTION_PLACE_NOW,
+            created_by_type="user",
+            created_by_id="a1-rev-test",
+        )
+        session.add(row)
+        await session.flush()
+        return int(row.id)
+
+
+async def _settle_with_guard(market: FakeMarket):
+    """结算仓储挂上试验守卫（item 635 装配形态，同上游 flow 测试）。"""
+    return await _settle(
+        market,
+        repo_override=lambda s: SqlTradingRepository(
+            s, trial_guard=SqlTrialBudgetGuard(s)
+        ),
+    )
+
+
+async def _account_row(account_id: uuid.UUID) -> tuple[Decimal, Decimal]:
+    async with session_scope() as session:
+        row = (
+            await session.execute(
+                text("select cash, frozen_cash from capital_account where id = :aid"),
+                {"aid": account_id},
+            )
+        ).one()
+    return row[0], row[1]
+
+
+@pytest.mark.parametrize("budget_mode", ["paused", "exhausted", "missing"])
+async def test_auction_trial_guard_terminates_order_without_pool_pollution(
+    budget_mode: str,
+) -> None:
+    """R1：结算内试验预算守卫终止委托 → 终态行不得回写 auction_pending、不算可重试缺口。
+
+    链路（协调端已核实）：`settle_fills → repo.allow_trial_fill →
+    SqlTrialBudgetGuard.allow_buy_settlement → cancel_open_buy_orders
+    (prefer_order=同一 Order 对象) → cancel_order_locked →
+    Order.enter_terminal(CANCELLED)`（不变式：auction_pending=true ⇒ status 在途，
+    `clear_auction_pending` 有意不清终态行）。基线（bf107275）随后在零成交分支把
+    `auction_pending=True` 写回 → `cancelled + pending=true` 永久污染竞价池索引与回执。
+
+    三种预算形态都收敛到同一撤单出口：paused / exhausted（status≠active）、
+    missing（trial_budget_id 指向不存在预算）。
+    红→绿：修复前第一处 pending 断言即红（回写 True）；修复后该单按守卫撤单收口、
+    gap 记 `auction.settle_terminated:<id>:<预算原因>` 且不含 settle_no_fill、
+    台账 settled（无在途残留，无需重试）。
+    """
+    security_inserted = await _seed_security(CODE)
+    principal_id = uuid.uuid4()
+    account_id = await _seed_buyer(principal_id, frozen="1005.01")
+    if budget_mode == "missing":
+        async with session_scope() as session:
+            missing_id = (
+                await session.execute(text("select coalesce(max(id),0)+1 from trial_budget"))
+            ).scalar_one()
+        budget_id = int(missing_id)
+    else:
+        budget_id = await _seed_trial_budget(account_id, status=budget_mode)
+    order_id = await _seed_auction_buy(
+        account_id,
+        at=AUCTION_PLACE_NOW,
+        trial_budget_id=budget_id,
+        est_fee="5.01",
+    )
+    try:
+        summary = await _settle_with_guard(_market())
+        status, filled, pending = await _order_row(order_id)
+        assert status == "cancelled", (status, filled, pending)
+        assert pending is False, (
+            f"被守卫终止的终态行不得留在竞价池（cancelled+pending=true 违反 "
+            f"enter_terminal 不变式）：{(status, filled, pending)}"
+        )
+        async with session_scope() as session:
+            in_pool = (
+                await session.execute(
+                    text(
+                        "select 1 from oms_order"
+                        " where id = :oid and auction_pending"
+                    ),
+                    {"oid": order_id},
+                )
+            ).one_or_none()
+        assert in_pool is None, "竞价池部分索引谓词仍命中该终态行"
+        assert filled == 0 and not await _trades_for(order_id), "被撤单不得有成交"
+        gap_text = ";".join(summary.gaps)
+        assert "auction.settle_terminated" in gap_text, summary.gaps
+        assert "settle_no_fill" not in gap_text, (
+            f"守卫终止不是可重试缺口：{summary.gaps}"
+        )
+        reason_fragment = {
+            "paused": "trial_budget_paused",
+            "exhausted": "trial_budget_exhausted",
+            "missing": "trial_budget_missing_or_mismatch",
+        }[budget_mode]
+        assert reason_fragment in gap_text, (
+            f"回执必须如实带上预算终止原因：{summary.gaps}"
+        )
+        row = await _settlement_row()
+        assert row is not None and row[0] == "settled", (
+            f"无可重试缺口应收口 settled：{row}"
+        )
+        assert "auction.settle_terminated" in row[3], row
+        cash, frozen = await _account_row(account_id)
+        assert frozen == Decimal("0.00"), f"撤单冻结必须释放：{frozen}"
+        assert cash == Decimal("100000.00"), (
+            f"资金三态下 cash 是总额、frozen 是其子字段：撤单只降 frozen，"
+            f"cash 不应变化：{cash}"
+        )
+    finally:
+        await _cleanup_settlements((CODE,), trade_date=AUCTION_DAY)
+        async with session_scope() as session:
+            await session.execute(
+                text("delete from trial_budget where id = :bid"), {"bid": budget_id}
+            )
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def _settled_event_count(account_ids: list[uuid.UUID]) -> int:
+    async with session_scope() as session:
+        rows = (
+            await session.execute(
+                select(Event).where(
+                    Event.type == "trading.auction_settled",
+                    Event.subject_id == CODE,
+                    Event.payload["account_id"].as_string().in_(
+                        [str(a) for a in account_ids]
+                    ),
+                )
+            )
+        ).scalars()
+        return len(list(rows))
+
+
+async def test_auction_settled_event_revision_rewakes_on_change_and_dedupes_on_replay() -> None:
+    """R2：partial→partial 但累计计数变化必须再叫醒；内容完全不变的重跑仍去重。
+
+    基线（bf107275）dedupe key 只带 status：第一轮 partial、第二轮又补结了一部分
+    仍是 partial 时，成交进度与 gap 变化被 on_conflict_do_nothing 吞掉，agent 停在
+    第一轮载荷（`SqlEventStore.append` 冲突返回 created=False，不再入队）。
+
+    编排：账户 A 两张单（o1、o2）、账户 B 一张（o3，advisory 全程占锁）。
+    轮1：A 现金只够 o1 → o2 `settle_no_fill`、B `account_busy` → partial(1,100)，
+        事件行 +3（每账户一条）。
+    轮2：给 A 补现金 → o2 成交，partial(2,200) 且 B 仍忙 → 累计计数变化 →
+        事件行 +3=6（R2 断言①）。
+    轮3：什么都不改（B 仍忙、A 无剩余）→ 台账累计/gap 集合与轮2 完全一致 →
+        dedupe 吞掉，事件行仍 =6（R2 断言②）。
+    轮4：放 B → settled(3,300) → 事件行 +3=9。
+    """
+    security_inserted = await _seed_security(CODE)
+    principal_a = uuid.uuid4()
+    principal_b = uuid.uuid4()
+    account_a = await _seed_buyer(principal_a, frozen="2010.02")
+    account_b = await _seed_buyer(principal_b, frozen="1005.01")
+    # A 现金 1005.01：轮1 只够结第一张，第二张撞 `risk.cash` → settle_no_fill。
+    async with session_scope() as session:
+        await session.execute(
+            text("update capital_account set cash = 1005.01 where id = :aid"),
+            {"aid": account_a},
+        )
+    await _seed_auction_buy(account_a, at=AUCTION_PLACE_NOW)  # o1：轮1 成交
+    o2 = await _seed_auction_buy(account_a, at=AUCTION_PLACE_NOW.replace(minute=17))
+    o3 = await _seed_auction_buy(account_b, at=AUCTION_PLACE_NOW.replace(minute=18))
+    held = asyncio.Event()
+    release = asyncio.Event()
+    accounts = [account_a, account_b]
+
+    async def _hold_account_b() -> None:
+        async with session_scope() as session:
+            repo = SqlTradingRepository(session)
+            assert await repo.try_lock_account(account_b)
+            held.set()
+            await release.wait()
+            await session.rollback()
+
+    holder = asyncio.create_task(_hold_account_b())
+    try:
+        await asyncio.wait_for(held.wait(), timeout=10)
+
+        first = await _settle(_market())
+        assert any(GAP_ACCOUNT_BUSY in g and str(o3) in g for g in first.gaps)
+        assert any("settle_no_fill" in g and str(o2) in g for g in first.gaps)
+        row = await _settlement_row()
+        assert row is not None and row[0] == "partial" and (row[1], row[2]) == (1, 100)
+        assert await _settled_event_count(accounts) == 2
+
+        # 轮2：给 A 补现金，o2 按定盘价补结；B 仍被占。
+        async with session_scope() as session:
+            await session.execute(
+                text("update capital_account set cash = 1005.01 where id = :aid"),
+                {"aid": account_a},
+            )
+        await _settle(_market())
+        row = await _settlement_row()
+        assert row is not None and row[0] == "partial" and (row[1], row[2]) == (2, 200)
+        assert await _settled_event_count(accounts) == 4, (
+            "partial→partial 但累计计数变化：第二轮事件必须换版本重新入队（R2①）"
+        )
+
+        # 轮3：状态与轮2 完全相同（B 仍忙、A 已结清）→ 同版本 → 去重。
+        await _settle(_market())
+        assert await _settled_event_count(accounts) == 4, (
+            "内容零变化的重跑不得再产生事件（R2②幂等）"
+        )
+
+        # 轮4：释放 B，收口 settled → 再叫醒一次。
+        release.set()
+        await asyncio.wait_for(holder, timeout=10)
+        await _settle(_market())
+        row = await _settlement_row()
+        assert row is not None and row[0] == "settled" and (row[1], row[2]) == (3, 300)
+        # 轮3 起 A 已无 pending 单、不再参与本轮发射；轮4 只补 B 的 settled 一条。
+        assert await _settled_event_count(accounts) == 5
+        async with session_scope() as session:
+            events = list(
+                (
+                    await session.execute(
+                        select(Event)
+                        .where(
+                            Event.type == "trading.auction_settled",
+                            Event.subject_id == CODE,
+                            Event.payload["account_id"].as_string() == str(account_b),
+                        )
+                        .order_by(Event.id)
+                    )
+                )
+                .scalars()
+            )
+        assert len(events) == 3, [e.dedupe_key for e in events]
+        assert all("settle_revision" in e.payload for e in events), [
+            e.dedupe_key for e in events
+        ]
+        keys = [e.dedupe_key for e in events]
+        assert len(set(keys)) == len(keys), keys
+        assert keys[-1].split(":")[-2] == "settled", keys[-1]
+        assert await _order_row(o3) == ("filled", 100, False)
+    finally:
+        release.set()
+        if not holder.done():
+            holder.cancel()
+            await asyncio.gather(holder, return_exceptions=True)
+        async with session_scope() as session:
+            await session.execute(
+                text("delete from event where type = 'trading.auction_settled'"
+                     " and subject_id = :c"),
+                {"c": CODE},
+            )
+        await _cleanup_settlements((CODE,), trade_date=AUCTION_DAY)
+        for acc, pid in ((account_a, principal_a), (account_b, principal_b)):
+            await _cleanup(acc, pid, security_inserted=security_inserted)

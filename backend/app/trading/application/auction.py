@@ -17,6 +17,9 @@
   （账户忙 / 结算失败 / 零成交）时台账写 `status="partial"` 而非 `"settled"`，
   后续重跑（admin 触发或补跑本任务）会把该 code 的缺口委托继续按定盘价结掉，
   台账计数跨轮累计。已成交委托重跑不会二次成交（`auction_pending` 已清 + 唯一索引）。
+  例外——委托若在 `settle_fills` 内被试验预算守卫终止（item 635），订单已是终态、
+  退出竞价池，**不回写** `auction_pending`（R1，见 `GAP_SETTLE_TERMINATED`）：
+  这是正常退场不是待重试缺口，只进台账 gap 注记、不阻断 settled。
 
 账务全部复用 `OrderMatcher.settle_fills`：冻结解冻、费用、T+1、流水、事件与连续
 竞价同一条链路，避免两套账。
@@ -61,15 +64,23 @@ GAP_SETTLE_FAILED = "auction.settle_failed"
 #: `settle_fills` 被调用却没有产生成交（如账户现金并发异常不足）：委托必须留在
 #: 竞价池等重试，不能按「已结算」收口——按缺口计入，台账写 `partial`。
 GAP_SETTLE_NO_FILL = "auction.settle_no_fill"
+#: `settle_fills` 内部被试验预算守卫终止（item 635：`allow_trial_fill` →
+#: `cancel_open_buy_orders(prefer_order=同一对象)` → `enter_terminal(CANCELLED)`，
+#: R1）。订单已终态退出竞价池，**不是**可重试缺口：不得回写 `auction_pending`
+#: （终态行不在 `clear_auction_pending` 清理范围，回写即永久污染索引与回执），
+#: 台账记入 gap 文案供回执如实反映，但不阻断 settled。
+GAP_SETTLE_TERMINATED = "auction.settle_terminated"
 GAP_TOO_EARLY = "auction.too_early"
 GAP_OUTSIDE_WINDOW = "auction.outside_window"
 GAP_DISABLED = "auction.settle_disabled"
 GAP_NOT_TRADING_DAY = "auction.not_trading_day"
 
-#: `_settle_order` 的三态结果：成交 / 正常跳过（非缺口）/ 未收口缺口（阻断 settled）。
+#: `_settle_order` 的四态结果：成交 / 正常跳过（非缺口）/ 未收口缺口（阻断 settled）
+#: / 结算内被守卫终止（终态退场，记 gap 但不阻断 settled，R1）。
 _OUTCOME_FILLED = "filled"
 _OUTCOME_SKIP = "skip"
 _OUTCOME_BLOCK = "block"
+_OUTCOME_TERMINATED = "terminated"
 
 
 @dataclass(slots=True)
@@ -219,6 +230,8 @@ class SettleOpenAuction:
                 auction_amount=None,
                 status="gap",
                 filled_by_account={},
+                cum_orders=prev_orders,
+                cum_qty=prev_qty,
                 gaps=[GAP_PRICE_MISSING],
                 source="",
                 as_of=auction_end,
@@ -239,6 +252,7 @@ class SettleOpenAuction:
         filled_qty = 0
         filled_by_account: dict[UUID, tuple[int, int]] = {}
         blocker_reasons: set[str] = set()
+        note_reasons: set[str] = set()
         for order in eligible:
             if not _crosses(order.side, order.price, price):
                 # 未过开盘价：保持 open，09:30 由 matcher 清 pending 后转连续竞价。
@@ -266,13 +280,19 @@ class SettleOpenAuction:
                 )
             elif outcome == _OUTCOME_BLOCK:
                 blocker_reasons.add(reason or GAP_SETTLE_FAILED)
+            elif outcome == _OUTCOME_TERMINATED:
+                # R1：结算内被守卫终止的单已是终态，不产生待重试缺口，只留台账注记。
+                note_reasons.add(reason or GAP_SETTLE_TERMINATED)
             # 成交与台账同事务：每单只 flush（让后续订单的列读看到本单写入），
             # 批次末尾一次 commit。
 
-        # settled 只授予「本轮没有未收口缺口」的批次：账户忙/结算失败/零成交会把
+        # settled 只授予「本轮没有待重试缺口」的批次：账户忙/结算失败/零成交会把
         # 该 code 留在 partial，重跑（同一任务补跑或后台触发）继续结剩余委托；
-        # 已成交部分因 pending 标记已清 + `oms_trade` 唯一索引不会二次成交。
+        # 已成交委托因 pending 标记已清 + `oms_trade` 唯一索引不会二次成交。
+        # 守卫终止注记（settle_terminated）如实进 gap 文案，但不阻断 settled。
         status = "settled" if not blocker_reasons else "partial"
+        cum_orders = prev_orders + filled_orders
+        cum_qty = prev_qty + filled_qty
         summary.filled_orders += filled_orders
         summary.filled_qty += filled_qty
         await self._record(
@@ -282,9 +302,9 @@ class SettleOpenAuction:
                 auction_price=price,
                 status=status,
                 source=source,
-                filled_orders=prev_orders + filled_orders,
-                filled_qty=prev_qty + filled_qty,
-                gap=";".join(sorted(blocker_reasons)),
+                filled_orders=cum_orders,
+                filled_qty=cum_qty,
+                gap=";".join(sorted(blocker_reasons | note_reasons)),
             )
         )
         await self._emit_settled(
@@ -296,6 +316,8 @@ class SettleOpenAuction:
             auction_amount=auction_amount,
             status=status,
             filled_by_account=filled_by_account,
+            cum_orders=cum_orders,
+            cum_qty=cum_qty,
             gaps=[
                 gap.split(":", 1)[1]
                 for gap in summary.gaps
@@ -317,15 +339,19 @@ class SettleOpenAuction:
         auction_amount: Decimal | None,
         status: str,
         filled_by_account: dict[UUID, tuple[int, int]],
+        cum_orders: int,
+        cum_qty: int,
         gaps: list[str],
         source: str,
         as_of: datetime,
     ) -> None:
         """按账户发 `trading.auction_settled`：只叫醒在这只票上挂了竞价单的人。
 
-        `status` 三态：`settled` 已无缺口收口 / `partial` 本轮有未收口缺口、重跑
-        会继续结 / `gap` 开盘价缺失。事件按 `(date, code, account, status)` 去重，
-        同状态的重跑不会重复叫醒；从 partial 转 settled 会再发一条。
+        `status` 三态：`settled` 已无待重试缺口收口 / `partial` 本轮有未收口缺口、
+        重跑会继续结 / `gap` 开盘价缺失。事件按
+        `(date, code, account, status, settle_revision)` 去重：`settle_revision`
+        是回执内容摘要（R2），累计计数、gap 集合或账户结果真的变化才会换版本
+        重新叫醒；内容零变化的重跑（partial 原地踏步、重复触发）仍被去重。
         """
         for account_id in account_ids:
             filled_orders, filled_qty = filled_by_account.get(account_id, (0, 0))
@@ -340,6 +366,8 @@ class SettleOpenAuction:
                     status=status,
                     filled_orders=filled_orders,
                     filled_qty=filled_qty,
+                    cum_orders=cum_orders,
+                    cum_qty=cum_qty,
                     gaps=gaps,
                     source=source,
                     as_of=as_of,
@@ -485,6 +513,18 @@ class SettleOpenAuction:
             match_type="open_auction",
         )
         if fresh.filled_qty == before_filled:
+            if not fresh.status.is_open:
+                # R1：零成交不是「卡在池里等重试」，而是 `settle_fills` 内试验预算
+                # 守卫已把本单终止（`cancel_open_buy_orders` 复用同一领域对象，
+                # `enter_terminal` 已按不变式清掉 `auction_pending`）。此时绝不能把
+                # pending 写回——终态行不在 `clear_auction_pending` 的清理范围，回写
+                # 就是永久污染（cancelled 却留在竞价池索引）。记终止原因、不阻断
+                # settled：单子已退出竞价池，没有需要重跑收口的东西。
+                summary.gaps.append(
+                    f"{order.code}:{GAP_SETTLE_TERMINATED}:{order.id}:{fresh.reason}"
+                )
+                await self._repo.flush()
+                return _OUTCOME_TERMINATED, GAP_SETTLE_TERMINATED
             # `settle_fills` 一单未结（如账户现金并发异常不足按 `risk.cash` 跳过）：
             # 清 pending 标记必须撤回——订单留在竞价池、本 code 记缺口写 `partial`，
             # 重跑还能按定盘价补结；成交与清标记只在「真产生 fill」时同时成立。
@@ -558,6 +598,7 @@ __all__ = [
     "GAP_PRICE_MISSING",
     "GAP_SETTLE_FAILED",
     "GAP_SETTLE_NO_FILL",
+    "GAP_SETTLE_TERMINATED",
     "GAP_TOO_EARLY",
     "AuctionSettleSummary",
     "SettleOpenAuction",

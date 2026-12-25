@@ -322,7 +322,12 @@ async def test_settlement_emits_event_with_open_price_and_auction_volume() -> No
     assert event.payload["filled_orders"] == 1
     assert event.payload["filled_qty"] == 100
     assert event.payload["source"] == "auction_daily"
-    assert event.dedupe_key == f"auction_settled:{TODAY}:600000:{account.id}:settled"
+    # R2：dedupe key = (date, code, account, status, settle_revision)。
+    # revision 是回执内容摘要——同内容重放稳定、内容变化才换。
+    revision = event.payload["settle_revision"]
+    assert revision and event.dedupe_key == (
+        f"auction_settled:{TODAY}:600000:{account.id}:settled:{revision}"
+    )
 
 
 @pytest.mark.asyncio

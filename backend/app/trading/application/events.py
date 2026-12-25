@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
@@ -161,6 +162,8 @@ def auction_settled_event(
     status: str,
     filled_orders: int,
     filled_qty: int,
+    cum_orders: int,
+    cum_qty: int,
     gaps: list[str],
     source: str,
     as_of: datetime,
@@ -175,7 +178,27 @@ def auction_settled_event(
 
     `status="gap"` 表示开盘价没拿到、本轮跳过；`open_price=None`，量额为
     `None`。别把 gap 当 0 成交价。
+
+    `settle_revision`（R2）：结算回执的**内容版本摘要**——由本轮可观察回执字段
+    （status / 定盘价 / code 级累计计数 / 本账户本轮成交 / gap 集合）算出。
+    dedupe key 带上它之后：`partial→partial` 但累计计数或 gap 集合真的变了会
+    换 key 重新入队（不再被同 key 的第二轮 on_conflict_do_nothing 吞掉）；
+    内容完全不变的重跑仍得同 key、仍去重，agent 不会被无变化的轮次刷屏。
+    用内容摘要而不是进程内轮次计数器：计数器重启归零会让「同内容重放」换 key
+    破幂等，而持久化列需要迁移（本片禁止），摘要两头都稳。
     """
+    revision_src = "|".join(
+        [
+            status,
+            str(open_price),
+            str(cum_orders),
+            str(cum_qty),
+            str(filled_orders),
+            str(filled_qty),
+            ";".join(sorted(gaps)),
+        ]
+    )
+    revision = hashlib.sha1(revision_src.encode("utf-8")).hexdigest()[:12]
     return NewEvent(
         type="trading.auction_settled",
         subject_type="stock",
@@ -192,13 +215,18 @@ def auction_settled_event(
             "status": status,
             "filled_orders": filled_orders,
             "filled_qty": filled_qty,
+            "cum_orders": cum_orders,
+            "cum_qty": cum_qty,
             "gaps": list(gaps),
             "source": source,
             "as_of": as_of.isoformat(),
+            "settle_revision": revision,
         },
-        # dedupe 带上 status：partial→settled 的收口轮必须再叫醒一次（同状态重跑才去重）。
+        # dedupe 带上 status 与内容版本：状态或回执内容变了都要再叫醒一次
+        # （partial 轮补结后仍 partial 时计数已变，属新事实，不能吞）。
         dedupe_key=(
-            f"auction_settled:{trade_date.isoformat()}:{code}:{account_id}:{status}"
+            f"auction_settled:{trade_date.isoformat()}:{code}:{account_id}"
+            f":{status}:{revision}"
         ),
         origin="trading",
         as_of=as_of,
