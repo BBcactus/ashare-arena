@@ -391,6 +391,13 @@ export const qk = {
         "detail",
         budgetId,
       ] as const,
+    rules: () => [ADMIN_V2_QUERY_ROOT, "strategy", "rules"] as const,
+    ruleDetail: (ruleId: number) =>
+      [ADMIN_V2_QUERY_ROOT, "strategy", "rules", "detail", ruleId] as const,
+    ruleSwitches: () =>
+      [ADMIN_V2_QUERY_ROOT, "strategy", "rules", "account-switches"] as const,
+    ruleHealth: () =>
+      [ADMIN_V2_QUERY_ROOT, "strategy", "rules", "health"] as const,
   },
 
   tasks: {

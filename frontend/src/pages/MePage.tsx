@@ -3,6 +3,7 @@ import {
   BookOpen,
   Bot,
   CalendarDays,
+  ListChecks,
   ChevronRight,
   ClipboardList,
   Coins,
@@ -31,6 +32,7 @@ import { filterRejections } from "@/lib/rejection-feed";
 import { useMyActivity } from "@/lib/user-queries";
 import { listJournals } from "@/lib/journal-api";
 import { listTrialBudgets } from "@/lib/trial-budget-api";
+import { listStrategyRules } from "@/lib/strategy-rule-api";
 import { journalCardCounts } from "@/lib/journal-model";
 import { listPlaybooks, listRoles } from "@/lib/strategy-api";
 import { isOwnStrategy } from "@/lib/strategy-ownership";
@@ -168,9 +170,25 @@ export function MePage() {
     queryFn: () => listTrialBudgets({ limit: 100 }),
     staleTime: 60_000,
   });
+  const strategyRuleTotalQuery = useQuery({
+    queryKey: ["strategy", "rules", "count", "total"],
+    queryFn: () => listStrategyRules({ limit: 1 }),
+    staleTime: 60_000,
+  });
+  const strategyRuleActiveQuery = useQuery({
+    queryKey: ["strategy", "rules", "count", "active"],
+    queryFn: () => listStrategyRules({ status: "active", limit: 1 }),
+    staleTime: 60_000,
+  });
+  const strategyRuleShadowQuery = useQuery({
+    queryKey: ["strategy", "rules", "count", "shadow"],
+    queryFn: () => listStrategyRules({ status: "shadow", limit: 1 }),
+    staleTime: 60_000,
+  });
   const roleItems = roles.data?.fact?.items ?? [];
   const playbookItems = playbooks.data?.fact?.items ?? [];
   const trialBudgetItems = trialBudgets.data?.fact?.items ?? [];
+  const strategyRuleTotal = strategyRuleTotalQuery.data?.fact?.total;
   const trialBudgetTotal =
     trialBudgets.data?.fact?.total ?? trialBudgetItems.length;
   const trialBudgetTruncated = trialBudgetTotal > trialBudgetItems.length;
@@ -433,6 +451,31 @@ export function MePage() {
                 trialBudgetCountPending
                   ? "—"
                   : String(trialBudgetStoppedCount),
+            },
+          ]}
+        />
+        <EntryCard
+          to="/me/strategy-rules"
+          icon={<ListChecks className="size-4" />}
+          title="策略规则"
+          stats={[
+            {
+              label: "总数",
+              value: strategyRuleTotalQuery.isPending
+                ? "—"
+                : String(strategyRuleTotal ?? "—"),
+            },
+            {
+              label: "运行中",
+              value: strategyRuleActiveQuery.isPending
+                ? "—"
+                : String(strategyRuleActiveQuery.data?.fact?.total ?? "—"),
+            },
+            {
+              label: "影子",
+              value: strategyRuleShadowQuery.isPending
+                ? "—"
+                : String(strategyRuleShadowQuery.data?.fact?.total ?? "—"),
             },
           ]}
         />
