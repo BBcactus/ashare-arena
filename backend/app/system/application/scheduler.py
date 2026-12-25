@@ -1068,7 +1068,9 @@ class DataScheduler:
             )
         if name in self._running:
             raise Conflict(
-                f"任务 {name} 正在运行中，请稍后", detail={"name": name}
+                f"任务 {name} 正在运行中，请稍后",
+                code="system.task_running",
+                detail={"name": name},
             )
         self._running.add(name)
         try:
@@ -1086,6 +1088,7 @@ class DataScheduler:
                             raise Conflict(
                                 f"无法从执行历史确认 {name} 今天的尝试次数，"
                                 "WEEKLY_MANUAL_BYPASS_CAP=false 时拒绝手动触发",
+                                code="system.weekly_history_unavailable",
                                 detail={"name": name, "reason": "weekly_history_unavailable"},
                             )
                         if (
@@ -1096,6 +1099,7 @@ class DataScheduler:
                                 f"任务 {name} 今天已尝试 {WEEKLY_MAX_ATTEMPTS_PER_DAY} 次"
                                 f"（上限 {WEEKLY_MAX_ATTEMPTS_PER_DAY}），"
                                 "WEEKLY_MANUAL_BYPASS_CAP=false 时拒绝手动触发",
+                                code="system.weekly_daily_cap",
                                 detail={"name": name, "reason": "weekly_daily_cap"},
                             )
                     self._weekly_failures.setdefault(name, []).append(started_at)

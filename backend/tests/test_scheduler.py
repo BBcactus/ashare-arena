@@ -2217,3 +2217,88 @@ def test_run_now_daily_retry_rejection_carries_stable_code_and_retry_after() -> 
         assert len(calls) == 1, "两条被拒路径都不得真正执行任务"
 
     asyncio.run(scenario())
+
+
+def test_run_now_running_conflict_carries_stable_code() -> None:
+    """七轮 P3：「任务正在运行中」409 带稳定机器码 `system.task_running`。
+
+    同函数里当日预算两条（六轮）与 weekly 两条（本轮）都进 `data.code`，唯独
+    「正在运行中」还吃默认 `conflict`——文档已承诺按码分流，调用方判不动这条。
+    真并发验证（不是手改 `_running` 造假象）：第一条 `run_now` 卡在等待里的慢任务
+    确实占着运行中集合，第二条同刻触发被拒；被拒方不得提前释放第一条的运行位。
+    detail 的 `name` 段保持原样（只加 code，不动既有契约）。
+    """
+    import pytest as _pytest
+
+    from app.shared.kernel.errors import Conflict as _Conflict
+
+    started = asyncio.Event()
+    stop = asyncio.Event()
+
+    async def _slow() -> dict:
+        started.set()
+        await stop.wait()
+        return {}
+
+    scheduler = _scheduler()
+    scheduler._jobs = [Job("slow", time(0, 0), _slow)]
+
+    async def scenario() -> None:
+        first = asyncio.create_task(scheduler.run_now("slow"))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        assert scheduler._running == {"slow"}, "前置：第一条确实跑着"
+        with _pytest.raises(_Conflict) as exc:
+            await scheduler.run_now("slow")
+        assert exc.value.code == "system.task_running"
+        assert exc.value.to_payload()["code"] == "system.task_running"
+        assert exc.value.http_status == 409
+        assert exc.value.detail == {"name": "slow"}
+        stop.set()
+        entry = await asyncio.wait_for(first, timeout=5)
+        assert entry["ok"] is True
+        assert "slow" not in scheduler._running, "被拒的第二条不得把第一条的运行位清掉"
+
+    asyncio.run(scenario())
+
+
+def test_manual_bypass_cap_false_weekly_rejections_carry_stable_codes() -> None:
+    """七轮 P3：weekly 两条手动拒绝（历史不可读 / 当日上限）带稳定机器码。
+
+    四轮 changelog 段（:6908）按 `weekly_daily_cap` 口径写的文档先于代码——当时
+    `data.code` 恒为默认 `conflict`，本轮补齐即对齐；`detail.reason` 旧段位保留
+    （同 `system.daily_retry_*` 的处理），`task_running` 无 retry_after_seconds、
+    weekly 两条的「等到何时」走自然日重置，见 `docs/admin-console.md`。
+    """
+    import pytest as _pytest
+
+    from app.shared.kernel.errors import Conflict as _Conflict
+
+    async def _run() -> dict:
+        raise AssertionError("被拒的手动触发不得真正执行")
+
+    strict = settings.model_copy(update={"weekly_manual_bypass_cap": False})
+
+    class _UnreadableHistory:
+        async def successful_result_variants(self, *, since, task_names):
+            return {name: [] for name in task_names}
+
+        async def attempt_times_since(self, *, since, task_names):
+            return None  # 读不出今天尝试过几次：不能确认是否已达上限
+
+    scheduler = DataScheduler(strict, _Market(), history=_UnreadableHistory())  # type: ignore[arg-type]
+    scheduler._jobs = [Job("members", time(0, 0), _run, weekly=True)]
+    with _pytest.raises(_Conflict) as exc_unreadable:
+        asyncio.run(scheduler.run_now("members"))
+    assert exc_unreadable.value.to_payload()["code"] == "system.weekly_history_unavailable"
+    assert exc_unreadable.value.detail["reason"] == "weekly_history_unavailable"
+
+    capped = DataScheduler(strict, _Market())  # type: ignore[arg-type]
+    capped._jobs = [Job("members", time(0, 0), _run, weekly=True)]
+    moment = now_cn()
+    capped._weekly_failures["members"] = [
+        moment - timedelta(minutes=offset) for offset in range(4)
+    ]
+    with _pytest.raises(_Conflict) as exc_capped:
+        asyncio.run(capped.run_now("members"))
+    assert exc_capped.value.to_payload()["code"] == "system.weekly_daily_cap"
+    assert exc_capped.value.detail["reason"] == "weekly_daily_cap"

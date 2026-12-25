@@ -489,6 +489,7 @@ POST /api/v1/admin/auth/login  {username, password}
 - **历史写失败不拖垮任务**：`SqlTaskRunRecorder` 自吞异常只记日志，调度循环照跑。
 - **matcher 只在交易时段跑**：非时段不写 task_run（否则每 3 秒一行空账）；手动「立即执行」随时可触发，在跑返回 **409**。
 - **手动「立即执行」与定时共用当日重试预算**（A2 四轮补单 P2，六轮 P3 补齐机器码）：启用 `daily_retry_backoff` 的任务（三条赛事作业）被手动触发时也过同一个 `_daily_retry_can`——退避未到 → **409 `system.daily_retry_backoff`**、当天已达上限（6 次含首跑）→ **409 `system.daily_retry_cap`**（稳定码进 `data.code`，与 `detail.reason` 同名段），`detail` 带 `attempts_today` 与 `retry_after_seconds`（冷却=下一档退避秒数；封顶=距自然日重置秒数——预算按 CN 自然日计，等完退避档不放行）；两条的建议秒数与 message 同源、只算一遍。被预算拒时不写重试台账、不跑任务、不落一条假成功的 `task_run`。预算台账在调度器进程内，重启当天重新起算（已知边界）。收盘作业另有业务闸门：非交易日终局跳过 `non_trading_day`、早于 15:10 可重试跳过 `before_reflect_window`（见 `docs/collection-schedule.md`）。
+- **手动「立即执行」其余三条拒绝码**（PR #465 七轮 P3）：任务正在运行中 → **409 `system.task_running`**（`detail` 只有 `name`，**无 `retry_after_seconds`**——在跑多久取决于任务本身，等它跑完即可重试，不给假秒数）；`WEEKLY_MANUAL_BYPASS_CAP=false` 的周更任务手动触发：尝试历史读不出 → **409 `system.weekly_history_unavailable`**、当天已达上限（4 次）→ **409 `system.weekly_daily_cap`**。三条稳定码都进 `data.code`，`detail.reason` 旧段位保留不动（与 `system.daily_retry_*` 同一处理方式）；两条 weekly 的「等到何时」按 CN 自然日重置（周更当日台账跨 0 点重起），历史不可读则在 `task_run` 恢复可用后重试。四轮 changelog 段按 `weekly_daily_cap` 口径写了文档、当时代码还没这个码（`data.code` 恒为默认 `conflict`），本轮补齐即对齐。
 
 ### 3.9 管理员账号（仅 super_admin）
 

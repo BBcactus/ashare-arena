@@ -1035,3 +1035,101 @@ def test_list_tasks_weekly_not_ready_has_null_next_run() -> None:
     )
     ready_fact = ListTasks(ready, FakeMatcher()).execute(now=_at(16, 10))
     assert _view(ready_fact, "members")["next_run"] is not None
+
+
+# -- 七轮 P3：「正在运行中」409 进 data.code 信封（HTTP 级） --------------------
+
+
+def test_admin_run_task_running_conflict_exposes_code_in_409_envelope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HTTP 级钉住 `system.task_running` 出现在 409 信封 `data.code`。
+
+    前两条只钉异常 `to_payload()`；本条走真路由 `POST /api/v1/admin/tasks/{name}/run`
+    → `RunTask` → 真 `DataScheduler.run_now`（拒绝来自同一条 raise）→ DomainError
+    处理器（与 `main.py` 同款 `api_error` 信封）。断言对象是响应体——信封若丢
+    code，前端按码分流的口径就落空。运行位用注入构造（本条只证明信封形态；
+    「运行中被拒」的真并发红绿在 test_scheduler 的 `test_run_now_running_conflict_carries_stable_code`）。
+    """
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.responses import JSONResponse
+    from fastapi.testclient import TestClient
+
+    from app.identity.api import admin_deps
+    from app.identity.domain.admin import (
+        AdminPrincipal,
+        AdminRole,
+        AdminStatus,
+        AdminUser,
+    )
+    from app.shared.infra.db import get_session
+    from app.shared.kernel.envelope import api_error
+    from app.shared.kernel.errors import DomainError
+    from app.system.api import admin_tasks_routes
+    from app.system.domain.task import RUN_PERMISSION
+    from tests.test_scheduler import _Market
+
+    async def _noop() -> dict:
+        return {}
+
+    principal = AdminPrincipal(
+        user=AdminUser(
+            id=ACTOR_ID,
+            username="alice",
+            display_name=None,
+            role="alice",
+            status=AdminStatus.ACTIVE,
+            failed_attempts=0,
+            locked_until=None,
+            must_change_password=False,
+            last_login_at=None,
+            password_hash="x",
+        ),
+        role=AdminRole("alice", None, (RUN_PERMISSION,)),
+        session_id="s-1",
+        permissions=(RUN_PERMISSION,),
+    )
+
+    class _Auth:
+        def __init__(self, repo) -> None:
+            pass
+
+        async def execute(self, token, *, policy=None, slide=None):
+            return principal
+
+    monkeypatch.setattr(admin_deps, "SqlAdminRepository", lambda session: object())
+    monkeypatch.setattr(admin_deps, "AuthenticateAdminSession", _Auth)
+
+    scheduler = DataScheduler(settings, _Market())  # type: ignore[arg-type]
+    scheduler._jobs = [Job("members", time(16, 0), _noop)]
+    scheduler._running.add("members")
+
+    app = FastAPI()
+    app.include_router(admin_tasks_routes.router)
+    app.state.scheduler = scheduler
+    app.state.trading = SimpleNamespace(matcher=object())
+
+    @app.exception_handler(DomainError)
+    async def _domain_error(request, exc: DomainError) -> JSONResponse:
+        return JSONResponse(status_code=exc.http_status, content=api_error(exc))
+
+    app.dependency_overrides[get_session] = lambda: object()
+
+    response = TestClient(app).post(
+        "/api/v1/admin/tasks/members/run",
+        headers={
+            "cookie": f"{settings.admin_cookie_name}=tok",
+            "X-Admin-Request": "1",
+        },
+    )
+
+    assert response.status_code == 409
+    body = response.json()
+    assert body["code"] == 409
+    assert body["data"]["code"] == "system.task_running"
+    assert body["data"]["detail"]["name"] == "members"
+    assert "正在运行中" in body["data"]["message"]
+    # 被拒的手动触发不能把「第一条」的运行位清掉（run_now 在 add 之前抛）。
+    assert scheduler._running == {"members"}
