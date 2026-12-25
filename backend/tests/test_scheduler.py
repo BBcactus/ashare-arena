@@ -309,6 +309,54 @@ def test_lhb_job_is_configured_as_a_publish_window():
     assert lhb.until == time(20, 0)
 
 
+def test_sector_flow_job_is_configured_as_a_retry_window():
+    """补单#2：sector-flow 配成 15:40–17:00 每 5 分钟的续跑窗口。
+
+    全失败轮（skipped=fetch_failed）与部分未齐轮（budget+inserted>0）都靠这个
+    时窗收敛：窗口关（`_window_closed`）当天不再排——不是 20 秒一轮的死循环。
+    """
+    scheduler = DataScheduler(settings, _Market())  # type: ignore[arg-type]
+    flow = next(job for job in scheduler._jobs if job.name == "sector-flow")
+
+    assert flow.at == time(15, 40)
+    assert flow.every == 300.0
+    assert flow.until == time(17, 0)
+
+
+def test_all_fail_round_retries_in_window_and_closes():
+    """补单#2 机制证明：全失败续跑态在窗口内按 5 分钟节奏重试、窗口关即收敛。"""
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("flow")
+        return {"sector-flow": {"fact": {"skipped": "fetch_failed", "inserted": 0, "gap_count": 3}}}
+
+    scheduler = _scheduler()
+    scheduler._jobs = [
+        Job("sector-flow", time(15, 40), _run, every=300.0, until=time(17, 0))
+    ]
+
+    async def scenario() -> None:
+        assert await scheduler.tick(now=_at(15, 40)) == ["sector-flow"]
+        await asyncio.sleep(0.01)
+        assert scheduler._done.get("sector-flow") is None
+        # 20 秒一轮的普通 tick 被 5 分钟冷却挡住（不是整天每 20 秒重排）
+        assert await scheduler.tick(now=_at(15, 41)) == []
+        scheduler._last_run.pop("sector-flow", None)  # 模拟过了 5 分钟
+        assert await scheduler.tick(now=_at(15, 46)) == ["sector-flow"]
+        await asyncio.sleep(0.01)
+        # 窗口收尾轮跑完即封闭，当天不再排——有界收敛
+        scheduler._last_run.pop("sector-flow", None)
+        assert await scheduler.tick(now=_at(17, 0)) == ["sector-flow"]
+        await asyncio.sleep(0.01)
+        assert scheduler._window_closed.get("sector-flow") == date(2026, 11, 20)
+        scheduler._last_run.pop("sector-flow", None)
+        assert await scheduler.tick(now=_at(17, 30)) == []
+
+    asyncio.run(scenario())
+    assert calls == ["flow", "flow", "flow"]
+
+
 def test_window_job_polls_every_interval_until_close():
     """窗口内按间隔重试，20:00 收尾那一次跑过就不再触发。
 

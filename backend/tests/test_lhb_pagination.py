@@ -176,6 +176,29 @@ async def test_seat_report_total_failure_is_partial_not_fatal() -> None:
     assert set(batch.partial_reports) == {BUY_REPORT, SELL_REPORT}
 
 
+async def test_detail_report_second_page_exception_marks_partial() -> None:
+    """补单#3（P2）：明细报表第 2 页请求异常 = 未取尽，不再是穿到 SyncLhb 之外的异常。
+
+    旧实现只把 result=null / 触顶转 partial；第 1 页成功、第 2 页网络异常时
+    DataUnavailable 抛出：本批一行不落、partial 缺口不记，旧轮留下的「完整」状态
+    无人收口。修法在 `_lhb_rows` 页级收口（首页异常仍保持「未公布」语义抛穿）。
+    """
+    stub = _Stub()
+    stub.serve(DETAIL_REPORT, 1, [_detail_row(1)])
+    stub.total(DETAIL_REPORT, 2)
+    stub.serve(DETAIL_REPORT, 2, None)  # 第 2 页请求异常
+    stub.serve(BUY_REPORT, 1, [_seat_row("T1", "买一席位")])
+    stub.total(BUY_REPORT, 1)
+    stub.serve(SELL_REPORT, 1, [_seat_row("T1", "卖一席位")])
+    stub.total(SELL_REPORT, 1)
+
+    batch = await stub.adapter()._fetch_lhb_batch(TRADE_DATE)
+
+    assert len(batch.details) == 1  # 已取到的第 1 页保留
+    assert batch.partial_reports == (DETAIL_REPORT,)
+    assert not batch.complete
+
+
 async def test_unpublished_day_still_raises_and_list_entry_preserved() -> None:
     """回归：三报表皆空仍抛 DataUnavailable（「未公布」语义不变）；
     `get_lhb_detail` 继续返回 list（读侧形状不破坏）。"""

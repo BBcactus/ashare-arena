@@ -15,7 +15,7 @@ code_anchor: [backend/app, backend/alembic/versions]
 
 - 主键默认 `id bigint`（自增）；业务幂等键用 `UNIQUE`。
   **例外**：时序大表（`kline_daily` / `index_kline` / `quote_tick` / `quote_book` / `zt_pool` / `zb_pool` / `dt_pool` / `sprint_pool` / `auction_daily` / `sector_daily`）直接用业务唯一键做**复合主键**，不加 `id`——
-  `kline_daily` 单表 1800 万行级；`quote_tick` 按配置上限约 9.6 万行/天（`SNAPSHOT_MAX_SYMBOLS=200` × 30s × 4h；全市场理论值约 240 万行/天，口径与算法唯一定义在 `collection-schedule.md`「盘中行情快照采集」，本文与 `domain/snapshot.py` 只引用不另立数字——C 路线评审 F8）。多一个 `id` 代理主键就多养一棵同量级索引 + 每行 8 字节，纯浪费。事件流类（`event` / `audit_log` / `wake_queue` / `run_record`）保留 `id`，因为消费方按自增序做游标翻页。
+  `kline_daily` 单表 1800 万行级；`quote_tick` 按配置上限约 9.6 万行/天（`SNAPSHOT_MAX_SYMBOLS=200` × 30s × 4h；此为 30s 快照 collector-only 口径，不含可选 3s quote_stream——开启（默认关、≤50 只、硬顶 100）时最多另计约 48 万行/天，补单#5；全市场理论值约 240 万行/天，口径与算法唯一定义在 `collection-schedule.md`「盘中行情快照采集」，本文与 `domain/snapshot.py` 只引用不另立数字——C 路线评审 F8）。多一个 `id` 代理主键就多养一棵同量级索引 + 每行 8 字节，纯浪费。事件流类（`event` / `audit_log` / `wake_queue` / `run_record`）保留 `id`，因为消费方按自增序做游标翻页。
 - 时间戳 `timestamptz`；「事实时点」用 `as_of`、「入库时点」用 `ingested_at`（见 `time-semantics.md`）。
 - 金额 `Decimal(18,2)`（按分 ROUND_HALF_UP）；价格 `Decimal(10,3)`；数量 `int`（股）；比例 `Decimal(5,4)`（20% = 0.2000）。
   **涨跌幅 `change_pct` 一律存小数**（+9.99% → `0.0999`），不存百分数；数据源给的是百分数时先 ÷100。

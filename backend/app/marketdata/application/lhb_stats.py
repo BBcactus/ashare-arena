@@ -14,8 +14,10 @@ from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import replace
 from datetime import date, timedelta
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal
 
+from app.marketdata.domain.lhb_primary import abs_net
+from app.marketdata.domain.lhb_primary import select_primary_trade_id as _select_primary_trade_id
 from app.marketdata.domain.models import (
     LhbAliasProfileRow,
     LhbDetail,
@@ -174,37 +176,16 @@ def _ratio(numerator: Decimal | None, denominator: Decimal | None) -> Decimal | 
 
 
 def _abs_net(value: object) -> Decimal:
-    """任意形态的金额（Decimal / int / float / 数字串 / None）→ |Decimal|；不可解析按 0。
-
-    选择器三个消费方的 `net_buy` 形状不同（domain 对象是 Decimal、analysis 投影行是
-    Numeric、profile payload 是 `str(Decimal)`），判据必须先归一到同一数域再比大小。
-    """
-    if value is None:
-        return Decimal(0)
-    try:
-        return abs(Decimal(str(value)))
-    except (InvalidOperation, ValueError):
-        return Decimal(0)
+    return abs_net(value)
 
 
 def select_primary_trade_id(candidates: Iterable[tuple[str, object]]) -> str:
-    """同票同日多条 primary 记录时确定性选主记录的 `trade_id`（C 路线评审 F4）。
+    """转口 `app.marketdata.domain.lhb_primary.select_primary_trade_id`。
 
-    判据：|net_buy| 最大者优先；并列按 `trade_id` 升序取最小（空串最小）。派生
-    （`_primary_details`）、评分（`analysis.SqlCandidateSource.load`）、展示
-    （`GetStockProfile._find`）三处共用本函数——旧实现分别是「批内第一条」「折叠取
-    最大 trade_id」「取最小 trade_id」，同一份异常数据在派生/评分/详情页给出不同
-    净买额与原因，属确定性缺口。异常本身仍由 `primary_count_anomalies` / profile
-    notes 点名，这里不静默。空输入返回空串。
+    判据与消费方全景见 domain 模块 docstring（补单#4：适配器/本地快照等
+    infrastructure 读侧也必须用同一选择器，函数因此下沉到 domain）。
     """
-    best_key: tuple[Decimal, str] | None = None
-    best_id = ""
-    for trade_id, net_buy in candidates:
-        key = (-_abs_net(net_buy), str(trade_id))
-        if best_key is None or key < best_key:
-            best_key = key
-            best_id = str(trade_id)
-    return best_id
+    return _select_primary_trade_id(candidates)
 
 
 def _primary_details(details: Sequence[LhbDetail]) -> list[LhbDetail]:

@@ -635,18 +635,37 @@ class SyncSectorFlowHistory:
         written = await gather_cancel_siblings([one(code) for code in codes])
         total = sum(written)
         if total == 0:
-            return missing("；".join(gaps) or "无资金流数据", as_of=ingested_at)
+            # 补单#2（P1）：首轮全失败不再是纯 `missing()`（fact=None 时调度器解包
+            # 后看不见续跑态，`_done` 照写、当天不再自动补）。返回 fact+gap 并存：
+            # `ToolResult.ok = gap is None` 语义不变 → sync_runner 零写轮守卫仍记
+            # `(sector-flow)` 结构化缺口行；fact.skipped="fetch_failed" → 调度器按
+            # 作业时窗（15:40–17:00，每 5 分钟）续跑，窗口关自然收敛，不会 20s 死循环。
+            return ToolResult(
+                fact={
+                    "boards": len(codes),
+                    "rows": 0,
+                    "inserted": 0,
+                    "skipped": "fetch_failed",
+                    "trade_date": target.isoformat(),
+                    "gaps": gaps[:5],
+                    "gap_count": len(gaps),
+                    "stopped": None,
+                },
+                gap="；".join(gaps) or "无资金流数据",
+                evidence="东财 push2his fflow/daykline",
+                as_of=ingested_at,
+            )
         await self._repo.commit()
         return ok(
             {
                 "boards": len(codes),
                 "rows": total,
-                # F7（C 路线评审）：部分板块拉取失败（gaps 非空）时本轮**没干完**，
-                # 不能只把 gap 写进 fact 就返回 ok——调度器按 `stopped=="budget" 且
-                # inserted>0` 判「下一 tick 续跑」（日线回补同形态，见 scheduler
-                # `_needs_another_round`），下一轮只重取未落库板块（已回填的被 skip
-                # 过滤挡住），零进展时走 total==0 的 missing 分支自然收敛，不会
-                # 20s 死循环。全部板块成功时 stopped=None，当天记 done。
+                # F7（C 路线评审）+ 补单#2：部分板块失败（gaps 非空）时本轮**没干完**，
+                # 调度器按 `stopped=="budget" 且 inserted>0` 判续跑（日线回补同形态），
+                # 下一轮只重取未落库板块（已回填的被 skip 过滤挡住）；全失败轮
+                # （inserted=0）走上面的 `skipped="fetch_failed"` 分支。两种续跑态
+                # 都由作业时窗（15:40–17:00，每 5 分钟）收敛，窗口关当天不再排。
+                # 全部板块成功时 stopped=None，当天记 done。
                 "inserted": total,
                 "skipped": len(skipped),
                 "trade_date": target.isoformat(),

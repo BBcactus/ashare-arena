@@ -178,9 +178,11 @@ class QuoteTick(Base):
     """3 秒行情快照。`ts` 是 as_of；`etl_error` 标记采集异常（缺数据不当 0）。
 
     写入量最大的一张表。容量口径唯一定义在 `docs/collection-schedule.md`「盘中行情快照
-    采集」（评审 F8，本注释只引用）：30s 快照配置上限 `SNAPSHOT_MAX_SYMBOLS=200`
-    × 30s × 4h ≈ 9.6 万行/天，全市场理论上限 ≈ 240 万行/天；可选的 3s quote_stream
-    （`QUOTE_STREAM_ENABLED` 默认关、≤50 只）另计。主键 `(code, ts)` 兼作
+    采集」（评审 F8，本注释只引用）：30s 快照 **collector-only** 配置上限
+    `SNAPSHOT_MAX_SYMBOLS=200` × 30s × 4h ≈ 9.6 万行/天，全市场理论上限 ≈ 240 万行/天；
+    该 9.6 万不含另一个写入方——可选的 3s quote_stream（`QUOTE_STREAM_ENABLED` 默认关，
+    `QUOTE_STREAM_MAX_SYMBOLS` 默认 50、硬顶 100）开启时最多另计
+    100 × (4h/3s) ≈ 48 万行/天（补单#5，别把 9.6 万当整表上限）。主键 `(code, ts)` 兼作
     「单票最新/序列」索引，另留一个 `ts` 索引给「某一时刻全市场截面」。
     """
 

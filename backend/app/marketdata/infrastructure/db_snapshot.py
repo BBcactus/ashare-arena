@@ -17,6 +17,7 @@ from decimal import Decimal
 
 from sqlalchemy import func, select
 
+from app.marketdata.domain.lhb_primary import select_primary_trade_id
 from app.marketdata.domain.models import (
     DragonTiger,
     DtStock,
@@ -354,25 +355,36 @@ class DbSnapshotAdapter:
                 "20:00 仍没有才算缺失）"
             )
         inst_names = _inst_seat_names(seats)
-        merged: dict[str, DragonTiger] = {}
+        # 补单#4（P2）：同票多榜记录折叠走共享选择器（|净额| 降序 + trade_id 升序），
+        # 合并键过 `_norm_code`——旧写法用 raw `item.code` 建键 + 严格 `abs >`，
+        # 混写日拆双行、等绝对净额时结果取决于 DB 返回序，与派生/评分/画像不同条。
+        grouped: dict[str, list] = {}
         for record in records:
-            key = (_norm_code(record.code), record.trade_id or "")
-            item = DragonTiger(
-                code=record.code,
-                name=record.name or record.code,
-                trade_date=trade_date,
-                net_buy=record.net_buy or Decimal(0),
-                buy_inst=inst_names.get((*key, "buy"), ()),
-                sell_inst=inst_names.get((*key, "sell"), ()),
-                reason=record.reason or "",
-                as_of=_cn_at(trade_date, time(16, 0)),
-                ingested_at=record.ingested_at,
-                source="db",
+            grouped.setdefault(_norm_code(record.code), []).append(record)
+        out: list[DragonTiger] = []
+        for rows_in_group in grouped.values():
+            chosen_id = select_primary_trade_id(
+                (record.trade_id or "", record.net_buy) for record in rows_in_group
             )
-            prev = merged.get(item.code)
-            if prev is None or abs(item.net_buy) > abs(prev.net_buy):
-                merged[item.code] = item
-        return list(merged.values())
+            record = next(
+                r for r in rows_in_group if (r.trade_id or "") == chosen_id
+            )
+            key = (_norm_code(record.code), record.trade_id or "")
+            out.append(
+                DragonTiger(
+                    code=record.code,
+                    name=record.name or record.code,
+                    trade_date=trade_date,
+                    net_buy=record.net_buy or Decimal(0),
+                    buy_inst=inst_names.get((*key, "buy"), ()),
+                    sell_inst=inst_names.get((*key, "sell"), ()),
+                    reason=record.reason or "",
+                    as_of=_cn_at(trade_date, time(16, 0)),
+                    ingested_at=record.ingested_at,
+                    source="db",
+                )
+            )
+        return out
 
     async def get_sector_flow(self, kind: str = "industry") -> list[SectorFlow]:
         """板块资金流 + 水位：两张表可能停在不同的交易日。

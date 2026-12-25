@@ -18,7 +18,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 
 > **例外（`Job.trading_day_only=False`）**：`overseas` 跟的是美/亚/欧的日历，A 股休市它照常收盘，所以非交易日也跑。2026-11-27（美股感恩节后**半日市**）收盘在北京 11-28 02:00，被 A 股日历拦到周一 16:20 才入库，整个周末「外盘」卡片停在 11-25（亚欧已是 11-27）。`event-delivery-purge`（04:14）与 `sector-snapshot-purge`（04:16）同样按自然日每天跑（投递账本 / 历史快照不依赖交易日历，假期也有过期行要清；保留天数按自然日回推）。两处清理单轮循环到无到期行为止、没有批数上限（P3-7）：首次上线前先估算待删量，低峰/手工预跑并观察 `task_run`，避免大清理跨开盘占用调度槽；`event_delivery` 清理后旧事件管理端 replay 不重建账本行（P3-8，见 `docs/data-model.md`），`sector_member_snapshot` 「整日」只看 batch 元数据、孤儿明细不清理（P3-9）。其余日任务（三池/日线/龙虎榜/两融/新鲜度守卫）仍只在 A 股交易日跑。
 
-> 「当天最多跑一次」有两个例外，由 `_needs_another_round(fact)` 判定（`_run` 先把 `run_sync` 的 `{label: to_dict()}` 包装经 `_fact_of(result, job.name)` 解包再喂判据——旧版直接把包装 dict 传进去，顶层没有 `stopped`/`skipped`，lhb/sector-flow 的续跑形态全部不可见、首轮即记 done，C 片第 2 轮 G-0 修复；启动恢复 `_completed_in_history` 一直是解包口径，两边从此一致）、**不记 `_done`**，下一个 tick（20s 后）接着跑：`result.stopped == "budget"` 且本轮 `inserted > 0`（单轮预算用尽，还有 `pending` 没补完；板块资金流回填 `sector-flow` 部分板块失败也回此形态——下一轮只重取未落库板块，某轮零进展时走 `missing` 分支自然收敛，不会 20s 死循环，C 路线评审 F7），以及 `result.skipped in {"empty", "fetch_failed", "invalid_rows"}`（源站瞬时不可用，或本轮抓回来全是脏行/非法代码）。两者都会自然收敛：日线补完 `stopped` 变 `None`；竞价窗口 09:25–09:31 一关就停止续跑——当天已有 `auction_daily` 行**且无未收口 partial 缺口行**时返回 `outside_auction_window`（非续跑态），仍无行则返回 `window_missed`（带 `failure`，调度器把该轮 `task_run` 记 `error` 并记 `_done`、不再重试，同时落竞价缺口）；已有行但仍有未收口 partial 行时同样按 `window_missed` + `failure` 末态点名，不把半页落库当采齐（C 路线评审 F3）。否则「报 ok 但空跑」和「15 分钟只补了 800 只」都会被当成「今天跑完了」。
+> 「当天最多跑一次」有两个例外，由 `_needs_another_round(fact)` 判定（`_run` 先把 `run_sync` 的 `{label: to_dict()}` 包装经 `_fact_of(result, job.name)` 解包再喂判据——旧版直接把包装 dict 传进去，顶层没有 `stopped`/`skipped`，lhb/sector-flow 的续跑形态全部不可见、首轮即记 done，C 片第 2 轮 G-0 修复；启动恢复 `_completed_in_history` 一直是解包口径，两边从此一致）、**不记 `_done`**，下一个 tick（20s 后）接着跑：`result.stopped == "budget"` 且本轮 `inserted > 0`（单轮预算用尽，还有 `pending` 没补完；板块资金流回填 `sector-flow` 部分板块失败也回此形态——下一轮只重取未落库板块），以及 `result.skipped in {"empty", "fetch_failed", "invalid_rows"}`（源站瞬时不可用，或本轮抓回来全是脏行/非法代码；`sector-flow` **首轮全失败**同样回 `skipped="fetch_failed"`——旧形态返回 `missing`→fact=None 判据不可见、当天直接记 done 不再重试，C 片第 2 轮补单#2，缺口行照记不受影响：`ToolResult` 允许 fact 与 gap 共存）。续跑都受各 job 自身时窗收口、不会 20s 死循环：`sector-flow` 15:40–17:00 每 5 分钟重试、过 17:00 关窗不再续（补单#2）；日线补完 `stopped` 变 `None`；竞价窗口 09:25–09:31 一关就停止续跑——当天已有 `auction_daily` 行**且无未收口 partial 缺口行**时返回 `outside_auction_window`（非续跑态），仍无行则返回 `window_missed`（带 `failure`，调度器把该轮 `task_run` 记 `error` 并记 `_done`、不再重试，同时落竞价缺口）；已有行但仍有未收口 partial 行时同样按 `window_missed` + `failure` 末态点名，不把半页落库当采齐（C 路线评审 F3）。否则「报 ok 但空跑」和「15 分钟只补了 800 只」都会被当成「今天跑完了」。
 
 | 时点 | 任务 | 落库表 |
 |---|---|---|
@@ -46,7 +46,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 15:30 | `index` 指数日线（6 条，增量 upsert） | `index_kline` |
 | 15:35 | `contest-bust-scan` 爆仓巡检：全部未结算赛事中 `phase == running` 的都扫（无 200 场截窗），按榜单同口径标出局并发 `contest.eliminated`（净值每场一次 `snapshots_bulk`，与榜单同一原语），回执带 `scanned_contests` / `unsettled_total` | `contest_entry` / `event` |
 | 15:35 | `candidate-score` 龙头候选池打分（analysis，读涨停池/情绪/资金流/题材，覆盖写） | `candidates` |
-| 15:40 | `sector-flow` 板块资金流历史 | `sector_flow_daily` |
+| 15:40 | `sector-flow` 板块资金流历史（首轮全失败回 `skipped="fetch_failed"` 续跑态，15:40–17:00 每 5 分钟重试、过 17:00 关窗，C 片补单#2） | `sector_flow_daily` |
 | 15:45 | `sector-flow-recon` 本地板块资金 vs 上游影子对拍（只读三张表 + 写摘要）；开关走 `collection.sector_flow_recon.enabled`（默认开），时点走 `collection.sector_flow_recon.at`（`at_min=15:40`，不能早于上游落库） | `sector_flow_recon` |
 | 16:00（**每周一次，本周未成功时补跑**） | `members` 板块成分股 | `sector_member` |
 | 17:00–20:00（每 5 分钟） | `lhb` 龙虎榜 + 席位 + 派生统计（当天**完整**落库即停：三报表均翻页取尽、且无未收口 partial 缺口；任一报表没取尽时 fact `skipped="fetch_failed"` 续跑并在 `market_data_gap` 记 `(data_point="lhb", code="partial")`，补齐后收口——C 路线评审 F1，旧版只取第一页且「任一行即已落库」会把半张榜当完整） | `lhb_record` / `lhb_seat` / `lhb_org` / `lhb_*_stat` |
@@ -232,12 +232,15 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 缺数据 | 缺行情记 `quote_missing`；缺五档 / 五档源整体失败只落 tick，记 `depth_batch_failed` / `depth_source_unavailable`；腾讯 0.00/0 占位档截断后写 NULL | 缺档不写 0、不伪造五档（缺数据不当 0） |
 | 截断审计 | 因上限未采的标的记 `snapshot:dropped:N` | 「为什么没采某只」可追 |
 
-> **容量口径唯一来源（C 路线评审 F8）**：本节数字——全市场理论值 ≈240 万 tick/天、
-> 60 万 book/天（5000+ 只 × 30s × 4h），配置上限 tick 200 × 30s × 4h ≈ 9.6 万行/天、
-> book 50 只 ≈ 2.4 万行/天——即 `quote_tick`/`quote_book` 日增量在 `docs/data-model.md`
-> 「约定」、`backend/app/marketdata/domain/snapshot.py` 模块 docstring 与本表三处共用的
-> 口径。改算法或数字只改这里，其余两处只引用、不另立数字（历史上 data-model 曾写
-> 「每天 500 万行」与另两处矛盾，已按本口径统一）。
+> **容量口径唯一来源（C 路线评审 F8；范围限 collector，补单#5）**：本节数字——全市场
+> 理论值 ≈240 万 tick/天、60 万 book/天（5000+ 只 × 30s × 4h），配置上限 tick
+> 200 × 30s × 4h ≈ 9.6 万行/天、book 50 只 ≈ 2.4 万行/天——即 30s 快照 collector 的
+> `quote_tick`/`quote_book` 日增量在 `docs/data-model.md`「约定」、
+> `backend/app/marketdata/domain/snapshot.py` 模块 docstring 与本表三处共用的口径。
+> **9.6 万是 collector-only，不是整表上限**：另一写入方 3s quote_stream
+> （`QUOTE_STREAM_ENABLED` 默认关，`QUOTE_STREAM_MAX_SYMBOLS` 默认 50、硬顶 100）
+> 开启时最多另计 100 × (4h/3s) ≈ 48 万行/天。改 collector 算法或数字只改这里，其余两处
+> 只引用、不另立数字（历史上 data-model 曾写「每天 500 万行」与另两处矛盾，已按本口径统一）。
 
 - 旧链路（`v2/collector.py`）的 3 秒全量采集与 `collector_lease` 单实例锁**没有**迁移过来：当前是单进程 `DataScheduler`，无多实例竞争；若将来多实例部署，需补 `pg_try_advisory_lock('quote-snapshot')`。
 - 旧约定「09:25–09:31:30 竞价静默让位」在本项目由竞价采集任务（见下节）承接：snapshot 从 09:30 连续竞价起采，竞价任务只在 09:25–09:31 的 5 分钟窗口内跑一次，两者不抢同一份上游（snapshot 走腾讯五档 + 东财快照，竞价走东财全市场 clist）。

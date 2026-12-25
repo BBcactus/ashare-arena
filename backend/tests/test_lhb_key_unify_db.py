@@ -133,6 +133,7 @@ async def _cleanup() -> None:
             orm.LhbMarketStat,
             orm.EmotionDaily,
             orm.ZtPool,
+            orm.StockFlow,
             orm.MarketDataGap,
         ):
             await session.execute(
@@ -258,6 +259,69 @@ def test_profile_matches_mixed_forms_and_selects_same_primary():
     assert any("非主榜口径" in note for note in result2.fact.get("notes") or []), (
         "单条非 primary 行未记 note，与评分/筛选「非 primary-only 不算已发布」口径"
         "分歧且无提示（C 片第 2 轮 G-6）"
+    )
+
+
+async def test_flows_fold_deterministic_and_warned(caplog):
+    """补单#1（P1）：flows 混写双行折叠必须确定（raw code 升序首行）且 warning 点名。
+
+    旧形态 dict 推导 + 无 order_by：同归一键后读行覆盖先读行，取值随 DB 返回序
+    漂移且全程静默——「miss 后静默 0」换成了「静默合并」。两种插入序各跑一遍，
+    命中行必须一致（"600000" < "sh600000" 字典序），并断言 warning 点名。
+    """
+    import logging
+
+    await _require_db()
+    nets = {"600000": Decimal(111), "sh600000": Decimal(222)}
+    for first_raw, second_raw in (("600000", "sh600000"), ("sh600000", "600000")):
+        await _cleanup()
+        await _seed(
+            orm.EmotionDaily(trade_date=D5, max_board=2),
+            orm.ZtPool(code="600000", trade_date=D5, name="浦发银行", limit_days=1),
+            orm.StockFlow(
+                code=first_raw, trade_date=D5,
+                main_net=nets[first_raw], main_pct=Decimal("0.11"),
+            ),
+            orm.StockFlow(
+                code=second_raw, trade_date=D5,
+                main_net=nets[second_raw], main_pct=Decimal("0.22"),
+            ),
+        )
+        with caplog.at_level(logging.WARNING, logger="app.analysis.infrastructure.repository"):
+            async with session_scope() as session:
+                source = await SqlCandidateSource(session).load(D5)
+        assert source is not None
+        row = next(r for r in source.rows if r["code"] == "600000")
+        assert row["main_net"] == Decimal(111), (
+            f"插入序 {first_raw}→{second_raw} 下折叠结果漂移（注入回旧 dict 推导无 "
+            "order_by 时此断言红）"
+        )
+        assert any("归一键混写冲突" in rec.getMessage() for rec in caplog.records), (
+            "混写冲突未 warning 点名"
+        )
+    await _cleanup()
+
+
+async def test_dragon_tiger_tie_uses_shared_selector():
+    """补单#4（P2）：dragon-tiger 读侧等绝对净额 → 与派生/评分同判据取 trade_id 最小。
+
+    旧写法 `abs >` 严格大于、后到者不赢：等 |净额| 时留第一条（DB 返回序），与
+    `select_primary_trade_id`（并列取 trade_id 升序）可能不同条。
+    """
+    await _require_db()
+    await _cleanup()
+    await _seed(
+        _record(D5, "B", "600000", 500),
+        _record(D5, "A", "600000", -500),
+    )
+    try:
+        adapter = DbSnapshotAdapter(session_scope)
+        rows = await adapter.get_dragon_tiger(D5)
+    finally:
+        await _cleanup()
+    assert len(rows) == 1
+    assert Decimal(str(rows[0].net_buy)) == Decimal(-500), (
+        "等 |净额| 未按 trade_id 升序择一（注入回旧 abs> 折叠时此断言红）"
     )
 
 

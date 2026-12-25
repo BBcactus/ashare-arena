@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from app.marketdata.domain import index_catalog
+from app.marketdata.domain.lhb_primary import select_primary_trade_id
 from app.marketdata.domain.models import (
     DailyBar,
     Depth,
@@ -1706,13 +1707,19 @@ class EastmoneyAdapter:
         rows = result.get("data") or []
         as_of = snapshot_as_of(trade_date, dt_time(16, 0))
         ingested = now_utc()
-        merged: dict[str, DragonTiger] = {}
+        merged: dict[str, list[tuple[str, DragonTiger]]] = {}
         for row in rows:
             item = self.parse_dragon_tiger(row, trade_date=trade_date, as_of=as_of, ingested_at=ingested)
-            prev = merged.get(item.code)
-            if prev is None or abs(item.net_buy) > abs(prev.net_buy):
-                merged[item.code] = item
-        return list(merged.values())
+            merged.setdefault(item.code, []).append(
+                (str(row.get("TRADE_ID") or "").strip(), item)
+            )
+        # 补单#4：同票多榜记录折叠走共享选择器（|净额| 降序 + trade_id 升序），
+        # 不再「严格 abs > 后到者赢」——等绝对净额时旧写法取决于上游返回序。
+        out: list[DragonTiger] = []
+        for group in merged.values():
+            chosen = select_primary_trade_id((tid, it.net_buy) for tid, it in group)
+            out.append(next(it for tid, it in group if tid == chosen))
+        return out
 
     async def get_lhb_detail(self, trade_date: date) -> list[LhbDetail]:
         """龙虎榜明细 + 买卖前五席位（3 张报表：明细 / 买入席位 / 卖出席位）。
@@ -1744,19 +1751,33 @@ class EastmoneyAdapter:
         rows: list[dict] = []
         total: int | None = None
         for page in range(1, LHB_MAX_PAGES + 1):
-            payload = await self._get_json(
-                f"{self._datacenter}/api/data/v1/get",
-                {
-                    "reportName": report,
-                    "columns": columns,
-                    "filter": f"(TRADE_DATE='{trade_date.isoformat()}')",
-                    "pageNumber": str(page),
-                    "pageSize": str(LHB_PAGE_SIZE),
-                    "source": "WEB",
-                    "client": "WEB",
-                },
-                endpoint=f"datacenter/{report}",
-            )
+            try:
+                payload = await self._get_json(
+                    f"{self._datacenter}/api/data/v1/get",
+                    {
+                        "reportName": report,
+                        "columns": columns,
+                        "filter": f"(TRADE_DATE='{trade_date.isoformat()}')",
+                        "pageNumber": str(page),
+                        "pageSize": str(LHB_PAGE_SIZE),
+                        "source": "WEB",
+                        "client": "WEB",
+                    },
+                    endpoint=f"datacenter/{report}",
+                )
+            except DataUnavailable:
+                # 补单#3（P2）：第 2 页起请求异常同样是「没取尽」——旧实现只在
+                # result=null / 触顶时判 partial，第 1 页成功、第 2 页网络异常时
+                # 异常穿到 SyncLhb 之外：本批一行不落、partial 缺口不记，旧轮
+                # 留下的「完整」状态无人收口。首页异常保持「未公布/源不可用」
+                # 语义抛穿（调用方据此记 empty，不是 partial）。
+                if page == 1:
+                    raise
+                logger.warning(
+                    "lhb 报表 %s %s 第 %s 页请求异常，按未取尽处理（已取 %s 行）",
+                    report, trade_date, page, len(rows),
+                )
+                return rows, False
             result = (payload or {}).get("result")
             if result is None:
                 if page == 1:
@@ -1859,13 +1880,16 @@ class EastmoneyAdapter:
                     ingested_at=ingested,
                 )
             )
-        # 一只股票可能因多个原因各上一条榜，标出 |净额| 最大的那条作 primary
-        best: dict[str, LhbDetail] = {}
+        # 一只股票可能因多个原因各上一条榜，标主记录走共享确定性选择器
+        # （|净额| 降序 + trade_id 升序，补单#4）——旧 `abs >` 后到者赢，等绝对
+        # 净额时结果取决于批内顺序，与派生/评分/画像可能选不同一条。
+        grouped_items: dict[str, list[LhbDetail]] = {}
         for item in items:
-            prev = best.get(item.code)
-            if prev is None or abs(item.net_buy) > abs(prev.net_buy):
-                best[item.code] = item
-        primary_ids = {item.trade_id for item in best.values()}
+            grouped_items.setdefault(item.code, []).append(item)
+        primary_ids = {
+            select_primary_trade_id((i.trade_id, i.net_buy) for i in group)
+            for group in grouped_items.values()
+        }
         return LhbBatch(
             details=tuple(
                 replace(item, is_primary=item.trade_id in primary_ids) for item in items

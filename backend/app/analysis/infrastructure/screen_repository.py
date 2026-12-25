@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import date, datetime
@@ -144,6 +145,8 @@ _DT_POOL = table(
     column("code", TEXT),
     column("trade_date", Date),
 )
+logger = logging.getLogger(__name__)
+
 _LHB_RECORD = table(
     "lhb_record",
     column("trade_date", Date),
@@ -1422,11 +1425,24 @@ async def _load_lhb(
         ).all()
         # 同票同日 ≥2 条 primary（数据异常）与派生/评分/展示同一判据折叠
         # （`select_primary_trade_id`：|净额| 降序 + trade_id 升序，C 路线评审 F4），
-        # 不再「批内留第一条」。
+        # 不再「批内留第一条」。补单#1（P1）口径：择一虽确定，冲突仍必须点名——
+        # 混写/重复 primary 日的净额取值差异要能在日志里查到，不静默合并。
         grouped: dict[tuple[str, date], list] = {}
         for record in records:
             grouped.setdefault((normalize_code(record.code), record.trade_date), []).append(
                 record
+            )
+        conflicts = [
+            (code, day) for (code, day), rows in grouped.items() if len(rows) > 1
+        ]
+        if conflicts:
+            logger.warning(
+                "lhb 筛选侧同归一键多条 primary %s..%s：%d 个（|净额| 降序 + trade_id "
+                "升序取一，其余被折叠）：%s",
+                first,
+                last,
+                len(conflicts),
+                "、".join(f"{code}@{day}" for code, day in conflicts[:10]),
             )
         for (code, day), rows in grouped.items():
             chosen_id = select_primary_trade_id(

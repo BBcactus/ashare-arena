@@ -1,6 +1,7 @@
 """analysis 域仓储：读 marketdata 事实 + 读写 `candidates`。"""
 from __future__ import annotations
 
+import logging
 from datetime import date, datetime
 from typing import Any
 
@@ -191,6 +192,39 @@ def _norm_code(code: str | None) -> str:
         return code
 
 
+logger = logging.getLogger(__name__)
+
+
+def _fold_by_norm(rows: list, *, label: str, trade_date: date) -> dict[str, Any]:
+    """按归一 code 折叠读侧行，**确定性择一并点名冲突**（C 片第 2 轮补单#1，P1）。
+
+    旧形态 `{_norm_code(row.code): row for ...}` 在混写日（同票 `600000` /
+    `sh600000` 两行业务列不同）由 dict 覆盖语义决定结果——「最后读到的那条」赢，
+    而查询没有 order_by，DB 返回序不保证，评分/筛选可能日间漂移到不同行且全程
+    静默。规则：调用方查询必须带 `order_by(<表>.c.code.asc())`，同归一键保留
+    **raw code 字典序最小**的首行（确定、可复现），冲突键计数并 warning 点名，
+    让「静默合并」变成「可见的已定择一」。
+    """
+    out: dict[str, Any] = {}
+    dup: list[str] = []
+    for row in rows:
+        key = _norm_code(row.code)
+        if key in out:
+            if key not in dup:
+                dup.append(key)
+            continue
+        out[key] = row
+    if dup:
+        logger.warning(
+            "读侧 %s %s 归一键混写冲突 %d 个（按 raw code 升序保留首行，业务值差异被折叠）：%s",
+            label,
+            trade_date,
+            len(dup),
+            "、".join(dup[:10]),
+        )
+    return out
+
+
 def _lhb_block(record: Any, stat: Any, *, published: bool) -> dict[str, Any] | None:
     """装配单票 LHB 块，三态与 ``score_lhb`` 的契约一致（不 import 对方 ORM，只碰投影行）。
 
@@ -236,30 +270,48 @@ class SqlCandidateSource:
         if not pool:
             return None
 
-        flows = {
-            _norm_code(row.code): row
-            for row in (
-                await self._session.execute(
-                    select(_STOCK_FLOW).where(_STOCK_FLOW.c.trade_date == trade_date)
-                )
-            ).all()
-        }
-        themes = {
-            _norm_code(row.code): row
-            for row in (
-                await self._session.execute(
-                    select(_STOCK_THEME).where(_STOCK_THEME.c.trade_date == trade_date)
-                )
-            ).all()
-        }
-        lhbs = {
-            _norm_code(row.code): row
-            for row in (
-                await self._session.execute(
-                    select(_LHB_STOCK_STAT).where(_LHB_STOCK_STAT.c.trade_date == trade_date)
-                )
-            ).all()
-        }
+        # 补单#1（P1）：flows/themes/lhbs 折叠确定性 + 冲突点名——`order_by(code)`
+        # 后按 raw code 升序保留首行（规则见 `_fold_by_norm`），不再由 DB 返回序
+        # 决定「谁覆盖谁」，混写冲突不再静默。
+        flows = _fold_by_norm(
+            list(
+                (
+                    await self._session.execute(
+                        select(_STOCK_FLOW)
+                        .where(_STOCK_FLOW.c.trade_date == trade_date)
+                        .order_by(_STOCK_FLOW.c.code.asc())
+                    )
+                ).all()
+            ),
+            label="stock_flow",
+            trade_date=trade_date,
+        )
+        themes = _fold_by_norm(
+            list(
+                (
+                    await self._session.execute(
+                        select(_STOCK_THEME)
+                        .where(_STOCK_THEME.c.trade_date == trade_date)
+                        .order_by(_STOCK_THEME.c.code.asc())
+                    )
+                ).all()
+            ),
+            label="stock_theme",
+            trade_date=trade_date,
+        )
+        lhbs = _fold_by_norm(
+            list(
+                (
+                    await self._session.execute(
+                        select(_LHB_STOCK_STAT)
+                        .where(_LHB_STOCK_STAT.c.trade_date == trade_date)
+                        .order_by(_LHB_STOCK_STAT.c.code.asc())
+                    )
+                ).all()
+            ),
+            label="lhb_stock_stat",
+            trade_date=trade_date,
+        )
         # 读侧键口径（C 路线评审 F2/F4）：`lhb_record.code` 按原样存（raw 写入口不动），
         # 这里统一过 `normalize_code` 再入 dict；同票同日 ≥2 条 primary 的异常日不再
         # 「折叠取最大 trade_id」，改用与派生/展示同一个 `select_primary_trade_id`

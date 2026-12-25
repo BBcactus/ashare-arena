@@ -176,12 +176,25 @@ async def test_sector_flow_history_partial_failure_is_recognized_as_open_round()
 
 @pytest.mark.asyncio
 async def test_sector_flow_history_reports_gap_when_all_fail():
+    """补单#2（P1）：首轮全失败返回 fact+gap 并存的 fetch_failed 形态。
+
+    旧形态 `missing()`（fact=None）让调度器解包后仍判「本轮干完」→ `_done` 照写、
+    当天不再补。新形态 fact 带 `skipped="fetch_failed"`（可续跑）与 gap 文案（
+    `ToolResult.ok = gap is None` 不变 → sync_runner 零写轮守卫继续记结构化缺口行）。
+    收敛由作业时窗（15:40–17:00, every=300）保证，见 test_scheduler 窗口用例。
+    """
+    from app.system.application.scheduler import _needs_another_round
+
     repo = _Repo(["BK0475"])
     port = _SnapPort(fail_boards={"BK0475"})
     result = await SyncSectorFlowHistory(port, repo).execute()
-    assert result.fact is None
+    assert not result.ok  # gap 非空仍是不 ok（零写轮缺口行判定依赖）
+    assert result.fact is not None
+    assert result.fact["skipped"] == "fetch_failed"
+    assert result.fact["gap_count"] == 1
     assert "BK0475" in result.gap
     assert repo.commits == 0
+    assert _needs_another_round(result.fact) is True
 
 
 @pytest.mark.asyncio

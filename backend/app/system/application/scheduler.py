@@ -1181,7 +1181,12 @@ class DataScheduler:
             # 选股指标物化：日线 15:30 定格后 2 分钟落 fact_indicator_daily，
             # screen 的 P1 字段（ma/vol_mult/box_*/rank_*）只读它，不在查询时扫窗口。
             Job("indicator", time(15, 32), _indicator),
-            Job("sector-flow", time(15, 40), _sector_flow),
+            # 补单#2（C 片第 2 轮）：15:40 起每 5 分钟、17:00 关窗。全失败轮
+            # （fact.skipped=fetch_failed）与部分未齐轮（budget+inserted>0）在窗内
+            # 续跑补齐，窗口收尾即 `_window_closed` 收敛；完整落库当天记 done 提前
+            # 退出。没有时窗时 `skipped` 续跑态会变成全天每 20 秒重排（调度器对
+            # 无 every/until 的日任务不记 done 就下 tick 重跑）。
+            Job("sector-flow", time(15, 40), _sector_flow, every=300.0, until=time(17, 0)),
             # 板块成分是「当前状态」快照，变化很慢：每个自然周成功一次即可。
             # 本周尚无成功记录时任一交易日 16:00 之后都可补跑，成功后本周不再跑；
             # 避免每天抓 1000+ 个板块；`pool-flow` 其余交易日继续用已有成分聚合。

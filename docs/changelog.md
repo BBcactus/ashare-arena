@@ -12,6 +12,18 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
 
+### ✅ 已落地：C 路线第 2 轮补单——静默合并点名、全失败窗口续跑、明细异常转 partial、快照选主统一、容量口径限定（PR #472 补单#1~#6，2026-12-25）
+
+- **补单#1（新 P1）读侧归一键折叠确定性与点名（`analysis/infrastructure/repository.py`）**：`SqlCandidateSource.load` 的 flows/themes/lhbs 三处 `{_norm_code(row.code): row for ...}` 静默覆盖改为共享 `_fold_by_norm`——查询显式 `order_by(<表>.c.code.asc())`、同归一键保留 raw code 字典序最小首行（确定、可复现），冲突键计数并 `logger.warning` 点名（最多列 10 个键）；`screen_repository._load_lhb` 折叠同步补冲突计数 warning。旧形态无 order_by 时「最后读到的那条」赢，评分/筛选可日间漂移且全程静默——「miss 后静默 0」不能换成「静默合并」。用例 `test_flows_fold_deterministic_and_warned`：同票 `600000`/`sh600000` 双行不同净额两种插入序各跑一遍，断言折叠恒取 "600000" 行且 warning 点名；注入回旧 dict 推导即红。
+- **补单#2（新 P1）sector-flow 首轮全失败改续跑态 + 时窗收口（`marketdata/application/sync.py`、`system/application/scheduler.py`）**：`SyncSectorFlowHistory` 全失败轮旧返回 `missing()`→fact=None，调度器判据不可见、当天直接记 done 不再重试（缺口行仍由零写轮守卫落库）。改为返回 `skipped="fetch_failed"` 的可续跑 fact（`ToolResult` fact 与 gap 可共存，`ok = gap is None`，gap 文案与零写轮守卫行为不变），并把 `sector-flow` job 从单时点改为 15:40 起每 5 分钟、`until=17:00` 窗口——收敛由 job 自身时窗保证，不会全天 20s 循环；成功分支注释同步去掉误导性的「missing 分支自然收敛」。用例 `test_sector_flow_history_reports_gap_when_all_fail`（改写：not ok、fact 在、`skipped=="fetch_failed"`、`_needs_another_round` True、缺口计数照报）+ `test_sector_flow_job_is_configured_as_a_retry_window` + `test_all_fail_round_retries_in_window_and_closes`（冷却挡住 15:41、模拟过 5 分钟再跑、17:00 收尾尝试后 `_window_closed`、全天恰好 3 轮）。
+- **补单#3（P2）明细报表页级异常转 partial（`marketdata/infrastructure/eastmoney.py` `_lhb_rows`）**：逐页请求包 `except DataUnavailable`——第 1 页异常保持「未公布/源不可用」语义抛穿（调用方记 empty），第 2 页起异常=未取尽，已取页保留并返回 `(rows, False)` 进 `partial_reports`。旧实现只在 result=null/触顶判 partial，明细第 2 页网络异常直接穿到 `SyncLhb` 之外：本批一行不落、partial 缺口不记，旧轮「完整」状态无人收口。用例 `test_detail_report_second_page_exception_marks_partial`（注入回抛穿即红）。
+- **补单#4（P2）dragon-tiger 读侧选主统一（新 `marketdata/domain/lhb_primary.py`）**：`abs_net`/`select_primary_trade_id`（|净额| 降序 + trade_id 升序）从 `application/lhb_stats` 上提到 domain 层（infra 读侧 import application 会反依赖分层；lhb_stats 保留原签名 re-export，六个消费方口径同源），`eastmoney.get_dragon_tiger`/`_fetch_lhb_batch` 与 `db_snapshot.get_dragon_tiger` 三处改用该选择器；`db_snapshot` 同时把合并键从裸 `item.code` 改为 `_norm_code`，等 |净额| tie 不再取决于 DB 返回序。用例 `test_dragon_tiger_tie_uses_shared_selector`：同票两条 |净额| 相等 trade_id 不同，断言恒取 trade_id 升序者；注入回旧 `abs>` 严格大于即红。
+- **补单#5（P2）容量口径限定 collector-only**：`quote_tick`「≈9.6 万行/天」是 30s 快照 collector 口径而非整表上限——可选 3s quote_stream（`QUOTE_STREAM_ENABLED` 默认关、`QUOTE_STREAM_MAX_SYMBOLS` 默认 50 硬顶 100）开启时最多另计 100×(4h/3s) ≈ 48 万行/天。`collection-schedule.md` 容量引注块改为「容量口径唯一来源（范围限 collector）」并补 stream 另计数字，`data-model.md` 约定段与 `models.py` `QuoteTick` docstring 同步限定；两处仍只引用不另立口径定义。
+- **补单#6（PR 描述口径）**：F1 的 P1 依据改写「静态可造成缺行的完整性风险」（调度器不续跑 + screen 不读 partial 两个源码反例支撑），不写「真库已实盘复现」——测试库为空，真库影响面只能记「未能核实」；`alembic check` 合并态 rc 自行实测照贴，不引用协调端快照。
+- **文档同步**：`collection-schedule.md` 续跑例外段重写（G-0 解包 + 补单#2 全失败续跑态 + sector-flow 时窗收敛 + 缺口行共存说明）、调度表 `sector-flow` 行标窗口；`roadmap.md` 三·六 第 11 条②改写为「已修复 + 残余仅为全天失败末态 task_run 不标 error」。
+- **验证**：隔离库 `arena_histc7f3c2`（容器 `/tmp/arena-docker.sh`）`test_lhb_key_unify_db.py` + `test_lhb_pagination.py` + `test_sync_usecases.py` + `test_scheduler.py` 107 passed；三条新用例各自做过注入回旧形态的红/绿往返（`/tmp/bd1_red.log`、`/tmp/bd3_red.log`、`/tmp/bd4_red.log`）。
+
+
 ### ✅ 已落地：全量测试静态契约回归修复（item 643，2026-12-25）
 
 - **表注册清单**：`backend/tests/test_schema.py` 的 `EXPECTED_TABLES` 补齐近期 18 张新表（策略规则 12 张、交易日志/复盘 2 张、试验预算 3 张、`agent_capability_upgrade`、`playbook_version`），并全部列入 `MARKETDATA_TABLES` 排除集（策略/日志/预算按业务时间，能力台账按 `observed_at`，均无 `ingested_at`）；未删表、未放宽断言。
