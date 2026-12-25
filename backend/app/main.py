@@ -254,7 +254,7 @@ from app.system.application.scheduler import DataScheduler
 from app.system.application.tasks import TaskSwitch
 from app.system.domain.datasource import CONFIG_GROUP
 from app.system.domain.task import CONFIG_GROUP as TASK_CONFIG_GROUP
-from app.system.domain.task import MATCHER_TASK_NAME
+from app.system.domain.task import DAILY_RETRY_BACKOFF_SECONDS, MATCHER_TASK_NAME
 from app.system.infrastructure.config_repository import SqlConfigRepository
 from app.system.infrastructure.data_health_repository import SqlDataHealthRepository
 from app.system.infrastructure.ops_probe import SqlOpsProbe
@@ -1378,7 +1378,14 @@ async def lifespan(app: FastAPI):
                 TradingAccountAdapter(settings, trading.market),
             ).execute()
 
-    scheduler.add_daily_job("contest-bust-scan", time(15, 35), _scan_contest_busts)
+    # 当日重试预算（A2 三轮评审 P3-i）：失败场吞进回执后当天续排，但按阶梯退避、
+    # 每天至多 `DAILY_RETRY_MAX_ATTEMPTS_PER_DAY` 次——毒场不再每 tick 放大全量行情批次。
+    scheduler.add_daily_job(
+        "contest-bust-scan",
+        time(15, 35),
+        _scan_contest_busts,
+        daily_retry_backoff=DAILY_RETRY_BACKOFF_SECONDS,
+    )
 
     # 赛事事件源（item 377）：比赛不靠背规则、靠「给输入 + 逼自驱」。
     # 盘前给参赛 agent 昨日名次 + 今日日程，收盘后给今日名次 + 名次变化 + 对手调仓。
@@ -1399,8 +1406,19 @@ async def lifespan(app: FastAPI):
             repo, directory, accounts = _contest_autonomy_repos(session)
             return await ContestSessionClose(repo, directory, accounts).execute()
 
-    scheduler.add_daily_job("contest-session-open", time(9, 15), _contest_session_open)
-    scheduler.add_daily_job("contest-session-close", time(15, 10), _contest_session_close)
+    # 同爆仓巡检（A2 三轮评审 P3-i）：两条事件源的续排也走当日重试预算。
+    scheduler.add_daily_job(
+        "contest-session-open",
+        time(9, 15),
+        _contest_session_open,
+        daily_retry_backoff=DAILY_RETRY_BACKOFF_SECONDS,
+    )
+    scheduler.add_daily_job(
+        "contest-session-close",
+        time(15, 10),
+        _contest_session_close,
+        daily_retry_backoff=DAILY_RETRY_BACKOFF_SECONDS,
+    )
 
     # 赛期推进（审计 P2-06）：库内 status 跟日期走（applying→running、running→settling），
     # 发 contest.status_changed 并给已报名者下发 contest.announced——复用管理员手动开赛

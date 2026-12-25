@@ -20,7 +20,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 
 > 「当天最多跑一次」有两个例外，由 `_needs_another_round(fact)` 判定、**不记 `_done`**，下一个 tick（20s 后）接着跑：`result.stopped == "budget"` 且本轮 `inserted > 0`（单轮预算用尽，还有 `pending` 没补完），以及 `result.skipped in {"empty", "fetch_failed", "invalid_rows"}`（源站瞬时不可用，或本轮抓回来全是脏行/非法代码）。两者都会自然收敛：日线补完 `stopped` 变 `None`；竞价窗口 09:25–09:31 一关就停止续跑——当天已有 `auction_daily` 行时返回 `outside_auction_window`（非续跑态），仍无行则返回 `window_missed`（带 `failure`，调度器把该轮 `task_run` 记 `error` 并记 `_done`、不再重试，同时落竞价缺口）。否则「报 ok 但空跑」和「15 分钟只补了 800 只」都会被当成「今天跑完了」。
 >
-> **逐场隔离的赛事作业同样要自己声明重试**（A2 返工 N1）：`contest-session-open` / `contest-session-close` / `contest-bust-scan` 把单场异常吞进回执 `failed` 后作业是**正常返回**的，而调度器不看 `failed`——不带标记就会照常记 `_done`、当天不再重试（15:10 收盘整批失败时，赛末冻结快照当天静默缺失、调度页还显示 ok；旧形态异常外溢反而每 tick 重试）。三条作业出口统一走 `mark_contest_job_failures`：`failed` 非空 → `skipped="fetch_failed"`（当日续排）；尝试过的场次全部失败 → 另带 `failure` 文案（该轮 `task_run` 记 error，调度页不再绿）。部分成功只重试、不带 `failure`——其余场次的事实已落库。
+> **逐场隔离的赛事作业同样要自己声明重试**（A2 返工 N1）：`contest-session-open` / `contest-session-close` / `contest-bust-scan` 把单场异常吞进回执 `failed` 后作业是**正常返回**的，而调度器不看 `failed`——不带标记就会照常记 `_done`、当天不再重试（15:10 收盘整批失败时，赛末冻结快照当天静默缺失、调度页还显示 ok；旧形态异常外溢反而每 tick 重试）。三条作业出口统一走 `mark_contest_job_failures`：`failed` 非空 → `skipped="fetch_failed"`（当日续排）；尝试过的场次全部失败 → 另带 `failure` 文案（该轮 `task_run` 记 error，调度页不再绿）。部分成功只重试、不带 `failure`——其余场次的事实已落库。续排受**当日重试预算**约束（A2 三轮评审 P3-i）：这三条作业注册时启用 `daily_retry_backoff`（2m → 10m → 30m → 1h → 2h 阶梯、每天至多 6 次含首跑，`system/domain/task.py` 的 `DAILY_RETRY_*`，gate 与 weekly 的 `_weekly_can_retry` 同形）——没有预算时一个确定性毒场会每 20 秒重放一批发往行情源的全量请求；预算用完当天不再续排，`_run` 记一条当日一次的 warning（「重试预算已用完…本轮仍有 N 场未收口」），次日预算重置，`_done` 全程不被误写（N1 的自愈语义保留）。计数在调度器进程内，重启当天重新起算。
 
 | 时点 | 任务 | 落库表 |
 |---|---|---|

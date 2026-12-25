@@ -8,7 +8,13 @@ from datetime import date, datetime, time, timedelta
 from app.core.config import settings
 from app.shared.kernel.time import CN_TZ, now_cn
 from app.system.application.scheduler import DataScheduler, Job, _needs_another_round
-from app.system.domain.task import KIND_DAILY, next_run_at, weekly_retry_backoff
+from app.system.domain.task import (
+    DAILY_RETRY_BACKOFF_SECONDS,
+    DAILY_RETRY_MAX_ATTEMPTS_PER_DAY,
+    KIND_DAILY,
+    next_run_at,
+    weekly_retry_backoff,
+)
 
 
 class _Calendar:
@@ -1961,3 +1967,78 @@ def test_t1_roll_job_registered_at_0915() -> None:
     assert "t1-roll" in jobs, "调度器缺少 t1-roll（T+1 解锁日任务）"
     assert jobs["t1-roll"].at == time(9, 15)
     assert jobs["t1-roll"].trading_day_only is True
+
+
+def test_daily_retry_budget_backs_off_and_caps_same_day(caplog) -> None:
+    """A2 三轮评审 P3-i：启用当日重试预算的日任务，退避放行、上限截断、超限可见。
+
+    逐场隔离的赛事作业把异常吞进回执后声明 `skipped=fetch_failed`，调度器当天续排——
+    没有预算时这是「每 20 秒重放一批发往行情源的全量请求」，一个确定性毒场能把当天
+    其余场次一起淹在请求洪流里（旧形态异常外溢死在毒场、后面的场根本不取数，反而没有
+    这个放大）。预算照 weekly 的 `_weekly_can_retry` 同形：阶梯退避 + 当日次数上限，
+    **用完只停当天**，次日预算重置——不是把 N1 修出来的自愈改回「静默不重试」。
+    """
+    import logging
+
+    attempts: list[int] = []
+
+    async def _flaky() -> dict:
+        attempts.append(1)
+        return {
+            "skipped": "fetch_failed",
+            "failed": [{"contest_id": i, "error": "RuntimeError"} for i in range(3)],
+        }
+
+    scheduler = _scheduler()
+    scheduler._jobs = [
+        Job(
+            "contest_close",
+            time(15, 35),
+            _flaky,
+            daily_retry_backoff=DAILY_RETRY_BACKOFF_SECONDS,
+        )
+    ]
+
+    async def _settle() -> None:
+        for _ in range(100):
+            await asyncio.sleep(0)
+            if not scheduler._running:
+                return
+        raise AssertionError("任务未在预期内结束")
+
+    async def scenario() -> None:
+        # 首跑（15:35）→ 2m 档内的 tick 被挡 → 到点放行第二次（15:37）。
+        assert await scheduler.tick(now=_at(15, 35)) == ["contest_close"]
+        await _settle()
+        assert await scheduler.tick(now=_at(15, 36)) == []
+        assert await scheduler.tick(now=_at(15, 37)) == ["contest_close"]
+        await _settle()
+        # 10m 档：15:38 被挡、15:47 放行第 3 次。
+        assert await scheduler.tick(now=_at(15, 38)) == []
+        assert await scheduler.tick(now=_at(15, 47)) == ["contest_close"]
+        await _settle()
+        # 30m / 1h / 2h 档依次放行第 4、5、6 次——第 6 次正是当日上限（含首跑）。
+        assert await scheduler.tick(now=_at(16, 17)) == ["contest_close"]
+        await _settle()
+        assert await scheduler.tick(now=_at(17, 17)) == ["contest_close"]
+        await _settle()
+        assert await scheduler.tick(now=_at(19, 17)) == ["contest_close"]
+        await _settle()
+        assert len(attempts) == DAILY_RETRY_MAX_ATTEMPTS_PER_DAY
+        # 上限用完后当天不再重跑。
+        for hm in ((19, 18), (21, 0), (23, 59)):
+            assert await scheduler.tick(now=_at(*hm)) == []
+        assert len(attempts) == DAILY_RETRY_MAX_ATTEMPTS_PER_DAY
+        # 次日预算重置（保留 N1 的自愈语义，不是永久静默）。
+        next_day = datetime(2026, 11, 21, 15, 35, tzinfo=CN_TZ)
+        assert await scheduler.tick(now=next_day) == ["contest_close"]
+        await _settle()
+
+    with caplog.at_level(logging.WARNING, logger="app.system.application.scheduler"):
+        asyncio.run(scenario())
+
+    assert len(attempts) == DAILY_RETRY_MAX_ATTEMPTS_PER_DAY + 1
+    assert "contest_close" not in scheduler._done, "预算截断不等于当天成功，_done 不能被写"
+    capped = [r for r in caplog.records if "重试预算已用完" in r.getMessage()]
+    assert len(capped) == 1, "超限必须留一条可见记录，且当天只警告一次"
+    assert "仍有 3 场未收口" in capped[0].getMessage()

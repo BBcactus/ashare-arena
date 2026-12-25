@@ -1022,3 +1022,114 @@ async def test_approve_entry_audit_rolls_back_contest_side() -> None:
         assert await _audit_details("admin.contest.entry_approve", contest_id) == []
     finally:
         await _drop([contest_id], seeded)
+
+
+# ---------------------------------------- 三轮复评 P3-ii：F1 两条同形路径的独立注入
+
+
+async def test_settlement_replay_rolls_back_when_audit_write_fails() -> None:
+    """P3-ii（一）：`_complete_after_settled` 重放分支的 `record_audit` 与收口同事务。
+
+    重放分支补的是「`settled_at` 已写、报名/状态还没收口」的历史半提交形态：报名收口、
+    状态推进、`contest.finished` 事件与审计共用同一次 `commit()`。注入 = 审计写失败 →
+    必须整体回滚：报名仍 active、赛事仍 running、事件零条、审计零行；干净重放成功后
+    四者同时到位（不存在「推进了状态却没留下审计」的第二种半提交）。
+
+    红点：摘除该分支的 `record_audit` → 本用例红在 `DID NOT RAISE RuntimeError`。
+    """
+    seeded = await _seed_agent(pool_available=INITIAL)
+    contest_id = 0
+    try:
+        contest_id = await _create_running_contest(prize_pool=Decimal("0.00"))
+        await _join(contest_id, seeded.agent_id)
+        # 手工写成「已结算但没收口」的历史形态（不走真结算，避免触碰发奖路径）。
+        async with session_scope() as session:
+            await session.execute(
+                text("UPDATE contest SET settled_at = now() WHERE id = :cid"),
+                {"cid": contest_id},
+            )
+            await session.commit()
+
+        with pytest.raises(RuntimeError, match="simulated audit write failure"):
+            await _settle_with_audits(
+                contest_id,
+                repo_factory=_FailAudit,
+                audits=_registrar("admin.contest.settle", contest_id),
+            )
+        status, _pool = await _contest_status_and_pool(contest_id)
+        assert status == "running", "重放审计写失败时不能把赛事状态推进留在库里"
+        assert await _entry_status(contest_id, seeded.agent_id) == "active", (
+            "报名收口必须与审计同进退，不许出现半收口"
+        )
+        assert await _event_count("contest.finished", contest_id) == 0
+        assert await _audit_details("admin.contest.settle", contest_id) == []
+
+        # 绿侧：干净重放成功 → 状态、报名、事件、审计一次提交同时到位。
+        await _settle_with_audits(
+            contest_id, audits=_registrar("admin.contest.settle", contest_id)
+        )
+        status, _pool = await _contest_status_and_pool(contest_id)
+        assert status == "finished"
+        assert await _entry_status(contest_id, seeded.agent_id) == "finished"
+        assert await _event_count("contest.finished", contest_id) == 1
+        assert len(await _audit_details("admin.contest.settle", contest_id)) == 1
+    finally:
+        await _drop([contest_id], seeded)
+
+
+async def test_retry_cancel_audits_ride_the_compensation_commit() -> None:
+    """P3-ii（二）：`_reconcile_cancelled` 补偿提交的 cancel 审计 + extra_audits 同事务。
+
+    场景是 F1 登记的边界：首次取消把「终态 + 清池」提交后进程死在事件/退费段，重试走补偿
+    分支。先用 `audits=None` 取消一次，造出「已 cancelled 但库里没有任何审计」的旧数据形态
+    （正是重放补偿要留痕的对象）；然后 ① 注入审计写失败 → 补发事件与两条审计（cancel +
+    经由 `extra_audits` 传入的 transition）整体回滚，一条不留；② 干净重试 → 两条审计恰好
+    各一行、与补发事件同一次提交。若补偿提交只写一半（事件落了、审计丢了），②的行数断言
+    直接红。
+
+    红点：摘除 `_reconcile_cancelled` 的 `record_audit` / `extra_audits` 写入 →
+    本用例红在 `DID NOT RAISE RuntimeError`。
+    """
+    tag = f"a2p3cancel-{uuid.uuid4().hex[:6]}"
+    seeded_ids: list[int] = []
+    contest_id = 0
+    try:
+        contest_id = await _create_contest(tag, prize_pool=Decimal("0.00"), running=True)
+        seeded_ids = await _seed_agents(tag, 1)
+        await _insert_entries_accounts(contest_id, seeded_ids, with_accounts=True)
+        # 首次取消不带审计（旧形态/历史数据）：终态 + 清池 + 事件落库，审计零条。
+        async with session_scope() as session:
+            await CancelContest(
+                SqlContestRepository(session), _trading()
+            ).execute(contest_id=contest_id, reason="数据事故")
+        assert await _event_count("contest.cancelled", contest_id) == 1
+        assert await _audit_details("admin.contest.cancel", contest_id) == []
+
+        registrar = _registrar("admin.contest.cancel", contest_id)
+        extra = (
+            _registrar("admin.contest.transition", contest_id).record(
+                {"to": "cancelled", "reason": "数据事故"}
+            ),
+        )
+        with pytest.raises(RuntimeError, match="simulated audit write failure"):
+            async with session_scope() as session:
+                await CancelContest(
+                    _FailAudit(session), _trading(), registrar, extra
+                ).execute(contest_id=contest_id, reason="数据事故")
+        assert await _audit_details("admin.contest.cancel", contest_id) == []
+        assert await _audit_details("admin.contest.transition", contest_id) == []
+        assert await _event_count("contest.cancelled", contest_id) == 1, (
+            "补偿提交回滚后事件数不得变化（半提交即脏）"
+        )
+
+        # 绿侧：干净重试 → 两条审计与补偿同一次提交，各恰好一行。
+        async with session_scope() as session:
+            await CancelContest(
+                SqlContestRepository(session), _trading(), registrar, extra
+            ).execute(contest_id=contest_id, reason="数据事故")
+        assert len(await _audit_details("admin.contest.cancel", contest_id)) == 1
+        assert len(await _audit_details("admin.contest.transition", contest_id)) == 1
+        # 幂等面不回归：取消事件仍只有一条（dedupe 命中，不重复补投）。
+        assert await _event_count("contest.cancelled", contest_id) == 1
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
