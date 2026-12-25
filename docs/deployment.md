@@ -114,6 +114,8 @@ TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128
 CORS_ORIGINS=https://ashare-arena.cn
 # 留空 = 由 PUBLIC_BASE_URL=https:// 推导为 Secure；值后面不要跟行内注释
 ADMIN_COOKIE_SECURE=
+# 用户 refresh Cookie 同口径（item 224）：留空推导，非 dev 显式 false 拒绝启动
+USER_REFRESH_COOKIE_SECURE=
 # 可选：不用 PUBLIC_BASE_URL、只按 Host 白名单推导对外地址时配置（逗号分隔 host 或 host:port）
 # PUBLIC_ALLOWED_HOSTS=ashare-arena.cn,172.16.84.137
 ```
@@ -137,6 +139,7 @@ PUBLIC_BASE_URL=https://arena.example.com
 TRUST_PROXY_HEADERS=false
 TRUST_PROXY_HEADERS_EXPLICIT_DIRECT=true
 ADMIN_COOKIE_SECURE=true
+USER_REFRESH_COOKIE_SECURE=true
 CORS_ORIGINS=https://arena.example.com
 ```
 
@@ -825,7 +828,7 @@ setuptools，投毒会被 hash 校验挡住），部署环境别随手设；离�
 - **生产必配（item 92，缺任一项拒绝启动）**：`APP_ENV=prod`、`API_AUTH_REQUIRED=true`、`USER_JWT_SECRET`（`openssl rand -hex 32`，不能用出厂默认值）、`ZT_OWNER_KEY`（≥16 字节）。**`APP_ENV` 没有默认值**：不设置时按非 dev 处理、弱配置直接拒绝启动（不是静默按 dev 跑）。本地/CI 必须显式 `APP_ENV=dev`（`test`/`local` 还需 `ALLOW_INSECURE_DEV_DEFAULTS=true`）才放行弱默认；**匿名兜底默认关闭**（安全整改 A），本机免凭证开发还需在 `backend/.env` 显式设 `DEV_ANONYMOUS_FALLBACK=true`（且 `API_AUTH_REQUIRED=false`）；共享/内网实例即使 `APP_ENV=dev` 也不要开。`DEV_ANONYMOUS_FALLBACK=` 留空按 false（不会让进程起不来），`1/yes/on` 等价于 true；`ZT_OWNER_KEY` 纯空白视为未配置。非 dev 环境误开该 flag 会作为启动配置问题拒绝启动（显式设为 false）。校验在 `backend/app/core/auth_config.py`，失败抛 `InsecureAuthConfig`。
 - **注册开关 / 邀请码（VULN-05，非 dev 启动门禁）**：`USER_REGISTRATION_OPEN=false`（推荐，改由 owner/admin 开户）或 `USER_REGISTRATION_OPEN=true` + `USER_REGISTRATION_INVITE_CODE`（≥8 字符随机串，如 `openssl rand -hex 16`）二者必须满足其一，否则非 dev 启动抛 `InsecureAuthConfig` 拒绝启动。dev 默认 `USER_REGISTRATION_OPEN=true` 且无邀请码可自助注册（启动日志一条告警）。前端注册页提供可选「邀请码」输入；未配置邀请码时后端忽略该字段。
 - **认证限流（VULN-05，默认值已有，按需覆盖 env）**：用户登录 5 次失败 / 15 分钟锁 15 分钟（`USER_LOGIN_MAX_ATTEMPTS` / `USER_LOGIN_WINDOW_MINUTES` / `USER_LOGIN_LOCK_MINUTES`），来源 IP 20 次 / 15 分钟（`USER_LOGIN_IP_MAX_ATTEMPTS`）；管理员登录账号维度 5 次 / 15 分钟（`ADMIN_LOGIN_MAX_ATTEMPTS` / `ADMIN_LOGIN_WINDOW_MINUTES` / `ADMIN_LOGIN_LOCK_MINUTES`），来源 IP 20 次（`ADMIN_LOGIN_IP_MAX_ATTEMPTS`）；注册按 IP 5 次 / 15 分钟（`USER_REGISTER_IP_MAX_REQUESTS` / `USER_REGISTER_WINDOW_MINUTES`）；配对码兑换按 IP 20 次 / 15 分钟（`PAIRING_EXCHANGE_IP_MAX_REQUESTS` / `PAIRING_EXCHANGE_WINDOW_MINUTES`）。所有阈值/窗口/锁定时长都做了正数校验（`0` 或负数启动即失败）。计数落 PostgreSQL `auth_throttle`（迁移 `20261291_auth_throttle`），行锁串行化，多进程/多实例正确，不依赖 Redis 或进程内缓存。表按保留期机会式清扫：`AUTH_THROTTLE_RETENTION_HOURS`（默认 24，必须大于最长窗口/锁定）+ `AUTH_THROTTLE_CLEANUP_INTERVAL_SECONDS`（默认 600）+ `AUTH_THROTTLE_CLEANUP_BATCH_SIZE`（默认 1000，每批单独提交）+ `AUTH_THROTTLE_CLEANUP_MAX_BATCHES`（默认 50，单次批数上限，见 §四·补）；IP 只存 HMAC（`AUTH_THROTTLE_IP_HASH_SECRET` 留空用 `USER_JWT_SECRET`）。**升级必做**：迁移到 `20261291_auth_throttle`；非 dev 部署确认 `USER_REGISTRATION_OPEN=false` 或 `USER_REGISTRATION_INVITE_CODE`（≥8 字符）；反代把 `X-Forwarded-For` 覆写/追加成可信值，设 `TRUST_PROXY_HEADERS=true` 并把反代地址写进 `TRUSTED_PROXY_CIDRS`（限流与审计共用「右→左跳过可信代理」的解析，不再取最左/最右；代理必须覆写或在最前层覆写后追加，不能原样透传客户端自带链）。
-- **用户会话撤销与 refresh（item 224，默认值已有，按需覆盖 env）**：登录新签**短效 access**（`USER_ACCESS_TTL_MINUTES` 默认 15 分钟）+ **refresh Cookie**（`arena_refresh`，HttpOnly / SameSite=Lax / Path=`/api/v1/auth`，`USER_REFRESH_TTL_DAYS` 默认 30 天）。`USER_REFRESH_COOKIE_SECURE` 留空 = 非 dev 由 `PUBLIC_BASE_URL=https://` 推导，**非 dev 显式 false 拒绝启动**（与 `ADMIN_COOKIE_SECURE` 同口径，`core/auth_config.py`）。`user_session` 过期/撤销行按保留期批量回收：`USER_SESSION_RETENTION_DAYS`（默认 7，`0` 表示过期即删无保留窗）+ 调度器间隔任务 `user-session-purge`（`USER_SESSION_CLEANUP_INTERVAL_SECONDS` 默认 3600，复用既有 DataScheduler，**不新增常驻协程**）+ `USER_SESSION_CLEANUP_BATCH_SIZE`（默认 1000，每批单独提交）+ `USER_SESSION_CLEANUP_MAX_BATCHES`（默认 50，单次上限，跑不完下个周期接着清）。阈值全部正数校验（0/负数按各字段约束启动即失败）。**密钥轮换语义**：access 验签与 refresh HMAC 都 keyed by `USER_JWT_SECRET`——轮换密钥等于**全部用户立即下线**（旧 access 验签失败、refresh 摘要对不上），且轮换前签发的 refresh Cookie 无法再验证；`AUTH_THROTTLE_IP_HASH_SECRET` 留空时同样落到该密钥。`USER_JWT_TTL_HOURS`（默认 168）只影响**升级前签发、无 `jti` 的旧 token** 的兼容窗口，不再决定新会话时长。**升级必做**：迁移到 `20261317_user_session`（加表，存量不回填、不重写表，可独立回滚——`alembic downgrade -1` 删表即回退）；**前后端必须配套发布**：旧前端没有 refresh 轮换逻辑，access 15 分钟过期后 401 直接回登录页（能用但体验退化）；新前端对旧后端会因 `/auth/refresh` 404 走「刷新失败清态」，同样退回重新登录，不炸。撤销/重用检测的审计（`auth.session.logout` / `auth.session.reuse_detected`）与撤销写库同事务，actor_type=`owner`；`audit_log` 增长量 = 登出次数 + 重用检测次数（后者应接近 0，突增是盗用信号，值得接告警）。
+- **用户会话撤销与 refresh（item 224，默认值已有，按需覆盖 env）**：登录新签**短效 access**（`USER_ACCESS_TTL_MINUTES` 默认 15 分钟）+ **refresh Cookie**（`arena_refresh`，HttpOnly / SameSite=Lax / Path=`/api/v1/auth`，`USER_REFRESH_TTL_DAYS` 默认 30 天）。`USER_REFRESH_COOKIE_SECURE` 留空 = 非 dev 由 `PUBLIC_BASE_URL=https://` 推导，**非 dev 显式 false 拒绝启动**（与 `ADMIN_COOKIE_SECURE` 同口径，`core/auth_config.py`）。`user_session` 过期/撤销行按保留期批量回收：`USER_SESSION_RETENTION_DAYS`（默认 7，`0` 表示过期即删无保留窗）+ 调度器间隔任务 `user-session-purge`（`USER_SESSION_CLEANUP_INTERVAL_SECONDS` 默认 3600，复用既有 DataScheduler，**不新增常驻协程**）+ `USER_SESSION_CLEANUP_BATCH_SIZE`（默认 1000，每批单独提交）+ `USER_SESSION_CLEANUP_MAX_BATCHES`（默认 50，单次上限，跑不完下个周期接着清）。阈值全部正数校验（0/负数按各字段约束启动即失败）。**密钥轮换语义**：access 验签与 refresh HMAC 都 keyed by `USER_JWT_SECRET`——轮换密钥等于**全部用户立即下线**（旧 access 验签失败、refresh 摘要对不上），且轮换前签发的 refresh Cookie 无法再验证；`AUTH_THROTTLE_IP_HASH_SECRET` 留空时同样落到该密钥。`USER_JWT_TTL_HOURS`（默认 168）只影响**升级前签发、无 `jti` 的旧 token** 的兼容窗口，不再决定新会话时长。**升级必做**：迁移到 `20261317_user_session`（加表，存量不回填、不重写表，可独立回滚——`alembic downgrade -1` 删表即回退）；**前后端必须配套发布**：旧前端没有 refresh 轮换逻辑，access 15 分钟过期后 401 直接回登录页（能用但体验退化）；新前端对旧后端会因 `/auth/refresh` 404 走「刷新失败清态」，同样退回重新登录，不炸。撤销/重用检测的审计（`auth.session.logout` / `auth.session.reuse_detected`）与撤销写库同事务，actor_type=`owner`；`audit_log` 增长量 = 登出次数 + 重用检测次数。重用检测**只对「已换发（`rotated`）的票被重放」计数**（评审 N2）：登出 / 退出所有设备 / 改口令 / 停用之后的旧票再出示只回普通 401、不落这条审计，所以「后者应接近 0、突增是盗用信号」才成立——否则每台设备一次正常退出都会各填一条疑似盗用，这条指标就废了。刷新失败另有按来源 IP 的节流（429，复用 `USER_LOGIN_IP_MAX_ATTEMPTS` 那组单 IP 预算，**没有新增配置项**，口径见 `security.md` §一）；429 计数落既有 `auth_throttle` 表，随 `AUTH_THROTTLE_RETENTION_HOURS` 清扫，不新增作业。
 - **反向代理与来源 IP**：后端在 nginx/SLB 后面时必须显式设 `TRUST_PROXY_HEADERS=true` 并在 `TRUSTED_PROXY_CIDRS` 里写上反代地址（应用层只采信来自可信 CIDR 的 `X-Forwarded-*`），反代侧把 `X-Forwarded-For` **覆写**为真实对端（单层用 `$remote_addr`；多层在更前一层覆写后再用 `$proxy_add_x_forwarded_for` 追加）。否则所有请求的来源 IP 都是代理地址、共用同一份 IP 限流（会互相锁定），审计 `client_ip` 也失真；未在代理后面时保持 `false` **并设 `TRUST_PROXY_HEADERS_EXPLICIT_DIRECT=true`**（非 dev 不声明会拒绝启动），不信任客户端自带的 `X-Forwarded-For`（否则可伪造 IP 绕过 IP 限流）。认证限流与审计的 IP 共用同一函数：从 XFF **右往左跳过 `TRUSTED_PROXY_CIDRS` 内的代理**，取第一个非可信地址（最左可被客户端伪造，最右在前层代理追加时是所有用户共用的代理地址）；整链可信或无 XFF 时回退 TCP 对端。
 - `ARENA_SERVICE_TOKEN`（服务间事件发布/唤醒回收 token）只给内部服务注入；**没有默认值、为空即关闭**，不写日志、不进前端构建产物。
 - 数据库密码 / redis 密码用 secrets，不写死在 compose。
@@ -890,6 +893,7 @@ setuptools，投毒会被 hash 校验挡住），部署环境别随手设；离�
 | `TRUST_PROXY_HEADERS` / `TRUST_PROXY_HEADERS_EXPLICIT_DIRECT` | 二选一：反代后 `true`；确为直连则前者 `false` + 后者 `true` | 拒绝启动（两者同时 true 也拒绝） |
 | `TRUSTED_PROXY_CIDRS` | `TRUST_PROXY_HEADERS=true` 时：非空、严格 CIDR（主机位必须为 0，裸 IP 按 /32）、不含 `0.0.0.0/0` / `::/0`（默认 `127.0.0.1/32,::1/128`） | 拒绝启动 |
 | `ADMIN_COOKIE_SECURE` | `true`，或留空且 `PUBLIC_BASE_URL=https://`（自动推导）；显式 `false` 一律拒绝 | 拒绝启动 |
+| `USER_REFRESH_COOKIE_SECURE` | 同 `ADMIN_COOKIE_SECURE` 口径（item 224 的 30 天 refresh Cookie）：`true`，或留空且 `PUBLIC_BASE_URL=https://` 推导 | 拒绝启动 |
 | `CORS_ORIGINS` | 不含 `*`、不含 `null`（逐个列出真实 origin） | 拒绝启动；运行期 `allow_credentials` 只在无 `*`/`null` 时开启 |
 | `ARENA_SERVICE_TOKEN` | 可不配；配了必须 ≥32 字节、不含空白、不同字符 ≥8（拒绝重复字符凑长度） | 拒绝启动 |
 | 运行期对外地址 scheme | 非 dev 环境最终解析出的 `public_base` 必须是 `https://` | 该请求 400 `public_base_insecure`（不下发 http 安装链接/回跳） |
@@ -897,5 +901,5 @@ setuptools，投毒会被 hash 校验挡住），部署环境别随手设；离�
 告警（不阻塞）：启动日志会列出生效的 `TRUST_PROXY_HEADERS` / `TRUSTED_PROXY_CIDRS` / `PUBLIC_BASE_URL`；
 **同机 nginx 用默认回环（`127.0.0.1/32,::1/128`）是正常配置，不会拒绝启动**，只有公网直连且不设
 `PUBLIC_BASE_URL` 时才会在运行期 400；另有 `CORS_ORIGINS=*` / `null`（dev，凭据自动关闭）、
-`ADMIN_COOKIE_SECURE=false`（dev）、allowlist-only 模式的 http scheme 告警、本地放宽环境下默认 JWT secret / 开放注册 / dev 匿名兜底等。
+`ADMIN_COOKIE_SECURE=false`（dev）、`USER_REFRESH_COOKIE_SECURE=false`（dev）、allowlist-only 模式的 http scheme 告警、本地放宽环境下默认 JWT secret / 开放注册 / dev 匿名兜底等。
 参数化拒绝/放行用例在 `backend/tests/test_auth_config.py`。
