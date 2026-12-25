@@ -23,6 +23,20 @@ code_anchor: []
   1. 门槛 tab 崩溃（`summary` 为对象却按字符串直接渲染）：前端改为 `gateSummaryEntries`/`gateWarningText` 容错展开对象/数组/缺失值，补单测。
   2. 详情页选版本取到摘要（无 `spec`）且 422 后输入被重置：改为当前版本用 `detail.version`（完整 spec）、历史版本只读提示；修复后非法 spec 校验失败保留输入。
   3. 用户端账户开关被 403（`current_actor` 对无 `X-Arena-Agent` 的用户 JWT 默认挑 active agent）：`PUT /account-switches/{account_id}` 路由层把该类请求按 owner 处理（显式 agent / apikey 仍 403），补 `test_strategy_rule_observability_api.py` 用例并在 §15 记口径。
+- **复核修复（PR #474 评审）**：
+  1. 用户端详情页恢复按钮覆盖 `paused` / `standby` / `auto_stopped`（原仅 `paused`），危险区提示与确认弹窗标题/说明按状态区分；逻辑抽到 `frontend/src/lib/strategy-rule-actions.ts` 并补 `strategy-rule-actions.test.ts`。
+  2. `standby` 允许重跑回放门槛（`GATE_RERUN_STATUSES` + 前端 `GateTab.canRun`），重跑保持 `standby` 仅更新 `replay_gate_id`，门槛过期后可原地重跑再恢复；补 `test_standby_expired_gate_rerun_keeps_status_then_resume` 与 gate 逐状态重跑用例；同步设计 §5.2 #5/#9、§5.3、§9.1 #9。
+  3. 策略规则 REST #1–#20 统一 `rule_actor`/`rule_viewer` 依赖（`_user_side_actor`）：admin 保持 admin、显式 `X-Arena-Agent`/apikey 保持 agent、纯用户 JWT 且无 `X-Arena-Agent` → owner；补 `tests/test_strategy_rule_owner_actor_api.py`（owner 创建 `created_by_type=owner`、可管理名下另一 agent 绑定账户的规则、跨账户列表、显式 header/apikey 仍 agent、admin 仍只读+紧急退役）；同步设计 §9.3/§15 与 `docs/api-reference.md`。
+  4. 删除 admin-api 未使用的 `resumeAdminStrategyRule`（admin 不可 resume）；信号 tab 分页游标按版本归零（切版本不保留旧 offset，补单测）。
+  5. 验收边界：`tests/test_strategy_rules_db.py::test_account_switch_permissions_and_audit` 对 `audit_log` 全表断言，隔离浏览器验收后需清理 `ashare_arena_test` 残留（本次已清理）。
+- **二轮复核修复（PR #474 评审追加）**：
++  1. 管理端紧急暂停定位真实 `active` 版本：`GET /strategy/rules` 每项新增 `active_versions`/`shadow_progress`/`last_signal_at`，`adminPauseTarget` 只信 `active_versions`（v1 active + v2 draft 时只暂停 v1，无 active 时禁用并说明），确认框写明将暂停版本。
++  2. 用户端暂停按整条规则语义展示受影响版本（active/standby），危险区按钮/弹窗文案改造；暂停/退役结果按 `paused_versions`/`retired_versions`/`cancelled_orders`/`cancel_failures`/`gap` 提示部分成功/撤单失败/缺回执（`pauseOutcomeNotice`/`retireOutcomeNotice`）。
++  3. 历史版本不串用当前版本的 `shadow`/`replay_gate`（`pickVersionForDisplay` + `currentVersionFallback`，用户端详情与 admin 详情 Sheet）。
++  4. 用户端列表新增影子进度/最近信号列与 375px 卡片列表；admin 列表新增影子进度列；`MePage` 策略卡计数改用 `fact.total`。
++  5. `#20 stats` 日期校验收紧为严格 `YYYY-MM-DD`、含首尾最多 366 天，只传一侧取数据覆盖边界（`stats_date_bounds`），超长 422 `detail.max_days=366`，补 422/边界/单边测试与 MCP 144 描述。
++  6. 用户端影子 tab 新增 7 项激活前置条件清单（功能开关/Kill Switch/账户开关/预算 active 且账户一致等）并禁用 blocked 项；列表/详情/admin 健康卡与开关单元格补 stale/错误/未知态；分页 offset 越界自动收回；账户开关关闭同样二次确认；草稿 dirty 时不被静默覆盖并可「还原」。
++  7. 删除未使用的 `resumeAdminStrategyRule`（前轮已删）；补 `strategy-rule-actions.test.ts` 至 18 条（管理端暂停目标、危险操作结果、激活清单、草稿保护、分页 clamp、影子进度文案）。
 - **验证**：后端 ruff 通过、`mypy app` 为既有存量报错（改动文件定向仅剩既有 `mcp_server.py:86` 一条）、定向+扩面 pytest（含 observability、mcp tools inventory 251、strategy 扩面 484 等全绿）、`check_docs.py` 0 error 0 warning、`check_changelog_monotonic` OK、layering 通过、diff-check 通过；前端 `tsc -b`、`npm run lint`、`npm test`（1345 通过）、`npm run build` 通过；隔离端口真实浏览器走查用户端（登录/列表/新建/校验 422 保留输入/通过/暂停恢复/退役/信号详情/账户开关）与 admin-v2（真实管理员登录/`?tab=rules`/详情 Sheet/Esc/紧急暂停/紧急退役/账户开关），1280px 与 375px 均无横向溢出、无 console 错误，截图存 worktree `.tmp/ego/shots/`（不提交，PR 描述列路径）。
 - **残留/未做**：真实盘中端到端信号由 S3 runner 产生，本片仅以隔离测试库 seed 数据验证展示；未新增自动停用唤醒或统计导出；`mypy app` 存量错误不属本片；admin-v2 列表对「退役」动作保留 destructive 样式（每行可见，确认框二次确认+必填原因）。
 

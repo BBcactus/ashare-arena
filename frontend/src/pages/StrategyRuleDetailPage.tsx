@@ -43,14 +43,39 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { ApiError } from "@/lib/api-error";
+import {
+  activationBlocked,
+  activationChecks,
+  canActivateRule,
+  canPauseVersions,
+  canRerunGate,
+  canResumeRule,
+  currentVersionFallback,
+  pauseOutcomeNotice,
+  pausableVersions,
+  retireOutcomeNotice,
+  resumeDialogDescription,
+  resumeDialogTitle,
+  resumeHint,
+  resolveSpecOnVersionChange,
+  signalOffsetForVersion,
+  signalPageAt,
+  type ActivationCheck,
+  type ControlOutcomeFact,
+  type ControlOutcomeNotice,
+  type SpecEditorState,
+} from "@/lib/strategy-rule-actions";
+import { listTrialBudgets } from "@/lib/trial-budget-api";
 import { formatPrice, formatTradeTime } from "@/lib/format";
 import {
   activateStrategyRule,
   createStrategyRuleVersion,
   enterStrategyShadow,
+  getStrategyHealth,
   getStrategyReplayGate,
   getStrategyRule,
   getStrategyRuleSignal,
+  listStrategyAccountSwitches,
   listStrategyRuleSignals,
   getStrategyRuleStats,
   getStrategyShadow,
@@ -87,6 +112,10 @@ import type {
   StrategyRuleVersion,
   ValidateError,
 } from "@/lib/strategy-rule-types";
+
+type BudgetListFact = NonNullable<
+  Awaited<ReturnType<typeof listTrialBudgets>>["fact"]
+>;
 
 const TONE_VARIANT: Record<RuleTone, BadgeProps["variant"]> = {
   success: "default",
@@ -136,8 +165,14 @@ function RuleDetailContent({ ruleId }: { ruleId: number }) {
   const queryClient = useQueryClient();
   const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
   const [tab, setTab] = useState<string>("overview");
-  const [specText, setSpecText] = useState("");
-  const [specDirty, setSpecDirty] = useState(false);
+  const [specEditor, setSpecEditor] = useState<SpecEditorState>({
+    versionId: null,
+    specHash: null,
+    text: "",
+    dirty: false,
+  });
+  const specText = specEditor.text;
+  const specDirty = specEditor.dirty;
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [validationErrors, setValidationErrors] = useState<ValidateError[]>([]);
@@ -162,16 +197,25 @@ function RuleDetailContent({ ruleId }: { ruleId: number }) {
   const versionHasSpecDetail =
     detail != null && versionNumber != null && versionNumber === detail.current_version;
 
-  // 切换规则/版本时同步 spec 编辑器（不覆盖用户未保存的输入）。
+  // 同步 spec 编辑器：不静默覆盖未保存的草稿（切版本由 onVersionSelect 拦截 dirty）。
   useEffect(() => {
     if (!version) return;
-    setSpecDirty(false);
-    setSpecText(
-      version.spec ? JSON.stringify(version.spec, null, 2) : "",
-    );
+    const incomingText = version.spec ? JSON.stringify(version.spec, null, 2) : "";
+    setSpecEditor((prev) => {
+      const base =
+        prev.versionId === version.id ? prev : { ...prev, dirty: false };
+      return resolveSpecOnVersionChange(base, {
+        versionId: version.id,
+        specHash: version.spec_hash ?? null,
+        text: incomingText,
+      });
+    });
+  }, [version?.id, version?.spec_hash]);
+
+  useEffect(() => {
     setValidationErrors([]);
     setValidationWarnings([]);
-  }, [version?.id, version?.spec_hash]);
+  }, [version?.id]);
 
   const gateQuery = useQuery({
     queryKey: ["strategy", "rules", "detail", ruleId, versionNo, "gate"],
@@ -185,6 +229,27 @@ function RuleDetailContent({ ruleId }: { ruleId: number }) {
     enabled: versionNo != null,
     retry: false,
   });
+  const healthQuery = useQuery({
+    queryKey: ["strategy", "rules", "health"],
+    queryFn: () => getStrategyHealth(),
+    enabled: rule != null,
+    retry: false,
+    refetchInterval: 15_000,
+  });
+  const switchesQuery = useQuery({
+    queryKey: ["strategy", "rules", "account-switches"],
+    queryFn: () => listStrategyAccountSwitches(),
+    enabled: rule != null,
+    retry: false,
+    refetchInterval: 15_000,
+  });
+  const budgetsQuery = useQuery({
+    queryKey: ["strategy", "rules", "trial-budgets", "budget-list"],
+    queryFn: () => listTrialBudgets({ limit: 100 }),
+    enabled: rule != null,
+    retry: false,
+    staleTime: 30_000,
+  });
 
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: ["strategy", "rules"] });
@@ -197,8 +262,13 @@ function RuleDetailContent({ ruleId }: { ruleId: number }) {
       if (versionNo == null) throw new Error("未选择版本");
       return saveStrategyRuleDraft(ruleId, versionNo, parsed.value);
     },
-    onSuccess: () => {
-      setSpecDirty(false);
+    onSuccess: (result) => {
+      setSpecEditor((prev) => ({
+        ...prev,
+        versionId: version?.id ?? prev.versionId,
+        specHash: result.fact?.spec_hash ?? prev.specHash,
+        dirty: false,
+      }));
       setActionError(null);
       setActionNotice("草稿已保存");
       setValidationErrors([]);
@@ -316,6 +386,7 @@ function RuleDetailContent({ ruleId }: { ruleId: number }) {
   const [dangerConfirmText, setDangerConfirmText] = useState("");
   const [cancelOpenBuys, setCancelOpenBuys] = useState(false);
   const [dangerError, setDangerError] = useState<string | null>(null);
+  const [dangerOutcome, setDangerOutcome] = useState<ControlOutcomeNotice | null>(null);
 
   const dangerMutation = useMutation({
     mutationFn: async () => {
@@ -323,34 +394,53 @@ function RuleDetailContent({ ruleId }: { ruleId: number }) {
       const reason = dangerReason.trim();
       if (!reason) throw new Error("请填写原因");
       if (dangerAction === "pause") {
-        return pauseStrategyRule(ruleId, versionNo, {
+        // 后端暂停按整条规则生效：选中的版本若不可暂停（如历史 draft），回落到第一个 active/standby 版本。
+        const pauseVersion = pausableVersions(detail?.versions ?? []).includes(versionNo)
+          ? versionNo
+          : pausableVersions(detail?.versions ?? [])[0] ?? versionNo;
+        const result = await pauseStrategyRule(ruleId, pauseVersion, {
           cancel_open_buys: cancelOpenBuys,
           reason,
         });
+        return { action: "pause" as const, result };
       }
       if (dangerAction === "resume") {
-        return resumeStrategyRule(ruleId, versionNo, { reason });
+        const result = await resumeStrategyRule(ruleId, versionNo, { reason });
+        return { action: "resume" as const, result };
       }
       if (dangerAction === "retire") {
         if (dangerConfirmText.trim() !== rule.rule_key) {
           throw new Error(`请输入 rule_key「${rule.rule_key}」确认`);
         }
-        return retireStrategyRule(ruleId, {
+        const result = await retireStrategyRule(ruleId, {
           version: versionNo,
           confirm: true,
           reason,
         });
+        return { action: "retire" as const, result };
       }
       throw new Error("未知操作");
     },
-    onSuccess: () => {
+    onSuccess: ({ action, result }) => {
+      const pausedTargets = pausableVersions(detail?.versions ?? []);
+      const outcome: ControlOutcomeNotice =
+        action === "pause"
+          ? pauseOutcomeNotice(result.fact as unknown as ControlOutcomeFact, result.gap, {
+              targetVersions: pausedTargets,
+              cancelRequested: cancelOpenBuys,
+            })
+          : action === "resume"
+            ? { tone: "success", text: `已恢复版本 v${versionNo} 运行` }
+            : retireOutcomeNotice(result.fact as unknown as ControlOutcomeFact, result.gap, {
+                targetVersions: versionNo != null ? [versionNo] : [],
+              });
       setDangerAction(null);
       setDangerReason("");
       setDangerConfirmText("");
       setCancelOpenBuys(false);
       setDangerError(null);
       setActionError(null);
-      setActionNotice("操作已提交");
+      setDangerOutcome(outcome);
       invalidate();
     },
     onError: (error) => setDangerError(strategyRuleErrorMessage(error)),
@@ -362,6 +452,29 @@ function RuleDetailContent({ ruleId }: { ruleId: number }) {
     setCancelOpenBuys(false);
     setDangerError(null);
     setDangerAction(action);
+  }
+
+  function selectVersionSafely(next: number) {
+    if (next === versionNumber) return;
+    if (specEditor.dirty) {
+      setActionNotice(null);
+      setActionError("当前版本有未保存的草稿，请先保存草稿或还原后再切换版本");
+      setTab("version");
+      return;
+    }
+    setSelectedVersion(next);
+    setTab("version");
+  }
+
+  function revertSpec() {
+    setSpecEditor({
+      versionId: version?.id ?? null,
+      specHash: version?.spec_hash ?? null,
+      text: version?.spec ? JSON.stringify(version.spec, null, 2) : "",
+      dirty: false,
+    });
+    setValidationErrors([]);
+    setValidationWarnings([]);
   }
 
   if (detailQuery.isLoading) {
@@ -397,13 +510,49 @@ function RuleDetailContent({ ruleId }: { ruleId: number }) {
     );
   }
 
+  const staleDetail = detailQuery.isError;
+  const gateFallback = currentVersionFallback(
+    versionNumber,
+    detail.current_version,
+    detail.replay_gate,
+  );
+  const shadowFallback = currentVersionFallback(
+    versionNumber,
+    detail.current_version,
+    detail.shadow,
+  );
   const gateFact = gateQuery.data?.fact ?? null;
   const shadowFact = shadowQuery.data?.fact ?? null;
-  const obs = shadowFact?.observation ?? detail.shadow ?? null;
-  const gateValid = gateFact?.gate_valid ?? detail.replay_gate?.gate_valid ?? false;
+  const obs = shadowFact?.observation ?? shadowFallback;
+  const gateValid = gateFact?.gate_valid ?? gateFallback?.gate_valid ?? false;
+  const gateStaleError = gateQuery.error && gateFact ? gateQuery.error : null;
+  const shadowStaleError = shadowQuery.error && shadowFact ? shadowQuery.error : null;
   const qualified = obs?.qualified === true;
-  const canActivate =
-    version?.status === "shadow" && gateValid && qualified;
+  const pausable = pausableVersions(detail.versions);
+  const canPause = canPauseVersions(detail.versions) && !staleDetail;
+  const canResume = canResumeRule(version?.status) && !staleDetail;
+  const canRetire = version?.status !== "retired" && rule.status !== "retired" && !staleDetail;
+  const isDraft = version?.status === "draft";
+  const health = healthQuery.data?.fact ?? null;
+  const switchesFact = switchesQuery.data?.fact ?? null;
+  const switchItem =
+    switchesFact?.items.find((item) => item.account_id === rule.account_id) ?? null;
+  const budgetFact: BudgetListFact | null = budgetsQuery.data?.fact ?? null;
+  const budgetId = version?.binding?.trial_budget_id ?? null;
+  const budget =
+    budgetFact && budgetId != null
+      ? budgetFact.items.find((item) => item.id === budgetId) ?? null
+      : null;
+  const activationPreconditions: ActivationCheck[] = activationChecks({
+    status: version?.status ?? rule.status,
+    gateValid,
+    qualified,
+    health,
+    accountSwitchEnabled: switchesFact ? (switchItem?.enabled ?? false) : null,
+    budget: budgetFact ? budget : null,
+    budgetId,
+    accountId: rule.account_id,
+  });
   const activationUnmet: string[] = [];
   if (version?.status !== "shadow") activationUnmet.push(`当前状态为「${ruleStatusLabel(version?.status)}」`);
   if (!gateValid) activationUnmet.push("回放门槛无效或已过期");
@@ -412,10 +561,10 @@ function RuleDetailContent({ ruleId }: { ruleId: number }) {
     if (unmet.length > 0) activationUnmet.push(...unmet.map(unmetLabel));
     else activationUnmet.push("影子观察未达标");
   }
-  const canPause = version?.status === "active" || version?.status === "standby";
-  const canResume = version?.status === "paused";
-  const canRetire = version?.status !== "retired" && rule.status !== "retired";
-  const isDraft = version?.status === "draft";
+  const canActivate =
+    canActivateRule(version?.status, gateValid, qualified) &&
+    !activationBlocked(activationPreconditions) &&
+    !staleDetail;
 
   return (
     <div className="space-y-4" data-slot="strategy-rule-detail-page">
@@ -437,10 +586,7 @@ function RuleDetailContent({ ruleId }: { ruleId: number }) {
                 className="h-8 w-28"
                 aria-label="选择版本"
                 value={String(versionNumber ?? "")}
-                onChange={(event) => {
-                  setSelectedVersion(Number(event.target.value));
-                  setTab("version");
-                }}
+                onChange={(event) => selectVersionSafely(Number(event.target.value))}
               >
                 {detail.versions.map((v) => (
                   <option key={v.version} value={v.version}>
@@ -481,8 +627,14 @@ function RuleDetailContent({ ruleId }: { ruleId: number }) {
                 type="button"
                 size="sm"
                 variant="outline"
-                disabled={newVersionMutation.isPending}
-                onClick={() => newVersionMutation.mutate()}
+                disabled={newVersionMutation.isPending || specDirty}
+                onClick={() => {
+                  if (specDirty) {
+                    setActionError("当前版本有未保存的草稿，请先保存草稿或还原后再创建新版本");
+                    return;
+                  }
+                  newVersionMutation.mutate();
+                }}
               >
                 新版本
               </Button>
@@ -511,6 +663,16 @@ function RuleDetailContent({ ruleId }: { ruleId: number }) {
           <Button type="button" size="sm" variant="ghost" onClick={() => setActionNotice(null)}>
             关闭
           </Button>
+        </div>
+      ) : null}
+      {staleDetail ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <ErrorState
+            inline
+            message={`数据刷新失败，下面仍是上次的结果：${strategyRuleErrorMessage(detailQuery.error)}`}
+            onRetry={() => void detailQuery.refetch()}
+          />
+          <Badge variant="secondary">非最新</Badge>
         </div>
       ) : null}
 
@@ -646,8 +808,14 @@ function RuleDetailContent({ ruleId }: { ruleId: number }) {
                   value={specText}
                   placeholder="填写策略 spec JSON"
                   onChange={(event) => {
-                    setSpecText(event.target.value);
-                    setSpecDirty(true);
+                    const nextText = event.target.value;
+                    setSpecEditor((prev) => ({
+                      ...prev,
+                      versionId: version?.id ?? prev.versionId,
+                      specHash: version?.spec_hash ?? prev.specHash,
+                      text: nextText,
+                      dirty: true,
+                    }));
                   }}
                 />
               ) : (
@@ -660,7 +828,12 @@ function RuleDetailContent({ ruleId }: { ruleId: number }) {
                 </pre>
               )}
               {specDirty ? (
-                <p className="text-xs text-muted-foreground">有未保存的修改</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-xs text-muted-foreground">有未保存的修改</p>
+                  <Button type="button" size="sm" variant="outline" onClick={revertSpec}>
+                    还原
+                  </Button>
+                </div>
               ) : null}
               {validationErrors.length > 0 ? (
                 <div className="space-y-1" role="alert">
@@ -702,14 +875,10 @@ function RuleDetailContent({ ruleId }: { ruleId: number }) {
             error={gateQuery.error}
             gap={gateQuery.data?.fact === null ? gateQuery.data.gap : null}
             onRetry={() => void gateQuery.refetch()}
+            staleError={gateStaleError}
             onRun={(body) => gateMutation.mutate(body)}
             isRunning={gateMutation.isPending}
-            canRun={
-              version != null &&
-              ["validated", "replay_checked", "shadow", "paused", "auto_stopped"].includes(
-                version.status,
-              )
-            }
+            canRun={canRerunGate(version?.status)}
           />
         </TabsContent>
 
@@ -721,10 +890,12 @@ function RuleDetailContent({ ruleId }: { ruleId: number }) {
             error={shadowQuery.error}
             gap={shadowQuery.data?.fact === null ? shadowQuery.data.gap : null}
             onRetry={() => void shadowQuery.refetch()}
+            staleError={shadowStaleError}
             canEnter={version?.status === "replay_checked" && gateValid}
             enterPending={shadowMutation.isPending}
             onEnter={() => shadowMutation.mutate()}
             canActivate={canActivate}
+            checks={activationPreconditions}
             activationUnmet={activationUnmet}
             activatePending={activateMutation.isPending}
             onActivate={() => activateMutation.mutate()}
@@ -755,15 +926,40 @@ function RuleDetailContent({ ruleId }: { ruleId: number }) {
               </CardTitle>
             </CardHeaderRow>
             <CardContent className="space-y-3">
+              {dangerOutcome ? (
+                <div
+                  role={dangerOutcome.tone === "warning" ? "alert" : "status"}
+                  className={
+                    dangerOutcome.tone === "warning"
+                      ? "flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive"
+                      : "flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm"
+                  }
+                >
+                  <span>{dangerOutcome.text}</span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setDangerOutcome(null)}
+                  >
+                    关闭
+                  </Button>
+                </div>
+              ) : null}
               <div className="flex flex-wrap items-center gap-2">
                 <Button
                   type="button"
                   size="sm"
                   variant="outline"
+                  aria-label={
+                    pausable.length > 0
+                      ? `暂停规则（影响 ${pausable.map((v) => `v${v}`).join("、")}）`
+                      : "暂停规则"
+                  }
                   disabled={!canPause}
                   onClick={() => openDanger("pause")}
                 >
-                  暂停当前版本
+                  暂停规则
                 </Button>
                 <Button
                   type="button"
@@ -784,13 +980,32 @@ function RuleDetailContent({ ruleId }: { ruleId: number }) {
                   退役当前版本
                 </Button>
               </div>
+              {staleDetail ? (
+                <p className="text-xs text-destructive">
+                  数据刷新失败，危险操作已暂停可用，请先重试刷新。
+                </p>
+              ) : null}
+              {canPause ? (
+                <p className="text-xs text-muted-foreground">
+                  暂停按整条规则生效：将一并暂停版本 {pausable.map((v) => `v${v}`).join("、")}。
+                </p>
+              ) : null}
               {!canPause && !canResume ? (
                 <p className="text-xs text-muted-foreground">
                   当前状态「{ruleStatusLabel(version?.status)}」无可用的暂停或恢复操作。
                 </p>
               ) : null}
-              {!canRetire ? (
-                <p className="text-xs text-muted-foreground">规则已退役，无可用危险操作。</p>
+              {canResume ? (
+                <p className="text-xs text-muted-foreground">{resumeHint(version?.status)}</p>
+              ) : null}
+              {!canRetire && !staleDetail ? (
+                <p className="text-xs text-muted-foreground">
+                  {rule.status === "retired"
+                    ? "规则已退役，无可用危险操作。"
+                    : version?.status === "retired"
+                      ? "当前版本已退役，可切换到其它未退役版本操作。"
+                      : "当前版本无可用的退役操作。"}
+                </p>
               ) : null}
             </CardContent>
           </Card>
@@ -808,18 +1023,22 @@ function RuleDetailContent({ ruleId }: { ruleId: number }) {
             <DialogTitle>
               {dangerAction === "pause"
                 ? cancelOpenBuys
-                  ? "暂停并撤未成交买单"
-                  : "暂停（不撤在途）"
+                  ? "暂停规则并撤未成交买单"
+                  : "暂停规则（不撤在途）"
                 : dangerAction === "resume"
-                  ? "恢复运行"
-                  : "退役当前版本"}
+                  ? resumeDialogTitle(version?.status)
+                  : `退役当前版本 v${versionNo ?? "—"}`}
             </DialogTitle>
             <DialogDescription>
               {dangerAction === "pause"
-                ? "暂停后不再发新单；默认保留在途买单，勾选后追加撤销未成交买单。"
+                ? `暂停按整条规则生效：将一并暂停版本 ${pausable.map((v) => `v${v}`).join("、")}，暂停后不再发新单；${
+                    cancelOpenBuys
+                      ? "并撤销这些版本未成交的策略买单。"
+                      : "在途买单保留（不撤销）。"
+                  }`
                 : dangerAction === "resume"
-                  ? "恢复需要门槛仍在有效期内且预算/总闸允许，否则服务端会拒绝。"
-                  : "退役为不可逆终态：该版本停止运行并撤销未成交买单。"}
+                  ? resumeDialogDescription(version?.status)
+                  : "退役为不可逆终态：仅该版本停止运行并撤销其未成交买单，规则其它版本不受影响。"}
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3">
@@ -933,6 +1152,7 @@ function GateTab({
   gateFact,
   isLoading,
   error,
+  staleError,
   gap,
   onRetry,
   onRun,
@@ -944,6 +1164,7 @@ function GateTab({
   gateFact: import("@/lib/strategy-rule-types").ReplayGateFact | null;
   isLoading: boolean;
   error: unknown;
+  staleError: unknown;
   gap: string | null;
   onRetry: () => void;
   onRun: (body: { start_date?: string; end_date?: string }) => void;
@@ -952,7 +1173,7 @@ function GateTab({
 }) {
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
-  if (isLoading) return <Skeleton className="h-40 w-full" />;
+  if (isLoading && !gateFact) return <Skeleton className="h-40 w-full" />;
   if (error && !gateFact) {
     return (
       <Card>
@@ -983,6 +1204,16 @@ function GateTab({
         </Button>
       </CardHeaderRow>
       <CardContent className="space-y-3">
+        {staleError ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <ErrorState
+              inline
+              message={`刷新门槛失败，下面仍是上次的结果：${strategyRuleErrorMessage(staleError)}`}
+              onRetry={onRetry}
+            />
+            <Badge variant="secondary">非最新</Badge>
+          </div>
+        ) : null}
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
           <div className="space-y-1">
             <Label htmlFor="gate-start">开始日期</Label>
@@ -1060,12 +1291,14 @@ function ShadowTab({
   obs,
   isLoading,
   error,
+  staleError,
   gap,
   onRetry,
   canEnter,
   enterPending,
   onEnter,
   canActivate,
+  checks,
   activationUnmet,
   activatePending,
   onActivate,
@@ -1074,17 +1307,19 @@ function ShadowTab({
   obs: import("@/lib/strategy-rule-types").ShadowObservation | null;
   isLoading: boolean;
   error: unknown;
+  staleError: unknown;
   gap: string | null;
   onRetry: () => void;
   canEnter: boolean;
   enterPending: boolean;
   onEnter: () => void;
   canActivate: boolean;
+  checks: ActivationCheck[];
   activationUnmet: string[];
   activatePending: boolean;
   onActivate: () => void;
 }) {
-  if (isLoading) return <Skeleton className="h-40 w-full" />;
+  if (isLoading && !shadowFact) return <Skeleton className="h-40 w-full" />;
   if (error && !shadowFact) {
     return (
       <Card>
@@ -1124,6 +1359,16 @@ function ShadowTab({
         </div>
       </CardHeaderRow>
       <CardContent className="space-y-3">
+        {staleError ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <ErrorState
+              inline
+              message={`刷影子状态失败，下面仍是上次的结果：${strategyRuleErrorMessage(staleError)}`}
+              onRetry={onRetry}
+            />
+            <Badge variant="secondary">非最新</Badge>
+          </div>
+        ) : null}
         {gap && !obs ? (
           <EmptyState inline message={gap} />
         ) : obs ? (
@@ -1166,6 +1411,24 @@ function ShadowTab({
         ) : (
           <EmptyState inline message="尚未进入影子观察" />
         )}
+        <div className="space-y-1">
+          <div className="text-xs font-medium text-muted-foreground">激活前条件</div>
+          <ul className="space-y-1 text-xs">
+            {checks.map((check) => (
+              <li
+                key={check.key}
+                className={
+                  check.state === "blocked"
+                    ? "text-destructive"
+                    : "text-muted-foreground"
+                }
+              >
+                {check.state === "ok" ? "✓" : check.state === "blocked" ? "✗" : "?"}{" "}
+                {check.label}：{check.detail}
+              </li>
+            ))}
+          </ul>
+        </div>
         {!canActivate && activationUnmet.length > 0 ? (
           <div className="space-y-1">
             <div className="text-xs text-muted-foreground">激活前还需满足：</div>
@@ -1186,7 +1449,9 @@ function SignalsTab({ ruleId, versionNo }: { ruleId: number; versionNo: number }
   const [mode, setMode] = useState("all");
   const [tradeDate, setTradeDate] = useState("");
   const [code, setCode] = useState("");
-  const [offset, setOffset] = useState(0);
+  const [page, setPage] = useState(() => signalPageAt(versionNo, 0));
+  const offset = signalOffsetForVersion(page, versionNo);
+  const setOffset = (next: number) => setPage(signalPageAt(versionNo, next));
   const [detailId, setDetailId] = useState<number | null>(null);
   const limit = 20;
 

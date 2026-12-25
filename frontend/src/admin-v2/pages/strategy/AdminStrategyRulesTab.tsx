@@ -32,6 +32,15 @@ import {
 import { adminErrorMessage } from "@/lib/admin-errors";
 import { formatTradeTime } from "@/lib/format";
 import {
+  adminPauseCallVersion,
+  adminPauseImpact,
+  adminPauseTarget,
+  adminPauseVersionText,
+  clampListOffset,
+  shadowProgressText,
+  type AdminPauseTarget,
+} from "@/lib/strategy-rule-actions";
+import {
   autoStopReasonLabel,
   ruleStatusLabel,
   ruleStatusTone,
@@ -48,6 +57,7 @@ import { PageHeader } from "../../ui/page-header";
 import { PageTabs } from "../../ui/page-tabs";
 import { StatusBadge, type StatusTone } from "../../ui/status-badge";
 import { ErrorState, UpdatingNotice } from "../../ui/states";
+import { Skeleton } from "@/components/ui/skeleton";
 import { AdminStrategyRuleDetailSheet } from "./AdminStrategyRuleDetailSheet";
 import { STRATEGY_TABS, strategyRefreshFailureMessage } from "./strategy-model";
 
@@ -71,7 +81,11 @@ const STATUS_OPTIONS = [
 ] as const;
 
 type PendingAction =
-  | { readonly kind: "pause"; readonly rule: StrategyRuleListItem }
+  | {
+      readonly kind: "pause";
+      readonly rule: StrategyRuleListItem;
+      readonly target: AdminPauseTarget;
+    }
   | { readonly kind: "retire"; readonly rule: StrategyRuleListItem }
   | { readonly kind: "switchOn"; readonly accountId: string; readonly accountName: string };
 
@@ -117,8 +131,8 @@ export function AdminStrategyRulesTab() {
   const updating =
     (rulesQuery.isFetching || switchesQuery.isFetching) && hasData;
   const staleError =
-    hasData && (rulesQuery.error || switchesQuery.error)
-      ? (rulesQuery.error ?? switchesQuery.error)
+    hasData && (rulesQuery.error || switchesQuery.error || healthQuery.error)
+      ? (rulesQuery.error ?? switchesQuery.error ?? healthQuery.error)
       : null;
   const gapMessage =
     hasData && rulesQuery.data?.fact === null
@@ -137,7 +151,19 @@ export function AdminStrategyRulesTab() {
   }, [switchesQuery.data]);
 
   const health = healthQuery.data?.fact ?? null;
+  const healthFirstLoading = healthQuery.isLoading && healthQuery.data === undefined;
+  const healthError = healthQuery.error && !health ? healthQuery.error : null;
+  const healthStaleError = healthQuery.error && health ? healthQuery.error : null;
+  React.useEffect(() => {
+    if (!hasData || rulesQuery.isFetching) return;
+    if (rows.length === 0 && offset > 0 && offset >= total) {
+      setOffset(clampListOffset(offset, total, PAGE_SIZE));
+    }
+  }, [hasData, rulesQuery.isFetching, rows.length, offset, total]);
+
   const pauseRule = pending?.kind === "pause" ? pending.rule : null;
+  const pauseTarget = pending?.kind === "pause" ? pending.target : null;
+  const pauseVersion = pauseTarget ? adminPauseCallVersion(pauseTarget) : null;
   const retireRule = pending?.kind === "retire" ? pending.rule : null;
   const switchOnPending = pending?.kind === "switchOn" ? pending : null;
 
@@ -220,17 +246,47 @@ export function AdminStrategyRulesTab() {
       ),
     },
     {
+      id: "shadow",
+      header: "影子进度",
+      hideOnMobile: true,
+      cell: (item) => (
+        <span className="text-xs tabular-nums text-muted-foreground">
+          {shadowProgressText(item.shadow_progress)}
+        </span>
+      ),
+    },
+    {
       id: "switch",
       header: "账户开关",
       cell: (item) => {
+        if (switchesQuery.isLoading && !switchesQuery.data) {
+          return <Skeleton className="h-5 w-24" aria-label="账户开关加载中" />;
+        }
+        if (switchesQuery.isError && !switchesQuery.data) {
+          return (
+            <span className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
+              <span>未知</span>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-6 px-1.5 text-[11px]"
+                onClick={() => void switchesQuery.refetch()}
+              >
+                重试
+              </Button>
+            </span>
+          );
+        }
         const state = switchByAccount.get(item.account_id);
-        const enabled = state?.enabled ?? false;
+        const enabled = state?.enabled;
+        const label = `账户 ${state?.account_name || item.account_id.slice(0, 8)} 策略执行暂停开关`;
         return (
           <span className="inline-flex items-center gap-2">
             <Switch
-              checked={enabled}
-              aria-label={`账户 ${state?.account_name || item.account_id.slice(0, 8)} 策略执行暂停开关`}
-              disabled={switchMutation.isPending}
+              checked={enabled === true}
+              aria-label={label}
+              disabled={switchMutation.isPending || enabled === undefined}
               onCheckedChange={(next) => {
                 if (next) {
                   setPending({
@@ -244,7 +300,7 @@ export function AdminStrategyRulesTab() {
               }}
             />
             <span className="text-[11px] text-muted-foreground">
-              {enabled ? "已暂停" : "正常"}
+              {enabled === undefined ? "未知" : enabled ? "已暂停" : "正常"}
             </span>
           </span>
         );
@@ -321,10 +377,30 @@ export function AdminStrategyRulesTab() {
         tabs={<PageTabs tabs={STRATEGY_TABS} defaultValue="roles" />}
       />
 
-      {health ? (
+      {healthFirstLoading ? (
+        <Card>
+          <CardContent className="p-4">
+            <Skeleton className="h-20 w-full" />
+          </CardContent>
+        </Card>
+      ) : healthError ? (
+        <Card>
+          <CardContent className="p-4">
+            <ErrorState
+              inline
+              message={`加载运行健康失败：${adminErrorMessage(healthError)}`}
+              requestId={asyncErrorRequestId(healthError)}
+              onRetry={() => void healthQuery.refetch()}
+            />
+          </CardContent>
+        </Card>
+      ) : health ? (
         <Card>
           <CardHeaderRow>
-            <CardTitle as="h2" className="text-sm">运行健康</CardTitle>
+            <CardTitle as="h2" className="flex items-center gap-1.5 text-sm">
+              运行健康
+              {healthStaleError ? <StatusBadge tone="warning">非最新</StatusBadge> : null}
+            </CardTitle>
             {!health.enabled ? (
               <StatusBadge tone="neutral">功能未启用</StatusBadge>
             ) : health.ring_available ? (
@@ -355,6 +431,16 @@ export function AdminStrategyRulesTab() {
               </div>
             </div>
           </CardContent>
+          {healthStaleError ? (
+            <CardContent className="pt-0">
+              <ErrorState
+                inline
+                message={`刷新运行健康失败，下面仍是上次的结果：${adminErrorMessage(healthStaleError)}`}
+                requestId={asyncErrorRequestId(healthStaleError)}
+                onRetry={() => void healthQuery.refetch()}
+              />
+            </CardContent>
+          ) : null}
         </Card>
       ) : null}
 
@@ -426,17 +512,34 @@ export function AdminStrategyRulesTab() {
                 >
                   查看
                 </Button>
-                {item.status === "active" || item.status === "standby" ? (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    aria-label={`紧急暂停策略规则「${item.name}」`}
-                    onClick={() => setPending({ kind: "pause", rule: item })}
-                  >
-                    紧急暂停
-                  </Button>
-                ) : null}
+                {(() => {
+                  const target = adminPauseTarget(item);
+                  if (target.kind === "none") {
+                    return (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled
+                        aria-label={`无可暂停的 active 版本「${item.name}」`}
+                        title="当前没有运行中（active）的版本"
+                      >
+                        紧急暂停
+                      </Button>
+                    );
+                  }
+                  return (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      aria-label={`紧急暂停策略规则「${item.name}」${adminPauseVersionText(target)}`}
+                      onClick={() => setPending({ kind: "pause", rule: item, target })}
+                    >
+                      紧急暂停 {adminPauseVersionText(target)}
+                    </Button>
+                  );
+                })()}
                 {item.status !== "retired" ? (
                   <Button
                     type="button"
@@ -451,7 +554,7 @@ export function AdminStrategyRulesTab() {
               </span>
             )}
           />
-          {hasData && (offset > 0 || hasMore) ? (
+          {hasData && total > 0 && (offset > 0 || hasMore || rows.length > 0) ? (
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs text-muted-foreground tabular-nums">
                 {offset + 1}–{offset + rows.length} / {total}
@@ -493,12 +596,12 @@ export function AdminStrategyRulesTab() {
         onOpenChange={(next) => {
           if (!next && !pauseMutation.isPending) setPending(null);
         }}
-        title={pauseRule ? `紧急暂停「${pauseRule.name}」` : "紧急暂停"}
-        impact={
-          pauseRule
-            ? `立即暂停 v${pauseRule.current_version} 并撤销其未成交买单；已成交持仓保留，恢复需在用户端或 agent 侧重跑门槛后 resume。`
-            : ""
+        title={
+          pauseRule && pauseTarget
+            ? `紧急暂停「${pauseRule.name}」${adminPauseVersionText(pauseTarget)}`
+            : "紧急暂停"
         }
+        impact={pauseTarget ? adminPauseImpact(pauseTarget) : ""}
         confirmLabel="暂停并撤单"
         pendingLabel="暂停中…"
         tone="danger"
@@ -509,11 +612,11 @@ export function AdminStrategyRulesTab() {
         isPending={pauseMutation.isPending}
         error={pauseMutation.isError ? adminErrorMessage(pauseMutation.error) : null}
         onConfirm={({ reason }) => {
-          if (!pauseRule) return;
+          if (!pauseRule || pauseVersion == null) return;
           pauseMutation.reset();
           pauseMutation.mutate({
             ruleId: pauseRule.id,
-            version: pauseRule.current_version,
+            version: pauseVersion,
             reason,
           });
         }}

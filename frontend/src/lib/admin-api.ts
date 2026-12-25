@@ -46,7 +46,6 @@ import type {
   AccountSwitchListFact,
   PauseFact,
   ReplayGateFact,
-  ResumeFact,
   RetireFact,
   RuleStatsFact,
   ShadowFact,
@@ -2730,18 +2729,6 @@ export function pauseAdminStrategyRule(
   return adminRequest<StrategyEnvelope<PauseFact>>(
     "POST",
     `/strategy/rules/${ruleId}/versions/${version}/pause`,
-    input
-  );
-}
-
-export function resumeAdminStrategyRule(
-  ruleId: number,
-  version: number,
-  input: { reason?: string }
-) {
-  return adminRequest<StrategyEnvelope<ResumeFact>>(
-    "POST",
-    `/strategy/rules/${ruleId}/versions/${version}/resume`,
     input
   );
 }

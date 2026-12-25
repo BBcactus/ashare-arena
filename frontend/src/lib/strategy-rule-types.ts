@@ -42,6 +42,13 @@ export interface StrategyRule {
   updated_at: string | null;
 }
 
+export interface RuleShadowProgress {
+  covered_seconds: number;
+  evaluations: number;
+  triggers: number;
+  qualified: boolean;
+}
+
 export interface StrategyRuleListItem extends StrategyRule {
   spec_hash?: string | null;
   validated_at?: string | null;
@@ -49,6 +56,12 @@ export interface StrategyRuleListItem extends StrategyRule {
   trial_budget_id?: number | null;
   playbook_key?: string | null;
   playbook_version?: number | null;
+  /** 真实处于 active 的版本号（紧急操作定位用；不依赖可能滞后的 status 镜像）。 */
+  active_versions?: number[];
+  /** 当前版本的影子观察进度摘要；未进入影子为 null。 */
+  shadow_progress?: RuleShadowProgress | null;
+  /** 该规则最近一条信号时间（含影子与历史版本）。 */
+  last_signal_at?: string | null;
 }
 
 export interface StrategyRuleListFact {

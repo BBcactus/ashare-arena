@@ -16,7 +16,7 @@ from __future__ import annotations
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Path, Query, Request
+from fastapi import APIRouter, Depends, Path, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -26,6 +26,7 @@ from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import Forbidden, Unauthorized
 from app.shared.kernel.jwt import TokenError
 from app.shared.kernel.result import ToolResult
+from app.shared.security.auth_dependency import auth_dependency
 from app.strategy.api.routes import (
     Actor,
     _ActorDep,
@@ -82,6 +83,46 @@ _VersionPath = Annotated[int, Path(ge=1, description="规则版本号（从 1 �
 _AccountIdPath = Annotated[UUID, Path(description="资金账户 id")]
 
 VALIDATION_FAILED_CODE = "strategy.rule.validation_failed"
+
+
+async def _user_side_actor(request: Request, actor: Actor) -> Actor:
+    """策略规则 REST（#1–#20）的用户端调用者口径：纯用户 JWT 且未带 `X-Arena-Agent` → owner。
+
+    `current_actor` 对没有 `X-Arena-Agent` 的用户 JWT 会默认挑一个 active agent，导致
+    普通用户（名下有 active agent）在用户端页面看到的规则归属、可写范围都被收窄成
+    默认 agent：新建的规则 `created_by_type=agent`、名下其它 agent 绑定账户的规则看不到
+    也管不了、账户开关 403。设计 §9.3 的「owner 自己账户 / agent 仅自己范围」指的是
+    显式 agent 凭证（apikey 或带 `X-Arena-Agent` 的请求）；用户端页面默认请求没有该
+    header，应按登录用户（owner）落审计与判定。admin 会话、显式 header、apikey 原样返回。
+    只作用于策略规则路由，不改 `current_actor` 共享口径（其它策略路由保持既有行为）。
+    """
+    if actor.actor_type != "agent" or request.headers.get(AGENT_HEADER, "").strip():
+        return actor
+    try:
+        user = await require_user(request)
+    except (Unauthorized, Forbidden, TokenError):
+        return actor
+    return Actor(
+        actor_type="owner",
+        actor_id=f"user:{user.user.username}",
+        user_id=user.user.id,
+    )
+
+
+@auth_dependency
+async def rule_actor(request: Request, actor: _ActorDep) -> Actor:
+    """写路由（#1/#4/#5/#6/#8/#9/#11/#13/#14/#15/#16）的一等鉴权依赖：用户端 → owner。"""
+    return await _user_side_actor(request, actor)
+
+
+@auth_dependency
+async def rule_viewer(request: Request, actor: _ViewerDep) -> Actor:
+    """读路由（#2/#3/#7/#10/#12/#17/#18/#19/#20）的一等鉴权依赖：用户端 → owner。"""
+    return await _user_side_actor(request, actor)
+
+
+_RuleActorDep = Annotated[Actor, Depends(rule_actor)]
+_RuleViewerDep = Annotated[Actor, Depends(rule_viewer)]
 
 
 class RuleCreateBody(BaseModel):
@@ -192,7 +233,7 @@ def _validation_failed_response(result: ToolResult) -> JSONResponse:
 
 
 @router.post("/rules")
-async def create_rule(session: _SessionDep, actor: _ActorDep, body: RuleCreateBody):
+async def create_rule(session: _SessionDep, actor: _RuleActorDep, body: RuleCreateBody):
     """创建策略规则 + v1 `draft`（不执行交易、不下单）。"""
     result = await CreateRule(_repo(session), _facts(session)).execute(
         _journal_viewer(actor),
@@ -231,7 +272,7 @@ async def create_rule(session: _SessionDep, actor: _ActorDep, body: RuleCreateBo
 @router.get("/rules")
 async def list_rules(
     session: _SessionDep,
-    actor: _ViewerDep,
+    actor: _RuleViewerDep,
     account_id: Annotated[UUID | None, Query(description="按账户过滤")] = None,
     status: Annotated[
         str | None, Query(description=f"按状态过滤：{'/'.join(STATUSES)}")
@@ -254,7 +295,7 @@ async def list_rules(
 
 
 @router.get("/rules/{rule_id}")
-async def get_rule(session: _SessionDep, actor: _ViewerDep, rule_id: _RuleIdPath):
+async def get_rule(session: _SessionDep, actor: _RuleViewerDep, rule_id: _RuleIdPath):
     """策略规则详情：版本摘要 + 门槛/影子占位（S2 落表）+ `auto_stop_reason`。"""
     result = await GetRule(_repo(session), _facts(session)).execute(
         _journal_viewer(actor), rule_id
@@ -268,7 +309,7 @@ async def get_rule(session: _SessionDep, actor: _ViewerDep, rule_id: _RuleIdPath
 @router.put("/rules/{rule_id}/versions/{version}")
 async def save_rule_draft(
     session: _SessionDep,
-    actor: _ActorDep,
+    actor: _RuleActorDep,
     body: RuleDraftBody,
     rule_id: _RuleIdPath,
     version: _VersionPath,
@@ -308,7 +349,7 @@ async def save_rule_draft(
 @router.post("/rules/{rule_id}/versions/{version}/validate")
 async def validate_rule_version(
     session: _SessionDep,
-    actor: _ActorDep,
+    actor: _RuleActorDep,
     rule_id: _RuleIdPath,
     version: _VersionPath,
 ):
@@ -354,7 +395,7 @@ async def validate_rule_version(
 @router.post("/rules/{rule_id}/versions")
 async def create_rule_version(
     session: _SessionDep,
-    actor: _ActorDep,
+    actor: _RuleActorDep,
     rule_id: _RuleIdPath,
     body: RuleVersionCreateBody | None = None,
 ):
@@ -393,7 +434,7 @@ async def create_rule_version(
 
 
 @router.get("/account-switches")
-async def list_account_switches(session: _SessionDep, actor: _ViewerDep):
+async def list_account_switches(session: _SessionDep, actor: _RuleViewerDep):
     """账户策略开关列表（按可见账户逐项返回；未设置过即默认关闭）。"""
     result = await GetAccountSwitches(_repo(session), _facts(session)).execute(
         _journal_viewer(actor)
@@ -404,38 +445,14 @@ async def list_account_switches(session: _SessionDep, actor: _ViewerDep):
 # ------------------------------------------------------------------ #8 设账户开关
 
 
-async def _account_switch_actor(request: Request, actor: Actor) -> Actor:
-    """账户开关写接口的调用者口径：用户 JWT 未显式指定 agent 时按登录用户（owner）算。
-
-    `current_actor` 对没有 `X-Arena-Agent` 的用户 JWT 会默认挑一个 active agent，
-    导致普通用户在用户端点自己账户的开关时永远是 agent 身份被 403。设计 §9.3 的
-    「owner 自己账户 / agent 403」指的是显式 agent 凭证（apikey 或带 `X-Arena-Agent`
-    的写请求）；用户端页面默认请求没有该 header，应视为 owner 本人。带 header 或
-    apikey 的 agent 不受影响，仍由用例层 403。
-    """
-    if actor.actor_type != "agent" or request.headers.get(AGENT_HEADER, "").strip():
-        return actor
-    try:
-        user = await require_user(request)
-    except (Unauthorized, Forbidden, TokenError):
-        return actor
-    return Actor(
-        actor_type="owner",
-        actor_id=f"user:{user.user.username}",
-        user_id=user.user.id,
-    )
-
-
 @router.put("/account-switches/{account_id}")
 async def set_account_switch(
-    request: Request,
     session: _SessionDep,
-    actor: _ActorDep,
+    actor: _RuleActorDep,
     body: AccountSwitchBody,
     account_id: _AccountIdPath,
 ):
     """设置账户策略开关（owner 自己账户 / admin 任意账户；agent 403）。"""
-    actor = await _account_switch_actor(request, actor)
     guard = SqlStrategyExecutionGuard(session)
     result = await SetAccountSwitch(
         _repo(session),
@@ -472,7 +489,7 @@ async def set_account_switch(
 @router.post("/rules/{rule_id}/versions/{version}/replay-gate")
 async def run_replay_gate(
     session: _SessionDep,
-    actor: _ActorDep,
+    actor: _RuleActorDep,
     rule_id: _RuleIdPath,
     version: _VersionPath,
     body: ReplayGateBody | None = None,
@@ -527,7 +544,7 @@ async def run_replay_gate(
 @router.get("/rules/{rule_id}/versions/{version}/replay-gate")
 async def get_replay_gate(
     session: _SessionDep,
-    actor: _ViewerDep,
+    actor: _RuleViewerDep,
     rule_id: _RuleIdPath,
     version: _VersionPath,
 ):
@@ -544,7 +561,7 @@ async def get_replay_gate(
 @router.post("/rules/{rule_id}/versions/{version}/shadow")
 async def enter_shadow(
     session: _SessionDep,
-    actor: _ActorDep,
+    actor: _RuleActorDep,
     rule_id: _RuleIdPath,
     version: _VersionPath,
 ):
@@ -579,7 +596,7 @@ async def enter_shadow(
 @router.get("/rules/{rule_id}/versions/{version}/shadow")
 async def get_shadow(
     session: _SessionDep,
-    actor: _ViewerDep,
+    actor: _RuleViewerDep,
     rule_id: _RuleIdPath,
     version: _VersionPath,
 ):
@@ -596,7 +613,7 @@ async def get_shadow(
 @router.post("/rules/{rule_id}/versions/{version}/activate")
 async def activate_rule_version(
     session: _SessionDep,
-    actor: _ActorDep,
+    actor: _RuleActorDep,
     rule_id: _RuleIdPath,
     version: _VersionPath,
 ):
@@ -665,7 +682,7 @@ async def activate_rule_version(
 @router.get("/rules/{rule_id}/versions/{version}/signals")
 async def list_rule_signals(
     session: _SessionDep,
-    actor: _ViewerDep,
+    actor: _RuleViewerDep,
     rule_id: _RuleIdPath,
     version: _VersionPath,
     status: Annotated[
@@ -702,7 +719,7 @@ async def list_rule_signals(
 @router.get("/rules/{rule_id}/versions/{version}/signals/{signal_id}")
 async def get_rule_signal_detail(
     session: _SessionDep,
-    actor: _ViewerDep,
+    actor: _RuleViewerDep,
     rule_id: _RuleIdPath,
     version: _VersionPath,
     signal_id: Annotated[int, Path(ge=1, description="信号 id")],
@@ -726,14 +743,20 @@ async def get_rule_signal_detail(
 @router.get("/rules/{rule_id}/versions/{version}/stats")
 async def get_rule_stats(
     session: _SessionDep,
-    actor: _ViewerDep,
+    actor: _RuleViewerDep,
     rule_id: _RuleIdPath,
     version: _VersionPath,
     start_date: Annotated[
-        str | None, Query(description="统计开始日 YYYY-MM-DD（含，缺省不限）")
+        str | None,
+        Query(
+            description="统计开始日，严格 YYYY-MM-DD（含，缺省不限）；只传一侧时另一侧取该版本数据覆盖边界"
+        ),
     ] = None,
     end_date: Annotated[
-        str | None, Query(description="统计结束日 YYYY-MM-DD（含，缺省不限；区间最宽 366 天）")
+        str | None,
+        Query(
+            description="统计结束日，严格 YYYY-MM-DD（含，缺省不限）；区间最宽 366 天（含首尾），单边过滤同样受限"
+        ),
     ] = None,
 ):
     """按交易日聚合统计（只读）：信号/发单/拒单/成交/退出/影子/覆盖率/未触发原因。"""
@@ -753,7 +776,7 @@ async def get_rule_stats(
 @router.post("/rules/{rule_id}/versions/{version}/pause")
 async def pause_rule_version(
     session: _SessionDep,
-    actor: _ActorDep,
+    actor: _RuleActorDep,
     rule_id: _RuleIdPath,
     version: _VersionPath,
     body: RulePauseBody | None = None,
@@ -807,7 +830,7 @@ async def pause_rule_version(
 @router.post("/rules/{rule_id}/versions/{version}/resume")
 async def resume_rule_version(
     session: _SessionDep,
-    actor: _ActorDep,
+    actor: _RuleActorDep,
     rule_id: _RuleIdPath,
     version: _VersionPath,
     body: RuleResumeBody | None = None,
@@ -852,7 +875,7 @@ async def resume_rule_version(
 @router.post("/rules/{rule_id}/retire")
 async def retire_rule(
     session: _SessionDep,
-    actor: _ActorDep,
+    actor: _RuleActorDep,
     rule_id: _RuleIdPath,
     body: RuleRetireBody,
 ):
@@ -911,7 +934,7 @@ async def retire_rule(
 async def strategy_health(
     request: Request,
     session: _SessionDep,
-    actor: _ViewerDep,
+    actor: _RuleViewerDep,
 ):
     """策略执行健康快照（§7.5）：只读 `{fact,gap,evidence,as_of}`，不写库不唤醒。"""
     runner = getattr(request.app.state, "strategy_rule_runner", None)

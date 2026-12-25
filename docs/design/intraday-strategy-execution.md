@@ -318,11 +318,11 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
 | 2 | 存草稿 | `draft` → `draft` | owner / agent | 仅 `draft` 可改 spec 与 binding；重算 `spec_hash`；写 audit `strategy.rule.draft_saved` |
 | 3 | 新版本 | 任意非 `retired` → `draft`(v=n+1) | owner / agent | 可选 `copy_from_version`；`n+1 ≤ strategy_max_versions(20)`；规则若 `active` 不变，旧版仍跑 |
 | 4 | 校验 | `draft` → `validated` | owner / agent | §4.5 两层校验全过；写 `spec_hash`、`validate_report`、audit `strategy.rule.validated`；失败 422 状态不变 |
-| 5 | 回放门槛 | `validated` → `replay_checked`（仅当门槛通过） | owner / agent | 调 636 回放写 `strategy_replay_gate`；`conclusion_allowed=true` 且 `engine_version=1` 且 `spec_hash` 匹配才转；否则留 `validated` 返回门槛记录与失败原因（不是错误）。**重跑**：`validated` / `replay_checked` / `shadow` / `paused` / `auto_stopped` 均允许重跑（门槛 30 天过期或从非 active 状态恢复前必须重跑）；只有 `validated` 通过时才推进状态，其它状态保持原状态、仅把版本 `replay_gate_id` 指向本次新记录；`draft` / `retired` / `active` 一律 409 `state.invalid_transition` |
+| 5 | 回放门槛 | `validated` → `replay_checked`（仅当门槛通过） | owner / agent | 调 636 回放写 `strategy_replay_gate`；`conclusion_allowed=true` 且 `engine_version=1` 且 `spec_hash` 匹配才转；否则留 `validated` 返回门槛记录与失败原因（不是错误）。**重跑**：`validated` / `replay_checked` / `shadow` / `paused` / `standby` / `auto_stopped` 均允许重跑（门槛 30 天过期或从非 active 状态恢复前必须重跑；`standby` 被新版本降级后门槛过期时须原地重跑才能恢复）；只有 `validated` 通过时才推进状态，其它状态保持原状态、仅把版本 `replay_gate_id` 指向本次新记录；`draft` / `retired` / `active` 一律 409 `state.invalid_transition` |
 | 6 | 进影子 | `replay_checked` → `shadow` | owner / agent | 门槛未过期（§5.3）；`shadow_reset` 清空影子观测起点；`strategy_shadow_observation` 建行；写 audit `strategy.rule.shadow_entered` |
 | 7 | 启用 | `shadow` / `standby` / `auto_stopped` / `paused` → `active` | owner / agent | 门槛仍有效；影子资格达标（仅从 `shadow` 进时校验）；§5.5 总闸允许（否则 409 `strategy.switch_blocked`）；预算 `active` 且 binding 一致；同规则其它 `active` 版本转 `standby` 并 best-effort 撤其未成交 BUY；≤ `strategy_max_active_versions(200)`；写 audit |
 | 8 | 暂停 | `active` → `paused`；或 `standby` → `paused`（规则级暂停时同规则所有 `active`/`standby` 一起） | owner / agent（admin 可紧急暂停，§9.3） | 仅停新开仓（drain-only，§5.6）；可选 `cancel_open_buys=true` 追加 best-effort 撤未成交 BUY；写 audit `strategy.rule.paused` |
-| 9 | 恢复 | `paused` → `active`（或回 `standby` 如启用的是别的版本） | owner / agent | 门槛仍有效；总闸允许；预算 active；写 audit `strategy.rule.resumed` |
+| 9 | 恢复 | `paused` / `standby` / `auto_stopped` → `active`（或回 `standby` 如启用的是别的版本） | owner / agent | 门槛仍有效（过期先重跑门槛，`standby` 可原地重跑）；总闸允许；预算 active；写 audit `strategy.rule.resumed` |
 | 10 | 退役 | 任意非 `retired` → `retired`（单版本或整规则） | owner / agent（admin 可紧急退役，§9.3） | 终态；同 auto_stop 的撤离步骤（撤未成交 BUY + 成交前守卫拒 BUY）；`retired` 后不可恢复；写 audit `strategy.rule.retired`；单版本退役只改该版本（规则镜像回最大未 retired 版本）；整规则退役要求规则尚未 `retired`，已 `retired` 再调整规则退役返回 409 `state.invalid_transition` 且不重复写审计 |
 | 11 | 自动停用 | `active` → `auto_stopped` | 系统 | §5.7 原因触发；写 audit `strategy.rule.auto_stopped` |
 | 12 | 账户策略开关 | `strategy_account_switch.enabled` 置 true/false | owner / admin | 不改变版本状态，只做执行闸与成交前守卫（§5.5）；写 audit `strategy.account_switch.set` |
@@ -338,7 +338,7 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
   3. `input.spec_hash == version.spec_hash` 且 `input.data_fingerprint` 非空。
 - 门槛参数由服务端固定生成（`codes` 来自 spec、`config` 取上面的默认值 + 账户 `account_rules`、`max_orders` 按交易日数放大），**API/MCP 调用方不传/接受 `config` 覆盖**（任何非空 `config` 返回 422 `strategy.gate.invalid_config`），防止调用方削弱门槛口径。`spec_hash` 由服务端对实际执行（重新归一化）的 `rule_spec` 重算后与版本一致才发起回放，执行时策略再按同一 canonical 值比对，636 回显的 `input.spec_hash` 必须等于该值。
 
-门槛记录 `strategy_replay_gate` 不可改；多次回放保留多次，版本以 `replay_gate_id` 指向最新一条通过或失败记录；**最新一条决定门槛是否有效**（`gate_valid = latest.conclusion_allowed && created_at + strategy_gate_valid_days >= now`，POST/GET/进影子/启用/runner 统一走这一口径）。通过记录有效期 `strategy_gate_valid_days=30`（自然日，按 `created_at`）；过期后启用/恢复返回 409 `strategy.gate_expired`，需重跑门槛。同版本尽量串行化门槛执行（事务级 advisory lock + 写回时重查最新 gate 与版本状态，避免旧结果覆盖较新 gate）。spec 只要改动（新版本）`spec_hash` 变，旧门槛天然不匹配。
+门槛记录 `strategy_replay_gate` 不可改；多次回放保留多次，版本以 `replay_gate_id` 指向最新一条通过或失败记录；**最新一条决定门槛是否有效**（`gate_valid = latest.conclusion_allowed && created_at + strategy_gate_valid_days >= now`，POST/GET/进影子/启用/runner 统一走这一口径）。通过记录有效期 `strategy_gate_valid_days=30`（自然日，按 `created_at`）；过期后启用/恢复返回 409 `strategy.gate_expired`，需重跑门槛；可重跑状态为 `validated` / `replay_checked` / `shadow` / `paused` / `standby` / `auto_stopped`（`standby` 原地重跑保持 `standby`，`draft` / `active` / `retired` 409 `state.invalid_transition`）。同版本尽量串行化门槛执行（事务级 advisory lock + 写回时重查最新 gate 与版本状态，避免旧结果覆盖较新 gate）。spec 只要改动（新版本）`spec_hash` 变，旧门槛天然不匹配。
 - 门槛失败不改状态、不计入任何限额；`GET .../replay-gate` 返回 636 的 `summary`、`warnings`、`data_fingerprint`、`as_of` 与失败条目的 `reason_code`（`gate.not_allowed` / `gate.insufficient_trades` 只是归类，实际原文在 `summary`）。
 
 ### 5.4 影子资格（定死，数值放配置但默认如下）
@@ -682,7 +682,7 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
 | 6 | `POST /api/v1/strategy/rules/{rule_id}/versions` | S1 | 新版本 `draft`（`n+1`） |
 | 7 | `GET /api/v1/strategy/account-switches` | S1 | 账户开关列表（可见账户） |
 | 8 | `PUT /api/v1/strategy/account-switches/{account_id}` | S1 | 设账户开关 `{enabled, reason}`（owner/admin） |
-| 9 | `POST /api/v1/strategy/rules/{rule_id}/versions/{version}/replay-gate` | S2 | 跑 636 回放并记录门槛（body：`start_date/end_date`；不再接受 `config` 覆盖；允许在 validated/replay_checked/shadow/paused/auto_stopped 重跑） |
+| 9 | `POST /api/v1/strategy/rules/{rule_id}/versions/{version}/replay-gate` | S2 | 跑 636 回放并记录门槛（body：`start_date/end_date`；不再接受 `config` 覆盖；允许在 validated/replay_checked/shadow/paused/standby/auto_stopped 重跑） |
 | 10 | `GET /api/v1/strategy/rules/{rule_id}/versions/{version}/replay-gate` | S2 | 最新门槛记录 + 636 summary/gap |
 | 11 | `POST /api/v1/strategy/rules/{rule_id}/versions/{version}/shadow` | S2 | `replay_checked → shadow` |
 | 12 | `GET /api/v1/strategy/rules/{rule_id}/versions/{version}/shadow` | S2 | 影子观测与资格进度（§5.4 四项） |
@@ -730,6 +730,8 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
 | 列表/详情/信号/统计/健康 | 自己范围 | 自己可见 | 全部 |
 | 紧急 `pause`/`retire` | — | — | **可以**（admin-v2 操作） |
 | 账户策略开关 `PUT account-switches` | 自己账户 | 不可写（403），可读自己账户 | 全部账户 |
+
+- **用户端会话的 actor 身份（复核修复）**：规则 REST #1–#20 统一走 `rule_routes.py` 的 `rule_actor`/`rule_viewer` 依赖（`_user_side_actor`）：admin 会话保持 admin；显式 `X-Arena-Agent` 或 agent apikey（`zt_…`）保持 agent；**纯用户 JWT 且未带 `X-Arena-Agent` → owner**（`user_id` 取 JWT 用户）。原因：`current_actor` 对未带 header 的用户 JWT 默认挑一个 active agent，普通用户名下有 agent 时用户端页面的创建者、可见范围与账户开关都会被收窄成默认 agent（名下其它 agent 绑定账户不可见/403）。该口径只作用于策略规则路由，不改 `current_actor` 共享口径（其它策略路由保持既有行为），审计按实际解析结果落 `owner`/`agent`/`admin`。
 
 - admin 紧急 `pause`/`retire` 的鉴权结论：**不新增权限点**。理由：`strategy` 域现有路由与 admin-v2 策略页只凭 admin 会话（cookie + CSRF `_admin_principal`/`current_actor`）即可操作试验预算与打法，没有 `strategy:*` 权限串；为一致并避免部署时漏配权限导致 admin 被锁，紧急停用沿用 admin 会话 + CSRF，审计 `actor_type=admin` 留痕。若未来要求细分，仅在 `identity/domain/permissions.py` 增加 `strategy:rule:write` 再由 admin 路由校验，属后续增强（§13）。
 - owner 创建时 `user_id` 推导：`actor.user_id`；agent 创建时：`actor.user_id or agent.owner_user_id`（为 null 则 `user_id=NULL`，仅 agent 自己与 admin 可见）。`created_by_type` 只能是 `owner`/`agent`；admin 创建被拒（403），因此 `created_by_type CHECK` 不含 `admin`，与 §8.2 一致。
@@ -905,4 +907,15 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
   6. **门槛 `summary`/`warnings` 是任意 JSON**：`StrategyReplayGate.summary` 为 `dict[str, Any]`、`warnings` 为 `list[Any]`，前端不假设为字符串；`gateSummaryEntries()` 把对象展开为键值对（嵌套对象 JSON 序列化、`null` 显示 `—`）、字符串按单行摘要渲染，`gateWarningText()` 容错转换（否则对象直接作为 React child 会整页崩）。有单测回归。
   7. **详情页版本 spec 只在当前版本**：#3 契约的 `version` 字段 = `current_version` 的完整 payload（含 `spec`），`versions` 是摘要列表（无 `spec`）；前端选中当前版本时用 `detail.version`，选其它历史版本只读提示「非当前版本：仅当前版本返回完整 spec」，不额外发请求。新建/存草稿后 `current_version` 指向新版本，`spec_hash` 变化时重填编辑器，保证 422 校验失败后输入保留。
   8. **账户开关 owner 身份口径（S4 修复）**：`current_actor` 对未带 `X-Arena-Agent` 的用户 JWT 会默认挑一个 active agent（普通用户名下有 agent 时 `actor_type=agent`），导致用户端页面写账户开关被 403 `strategy.account_switch_forbidden`。`PUT /account-switches/{account_id}` 路由层用 `_account_switch_actor()` 把「用户 JWT 且未显式带 `X-Arena-Agent`」的请求按登录用户（owner）处理并这样落审计（`by_type=owner`）；显式带 `X-Arena-Agent` 或 apikey 的 agent 请求仍 403。不改 `current_actor` 共享口径。
-  9. **浏览器验收（隔离环境）**：用户端走通登录→列表→新建→编辑非法 spec→校验 422（错误路径 + 输入保留）→改回合法→校验通过→暂停/恢复→退役（rule_key + 必填原因）→信号详情对话框（Esc 关闭）→账户开关开/关→375px；admin-v2 走通真实登录→`?tab=rules`→详情 Sheet（Esc 关闭）→紧急暂停（撤单）→紧急退役（rule_key + 原因）→账户开关开/关→375px；两套页面 1280/375 均无横向溢出、无 console 错误/异常，仅以隔离测试库 seed 数据验证、未写真实库。
+  9. **浏览器验收（隔离环境，初版交付）**：用户端走通登录→列表→新建→编辑非法 spec→校验 422（错误路径 + 输入保留）→改回合法→校验通过→暂停/恢复→退役（rule_key + 必填原因）→信号详情对话框（Esc 关闭）→账户开关开/关→375px；admin-v2 走通真实登录→`?tab=rules`→详情 Sheet（Esc 关闭）→紧急暂停（撤单）→紧急退役（rule_key + 原因）→账户开关开/关→375px；两套页面 1280/375 均无横向溢出、无 console 错误/异常，仅以隔离测试库 seed 数据验证、未写真实库。
+  10. **复核修复（PR #474 评审）**：(a) 用户端详情页恢复按钮覆盖 `paused` / `standby` / `auto_stopped`（原仅 `paused`，standby/auto_stopped 无入口），危险区与确认弹窗文案按状态说明；逻辑抽到 `frontend/src/lib/strategy-rule-actions.ts` 并有 node:test 单测；(b) `standby` 加入 `GATE_RERUN_STATUSES`（重跑保持 `standby` 仅更新 `replay_gate_id`），前端 `GateTab.canRun` 同步，修复待命版本门槛过期后无法重跑/恢复的死路；(c) 规则 REST #1–#20 统一 `_user_side_actor`（纯用户 JWT 无 `X-Arena-Agent` → owner，见 §9.3 注），补 `tests/test_strategy_rule_owner_actor_api.py`；(d) 删除 admin-api 未使用的 `resumeAdminStrategyRule`（admin 不可 resume）；(e) 信号 tab 分页游标按版本归零（切版本不保留旧 offset）。
+  11. **二轮复核修复（PR #474 评审追加）**：
+      (a) **管理端紧急暂停定位真实 `active` 版本**：列表项新增 `active_versions`，`AdminStrategyRulesTab`/`AdminStrategyRuleDetailSheet` 只信它（不信规则镜像 `status` 或选中历史版本）；无 active 版本时按钮禁用/隐藏并说明，确认框写明将暂停的版本；混合版本（如 v1 active + v2 draft）只暂停 v1。
+      (b) **用户端暂停为整条规则语义**：`canPause` 看全部版本是否存在 `active`/`standby`（暂停会连带同规则 active/standby），危险区按钮文案与确认弹窗列出受影响版本；暂停/退役结果按 `paused_versions`/`retired_versions`/`cancelled_orders`/`cancel_failures`/`gap` 展示（部分成功/撤单失败/缺回执标 warning，不谎报成功）。
+      (c) **历史版本不串用当前版本的 shadow/gate**：`pickVersionForDisplay` 选当前版本用 `detail.version`（完整 spec），其它版本只取 `versions` 摘要；`currentVersionFallback` 仅当选中版本 == `current_version` 才回退 `detail.shadow`/`detail.replay_gate`（用户端详情与 admin 详情 Sheet 同口径）。
+      (d) **列表可观测字段**：`GET /strategy/rules` 每项补 `active_versions`、`shadow_progress`（当前版本 `{covered_seconds, evaluations, triggers, qualified}`）、`last_signal_at`；用户端列表新增影子进度/最近信号列 + 375px 卡片列表；admin 列表新增影子进度列；`MePage` 策略卡计数改用 `limit=1` 的 `fact.total`（总数/active/shadow）。
+      (e) **#20 日期校验与单边过滤**：严格 `YYYY-MM-DD`、含首尾最大 366 天（单边超长 422 指向所传一侧）；只传 `start_date` 或 `end_date` 时另一侧取该版本事实表覆盖边界（`stats_date_bounds`），空区间 200 + gap；`MCP 144` 同步描述。
+      (f) **激活前条件清单**：用户端影子 tab 展示 7 项只读清单（shadow / 门槛有效 / 影子达标 / 功能开启 / Kill Switch 未熔断 / 账户开关未拦截 / 试验预算 active 且账户一致），blocked/unknown 时禁用激活并说明；后端仍重新校验。
+      (g) **stale/错误可见**：用户端列表/详情轮询失败显示「非最新」+ 重试并禁用危险操作；admin 健康卡加载/错误/非最新可见，账户开关单元格加载/错误/未知不当作 `false`；分页 offset 越界自动收回最后一页。
+      (h) **未保存草稿保护**：`resolveSpecOnVersionChange` 保证 dirty 时不被静默覆盖，切版本/新版本前拦截提示，版本 tab 提供「还原」；422 校验失败保留输入。
+      (i) **账户开关关闭也二次确认**：用户端开关开/关都进确认弹窗（文案分别说明暂停/放行后果），错误在弹窗内显示。

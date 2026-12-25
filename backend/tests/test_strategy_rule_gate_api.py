@@ -886,8 +886,9 @@ async def test_replay_gate_rerun_from_replay_checked_shadow_and_paused(
     assert activated.status_code == 200, activated.text
     assert activated.json()["data"]["fact"]["status"] == "active"
 
-    # paused / auto_stopped 也可重跑门槛（保持原状态）
-    for status in ("paused", "auto_stopped"):
+    # paused / auto_stopped / standby 也可重跑门槛（保持原状态；standby 门槛过期后
+    # 需要原地重跑才能 resume，设计 §5.2 #5/#9）
+    for status in ("paused", "auto_stopped", "standby"):
         await _set_version_status(vid, status)
         await _age_gates(vid)
         resp = await api_client.post(f"{base}/replay-gate", headers=headers, json={})

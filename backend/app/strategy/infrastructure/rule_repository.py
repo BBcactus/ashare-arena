@@ -694,7 +694,8 @@ class SqlRuleRepository:
     ) -> StrategyRuleVersion:
         """门槛记录落库后回写版本。
 
-        - 仅 `validated` 且门槛通过时转 `replay_checked`；其余可重跑状态保持原状态。
+        - 仅 `validated` 且门槛通过时转 `replay_checked`；其余可重跑状态
+          （replay_checked/shadow/paused/standby/auto_stopped）保持原状态。
         - `replay_gate_id` 始终指向最新一条记录（无论通过/失败）。
         - 只有本次 gate 是版本最新一条、且状态仍允许重跑时才回写；并发/被更新的
           执行（旧结果）直接 409 `strategy.state_conflict`，不能覆盖较新的结果。
@@ -1969,6 +1970,94 @@ class SqlRuleRepository:
             }
             for row in rows
         ]
+
+    async def stats_date_bounds(
+        self, *, version_id: int
+    ) -> tuple[date | None, date | None]:
+        """该版本观测数据（signal/fill/daily_state/skip_stat）覆盖的最小/最大交易日。"""
+        tables = (
+            (StrategySignalRow, StrategySignalRow.version_id, StrategySignalRow.trade_date),
+            (StrategyFillRow, StrategyFillRow.version_id, StrategyFillRow.trade_date),
+            (
+                StrategyDailyStateRow,
+                StrategyDailyStateRow.version_id,
+                StrategyDailyStateRow.trade_date,
+            ),
+            (
+                StrategySkipStatRow,
+                StrategySkipStatRow.version_id,
+                StrategySkipStatRow.trade_date,
+            ),
+        )
+        mins: list[date] = []
+        maxs: list[date] = []
+        for model, version_col, trade_date_col in tables:
+            row = (
+                await self._session.execute(
+                    select(func.min(trade_date_col), func.max(trade_date_col)).where(
+                        version_col == version_id
+                    )
+                )
+            ).one()
+            if row[0] is not None:
+                mins.append(row[0])
+            if row[1] is not None:
+                maxs.append(row[1])
+        return (min(mins) if mins else None, max(maxs) if maxs else None)
+
+    async def list_active_version_numbers(
+        self, *, rule_ids: Sequence[int]
+    ) -> dict[int, list[int]]:
+        """每条规则当前 `active` 状态的版本号（升序）；多版本规则紧急暂停定位真实运行版本。"""
+        if not rule_ids:
+            return {}
+        rows = (
+            await self._session.execute(
+                select(StrategyRuleVersionRow.rule_id, StrategyRuleVersionRow.version)
+                .where(
+                    StrategyRuleVersionRow.rule_id.in_(list(rule_ids)),
+                    StrategyRuleVersionRow.status == "active",
+                )
+                .order_by(StrategyRuleVersionRow.rule_id, StrategyRuleVersionRow.version)
+            )
+        ).all()
+        result: dict[int, list[int]] = {}
+        for rule_id, version in rows:
+            result.setdefault(int(rule_id), []).append(int(version))
+        return result
+
+    async def list_shadow_observations_by_versions(
+        self, *, version_ids: Sequence[int]
+    ) -> dict[int, StrategyShadowObservation]:
+        """按版本 id 取影子观测（一个版本一行）。"""
+        if not version_ids:
+            return {}
+        rows = (
+            await self._session.execute(
+                select(StrategyShadowObservationRow).where(
+                    StrategyShadowObservationRow.version_id.in_(list(version_ids))
+                )
+            )
+        ).scalars().all()
+        return {int(row.version_id): _to_observation(row) for row in rows}
+
+    async def list_last_signal_at(
+        self, *, rule_ids: Sequence[int]
+    ) -> dict[int, datetime]:
+        """每条规则最近一条信号的创建时间（含影子信号与历史版本）。"""
+        if not rule_ids:
+            return {}
+        rows = (
+            await self._session.execute(
+                select(
+                    StrategySignalRow.rule_id,
+                    func.max(StrategySignalRow.created_at).label("last_at"),
+                )
+                .where(StrategySignalRow.rule_id.in_(list(rule_ids)))
+                .group_by(StrategySignalRow.rule_id)
+            )
+        ).all()
+        return {int(row.rule_id): row.last_at for row in rows if row.last_at is not None}
 
     # ------------------------------------------------------------------ 健康统计（S3）
 

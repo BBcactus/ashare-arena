@@ -104,9 +104,10 @@ S3_ACTION_SOURCES: dict[str, frozenset[str]] = {
 ACTIVATE_SOURCES: frozenset[str] = frozenset({"shadow", "standby", "auto_stopped", "paused"})
 
 #: 回放门槛可重跑的状态（§5.3：门槛过期后启用/恢复前需重跑；已进影子/暂停/自动停用也可重跑）。
-#: 仅 `validated` 在门槛通过时转 `replay_checked`；其余状态保持原状态、只更新 replay_gate_id。
+#: 仅 `validated` 在门槛通过时转 `replay_checked`；其余状态（含 `standby`：被新版本
+#: 降级的旧版本，门槛过期后需要在原地重跑才能 resume）保持原状态、只更新 replay_gate_id。
 GATE_RERUN_STATUSES: frozenset[str] = frozenset(
-    {"validated", "replay_checked", "shadow", "paused", "auto_stopped"}
+    {"validated", "replay_checked", "shadow", "paused", "standby", "auto_stopped"}
 )
 
 #: 自动停用原因全集（§5.7；S3 runner 用，S1 只固化码表防止漂移）。

@@ -31,6 +31,15 @@ import {
 import { adminErrorMessage } from "@/lib/admin-errors";
 import { formatRatioPct, formatTradeTime } from "@/lib/format";
 import {
+  activeVersionsForDetail,
+  adminPauseCallVersion,
+  adminPauseImpact,
+  adminPauseTarget,
+  adminPauseVersionText,
+  currentVersionFallback,
+  pickVersionForDisplay,
+} from "@/lib/strategy-rule-actions";
+import {
   autoStopReasonLabel,
   moneyText,
   pnlText,
@@ -66,8 +75,9 @@ interface JsonBlockProps {
 
 function JsonBlock({ value, label }: JsonBlockProps) {
   const text = React.useMemo(() => {
+    if (value === undefined || value === null) return "—";
     try {
-      return JSON.stringify(value, null, 2);
+      return JSON.stringify(value, null, 2) ?? "—";
     } catch {
       return String(value);
     }
@@ -119,11 +129,10 @@ export function AdminStrategyRuleDetailSheet({
   });
   const detail: StrategyRuleDetailFact | null = detailQuery.data?.fact ?? null;
   const rule = detail?.rule ?? null;
-  const version =
-    detail?.versions.find((item) => item.version === selectedVersion) ??
-    detail?.version ??
-    null;
+  const version = pickVersionForDisplay(detail, selectedVersion);
   const versionNumber = version?.version ?? null;
+  const isCurrentVersion =
+    detail != null && versionNumber != null && versionNumber === detail.current_version;
 
   const gateQuery = useQuery({
     queryKey: [...qk.strategy.ruleDetail(ruleId), "gate", versionNumber],
@@ -218,22 +227,40 @@ export function AdminStrategyRuleDetailSheet({
   const stats = statsQuery.data?.fact ?? null;
   const signals = signalsQuery.data?.fact ?? null;
   const signalDetail = signalQuery.data?.fact ?? null;
-  const observation = shadow?.observation ?? detail?.shadow ?? null;
+  const gateFallback = currentVersionFallback(
+    versionNumber,
+    detail?.current_version,
+    detail?.replay_gate,
+  );
+  const shadowFallback = currentVersionFallback(
+    versionNumber,
+    detail?.current_version,
+    detail?.shadow,
+  );
+  const observation = shadow?.observation ?? shadowFallback;
   const qualification = observation?.qualification ?? null;
   const binding = version?.binding ?? null;
-  const currentGate = gate?.replay_gate ?? detail?.replay_gate ?? null;
+  const currentGate = gate?.replay_gate ?? gateFallback;
+  const detailStaleError = detailQuery.error && detail ? detailQuery.error : null;
+  const gateStaleError = gateQuery.error && gate ? gateQuery.error : null;
+  const shadowStaleError = shadowQuery.error && shadow ? shadowQuery.error : null;
+  const statsStaleError = statsQuery.error && stats ? statsQuery.error : null;
+  const signalsStaleError = signalsQuery.error && signals ? signalsQuery.error : null;
+  const activeVersions = detail ? activeVersionsForDetail(detail.versions) : [];
+  const pauseTarget = adminPauseTarget({ active_versions: activeVersions });
+  const pauseVersion = adminPauseCallVersion(pauseTarget);
 
   const footer =
     rule && rule.status !== "retired" ? (
       <>
-        {rule.status === "active" || rule.status === "standby" ? (
+        {pauseTarget.kind !== "none" ? (
           <Button
             type="button"
             variant="outline"
-            aria-label={`紧急暂停「${rule.name}」`}
+            aria-label={`紧急暂停「${rule.name}」${adminPauseVersionText(pauseTarget)}`}
             onClick={() => setPending("pause")}
           >
-            紧急暂停
+            紧急暂停 {adminPauseVersionText(pauseTarget)}
           </Button>
         ) : null}
         <Button
@@ -282,6 +309,17 @@ export function AdminStrategyRuleDetailSheet({
             />
           ) : (
             <>
+              {detailStaleError ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <ErrorState
+                    inline
+                    message={`刷新失败，下面仍是上次的结果：${adminErrorMessage(detailStaleError)}`}
+                    requestId={asyncErrorRequestId(detailStaleError)}
+                    onRetry={() => void detailQuery.refetch()}
+                  />
+                  <StatusBadge tone="warning">非最新</StatusBadge>
+                </div>
+              ) : null}
               <DetailSheet.Section title="概览">
                 <div className="flex flex-wrap items-center gap-2">
                   <StatusBadge tone={ruleStatusTone(rule.status)}>
@@ -345,16 +383,32 @@ export function AdminStrategyRuleDetailSheet({
 
               <DetailSheet.Section title="版本与 spec">
                 {version ? (
-                  <VersionSpecSection version={version} binding={binding} />
+                  <VersionSpecSection
+                    version={version}
+                    binding={binding}
+                    isCurrentVersion={isCurrentVersion}
+                    currentVersion={detail.current_version}
+                  />
                 ) : (
                   <EmptyState inline message="该规则没有版本数据" />
                 )}
               </DetailSheet.Section>
 
               <DetailSheet.Section title="回放门槛">
-                {gateQuery.isLoading ? (
+                {gateStaleError ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <ErrorState
+                      inline
+                      message={`刷新门槛失败，下面仍是上次的结果：${adminErrorMessage(gateStaleError)}`}
+                      requestId={asyncErrorRequestId(gateStaleError)}
+                      onRetry={() => void gateQuery.refetch()}
+                    />
+                    <StatusBadge tone="warning">非最新</StatusBadge>
+                  </div>
+                ) : null}
+                {gateQuery.isLoading && !gate ? (
                   <p className="text-xs text-muted-foreground">加载中…</p>
-                ) : gateQuery.error ? (
+                ) : gateQuery.error && !gate ? (
                   <ErrorState
                     inline
                     message={adminErrorMessage(gateQuery.error)}
@@ -416,9 +470,20 @@ export function AdminStrategyRuleDetailSheet({
               </DetailSheet.Section>
 
               <DetailSheet.Section title="影子观察">
-                {shadowQuery.isLoading ? (
+                {shadowStaleError ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <ErrorState
+                      inline
+                      message={`刷新影子状态失败，下面仍是上次的结果：${adminErrorMessage(shadowStaleError)}`}
+                      requestId={asyncErrorRequestId(shadowStaleError)}
+                      onRetry={() => void shadowQuery.refetch()}
+                    />
+                    <StatusBadge tone="warning">非最新</StatusBadge>
+                  </div>
+                ) : null}
+                {shadowQuery.isLoading && !shadow ? (
                   <p className="text-xs text-muted-foreground">加载中…</p>
-                ) : shadowQuery.error ? (
+                ) : shadowQuery.error && !shadow ? (
                   <ErrorState
                     inline
                     message={adminErrorMessage(shadowQuery.error)}
@@ -484,9 +549,20 @@ export function AdminStrategyRuleDetailSheet({
               </DetailSheet.Section>
 
               <DetailSheet.Section title="统计">
-                {statsQuery.isLoading ? (
+                {statsStaleError ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <ErrorState
+                      inline
+                      message={`刷新统计失败，下面仍是上次的结果：${adminErrorMessage(statsStaleError)}`}
+                      requestId={asyncErrorRequestId(statsStaleError)}
+                      onRetry={() => void statsQuery.refetch()}
+                    />
+                    <StatusBadge tone="warning">非最新</StatusBadge>
+                  </div>
+                ) : null}
+                {statsQuery.isLoading && !stats ? (
                   <p className="text-xs text-muted-foreground">加载中…</p>
-                ) : statsQuery.error ? (
+                ) : statsQuery.error && !stats ? (
                   <ErrorState
                     inline
                     message={adminErrorMessage(statsQuery.error)}
@@ -568,9 +644,20 @@ export function AdminStrategyRuleDetailSheet({
               </DetailSheet.Section>
 
               <DetailSheet.Section title="信号">
-                {signalsQuery.isLoading ? (
+                {signalsStaleError ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <ErrorState
+                      inline
+                      message={`刷新信号失败，下面仍是上次的结果：${adminErrorMessage(signalsStaleError)}`}
+                      requestId={asyncErrorRequestId(signalsStaleError)}
+                      onRetry={() => void signalsQuery.refetch()}
+                    />
+                    <StatusBadge tone="warning">非最新</StatusBadge>
+                  </div>
+                ) : null}
+                {signalsQuery.isLoading && !signals ? (
                   <p className="text-xs text-muted-foreground">加载中…</p>
-                ) : signalsQuery.error ? (
+                ) : signalsQuery.error && !signals ? (
                   <ErrorState
                     inline
                     message={adminErrorMessage(signalsQuery.error)}
@@ -710,8 +797,12 @@ export function AdminStrategyRuleDetailSheet({
         onOpenChange={(next) => {
           if (!next && !pauseMutation.isPending) setPending(null);
         }}
-        title={rule ? `紧急暂停「${rule.name}」` : "紧急暂停"}
-        impact="立即暂停当前版本并撤销其未成交买单；已成交持仓保留，恢复需重跑门槛后 resume。"
+        title={
+          rule && pauseTarget
+            ? `紧急暂停「${rule.name}」${adminPauseVersionText(pauseTarget)}`
+            : "紧急暂停"
+        }
+        impact={adminPauseImpact(pauseTarget)}
         confirmLabel="暂停并撤单"
         pendingLabel="暂停中…"
         tone="danger"
@@ -722,11 +813,11 @@ export function AdminStrategyRuleDetailSheet({
         isPending={pauseMutation.isPending}
         error={pauseMutation.isError ? adminErrorMessage(pauseMutation.error) : null}
         onConfirm={({ reason }) => {
-          if (!rule || versionNumber === null) return;
+          if (!rule || pauseVersion === null) return;
           pauseMutation.reset();
           pauseMutation.mutate({
             ruleId: rule.id,
-            version: versionNumber,
+            version: pauseVersion,
             reason,
           });
         }}
@@ -770,9 +861,16 @@ interface VersionSpecSectionProps {
     readonly playbook_key: string | null;
     readonly playbook_version: number | null;
   } | null;
+  readonly isCurrentVersion: boolean;
+  readonly currentVersion: number;
 }
 
-function VersionSpecSection({ version, binding }: VersionSpecSectionProps) {
+function VersionSpecSection({
+  version,
+  binding,
+  isCurrentVersion,
+  currentVersion,
+}: VersionSpecSectionProps) {
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -812,7 +910,15 @@ function VersionSpecSection({ version, binding }: VersionSpecSectionProps) {
             : []),
         ]}
       />
-      <JsonBlock label={`v${version.version} spec`} value={version.spec} />
+      {version.spec !== undefined && version.spec !== null ? (
+        <JsonBlock label={`v${version.version} spec`} value={version.spec} />
+      ) : (
+        <p className="text-xs text-muted-foreground">
+          {isCurrentVersion
+            ? "空草稿：尚未填写 spec"
+            : `非当前版本：仅当前版本 v${currentVersion} 返回完整 spec`}
+        </p>
+      )}
     </div>
   );
 }

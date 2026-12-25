@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from datetime import date
 from decimal import Decimal
@@ -38,6 +39,7 @@ SIGNAL_DETAIL_EVIDENCE = (
 STATS_EVIDENCE = "strategy_stats: /api/v1/strategy/rules/{rule_id}/versions/{version}/stats"
 
 MAX_STATS_RANGE_DAYS = 366
+_DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 LIVE_SIGNAL_STATUSES = ("claimed", "placed", "rejected", "error")
 SIGNAL_LEGS = ("b", "s", "x")
@@ -46,7 +48,10 @@ _ZERO = Decimal(0)
 
 
 def _parse_filter_date(value: Any, field: str) -> date | None:
-    """统计区间日期参数（YYYY-MM-DD）：非法值统一报 `strategy.stats.invalid_filter`。"""
+    """统计区间日期参数（严格 `YYYY-MM-DD`）：非法值统一报 `strategy.stats.invalid_filter`。
+
+    只接受 10 位 `YYYY-MM-DD`（拒绝 `20261224`、`2026-W52-4` 等 ISO 简写）；空串按未传处理。
+    """
     if value is None:
         return None
     if isinstance(value, date):
@@ -54,6 +59,12 @@ def _parse_filter_date(value: Any, field: str) -> date | None:
     text = str(value).strip()
     if not text:
         return None
+    if not _DATE_PATTERN.match(text):
+        raise InvalidArgument(
+            f"{field} 需 YYYY-MM-DD",
+            code="strategy.stats.invalid_filter",
+            detail={"field": field},
+        )
     try:
         return date.fromisoformat(text)
     except ValueError:
@@ -145,19 +156,37 @@ class GetRuleStats:
             raise RuleVersionNotFound(f"策略规则 {rule_id} 版本 {version} 不存在")
         start = _parse_filter_date(start_date, "start_date")
         end = _parse_filter_date(end_date, "end_date")
-        if start is not None and end is not None:
-            if start > end:
-                raise InvalidArgument(
-                    "start_date 不能晚于 end_date",
-                    code="strategy.stats.invalid_filter",
-                    detail={"field": "start_date"},
-                )
-            if (end - start).days > MAX_STATS_RANGE_DAYS:
-                raise InvalidArgument(
-                    f"统计区间最宽 {MAX_STATS_RANGE_DAYS} 天",
-                    code="strategy.stats.invalid_filter",
-                    detail={"field": "end_date", "max_days": MAX_STATS_RANGE_DAYS},
-                )
+        if start is not None and end is not None and start > end:
+            raise InvalidArgument(
+                "start_date 不能晚于 end_date",
+                code="strategy.stats.invalid_filter",
+                detail={"field": "start_date"},
+            )
+        # 单边过滤：缺的一侧按该版本数据覆盖边界补齐后再套 366 天上限，避免绕过区间限制。
+        range_field: str | None = None
+        if (start is None) != (end is None):
+            data_start, data_end = await self._repo.stats_date_bounds(
+                version_id=version_row.id
+            )
+            range_field = "start_date" if end is None else "end_date"
+            if start is not None and data_end is not None and start <= data_end:
+                end = data_end
+            elif end is not None and data_start is not None and data_start <= end:
+                start = data_start
+        if (
+            start is not None
+            and end is not None
+            and start <= end
+            and (end - start).days + 1 > MAX_STATS_RANGE_DAYS
+        ):
+            raise InvalidArgument(
+                f"统计区间最宽 {MAX_STATS_RANGE_DAYS} 天（含首尾）",
+                code="strategy.stats.invalid_filter",
+                detail={
+                    "field": range_field or "end_date",
+                    "max_days": MAX_STATS_RANGE_DAYS,
+                },
+            )
 
         signal_rows = await self._repo.list_signal_stats(
             version_id=version_row.id, start_date=start, end_date=end

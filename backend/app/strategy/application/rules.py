@@ -290,6 +290,22 @@ class RuleRepositoryPort(Protocol):
         self, *, version_id: int, start_date: date | None, end_date: date | None
     ) -> list[dict[str, Any]]: ...
 
+    async def stats_date_bounds(
+        self, *, version_id: int
+    ) -> tuple[date | None, date | None]: ...
+
+    async def list_active_version_numbers(
+        self, *, rule_ids: Sequence[int]
+    ) -> dict[int, list[int]]: ...
+
+    async def list_shadow_observations_by_versions(
+        self, *, version_ids: Sequence[int]
+    ) -> dict[int, StrategyShadowObservation]: ...
+
+    async def list_last_signal_at(
+        self, *, rule_ids: Sequence[int]
+    ) -> dict[int, datetime]: ...
+
 
     async def upsert_daily_state(
         self,
@@ -633,8 +649,32 @@ class ListRules:
             limit=lim,
             offset=off,
         )
-        versions = await self._repo.current_versions([r.id for r in rules])
-        items = [rule_list_item(rule, versions.get(rule.id)) for rule in rules]
+        rule_ids = [r.id for r in rules]
+        versions = await self._repo.current_versions(rule_ids)
+        active_map = await self._repo.list_active_version_numbers(rule_ids=rule_ids)
+        version_ids = [v.id for v in versions.values()]
+        shadow_map = await self._repo.list_shadow_observations_by_versions(
+            version_ids=version_ids
+        )
+        last_signal_map = await self._repo.list_last_signal_at(rule_ids=rule_ids)
+        items = []
+        for rule in rules:
+            current = versions.get(rule.id)
+            item = rule_list_item(rule, current)
+            observation = shadow_map.get(current.id) if current is not None else None
+            item["active_versions"] = active_map.get(rule.id, [])
+            item["shadow_progress"] = (
+                None
+                if observation is None
+                else {
+                    "covered_seconds": observation.covered_seconds,
+                    "evaluations": observation.evaluations,
+                    "triggers": observation.triggers,
+                    "qualified": observation.qualified_at is not None,
+                }
+            )
+            item["last_signal_at"] = _iso(last_signal_map.get(rule.id))
+            items.append(item)
         return ok(
             {"items": items, "total": total, "limit": lim, "offset": off},
             evidence=RULE_EVIDENCE,

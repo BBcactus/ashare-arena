@@ -289,6 +289,22 @@ async def test_signal_detail_shape_scope_and_not_found(
     assert bad_version.status_code == 404
     assert bad_version.json()["data"]["code"] == "strategy.rule_version_not_found"
 
+    # 同规则兄弟版本：signal 不属于该版本 → 404 strategy.signal_not_found（不串版本泄露）
+    v2_resp = await api_client.post(
+        f"/api/v1/strategy/rules/{rule_id}/versions",
+        json={"copy_from_version": version},
+        headers=headers,
+    )
+    assert v2_resp.status_code in (200, 201), v2_resp.text
+    sibling_version = v2_resp.json()["data"]["fact"]["version"]["version"]
+    assert sibling_version != version
+    sibling = await api_client.get(
+        f"/api/v1/strategy/rules/{rule_id}/versions/{sibling_version}/signals/{sig_id}",
+        headers=headers,
+    )
+    assert sibling.status_code == 404
+    assert sibling.json()["data"]["code"] == "strategy.signal_not_found"
+
 
 async def test_stats_aggregates_days_filters_and_gaps(
     env: Env, api_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
@@ -428,8 +444,14 @@ async def test_stats_aggregates_days_filters_and_gaps(
     for params, field in (
         ({"start_date": "2026/12/24"}, "start_date"),
         ({"end_date": "not-a-date"}, "end_date"),
+        ({"start_date": "20261224"}, "start_date"),
+        ({"end_date": "2026-W52-4"}, "end_date"),
+        ({"start_date": "2026-02-30"}, "start_date"),
+        ({"end_date": "2026-12-24T00:00:00"}, "end_date"),
         ({"start_date": "2026-12-24", "end_date": "2026-12-23"}, "start_date"),
         ({"start_date": "2025-01-01", "end_date": "2026-12-24"}, "end_date"),
+        # 含首尾 367 天 → 422（2024-01-01..2025-01-01 为 367 个自然日）
+        ({"start_date": "2024-01-01", "end_date": "2025-01-01"}, "end_date"),
     ):
         bad = await api_client.get(base, params=params, headers=headers)
         assert bad.status_code == 422, (params, bad.text)
@@ -444,6 +466,137 @@ async def test_stats_aggregates_days_filters_and_gaps(
     admin = await api_client.get(base, headers=env.admin_headers)
     assert admin.status_code == 200
     assert admin.json()["data"]["fact"]["day_count"] == 2
+
+
+async def test_stats_inclusive_range_boundary_and_single_sided_filters(
+    env: Env, api_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """含首尾 366 天可接受；单边过滤按数据覆盖边界补齐后同样受 366 天上限约束。"""
+    monkeypatch.setattr(settings, "strategy_rules_enabled", True)
+    tenant, headers = env.o, env.o_user_headers
+    rule_id, version = await _create_validated(api_client, headers, tenant)
+    vid = await _version_id(rule_id, version)
+    base = f"/api/v1/strategy/rules/{rule_id}/versions/{version}/stats"
+    await _seed_signal(
+        version_id=vid,
+        rule_id=rule_id,
+        account_id=tenant.account_id,
+        code="600519",
+        trade_date=date(2026, 12, 23),
+        fire_seq=1,
+        leg="b",
+        mode="live",
+        status="placed",
+        idempotency_key=f"srb:{vid}:600519:20261223:1:b",
+    )
+    await _seed_signal(
+        version_id=vid,
+        rule_id=rule_id,
+        account_id=tenant.account_id,
+        code="600519",
+        trade_date=date(2026, 12, 24),
+        fire_seq=1,
+        leg="x",
+        mode="live",
+        status="placed",
+        idempotency_key=f"srb:{vid}:600519:20261224:1:x",
+    )
+
+    # 2024-01-01..2024-12-31 = 366 个自然日（含首尾）→ 接受
+    ok366 = await api_client.get(
+        base, params={"start_date": "2024-01-01", "end_date": "2024-12-31"}, headers=headers
+    )
+    assert ok366.status_code == 200, ok366.text
+    f366 = ok366.json()["data"]["fact"]
+    assert f366["start_date"] == "2024-01-01"
+    assert f366["end_date"] == "2024-12-31"
+    assert f366["day_count"] == 0
+    assert ok366.json()["data"]["gap"]
+
+    # 只传 start：缺的 end 按数据覆盖边界（2026-12-24）补齐；2022-01-01 起跨度 >366 → 422 field=start_date
+    too_wide_start = await api_client.get(
+        base, params={"start_date": "2022-01-01"}, headers=headers
+    )
+    assert too_wide_start.status_code == 422, too_wide_start.text
+    payload = too_wide_start.json()["data"]
+    assert payload["code"] == "strategy.stats.invalid_filter"
+    assert payload["detail"]["field"] == "start_date"
+    assert payload["detail"]["max_days"] == 366
+
+    # 只传 start（近端）：end 补齐为覆盖边界 2026-12-24，返回 1 天
+    only_start = await api_client.get(
+        base, params={"start_date": "2026-12-24"}, headers=headers
+    )
+    assert only_start.status_code == 200, only_start.text
+    f_start = only_start.json()["data"]["fact"]
+    assert f_start["start_date"] == "2026-12-24"
+    assert f_start["end_date"] == "2026-12-24"
+    assert f_start["day_count"] == 1
+    assert f_start["days"][0]["trade_date"] == "2026-12-24"
+
+    # 只传 end（远端）：start 补齐为覆盖边界 2026-12-23，跨度 161 天 → 1 天记录 + 次日空无
+    only_end = await api_client.get(
+        base, params={"end_date": "2026-12-24"}, headers=headers
+    )
+    assert only_end.status_code == 200, only_end.text
+    f_end = only_end.json()["data"]["fact"]
+    assert f_end["start_date"] == "2026-12-23"
+    assert f_end["end_date"] == "2026-12-24"
+    assert f_end["day_count"] == 2
+
+    # 只传 end（早于数据起点）：不补齐 → 空区间 200 + gap
+    before_data = await api_client.get(
+        base, params={"end_date": "2025-01-01"}, headers=headers
+    )
+    assert before_data.status_code == 200, before_data.text
+    fb = before_data.json()["data"]
+    assert fb["fact"]["day_count"] == 0
+    assert fb["fact"]["days"] == []
+    assert fb["gap"]
+
+    # 只传 end 且早于数据起点太远：start 虽无法补齐，但覆盖边界在数据内，不误报
+    # 空串按未传处理（等价于不筛选 → 2 天）
+    blank = await api_client.get(
+        base, params={"start_date": "", "end_date": ""}, headers=headers
+    )
+    assert blank.status_code == 200, blank.text
+    assert blank.json()["data"]["fact"]["day_count"] == 2
+
+
+async def test_rule_list_item_includes_observability_fields(
+    env: Env, api_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """列表项补只读观测字段：active_versions / shadow_progress / last_signal_at。"""
+    monkeypatch.setattr(settings, "strategy_rules_enabled", True)
+    tenant, headers = env.o, env.o_user_headers
+    rule_id, version = await _create_validated(api_client, headers, tenant)
+    vid = await _version_id(rule_id, version)
+    resp = await api_client.get("/api/v1/strategy/rules", headers=headers)
+    assert resp.status_code == 200, resp.text
+    items = [item for item in resp.json()["data"]["fact"]["items"] if item["id"] == rule_id]
+    assert items, resp.text
+    item = items[0]
+    assert item["active_versions"] == []
+    assert item["shadow_progress"] is None
+    assert item["last_signal_at"] is None
+
+    await _seed_signal(
+        version_id=vid,
+        rule_id=rule_id,
+        account_id=tenant.account_id,
+        code="600519",
+        trade_date=date(2026, 12, 24),
+        fire_seq=1,
+        leg="b",
+        mode="live",
+        status="placed",
+        idempotency_key=f"srl:{vid}:600519:20261224:1:b",
+    )
+    resp2 = await api_client.get("/api/v1/strategy/rules", headers=headers)
+    item2 = next(
+        it for it in resp2.json()["data"]["fact"]["items"] if it["id"] == rule_id
+    )
+    assert item2["last_signal_at"]
 
 
 async def test_account_switch_user_ui_default_agent_is_owner_but_explicit_agent_403(

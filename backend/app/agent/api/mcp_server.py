@@ -6091,7 +6091,7 @@ async def strategy_rule_signals(
 @server.tool(
     description="按交易日聚合某条策略规则某版本的运行统计（只读）：信号/发单/拒单/成交/退出/影子/覆盖率/未触发原因。"
     "何时用：看策略某天评估了多少、为什么没触发（skips 原因计数）、成交与已实现盈亏、影子进度。"
-    "参数：rule_id 必填；version 缺省取当前版本；start_date/end_date 可选（YYYY-MM-DD，含端点，区间最宽 366 天）。"
+    "参数：rule_id 必填；version 缺省取当前版本；start_date/end_date 可选（严格 YYYY-MM-DD，含端点，区间最宽 366 天含首尾；只传一侧时另一侧按该版本数据覆盖边界补齐后仍受 366 天上限）。"
     "返回：fact.days[]（按交易日升序：signals（live/shadow/placed_legs/reject_codes）、fills、exits、stats（覆盖率与影子）、"
     "skips[]）、fact.totals、fact.day_count；缺数据的来源保持 null 不补 0；区间内无记录时 fact.days=[] 且 gap 说明原因。"
     "失败：strategy.rule_not_found / strategy.rule_version_not_found、strategy.stats.invalid_filter 按提示改正。"
@@ -6102,10 +6102,10 @@ async def strategy_rule_stats(
         int | None, Field(description="规则版本号；缺省取当前版本", ge=1)
     ] = None,
     start_date: Annotated[
-        str | None, Field(description="统计开始日 YYYY-MM-DD（含）")
+        str | None, Field(description="统计开始日，严格 YYYY-MM-DD（含）；只传一侧时结束日取数据覆盖边界")
     ] = None,
     end_date: Annotated[
-        str | None, Field(description="统计结束日 YYYY-MM-DD（含）")
+        str | None, Field(description="统计结束日，严格 YYYY-MM-DD（含）；只传一侧时开始日取数据覆盖边界")
     ] = None,
 ) -> dict[str, Any]:
     try:

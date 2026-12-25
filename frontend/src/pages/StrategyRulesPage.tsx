@@ -4,7 +4,7 @@
  * 设计见 docs/design/intraday-strategy-execution.md §9.4：健康条 + 账户开关 +
  * 规则列表 + 新建。所有写操作由后端校验权限与状态机，前端只展示真实返回。
  */
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "react-router";
 import { Plus } from "lucide-react";
@@ -43,6 +43,11 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { useMyAccounts } from "@/lib/account-queries";
 import { formatTradeTime } from "@/lib/format";
+import {
+  clampListOffset,
+  shadowProgressText,
+  switchDialogCopy,
+} from "@/lib/strategy-rule-actions";
 import {
   createStrategyRule,
   getStrategyHealth,
@@ -141,6 +146,7 @@ export function StrategyRulesPage() {
   const [createForm, setCreateForm] = useState<CreateState>(EMPTY_CREATE);
   const [createError, setCreateError] = useState<string | null>(null);
   const [switchTarget, setSwitchTarget] = useState<AccountSwitch | null>(null);
+  const [switchNext, setSwitchNext] = useState(true);
   const [switchReason, setSwitchReason] = useState("");
   const [switchError, setSwitchError] = useState<string | null>(null);
 
@@ -176,6 +182,19 @@ export function StrategyRulesPage() {
     retry: false,
     refetchInterval: 15_000,
   });
+
+  const listStaleError = listQuery.error && listQuery.data ? listQuery.error : null;
+  const healthStaleError =
+    healthQuery.error && healthQuery.data ? healthQuery.error : null;
+
+  useEffect(() => {
+    if (listQuery.isLoading || listQuery.isFetching) return;
+    const fact = listQuery.data?.fact;
+    if (!fact) return;
+    if ((listQuery.data?.fact?.items.length ?? 0) === 0 && offset >= fact.total && offset > 0) {
+      setOffset(clampListOffset(offset, fact.total, PAGE_SIZE));
+    }
+  }, [listQuery.isLoading, listQuery.isFetching, listQuery.data, offset]);
 
   const createMutation = useMutation({
     mutationFn: createStrategyRule,
@@ -250,12 +269,9 @@ export function StrategyRulesPage() {
   function requestToggleSwitch(item: AccountSwitch, next: boolean) {
     setSwitchError(null);
     setSwitchReason("");
-    if (next) {
-      // 开启（拦截）需要二次确认；关闭（放行）直接提交，原因留空。
-      setSwitchTarget(item);
-      return;
-    }
-    switchMutation.mutate({ accountId: item.account_id, enabled: false });
+    // 开启（拦截）与关闭（放行）都走二次确认，避免误关放行或误开拦截。
+    setSwitchNext(next);
+    setSwitchTarget(item);
   }
 
   return (
@@ -282,6 +298,7 @@ export function StrategyRulesPage() {
         health={health}
         isLoading={healthQuery.isLoading}
         error={healthQuery.error}
+        staleError={healthStaleError}
         gap={healthQuery.data?.fact === null ? healthQuery.data.gap : null}
         onRetry={() => void healthQuery.refetch()}
       />
@@ -340,11 +357,12 @@ export function StrategyRulesPage() {
 
       <Card>
         <CardHeaderRow>
-          <CardTitle as="h2" className="text-sm">
+          <CardTitle as="h2" className="flex items-center gap-1.5 text-sm">
             规则
-            <span className="ml-1.5 text-xs font-normal text-muted-foreground tabular-nums">
+            <span className="text-xs font-normal text-muted-foreground tabular-nums">
               {total}
             </span>
+            {listStaleError ? <Badge variant="secondary">非最新</Badge> : null}
           </CardTitle>
           <div className="flex flex-wrap items-center gap-2">
             <Select
@@ -381,6 +399,15 @@ export function StrategyRulesPage() {
           </div>
         </CardHeaderRow>
         <CardContent className="p-0">
+          {listStaleError ? (
+            <div className="border-b p-3">
+              <ErrorState
+                inline
+                message={`刷新失败，下面仍是上次的结果：${strategyRuleErrorMessage(listStaleError)}`}
+                onRetry={() => void listQuery.refetch()}
+              />
+            </div>
+          ) : null}
           {listQuery.isLoading ? (
             <div className="p-4">
               <TableSkeleton rows={4} />
@@ -405,70 +432,100 @@ export function StrategyRulesPage() {
               />
             </div>
           ) : (
-            <div className="overflow-x-auto">
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>规则</TableHead>
-                    <TableHead>状态</TableHead>
-                    <TableHead>版本</TableHead>
-                    <TableHead>绑定</TableHead>
-                    <TableHead>自动停用</TableHead>
-                    <TableHead>更新</TableHead>
-                    <TableHead className="text-right">操作</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {rows.map((item: StrategyRuleListItem) => (
-                    <TableRow key={item.id}>
-                      <TableCell>
-                        <div className="font-medium">{item.name}</div>
-                        <div className="font-mono text-xs text-muted-foreground">
-                          {item.rule_key}
-                        </div>
-                      </TableCell>
-                      <TableCell>
-                        <RuleBadge status={item.status} />
-                      </TableCell>
-                      <TableCell className="tabular-nums">v{item.current_version}</TableCell>
-                      <TableCell className="text-xs text-muted-foreground">
-                        <div>
-                          {accountNameById.get(item.account_id) ??
-                            item.account_id.slice(0, 8)}
-                        </div>
-                        <div>
-                          {[
-                            item.trial_budget_id != null
-                              ? `预算 #${item.trial_budget_id}`
-                              : null,
-                            item.playbook_key
-                              ? `${item.playbook_key}${item.playbook_version != null ? ` v${item.playbook_version}` : ""}`
-                              : null,
-                          ]
-                            .filter(Boolean)
-                            .join(" · ") || "—"}
-                        </div>
-                      </TableCell>
-                      <TableCell className="text-xs text-muted-foreground">
-                        {item.auto_stop_reason
-                          ? autoStopReasonLabel(item.auto_stop_reason)
-                          : "—"}
-                      </TableCell>
-                      <TableCell className="whitespace-nowrap text-xs text-muted-foreground tabular-nums">
-                        {formatTradeTime(item.updated_at)}
-                      </TableCell>
-                      <TableCell className="text-right">
-                        <Button asChild size="sm" variant="outline">
-                          <Link to={`/me/strategy-rules/${item.id}`}>详情</Link>
-                        </Button>
-                      </TableCell>
+            <>
+              <div className="hidden overflow-x-auto sm:block">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>规则</TableHead>
+                      <TableHead>状态</TableHead>
+                      <TableHead>版本</TableHead>
+                      <TableHead>绑定</TableHead>
+                      <TableHead>影子进度</TableHead>
+                      <TableHead>最近信号</TableHead>
+                      <TableHead>自动停用</TableHead>
+                      <TableHead>更新</TableHead>
+                      <TableHead className="text-right">操作</TableHead>
                     </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            </div>
+                  </TableHeader>
+                  <TableBody>
+                    {rows.map((item: StrategyRuleListItem) => (
+                      <TableRow key={item.id}>
+                        <TableCell>
+                          <div className="font-medium">{item.name}</div>
+                          <div className="font-mono text-xs text-muted-foreground">
+                            {item.rule_key}
+                          </div>
+                        </TableCell>
+                        <TableCell>
+                          <RuleBadge status={item.status} />
+                        </TableCell>
+                        <TableCell className="tabular-nums">v{item.current_version}</TableCell>
+                        <TableCell className="text-xs text-muted-foreground">
+                          <BindingCell item={item} accountNameById={accountNameById} />
+                        </TableCell>
+                        <TableCell className="text-xs tabular-nums">
+                          <ShadowProgressCell progress={item.shadow_progress} />
+                        </TableCell>
+                        <TableCell className="whitespace-nowrap text-xs text-muted-foreground tabular-nums">
+                          {item.last_signal_at ? formatTradeTime(item.last_signal_at) : "—"}
+                        </TableCell>
+                        <TableCell className="text-xs text-muted-foreground">
+                          {item.auto_stop_reason
+                            ? autoStopReasonLabel(item.auto_stop_reason)
+                            : "—"}
+                        </TableCell>
+                        <TableCell className="whitespace-nowrap text-xs text-muted-foreground tabular-nums">
+                          {formatTradeTime(item.updated_at)}
+                        </TableCell>
+                        <TableCell className="text-right">
+                          <Button asChild size="sm" variant="outline">
+                            <Link to={`/me/strategy-rules/${item.id}`}>详情</Link>
+                          </Button>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+              <ul className="divide-y sm:hidden" aria-label="策略规则列表">
+                {rows.map((item: StrategyRuleListItem) => (
+                  <li key={item.id} className="space-y-2 px-4 py-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="truncate font-medium">{item.name}</div>
+                        <div className="truncate font-mono text-xs text-muted-foreground">
+                          {item.rule_key} · v{item.current_version}
+                        </div>
+                      </div>
+                      <RuleBadge status={item.status} />
+                    </div>
+                    <div className="space-y-1 text-xs text-muted-foreground">
+                      <div>
+                        <BindingCell item={item} accountNameById={accountNameById} />
+                      </div>
+                      <div className="tabular-nums">
+                        影子：<ShadowProgressCell progress={item.shadow_progress} />
+                      </div>
+                      <div className="tabular-nums">
+                        最近信号：
+                        {item.last_signal_at ? formatTradeTime(item.last_signal_at) : "—"}
+                      </div>
+                      {item.auto_stop_reason ? (
+                        <div className="text-destructive">
+                          自动停用：{autoStopReasonLabel(item.auto_stop_reason)}
+                        </div>
+                      ) : null}
+                    </div>
+                    <Button asChild size="sm" variant="outline" className="w-full">
+                      <Link to={`/me/strategy-rules/${item.id}`}>详情</Link>
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            </>
           )}
-          {rows.length > 0 && (offset > 0 || offset + rows.length < total) ? (
+          {!listQuery.isLoading && total > 0 && (offset > 0 || offset + rows.length < total || rows.length > 0) ? (
             <div className="flex items-center justify-between gap-2 border-t px-4 py-2">
               <span className="text-xs text-muted-foreground tabular-nums">
                 {offset + 1}–{offset + rows.length} / {total}
@@ -614,10 +671,13 @@ export function StrategyRulesPage() {
       >
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
-            <DialogTitle>开启账户策略开关</DialogTitle>
-            <DialogDescription>
-              开启后该账户所有策略规则停止发新单，并撤销未成交的策略买单。
-            </DialogDescription>
+            <DialogTitle>
+              {switchDialogCopy(switchNext).title}
+              {switchTarget
+                ? ` · ${switchTarget.account_name || switchTarget.account_id.slice(0, 8)}`
+                : ""}
+            </DialogTitle>
+            <DialogDescription>{switchDialogCopy(switchNext).description}</DialogDescription>
           </DialogHeader>
           <div className="space-y-1">
             <Label htmlFor="switch-reason">原因（可选）</Label>
@@ -638,24 +698,29 @@ export function StrategyRulesPage() {
               type="button"
               variant="outline"
               disabled={switchMutation.isPending}
-              onClick={() => setSwitchTarget(null)}
+              onClick={() => {
+                setSwitchTarget(null);
+                setSwitchError(null);
+              }}
             >
               取消
             </Button>
             <Button
               type="button"
-              variant="destructive"
+              variant={switchDialogCopy(switchNext).destructive ? "destructive" : "default"}
               disabled={switchMutation.isPending}
               onClick={() => {
                 if (!switchTarget) return;
                 switchMutation.mutate({
                   accountId: switchTarget.account_id,
-                  enabled: true,
+                  enabled: switchNext,
                   reason: switchReason.trim() || undefined,
                 });
               }}
             >
-              {switchMutation.isPending ? "提交中…" : "确认开启"}
+              {switchMutation.isPending
+                ? "提交中…"
+                : switchDialogCopy(switchNext).confirmLabel}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -668,16 +733,18 @@ function HealthStrip({
   health,
   isLoading,
   error,
+  staleError,
   gap,
   onRetry,
 }: {
   health: import("@/lib/strategy-rule-types").StrategyHealthFact | null;
   isLoading: boolean;
   error: unknown;
+  staleError: unknown;
   gap: string | null;
   onRetry: () => void;
 }) {
-  if (isLoading) return <Skeleton className="h-20 w-full" />;
+  if (isLoading && !health) return <Skeleton className="h-20 w-full" />;
   if (error && !health) {
     return (
       <Card>
@@ -710,6 +777,16 @@ function HealthStrip({
   return (
     <Card>
       <CardContent className="space-y-2 p-4">
+        {staleError ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <ErrorState
+              inline
+              message={`刷新健康状态失败，下面仍是上次的结果：${strategyRuleErrorMessage(staleError)}`}
+              onRetry={onRetry}
+            />
+            <Badge variant="secondary">非最新</Badge>
+          </div>
+        ) : null}
         <div className="grid grid-cols-2 gap-x-4 gap-y-2 sm:grid-cols-3 lg:grid-cols-5">
           {items.map((item) => (
             <div key={item.label} className="min-w-0">
@@ -731,5 +808,47 @@ function HealthStrip({
         {gap ? <div className="text-xs text-muted-foreground">{gap}</div> : null}
       </CardContent>
     </Card>
+  );
+}
+
+function BindingCell({
+  item,
+  accountNameById,
+}: {
+  item: StrategyRuleListItem;
+  accountNameById: Map<string, string>;
+}) {
+  return (
+    <>
+      <div>{accountNameById.get(item.account_id) ?? item.account_id.slice(0, 8)}</div>
+      <div>
+        {[
+          item.trial_budget_id != null ? `预算 #${item.trial_budget_id}` : null,
+          item.playbook_key
+            ? `${item.playbook_key}${item.playbook_version != null ? ` v${item.playbook_version}` : ""}`
+            : null,
+        ]
+          .filter(Boolean)
+          .join(" · ") || "—"}
+      </div>
+    </>
+  );
+}
+
+function ShadowProgressCell({
+  progress,
+}: {
+  progress: StrategyRuleListItem["shadow_progress"];
+}) {
+  const text = shadowProgressText(progress);
+  return (
+    <span className="inline-flex flex-wrap items-center gap-1">
+      <span>{text}</span>
+      {progress ? (
+        <Badge variant={progress.qualified ? "default" : "secondary"}>
+          {progress.qualified ? "已达标" : "未达标"}
+        </Badge>
+      ) : null}
+    </span>
   );
 }

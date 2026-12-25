@@ -170,17 +170,25 @@ export function MePage() {
     queryFn: () => listTrialBudgets({ limit: 100 }),
     staleTime: 60_000,
   });
-  const strategyRules = useQuery({
-    queryKey: ["strategy", "rules", "summary"],
-    queryFn: () => listStrategyRules({ limit: 100 }),
+  const strategyRuleTotalQuery = useQuery({
+    queryKey: ["strategy", "rules", "count", "total"],
+    queryFn: () => listStrategyRules({ limit: 1 }),
+    staleTime: 60_000,
+  });
+  const strategyRuleActiveQuery = useQuery({
+    queryKey: ["strategy", "rules", "count", "active"],
+    queryFn: () => listStrategyRules({ status: "active", limit: 1 }),
+    staleTime: 60_000,
+  });
+  const strategyRuleShadowQuery = useQuery({
+    queryKey: ["strategy", "rules", "count", "shadow"],
+    queryFn: () => listStrategyRules({ status: "shadow", limit: 1 }),
     staleTime: 60_000,
   });
   const roleItems = roles.data?.fact?.items ?? [];
   const playbookItems = playbooks.data?.fact?.items ?? [];
   const trialBudgetItems = trialBudgets.data?.fact?.items ?? [];
-  const strategyRuleItems = strategyRules.data?.fact?.items ?? [];
-  const strategyRuleTotal =
-    strategyRules.data?.fact?.total ?? strategyRuleItems.length;
+  const strategyRuleTotal = strategyRuleTotalQuery.data?.fact?.total;
   const trialBudgetTotal =
     trialBudgets.data?.fact?.total ?? trialBudgetItems.length;
   const trialBudgetTruncated = trialBudgetTotal > trialBudgetItems.length;
@@ -453,27 +461,21 @@ export function MePage() {
           stats={[
             {
               label: "总数",
-              value: strategyRules.isPending ? "—" : String(strategyRuleTotal),
+              value: strategyRuleTotalQuery.isPending
+                ? "—"
+                : String(strategyRuleTotal ?? "—"),
             },
             {
               label: "运行中",
-              value: strategyRules.isPending
+              value: strategyRuleActiveQuery.isPending
                 ? "—"
-                : String(
-                    strategyRuleItems.filter(
-                      (item) => item.status === "active",
-                    ).length,
-                  ),
+                : String(strategyRuleActiveQuery.data?.fact?.total ?? "—"),
             },
             {
               label: "影子",
-              value: strategyRules.isPending
+              value: strategyRuleShadowQuery.isPending
                 ? "—"
-                : String(
-                    strategyRuleItems.filter(
-                      (item) => item.status === "shadow",
-                    ).length,
-                  ),
+                : String(strategyRuleShadowQuery.data?.fact?.total ?? "—"),
             },
           ]}
         />
