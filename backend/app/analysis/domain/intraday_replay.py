@@ -33,7 +33,7 @@ from datetime import date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Protocol
 
-from app.shared.kernel.errors import InvalidArgument
+from app.shared.kernel.errors import Conflict, InvalidArgument
 from app.shared.kernel.time import combine_cn, parse_hhmmss, to_cn, trade_date_of
 from app.shared.kernel.trading_rules import (
     Side,
@@ -1050,6 +1050,27 @@ class ReplayOrder:
     def frozen_remaining(self) -> Decimal:
         return money(self.frozen_target(self.filled_qty))
 
+    def enter_terminal(self, status: OrderStatus, *, at: datetime) -> None:
+        """回放委托终态统一入口：置状态 + 盖 `completed_at`。
+
+        契约与 `Order.enter_terminal` 对齐（只接受终态目标、只接受在途来源），
+        避免调用点裸写 `order.status = OrderStatus.<终态>`。回放委托只有单一完成
+        时间列 `completed_at`（回放输出契约），不拆 `filled_at/expired_at`；调用方
+        负责与状态同一时刻的动作（如收盘废单释放冻结）。
+        """
+        if not status.is_terminal:
+            raise InvalidArgument(
+                f"终态转换只接受 filled / cancelled / expired，收到 {status}",
+                code="order.status_not_terminal",
+            )
+        if not self.status.is_open:
+            raise Conflict(
+                f"只有在途委托（submitted / partial）能进终态，当前 {self.status}",
+                code="order.status_not_open",
+            )
+        self.status = status
+        self.completed_at = at
+
 
 @dataclass(frozen=True, slots=True)
 class ReplayFill:
@@ -1396,8 +1417,7 @@ class _Engine:
         for order in self._open:
             if not order.status.is_open:
                 continue
-            order.status = OrderStatus.EXPIRED
-            order.completed_at = expire_at
+            order.enter_terminal(OrderStatus.EXPIRED, at=expire_at)
             self._release_freeze(order)
         self._open.clear()
 
@@ -2103,8 +2123,7 @@ class _Engine:
                 )
             )
         if order.filled_qty >= order.qty:
-            order.status = OrderStatus.FILLED
-            order.completed_at = now
+            order.enter_terminal(OrderStatus.FILLED, at=now)
         elif order.filled_qty > 0:
             order.status = OrderStatus.PARTIAL
 

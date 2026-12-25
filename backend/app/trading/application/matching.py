@@ -1006,16 +1006,25 @@ class OrderMatcher:
                 traded_at=now,
                 match_type=match_type,
             )
-            last_trade = await repo.add_trade(last_trade)
+            stored_trade = await repo.add_trade(last_trade)
+            if stored_trade is not None:
+                last_trade = stored_trade
+            # 归属钩子只追加归属记录（试验分片 / strategy_fill），不改账务；
+            # 旧 fake 或未落成 id 的实现可能返回 None——不得用它覆盖已写入的成交
+            # （否则下一行访问 `last_trade.id` 会崩，事件也失去最后一笔成交）。
             if callable(attribute_trial_trade):
-                last_trade = await attribute_trial_trade(
+                attributed = await attribute_trial_trade(
                     order=order, trade=last_trade, now=now
                 )
+                if attributed is not None:
+                    last_trade = attributed
             # 策略归属（item 641 S3）：写 strategy_fill + strategy_position（幂等，不改账务）。
             if callable(attribute_strategy_trade):
-                last_trade = await attribute_strategy_trade(
+                attributed = await attribute_strategy_trade(
                     order=order, trade=last_trade, now=now
                 )
+                if attributed is not None:
+                    last_trade = attributed
             if last_trade.id is not None:
                 trade_ids.append(int(last_trade.id))
             await repo.add_ledger(

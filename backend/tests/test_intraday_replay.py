@@ -28,14 +28,15 @@ from app.analysis.domain.intraday_replay import (
     ReplayDay,
     ReplayFrame,
     ReplayInstrument,
+    ReplayOrder,
     parse_intraday_replay_request,
     parse_replay_config,
     run_intraday_replay,
 )
-from app.shared.kernel.errors import InvalidArgument
+from app.shared.kernel.errors import Conflict, InvalidArgument
 from app.shared.kernel.time import combine_cn
 from app.shared.kernel.trading_rules import Side
-from app.trading.domain.models import BookLevel, BookView
+from app.trading.domain.models import BookLevel, BookView, OrderStatus
 
 D1 = date(2026, 11, 2)
 D2 = date(2026, 11, 3)
@@ -263,6 +264,7 @@ def test_buy_fill_fee_cash_and_slippage_match_manual_accounting():
     order = r["orders"][0]
     assert order["qty"] == 1000  # 100000 * 10% / 10.00
     assert order["status"] == "filled"
+    assert order["completed_at"] == "2026-11-02T09:30:03+08:00"
     assert order["avg_fill_price"] == "10.00"
 
     fill = r["fills"][0]
@@ -483,6 +485,7 @@ def test_unfilled_limit_order_expires_at_close_and_releases_freeze():
 
     assert r["fills"] == []
     assert r["orders"][0]["status"] == "expired"
+    assert r["orders"][0]["completed_at"] == "2026-11-02T15:00:00+08:00"
     assert r["summary"]["orders_filled"] == 0
     assert r["summary"]["orders_expired"] == 1
     assert r["gaps"]["counts"].get("book.no_fill_in_limit") == 1
@@ -1105,3 +1108,34 @@ def test_engine_fills_match_plan_order_fills_directly():
 
 def money_value(value: Decimal) -> Decimal:
     return value.quantize(Decimal("0.01"))
+
+
+def test_replay_order_enter_terminal_stamps_completed_at_and_rejects_bad_transitions() -> None:
+    """回放委托终态统一入口：与 `Order.enter_terminal` 同契约，输出时间口径一致。"""
+    order = ReplayOrder(id=1, code=MAIN, side=Side.BUY, price=Decimal("10.00"), qty=100)
+    filled_at = _at(D1, "10:00:00")
+    order.enter_terminal(OrderStatus.FILLED, at=filled_at)
+    assert order.status is OrderStatus.FILLED
+    assert order.completed_at == filled_at
+
+    # 终态→终态拒绝，不覆盖完成时间
+    with pytest.raises(Conflict) as conflict:
+        order.enter_terminal(OrderStatus.EXPIRED, at=_at(D1, "15:00:00"))
+    assert conflict.value.code == "order.status_not_open"
+    assert order.status is OrderStatus.FILLED
+    assert order.completed_at == filled_at
+
+    # 非终态目标拒绝，不动任何字段
+    partial = ReplayOrder(
+        id=2,
+        code=MAIN,
+        side=Side.BUY,
+        price=Decimal("10.00"),
+        qty=100,
+        status=OrderStatus.PARTIAL,
+    )
+    with pytest.raises(InvalidArgument) as invalid:
+        partial.enter_terminal(OrderStatus.PARTIAL, at=filled_at)
+    assert invalid.value.code == "order.status_not_terminal"
+    assert partial.status is OrderStatus.PARTIAL
+    assert partial.completed_at is None

@@ -83,6 +83,11 @@ export type AdminMutationName =
   | "playbooks.create"
   | "playbooks.update"
   | "playbooks.delete"
+  // 声明式盘中策略规则（S4 紧急操作）
+  | "strategyRules.pause"
+  | "strategyRules.resume"
+  | "strategyRules.retire"
+  | "strategyRules.setAccountSwitch"
   // 配置
   | "config.update"
   | "config.rollback"
@@ -240,6 +245,10 @@ export const ADMIN_MUTATION_INVALIDATIONS: Readonly<
     resourceKeys(qk.strategy.all(), [qk.agents.all()]),
   "playbooks.delete": () =>
     resourceKeys(qk.strategy.all(), [qk.agents.all()]),
+  "strategyRules.pause": () => resourceKeys(qk.strategy.rules()),
+  "strategyRules.resume": () => resourceKeys(qk.strategy.rules()),
+  "strategyRules.retire": () => resourceKeys(qk.strategy.rules()),
+  "strategyRules.setAccountSwitch": () => resourceKeys(qk.strategy.rules()),
 
   "config.update": (context) =>
     resourceKeys(

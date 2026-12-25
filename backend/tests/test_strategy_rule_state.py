@@ -125,7 +125,7 @@ def test_auto_stop_reasons_cover_design_nine() -> None:
 
 
 def test_can_rerun_gate_states() -> None:
-    for status in ("validated", "replay_checked", "shadow", "paused", "auto_stopped"):
+    for status in ("validated", "replay_checked", "shadow", "paused", "standby", "auto_stopped"):
         assert can_rerun_gate(status) is True
-    for status in ("draft", "active", "standby", "retired"):
+    for status in ("draft", "active", "retired"):
         assert can_rerun_gate(status) is False

@@ -11,7 +11,6 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
-
 ### ✅ 已落地：A1 返工 R1–R3（竞价结算守卫终止不回写竞价池 / 结算事件内容版本 / 同步 develop@734a4c76，2026-12-25）
 
 - **背景**：A1 delta 复评（评审 worker_done `msg_c1e5f8ff7c99`，PR #471 需返工）在 F1–F5 修复之上成立两条新问题：**R1(P1)** 是 F1 修复自身引入的回归——`_settle_order` 零成交分支无条件 `fresh.auction_pending = True` 回写，但 `settle_fills` 内部试验预算守卫（item 635：`allow_trial_fill → SqlTrialBudgetGuard.allow_buy_settlement → cancel_open_buy_orders(prefer_order=同一领域对象) → cancel_order_locked → enter_terminal(CANCELLED)`）已把该单**终止**，回写落出 `status=cancelled 且 auction_pending=true` 的永久污染行（`clear_auction_pending` 有意只清在途行），违反 `enter_terminal` 不变式「auction_pending=true ⇒ status 在途」，竞价池部分索引持续吃终态行、回执自相矛盾；**R2(P2)** 同站点既有行为——`trading.auction_settled` dedupe key 只带 `status`，`partial→partial` 但累计计数已推进的轮次被 `SqlEventStore.append` 的 `on_conflict_do_nothing` 吞掉（created=False 不再入队），agent 停在上一轮载荷。协调端口令 `ARENA-HIST-7F3C` 指令修复并同步 develop。
@@ -22,6 +21,51 @@ code_anchor: []
 - **门禁（返工后逐项真实 rc）**：容器 `ruff check app tests`（见 worker 报告）；`check-layering.py` 0 新增违规；宿主 `scripts/check_docs.py`、`check_changelog_monotonic.py origin/develop HEAD`、`git diff --check` 见 worker 报告。`alembic check` 与 `test_all_tables_registered` 维持上游原样红（#466 部分索引缺声明 / 新表缺 EXPECTED_TABLES 同步，issue #459），本片不改作者模型。
 - **未覆盖**：listener 的 `auction_settled` 唤醒渲染只读 payload 既有键、不消费 `settle_revision`（新增键向后兼容，`test_listener.py` 全绿）；admin 触发补跑仍不自动排期重试（同前段边界）。
 - **第 2 轮复评追加（P3-1/P3-2/P3-3，2026-12-25）**：**P3-1** `settle_revision` 摘要输入补齐 `auction_volume / auction_amount / source` 三项——触发场景是未收口日重跑中 `auction_daily` 被原地重采、开价串不变但量额变化，七字段摘要名实差一格会把新量额事实去重吞掉；新增真库用例 `test_auction_settled_event_revision_tracks_volume_amount_refresh`（账户占锁两轮本轮成交均 0、累计与 gap 集相同、轮间只 UPDATE 量额：修复前红 rc=1 `AssertionError: P3-1：开价不变但量额变化，revision 必须反映并重新入队 / assert 1 == 2`，修复后 `7 passed` rc=0，且第三轮零变化仍幂等）。**P3-2** dedupe key 过渡口径写入 `docs/event-catalog.md`：本片两次换 key 格式（加 `status`、加 `settle_revision`），格式切换当天对已落旧 key 的同内容事件有一次性重复唤醒，此后按新 key 稳定去重自愈。**P3-3 登记不返工**：`8a3777ed` 对已合入 develop 的历史迁移 `20261283` 只改过头注释文字（不动 revision 链与执行逻辑），与 `backend/CLAUDE.md`「只加不改历史迁移」字面不符，已在 PR #471 描述点名由作者定夺，不改写历史。**同轮再同步 develop**：merge `4b2e7d41`（#470 B 路线 + #473 策略执行 S3，`docs/changelog.md` 顶部双方追加冲突按两侧全保留解决），S3 与 F1–F5 同文件交叠的逐点读后结论见 worker 报告（结论：全部成立；`auction.py`/`events.py` S3 零 diff；trial/strategy 双守卫 `settle_fills` 顺序执行且各有内存级在途复检，同一对象不会被两个守卫重复 `enter_terminal`，R1 的 `status.is_open` 出口天然覆盖策略守卫终止）。
+
+### ✅ 已落地：全量测试静态契约回归修复（item 643，2026-12-25）
+
+- **表注册清单**：`backend/tests/test_schema.py` 的 `EXPECTED_TABLES` 补齐近期 18 张新表（策略规则 12 张、交易日志/复盘 2 张、试验预算 3 张、`agent_capability_upgrade`、`playbook_version`），并全部列入 `MARKETDATA_TABLES` 排除集（策略/日志/预算按业务时间，能力台账按 `observed_at`，均无 `ingested_at`）；未删表、未放宽断言。
+- **删号清理分类**：`shared/agent_purge/domain.py` 按语义补登记——`HISTORY_TABLES` += `trade_journal` / `trade_journal_review` / `trial_budget` / `strategy_rule`（有历史强制软删保留；规则删除按 FK 级联版本/信号/门槛/影子/成交/持仓记录），`RUNTIME_TABLES` += `agent_capability_upgrade`（心跳观测/投递台账，首次心跳即建基线行，软删/硬删都清）；`identity/infrastructure/user_purge.py` 的 `SqlUserPurge` 按 `trade_journal_review → trade_journal → strategy_rule → trial_budget → agent_capability_upgrade` 顺序清理，覆盖契约测试与真实库删号/软删语义不变。`docs/data-model.md` 同步分类与顺序说明。
+- **行情适配器 stub**：`marketdata/infrastructure/template.py` 为 `SyncRepository` 新增的 M1a 分区端口补 `list_quote_partitions` / `drop_quote_partition` stub（`_todo` 显式未实现，风格同其它端口）。
+- **交易日别名契约**：策略信号列表 `GET /api/v1/strategy/rules/{rule_id}/versions/{version}/signals` 增 `date` 历史别名（`rule_shadow.resolve_signal_trade_date` 统一解析，非法日期仍 422 `strategy.signal.invalid_filter`；两名同给且不同日 422 `invalid_argument.conflicting_trade_date`）；`test_query_param_contract.py` 用单条路由白名单显式纳入契约（不放开整个策略域），`test_strategy_rule_gate_api.py` 补别名/同值/冲突/非法别名用例；`api-reference.md`、`standards/api-contract.md`、`mcp-tools.md`（143）与 MCP `strategy_rule_signals` 描述同步。
+- **验证**：隔离测试库（`ARENA_TEST_DATABASE_URL=…/ashare_arena_test`）下 `test_schema.py`、`test_agent_purge_coverage_db.py`、`test_agent_delete.py`、`test_admin_user_delete.py`、`test_datasource_registry.py`、`test_query_param_contract.py`、`test_strategy_rule_gate_api.py` 等定向用例全绿；另跑 strategy 观测/控制 API、MCP 工具清单、ruff、`check_docs.py`、`check_changelog_monotonic`、`git diff --check`。全量日志中的 3 条 stale-quote 用例在本分支单独/整文件均通过（非本次改动路径），仅记录不修。
+- **审查补修（PR #476）**：MCP `strategy_rule_signals` 工具签名补可选 `date` 参数（wire 名即 `date`，原样透传到 REST `/signals` 的 `date` 查询参数）；REST 已统一处理 `date`/`trade_date` 等价与冲突（同给不同日 422 `invalid_argument.conflicting_trade_date`），工具错误经 `_gap` 映射保留错误码；`test_mcp_strategy_rule_tools.py` 补仅 `date` 透传、同值双给、冲突转 gap 三条用例，`docs/mcp-tools.md` #143 与工具描述同步。
+
+### ✅ 已落地：成交归因 None 防御与回放终态统一入口（item 644，2026-12-25）
+
+- **成交归因（`backend/app/trading/application/matching.py` `settle_fills`）**：`repo.add_trade` 返回 None 时保留本地 Trade，不再把 `last_trade` 覆盖成 None（旧 fake 在 `last_trade.id` 崩）；`attribute_trial_trade` / `attribute_strategy_trade` 返回 None 时同样保留原 Trade，仅 `last_trade.id` 非空才写 `trade_ids`。真实 `SqlTradingRepository` 仍返回带 id 的 Trade，成交/费用流水、成交事件与试验结算通知行为不变；成交事件与 ledger 不因 id 缺失丢失。
+- **回放终态统一入口（`backend/app/analysis/domain/intraday_replay.py`）**：`ReplayOrder` 增 `enter_terminal(status, *, at)`（与 `Order.enter_terminal` 同契约：只接受终态目标、只接受在途来源；置 `status` + 盖 `completed_at`）；收盘废单与成交终态改走该入口，消除静态守卫 `test_no_bare_terminal_status_assignment` 命中的两处裸写，回放输出 `status/completed_at` 与成交累计不变。
+- **测试**：`backend/tests/test_trading_settle_quote.py` 补 `_AttributionRepo` 与两条回归（add_trade + 归属钩子均返回 None 不崩不丢账务；真实 trade id=101 在归属钩子返回 None 时保留 id 并通知 `[101]`）；`backend/tests/test_intraday_replay.py` 补成交/废单 `completed_at` 断言与 `ReplayOrder.enter_terminal` 契约用例。验证：定向单测 121 passed；真库 `test_strategy_execution_integration_db.py` + `test_intraday_replay_db.py` + `test_trading_auction_pending_terminal_db.py` 14 passed，`test_strategy_execution_db.py` + `test_trading_order_atomicity_db.py` 38 passed；ruff check 通过、`git diff --check` 通过。
+- **顺手核对（只报告不修）**：全量日志里的 3 条 stale-quote 失败（`test_book_stale_is_persisted_on_order`、`test_recovery_partial_fill_clears_stale_skip`、`test_replace_stale_quote_is_atomic`）在当前分支单独/整文件均通过（`test_trading_order_skip_visibility.py` 22 passed、两条 DB 用例 2 passed），与本项改动无关，沿用既有跨用例/共享测试库污染记录。
+
+### ✅ 已落地：声明式盘中策略执行层 S4——可观测、用户端与管理端 UI、文档与总验收（item 642，2026-12-25）
+
+- **范围**：按 `docs/design/intraday-strategy-execution.md` §10 S4 落地只读观测接口、用户端策略规则页、admin-v2 策略规则 tab 与文档/测试同步；基于 S1–S3 基线 `origin/develop@4b2e7d41`（S3 item 641 #473）。不新增交易执行逻辑、不改下单/风控/自动停用业务逻辑、不新增事件/迁移/配置。
+- **后端只读接口**：新增 `strategy/application/rule_signals.py`（`GetSignalDetail`、`GetRuleStats`），REST #19 `GET /api/v1/strategy/rules/{rule_id}/versions/{version}/signals/{signal_id}` 与 #20 `GET /api/v1/strategy/rules/{rule_id}/versions/{version}/stats`；`rule_repository` 增 `fetch_signal_for_version`/`list_signal_stats`/`list_fill_stats`/`list_daily_states`/`list_skip_stats_range`；`domain/errors.py` 增 `SignalNotFound`（404 `strategy.signal_not_found`）；日期过滤非法或跨度 >366 天 422 `strategy.stats.invalid_filter`；聚合按四来源日期并集、缺来源保持 `null`/`[]` 不补 0，`gap` 说明覆盖缺口；复用既有 `_journal_viewer` 可见性（越权/不存在统一 404），只读不写审计。MCP 143 `strategy_rule_signals`（截断前 50 + `fact.truncated`）、144 `strategy_rule_stats`，`version` 缺省时先解析规则当前版本；总工具数 144（含 account 2 = 146）；`CODE_HINT` 补 `strategy.signal_not_found`/`strategy.stats.invalid_filter`。
+- **用户端**：`StrategyRulesPage.tsx`（`/me/strategy-rules`，健康条 + 账户开关 + 筛选列表 + 新建规则）与 `StrategyRuleDetailPage.tsx`（`/me/strategy-rules/:ruleId`，概览/版本与 JSON/门槛/影子/信号/统计/危险区 7 tabs；草稿保存与校验错误逐项展示、重跑门槛、进影子/激活前置检查、暂停（可选撤未成交买单）/恢复/退役（输入 `rule_key` + 必填原因）二次确认）；`App.tsx` 注册路由、`MePage.tsx` 加入口卡片；`lib/strategy-rule-{types,api,format}.ts` + `strategy-rule-format.test.ts`（标签/未知兜底/金额与盈亏/进度/422 错误提取）；`api-error.ts` 保留响应 `data`。
+- **admin-v2**：`StrategyPage.tsx` 的 `STRATEGY_TABS` 增「策略规则」（`?tab=rules`），新增 `AdminStrategyRulesTab.tsx` 与 `AdminStrategyRuleDetailSheet.tsx`：只读列表/健康/规则详情（spec、门槛、影子、信号详情、统计），紧急暂停（撤未成交买单）/退役（输入 `rule_key`）/账户暂停开关均走 `ConfirmDialog` + 必填原因，错误留框内，失效 `adminStrategyRules` 查询键；不新增后端写接口与权限点，不改默认 tab 与旧 `/admin` 路由；`admin-api.ts` 复用 `/strategy/*` 只读与既有控制接口。
+- **文档与技能包**：同步 `docs/design/intraday-strategy-execution.md` §15 落地记录、`docs/api-reference.md`（#19/#20）、`docs/mcp-tools.md`（143/144、总数 144/146）、`docs/data-model.md`（S4 只读聚合口径）、`docs/frontend-pages.md`、`docs/admin-console.md`、`docs/changelog.md`；`skill_package.py` 与 `SKILL.md` 更新 `tools-strategy-rules.md` 文案（含信号/统计）。
+- **测试**：`backend/tests/test_strategy_rule_observability_api.py`（信号详情形状/归属/404/跨规则/权限，统计聚合/日期筛选/空区间 gap/非法参数/权限，真实 PG）、`test_mcp_strategy_rule_tools.py`（+143/144 透传、当前版本解析、截断与 gap）、`test_mcp_tools_inventory.py`（总数 144、REST 映射/必填参数）；前端 `strategy-rule-format.test.ts`。
+- **隔离浏览器验收发现并修复（item 642）**：
+  1. 门槛 tab 崩溃（`summary` 为对象却按字符串直接渲染）：前端改为 `gateSummaryEntries`/`gateWarningText` 容错展开对象/数组/缺失值，补单测。
+  2. 详情页选版本取到摘要（无 `spec`）且 422 后输入被重置：改为当前版本用 `detail.version`（完整 spec）、历史版本只读提示；修复后非法 spec 校验失败保留输入。
+  3. 用户端账户开关被 403（`current_actor` 对无 `X-Arena-Agent` 的用户 JWT 默认挑 active agent）：`PUT /account-switches/{account_id}` 路由层把该类请求按 owner 处理（显式 agent / apikey 仍 403），补 `test_strategy_rule_observability_api.py` 用例并在 §15 记口径。
+- **复核修复（PR #474 评审）**：
+  1. 用户端详情页恢复按钮覆盖 `paused` / `standby` / `auto_stopped`（原仅 `paused`），危险区提示与确认弹窗标题/说明按状态区分；逻辑抽到 `frontend/src/lib/strategy-rule-actions.ts` 并补 `strategy-rule-actions.test.ts`。
+  2. `standby` 允许重跑回放门槛（`GATE_RERUN_STATUSES` + 前端 `GateTab.canRun`），重跑保持 `standby` 仅更新 `replay_gate_id`，门槛过期后可原地重跑再恢复；补 `test_standby_expired_gate_rerun_keeps_status_then_resume` 与 gate 逐状态重跑用例；同步设计 §5.2 #5/#9、§5.3、§9.1 #9。
+  3. 策略规则 REST #1–#20 统一 `rule_actor`/`rule_viewer` 依赖（`_user_side_actor`）：admin 保持 admin、显式 `X-Arena-Agent`/apikey 保持 agent、纯用户 JWT 且无 `X-Arena-Agent` → owner；补 `tests/test_strategy_rule_owner_actor_api.py`（owner 创建 `created_by_type=owner`、可管理名下另一 agent 绑定账户的规则、跨账户列表、显式 header/apikey 仍 agent、admin 仍只读+紧急退役）；同步设计 §9.3/§15 与 `docs/api-reference.md`。
+  4. 删除 admin-api 未使用的 `resumeAdminStrategyRule`（admin 不可 resume）；信号 tab 分页游标按版本归零（切版本不保留旧 offset，补单测）。
+  5. 验收边界：`tests/test_strategy_rules_db.py::test_account_switch_permissions_and_audit` 对 `audit_log` 全表断言，隔离浏览器验收后需清理 `ashare_arena_test` 残留（本次已清理）。
+- **二轮复核修复（PR #474 评审追加）**：
++  1. 管理端紧急暂停定位真实 `active` 版本：`GET /strategy/rules` 每项新增 `active_versions`/`shadow_progress`/`last_signal_at`，`adminPauseTarget` 只信 `active_versions`（v1 active + v2 draft 时只暂停 v1，无 active 时禁用并说明），确认框写明将暂停版本。
++  2. 用户端暂停按整条规则语义展示受影响版本（active/standby），危险区按钮/弹窗文案改造；暂停/退役结果按 `paused_versions`/`retired_versions`/`cancelled_orders`/`cancel_failures`/`gap` 提示部分成功/撤单失败/缺回执（`pauseOutcomeNotice`/`retireOutcomeNotice`）。
++  3. 历史版本不串用当前版本的 `shadow`/`replay_gate`（`pickVersionForDisplay` + `currentVersionFallback`，用户端详情与 admin 详情 Sheet）。
++  4. 用户端列表新增影子进度/最近信号列与 375px 卡片列表；admin 列表新增影子进度列；`MePage` 策略卡计数改用 `fact.total`。
++  5. `#20 stats` 日期校验收紧为严格 `YYYY-MM-DD`、含首尾最多 366 天，只传一侧取数据覆盖边界（`stats_date_bounds`），超长 422 `detail.max_days=366`，补 422/边界/单边测试与 MCP 144 描述。
++  6. 用户端影子 tab 新增 7 项激活前置条件清单（功能开关/Kill Switch/账户开关/预算 active 且账户一致等）并禁用 blocked 项；列表/详情/admin 健康卡与开关单元格补 stale/错误/未知态；分页 offset 越界自动收回；账户开关关闭同样二次确认；草稿 dirty 时不被静默覆盖并可「还原」。
++  7. 删除未使用的 `resumeAdminStrategyRule`（前轮已删）；补 `strategy-rule-actions.test.ts` 至 18 条（管理端暂停目标、危险操作结果、激活清单、草稿保护、分页 clamp、影子进度文案）。
+- **验证**：后端 ruff 通过、`mypy app` 为既有存量报错（改动文件定向仅剩既有 `mcp_server.py:86` 一条）、定向+扩面 pytest（含 observability、mcp tools inventory 251、strategy 扩面 484 等全绿）、`check_docs.py` 0 error 0 warning、`check_changelog_monotonic` OK、layering 通过、diff-check 通过；前端 `tsc -b`、`npm run lint`、`npm test`（1345 通过）、`npm run build` 通过；隔离端口真实浏览器走查用户端（登录/列表/新建/校验 422 保留输入/通过/暂停恢复/退役/信号详情/账户开关）与 admin-v2（真实管理员登录/`?tab=rules`/详情 Sheet/Esc/紧急暂停/紧急退役/账户开关），1280px 与 375px 均无横向溢出、无 console 错误，截图存 worktree `.tmp/ego/shots/`（不提交，PR 描述列路径）。
+- **残留/未做**：真实盘中端到端信号由 S3 runner 产生，本片仅以隔离测试库 seed 数据验证展示；未新增自动停用唤醒或统计导出；`mypy app` 存量错误不属本片；admin-v2 列表对「退役」动作保留 destructive 样式（每行可见，确认框二次确认+必填原因）。
 
 ### ✅ 已落地：S3 实盘执行复核修复（item 641 / PR #473，2026-12-25）
 
@@ -212,7 +256,6 @@ code_anchor: []
 - **迁移双 head 提醒（已处理）**：当时 `20261311_trade_journal` 的 `down_revision` 为 `20261310_quote_partitions`；PR #457 合并后已随 2026-12-25 rebase 改挂 `20261310_capability_upgrade`，保持单 head。
 - **测试**：后端 `tests/test_trade_journal_use_cases.py` 新增平仓/仅卖出/`reviewed_total`+`pending_total`/`actual_briefs` 批量调用用例；`tests/test_strategy_seed.py` 覆盖 `playbook_version` from-select 幂等语句；`tests/test_trade_journal_api_db.py` 新增平仓与仅卖出（create/detail/review/stats 全通）、删除→重建→更新→版本列表与旧版本引用、种子写 v1 快照幂等与首次 update 保留 v1 共 3 个真库用例。前端 `src/lib/journal-model.test.ts` 新增 `journalCardCounts` 两类用例。测试库 `/ashare_arena_test`。
 
-
 ### ✅ 已落地：唤醒行情流摘要与按需只读 MCP `stream_read`（item 630，2026-12-24）
 
 - **改了什么**：复用 M1b `QuoteStreamRing`（加有界帧元数据 `_frames`，不改 286B/拍紧凑载荷口径）实现 `app/marketdata/domain/quote_stream_view.py`（纯领域：摘要状态机/重点排序/窗口裁剪/降采样/raw 短窗硬上限/显式 gaps/`StreamFeatureProvider` 给 item 633 预留）、`app/marketdata/application/read_quote_stream.py`（`ReadQuoteStream`、`BuildWakeStreamSummary`）与 `app/marketdata/infrastructure/quote_stream_scope.py`（`SqlAgentStreamScope` 只回本 agent 持仓∪在途委托∪未过期自选，跨域只读 `table()`）。新增 REST `GET /api/v1/market/stream`（挂 `ReadAgentIdentityDep`）与 MCP `stream_read`（合并 item 634 后工具总数 115→116，账户合计 118），支持 `scope=codes/agent/market`、`window_seconds` 30–1800（>300s 自动 60s 桶）、`sample_seconds`、`fields`、`raw=true`（≤30s、≤3 只、≤10 点/只），溢出/缺失以 gap 明示不静默丢、缺数不补 0。`/wakes/claim` 仅在 `x-arena-prompt-snapshot: 1` 时把有界摘要（默认 ≤800 字、≤5 只重点标的，含来源/as_of/新鲜度/gap/未启用/非交易时段/无数据原因）挂 `item["stream_summary"]` 并随 `prompt_claim` 冻结，不进 `event_payload`、不改 wake 预算/静默/去重/coalesce。listener 2.2.31→2.2.32：`WakeContext.stream_summary` + `_stream_summary_lines` 并入 `market_stream` 动态段，`stream_summary=None` 时 prompt 逐字节不变且不进静态指纹，超长按行截断并 warning（默认 800/硬上限 2000）。新增 6 项 `QUOTE_STREAM_SUMMARY_*` 配置（默认值不改旧行为，采集开关默认仍关）；同步 `docs/mcp-tools.md`、`docs/api-reference.md`、`docs/agent-listener.md`、设计稿 §6.2.2 与 `backend/app/identity/api/SKILL.md`（何时用摘要、摘要不够用 `stream_read`）。
@@ -321,7 +364,6 @@ code_anchor: []
 - **前端**：用户侧只读 `/me/journal`（`JournalPage` + `MePage` 入口卡：列表、统计归因摘要、详情弹窗三块「当时记录/实际事实/事后复盘（post_hoc）」）；`/me/playbooks` 编辑框加「变更原因」+ 每行版本历史弹窗（读 `/strategy/playbooks/{key}/versions`）；admin-v2 策略管理加「交易日志」只读 tab（`AdminJournalTab` 独立组件，`admin-api.ts`/`query-keys.ts`/`strategy-model.ts` 同步），已有 SSR 测试保持通过并新增 journal 用例。
 - **测试（全本机，测试库 `/ashare_arena_test`）**：后端 `tests/test_trade_journal_domain.py`（反事实/持仓 FIFO/日志校验/统计归因 纯逻辑）、`tests/test_trade_journal_use_cases.py`（权限归属/校验/actual 推导/自动关联订单/版本快照/复盘/列表分页/统计范围）、`tests/test_trade_journal_api_db.py`（真库真 app：agent/owner/admin 权限、订单成交持仓实际事实读取、版本端点、审计）；42 + 2 passed；`ruff check app tests` 通过；迁移在测试库 `20261310_quote_partitions → 20261310_capability_upgrade → 20261311_trade_journal` 实跑 `upgrade head`/`downgrade -1`/`upgrade head` 成功；前端 `npm test` 1329 passed、`npm run typecheck`、`npm run build`、`npm run lint` 通过；新增 `src/lib/journal-model.test.ts` 与 strategy SSR journal 用例。文档：新建 `docs/trade-journal.md`，同步 `docs/data-model.md`、`docs/glossary.md`、`docs/api-reference.md`、`docs/admin-console.md`、`docs/README.md`、`docs/mcp-tools.md`、`docs/changelog.md`。未部署、未重启服务、未改主 checkout/生产库。
 
-
 ### ✅ 已落地：M1a 行情明细日分区与保留期（quote_tick / quote_book，2026-12-24）
 
 - **背景**：实时行情流设计（`docs/design/agent-realtime-market-stream-research.md` §4.10、§6.2 M1）把 `quote_tick`/`quote_book` 的日分区与 5 交易日保留期列为 3s 采集硬前置；本片只做这一前置，不做采集服务/ring/MCP/信号。
@@ -375,7 +417,6 @@ code_anchor: []
   - **前端/Admin 感知点**：用户端承诺卡 `frontend/src/components/agents/agent-commitments-card.tsx` 与 Admin `frontend/src/admin-v2/pages/agents/tabs/Commitments.tsx` 展示 `verification_note`（无工具/数据窗提示）；新通知 kind 在用户通知页与 Admin 通知页（后端 `kind_labels`）自动可见；`commitment-api.ts` 类型补 `verification_note`；Admin 自主时间线/审计页经 `autonomy.py` 分类映射 + `AUDIT_ACTION_LABELS` 新标签可见 `commitment.verify` / `commitment.verbal_unregistered`。
 - **验证**：`ruff check app tests` → All checks passed；`python scripts/check_docs.py` → 0 error, 0 warning；`python -m scripts.check_changelog_monotonic origin/develop HEAD` → 基线 736 段 → HEAD 737 段（新增 1 段）OK；`python -m scripts.check_listener_version_bump --base origin/develop` → OK（2.2.29 → 2.2.30，rebase 到 develop #453 后顺延）；`git diff --check origin/develop...HEAD` 与工作区 `git diff --check` → 0 输出；mypy 改动模块无新增行错误（9 模块 20 条存量错误均在未改动行）。定向 pytest（隔离测试库派生 URL，23 个相关测试文件，含新增/同步用例）→ 565 passed in 71.38s（中途仅 2 处旧断言按本片语义更新：`test_commitment_flow_db` 超窗自动收尾不再误当 `agenda_done`、`test_migrations` 硬编码旧 head）；新增三文件 `test_verbal_commitment.py`、`test_commitment_verify_db.py`（含 4 条新用例）、`test_verbal_commitment_route_db.py` 独立运行 `9 passed in 1.67s`（另 `test_verbal_commitment.py` 6 passed）；隔离库 `ashare_arena_test` 上 `alembic upgrade head → downgrade -1 → upgrade head` 往返成功，单 head `20261309_agenda_auto_closed`。全量 backend `pytest -q -m "not env_data"`（共用 `ashare_arena_test`）首跑 `88 failed, 9084 passed, 62 skipped, 32 deselected, 6 errors in 660.21s`，失败原因均为共享测试库并发干扰（其他 worktree 在跑期间 downgrade/upgrade 共享库导致 `column "auto_closed_at" of relation "agenda_item" does not exist` / `column bridge_channel.local_state does not exist`，以及并发插入 `securities` 主键冲突）；将 94 个失败/错误节点全部单跑复核 → `91 passed, 3 failed in 76.44s`，剩余 3 条为未改交易代码的既有失败（`test_trading_order_skip_visibility.py::test_book_stale_is_persisted_on_order`、`test_trading_order_skip_visibility_db.py::test_recovery_partial_fill_clears_stale_skip`、`test_trading_replace_cancel_all_db.py::test_replace_stale_quote_is_atomic`，与上一轮报告一致，与本次改动无关）。前端：`npm run lint`（存量 3 处 baseline，新增 0）、`npm run typecheck` 0、`npm test` 1321 passed / 0 failed、`npm run build` ✓ 11.03s。
 - **剩余/边界**：口头承诺兜底是启发式信号（只审计/日志，不阻止回复），不做语义解析；后台核验回看窗默认 7 天（更早历史不主动翻，可调 `commitment_verify_lookback_hours`）；仅新增可空列迁移 `20261309_agenda_auto_closed`（`agenda_item.auto_closed_at`），未加硬配额，所有新参数与配置均可选可调。
-
 
 ### ✅ 已落地：跨会话检索质量评测 + 最小中文查询增强 + 原生记忆只读三态探测（item 621，2026-12-24）
 
@@ -441,7 +482,6 @@ code_anchor: []
 - **门禁（真实退出码）**：容器 `ruff check app tests` → `All checks passed!`（0）；容器 `alembic check` → `No new upgrade operations detected.`（0）；宿主 `.claude/skills/arena-backend/scripts/check-layering.py` → `0 个新增违规, 4 个存量`（0）；宿主 `python3 scripts/check_docs.py` → `0 error(s), 0 warning(s)`（0）；宿主 `python3 backend/scripts/check_changelog_monotonic.py origin/develop HEAD` → `[OK]`（0，提交后核对）；宿主 `git diff --check` → 0。
 - **未覆盖/风险**：`mark_sent` 的 `len(sent) != len(ids)` 分支保留 `RuntimeError`，在持有 agent 咨询锁的事务内不可达，未做故障注入（无法在不破坏锁不变量的前提下构造）；取消竞态用真库确定性交错验证，没有再多轮跑 `asyncio.gather` 碰时序；真 PostgreSQL 单节点容器内验证，未在 CI 上跑本片全量。无破坏性 API 契约变化；`docs/api-reference.md:282/560` 已同步补充 `dispatch_reason` 取值枚举，`docs/chat-ui.md` / `docs/agent-listener.md` 无需同步。
 
-
 ### ✅ 已落地：PR #447 第十轮收尾修复（item 170 评审追加，2026-12-22）
 
 - **背景**：第九轮三路复核：R1 可合并（0 P0/P1/P2，1 条注释 P3：`_record_discard_outcome` docstring 与 `_abort_process` finally 注释各一处与实现不符）、R2 可合并（0 P0/P1/P2：N8-1 同一句 docstring、N8-2 Windows 二次取消时 adapter 进程可能残留）、Codex needs changes，1 条 P2（与 R2 N8-2 同源：`_abort_process` → `_kill_tree` 在 Windows `await create_subprocess_exec("taskkill", …)` 或 `await killer.communicate()` 处被二次取消时，`CancelledError` 直接跳出 `_kill_tree`、跳过 `process.kill()`；`_abort_process` 的 finally 只 `_mark_dead()`，原 adapter 进程树可能残留且 `close_native_acp_runtimes` 收不到它）。本轮收掉这条 P2 + 两处注释 P3。listener 版本**本轮自身** bump `2.2.24 → 2.2.25`；相对 `origin/develop`（1f8cafcc，2.2.19）门禁报 `2.2.19 → 2.2.25`。
@@ -451,7 +491,6 @@ code_anchor: []
 - **门禁（提交前，真实退出码，一次性库 `arena_p1b_r10_ce47fe5d6c1df8c8`）**：容器 `uv run --frozen ruff check app tests` → `All checks passed!`（0）；`uv run --frozen alembic check` → `No new upgrade operations detected.`（0）；layering 脚本 `.claude/skills/arena-backend/scripts/check-layering.py` → `0 个新增违规, 4 个存量`（0）；`pytest -q tests/test_listener_windowless.py tests/test_acp_native_runtime.py tests/test_acp_transport.py tests/test_listener_skill_url.py tests/test_public_package_cache.py tests/test_admin_channels.py tests/test_acp_dsh_session_continuity.py tests/test_chat_queue_db.py tests/test_chat_recall.py tests/test_rooms.py tests/test_layering_application_imports.py` → `282 passed in 45.13s`（0）。宿主 `python3 scripts/check_docs.py` → `0 error(s), 0 warning(s)`（0）；`check_listener_version_bump` → `[OK]`（0，`2.2.19 → 2.2.25`）；`check_changelog_monotonic origin/develop HEAD` → `[OK]`（0）。
 - **未覆盖/风险**：Windows 真机未实测（二次取消时 taskkill 已启动等场景只在隔离 fake 上验证，按既有 `os.name=nt` monkeypatch 约定）；阈值回收后带 `resume_id` 的历史恢复端到端仍未覆盖（第八轮已登记 roadmap §三·九）；真 CLI 探针仍未做（同前几轮）。
 
-
 ### ✅ 已落地：PR #447 第九轮收尾修复（item 170 评审追加，2026-12-22）
 
 - **背景**：第八轮三路复核：R1 可合并（0 P0/P1/P2）、R2 可合并（0 P0/P1/P2，1 条命名/文档 P3）、Codex 仍 needs changes，只提 1 条新 P2（`_discard_failed_session` 的清理 RPC await 被 `asyncio.CancelledError` 打断时绕过阈值记账；阈值分支在 `_abort_process()` 之前就清零计数，abort 自身被取消/失败时回收没有保证）。本轮收掉这条 P2 + R2 命名/文档 P3，让「三次未确认清理必回收」按构造成立。listener 版本**本轮自身** bump `2.2.23 → 2.2.24`；相对 `origin/develop`（1f8cafcc，2.2.19）门禁报 `2.2.19 → 2.2.24`。
@@ -460,7 +499,6 @@ code_anchor: []
 - **反退证据（Docker + 一次性库 `arena_p1b_r9_c05cb09fef391b02`，真实退出码）**：先写用例对未修代码（`cbb7487c` 的 `native_runtime.py`）跑红 → `1 failed in 1.61s`（第 3 次取消后 `assert native_runtime_count() == 0` 实测 `1 == 0`）。故障注入（每次跑完立即从备份还原并字节比对一致）：① 去掉 finally 记账（改成 try/except 之后的直线调用）→ 新用例 `1 failed in 1.20s`；② `_abort_process` 的 `finally: self._mark_dead()` 改回普通语句 → 四条阈值/对照用例 `4 passed in 1.34s`（防御性项，预期不红、无红证据，如实登记）。修后定向四条阈值/对照用例 `4 passed in 1.32s`。
 - **门禁（提交前，真实退出码，一次性库 `arena_p1b_r9_c05cb09fef391b02`）**：容器 `uv run --frozen ruff check app tests` → `All checks passed!`（0）；`uv run --frozen alembic check` → `No new upgrade operations detected.`（0）；layering 脚本 `.claude/skills/arena-backend/scripts/check-layering.py` → `0 个新增违规, 4 个存量`（0）；`pytest -q tests/test_acp_native_runtime.py tests/test_acp_transport.py tests/test_listener_skill_url.py tests/test_public_package_cache.py tests/test_admin_channels.py tests/test_acp_dsh_session_continuity.py tests/test_chat_queue_db.py tests/test_chat_recall.py tests/test_rooms.py tests/test_layering_application_imports.py` → `272 passed in 59.95s`（0）。宿主 `python3 scripts/check_docs.py` → `0 error(s), 0 warning(s)`（0）；`check_listener_version_bump` → `[OK]`（0，`2.2.19 → 2.2.24`）；`check_changelog_monotonic origin/develop HEAD` → `[OK]`（0）。
 - **未覆盖/风险**：`_abort_process` 的 `finally: _mark_dead` 属防御性改动、无可达测试（注入不红，如实登记）；阈值回收后带 `resume_id` 的历史恢复端到端仍未覆盖（第八轮已登记 roadmap §三·九）；真 CLI 探针仍未做（同前几轮）。
-
 
 ### ✅ 已落地：PR #447 第八轮收尾修复（item 170 评审追加，2026-12-22）
 
@@ -474,7 +512,6 @@ code_anchor: []
 - **反退证据（Docker + 一次性库 `arena_p1b_r8_f6b3ce8eeda4e495`，真实退出码）**：先写用例对未修代码跑红 → `2 failed, 4 passed in 1.70s`（红：`test_malformed_url_returns_none_instead_of_raising` 抛 `ValueError: Invalid IPv6 URL`；`test_native_runtime_close_failure_counts_toward_recycle` 跑到第 3 次 close 失败后 `native_runtime_count()==1` 断言红；4 条既有 skill_url 用例绿）。故障注入（每次跑完立即从备份还原并字节比对一致）：① 去掉 `_skill_zip_url` 的 try/except → `tests/test_listener_skill_url.py` `1 failed, 4 passed in 0.63s`；② 计数条件改回只看 `not close and cleaned` → 阈值/对照三条 `1 failed, 2 passed in 0.78s`（新 close 失败用例红，no_close 阈值与 close 成功对照仍绿）。P3-2 不可达，无注入红证据（如实登记）。
 - **门禁（提交前，真实退出码，一次性库 `arena_p1b_r8_f6b3ce8eeda4e495`）**：容器 `uv run --frozen ruff check app tests` → `All checks passed!`（0）；`uv run --frozen alembic check` → `No new upgrade operations detected.`（0）；layering 守卫脚本 `.claude/skills/arena-backend/scripts/check-layering.py` → `0 个新增违规, 4 个存量`（0）；`pytest -q tests/test_acp_transport.py tests/test_acp_native_runtime.py tests/test_listener_skill_url.py tests/test_public_package_cache.py tests/test_admin_channels.py tests/test_acp_dsh_session_continuity.py tests/test_chat_queue_db.py tests/test_chat_recall.py tests/test_rooms.py tests/test_layering_application_imports.py` → `271 passed in 68.98s`（0）；定向目标集（两条新用例 + 三个阈值/对照 + DSH 文件）→ `18 passed in 4.60s`（0）；DSH 单节点 → `2 passed in 2.25s`、整文件 → `10 passed in 3.41s`（0）。宿主 `python3 scripts/check_docs.py` → `0 error(s), 0 warning(s)`（0）；`check_listener_version_bump` → `[OK]`（0，`2.2.19 → 2.2.23`）；`check_changelog_monotonic origin/develop HEAD` → `[OK]`（0）。
 - **未覆盖/风险**：P3-2 的外层 `TimeoutError` after_prompt 清理在树上不可达（口径对齐，无红证据）；阈值回收后带 `resume_id` 的历史恢复端到端未覆盖（仅代码路径等价性核对，已登记 `docs/roadmap.md` §三·九）；真 CLI 探针仍未做（同前几轮，roadmap §三·九）。
-
 
 ### ✅ 已落地：PR #447 第六轮收尾修复（item 170 评审追加，2026-12-22）
 
@@ -729,7 +766,6 @@ code_anchor: []
 - **四视口核对**：SSR 测试覆盖桌面表格与 `data-mobile-layout="cards"` 接线；本机未起 dev server/无 ego-browser，未做 1440/1280/1024/375 真实浏览器截图与实机走查（剩余风险，合并后建议用超管账号在运行中 `/admin-v2/admins` 过一遍，重点 1024 六列压缩与 375 卡片/`⋯` 菜单）。
 - **未验证/限制**：未改后端与旧 `/admin`；防越权仍由后端 `require_admin("*")` 与用例层「最后超管/不能删自己」唯一强制，前端仅做呈现。
 
-
 ### ✅ 已落地：管理后台 v2 审计日志页（T3.3，item 611）（2026-12-21）
 
 - **背景**：管理后台全量重构（item 585）S3 其余页面。在 `frontend/src/admin-v2/` 落地 `/admin-v2/audit`，对齐旧 `AdminAuditPage.tsx`(422)+`AdminAuditTraceSheet.tsx`(249) parity #21；不改审计存储/导出后端、不做审计写接口；不改旧 `/admin`（默认仍走旧页，旧页不依赖 v2）；不新增依赖/CSS，无后端改动。
@@ -764,7 +800,6 @@ code_anchor: []
 - **验证（本机原始结果）**：rebase 到 `origin/develop` `19414f87`（含 T2.1 #430、T2.4 #429、T2.9 #428、T2.3 #432、T2.10 #431）后：`cd frontend && npm test` → **1200 tests / 1200 pass / 0 fail**（`duration_ms 13833.4071`，含 T2.6 新增 32 例与既有 isolation/routes-contract 全量）；`npm run typecheck`（`tsc -b`）rc=0；`npm run lint` rc=0（时间出口 0 违规；UI 标准 84 图标按钮 / 32 Plus / 10 处命中 = 存量 10、新增 0）；`npm run build` 成功（`vite v6.4.6`，3148 modules，`AgentsPage-*.js 10.96 kB`、`AgentDetailPage-*.js 17.79 kB`、`use-strategy-options-*.js 7.13 kB`，`✓ built in 13.51s`，仅既有 >500kB chunk 提示）；`python scripts/check_docs.py` → `0 error(s), 0 warning(s)`；`(cd backend && python -m scripts.check_changelog_monotonic)` 通过（基线 origin/develop 710 段 → HEAD 711 段，新增 1 段）；`git diff origin/develop -- frontend/package.json frontend/package-lock.json` 为空。
 - **四视口真浏览器核对（ego-browser 0.6.5.32 + 本机 Vite 5299 → 后端 8700；临时管理员会话用后已删）**：1440×900 / 1280×800 / 1024×768 / 375×800 下列表与详情五 tab 均 `docScrollWidth === innerWidth`（1440/1280/1024/375 全等），列表 1440 八列表宽 1103、1280 六列 943、1024 六列 687（`最后唤醒`/`在赛` 在 <1360px 隐藏，375 桌面表隐藏改为 20 张卡片，卡片字段齐全）；详情 1440 每 tab 表宽约 958/1024 约 702 无横向溢出，375 卡片 1 张；权限边界输入框 1024 宽 343（右边 983≤1024）、375 宽 309（右边 342≤375）。交互核对：列表点「在线」→ `?status=online` 3 行且筛选 pressed；搜「awu」→ `?q=awu&status=online` 0 行；点「重置」→ URL 回到 `/admin-v2/agents` 20 行；打开 `绑定 · awu` 与 `停用 · awu`（impact 文案正确）；行链接进详情。详情直达核对：`?tab=overview|mandate|rules|apikeys|audit` 对应一级/二级激活；`?tab=channels` → 消息 +「该分区尚未迁移」；`?tab=tools` → 配置/工具 +「该分区尚未迁移」；`?tab=prompts` → 凭据与账单/上下文 +「该分区尚未迁移」；`?tab=bogus` → 概览。验收中发现并修复：初版八列表在 1440 超宽（1238 > 1103）把「在赛」压在 sticky 操作列下、1280/1024 严重裁切；已按视口收窄列宽/隐藏次要列/自动档不换行并复测通过。截图存 `C:/Users/Administrator/orca/.tmp/t26-verify/`（`agents-*.png`、`detail-*-*.png`、`agents-binding-dialog-1440.png`、`agents-disable-dialog-1440.png`）。
 - **未验证/限制**：浏览器只做只读浏览、筛选/搜索/重置、打开弹窗与切换 tab，未提交绑定/状态/权限边界/吊销写操作（避免写共享真库；mutation、失效键、toast 与 409 文案由 SSR 测试与既有后端契约覆盖）；**既有问题（非本 PR 引入）**：浏览器中绑定弹窗角色/打法选项为空，因 `admin_session` cookie 的 `Path=/api/v1/admin` 导致浏览器不向 `/api/v1/strategy/roles|playbooks` 发送 cookie（返回 401 缺少 apikey），旧 `AdminAgentsPage` 调用同一接口同样如此；带 cookie 直连后端返回 200，本任务不改后端/cookie 合同，记为后续待修。另：本机 CI 欠费不可用，门禁均为本机结果；`ui/*` 未改，共享组件变更无。
-
 
 ### ✅ 已落地：管理后台 v2 任务管理页（T2.10，item 607）（2026-12-21）
 
@@ -1491,7 +1526,6 @@ code_anchor: []
 - **SKILL.md**：在「平台能力边界」追加工作区迁移边界（自动接回 vs 不自动迁移、`memory/archive/**` 不进索引/图谱/搜索、`memory/disciplines` 与 `memory/session` 服务端权威），正文仍在 60 行预算内；references 由构建期从 `docs/mcp-tools.md` 等现取，无需手改。
 - **验证**：见下方「验证（本机真实退出码）」段与 Item 524 交付报告。
 
-
 ### ✅ 已落地：承诺履约复核——改期/取消/撤权的旧授权收口与 listener 1.2.28（2026-12-17）
 
 - **范围**：`backend/app/agent/application/{commitments,wake}.py`、`backend/app/agent/domain/commitment_ports.py`、`backend/app/agent/infrastructure/commitment_repository.py`、`backend/app/agent/api/commitment_routes.py`、`backend/app/agent/listener/__init__.py`（1.2.27→1.2.28）；测试 `backend/tests/test_commitment_flow_db.py`；文档 `docs/agent-listener.md`、`frontend/reports/commitment-evidence/REPORT.md`、本条。迁移仍单头 `20261301_commitment`。
@@ -1606,7 +1640,6 @@ code_anchor: []
 - **浏览器点验（全 mock，未连真实后端/账号）**：用户端桌面 1440 与 375×812 实测 `静默期跳过 · 已在 2026-12-16 08:10:04 随唤醒补看` / `静默期未读 · 待静默结束后的下一次普通唤醒补看`（375 无横向滚动）；Admin `/admin/agents/<id>?tab=runs` 运行详情实测 `静默补看 附带 3 条 · 已标已读 3 条（2026-12-16 08:10）#9101 #9102 #9103`；截图在 `.tmp_testenv/shots2/`。
 - **未覆盖 / 已知边界（取代本日志上文 #363 首轮条目里「`attach_ready_market_event` 只统计既有成员、不含根 payload」的说法——该边界本轮已修）**：① 已冻结（`attempts>0`）的超上限批不拆分，靠渲染预算 + 明细入口保证可操作（协议原子性，见上）；② 单个事件自身超 10000 字符正文时正文必然超出渲染预算，prompt 只给摘要 + ID；③ 修复前已残留的 33 条未领取批要到下次认领才拆分（无需数据修复，拆分幂等）；④ 本机 `public.alembic_version` 是仓库里已不存在的 `20261298_quiet_backlog`（#364 合并后改名 `20261299_quiet_backlog`），任何对 `ashare_arena_test.public` 的 `alembic upgrade head` 会先报找不到 revision，需 owner 自行 `alembic stamp`（本 PR 未触碰共享库）。
 
-
 ### ✅ 已落地：主动记忆 P1——近 60 日收盘涨停筛选/买入复核 + 纪律与习惯闭环（2026-12-16）
 
 - **范围**：`backend/app/analysis/{domain/limit_up_history.py,application/limit_up_history_query.py,infrastructure/limit_up_history_repository.py}`（纯评估器 + 只读批量端口 + `zt_pool`/`zb_pool`/`kline_daily`/`securities`/`market_data_gap` 投影）、`analysis/domain/screen_fields.py` + `application/screen_query.py`（P1 字段 `limit_up_seal_60d`，一次批量、过滤先于排序分页）、`trading/{domain/trade_rule.py,application/rules.py,application/orders.py,application/preparation.py,infrastructure/scene_memory.py}`（第 6 类规则 `no_buy_if_limit_up_within {days,min_times,account_ids}`，只拦 BUY，覆盖直买/加仓/改单；检查习惯只提示不阻断）、`agent/{domain/discipline.py,application/disciplines.py,api/routes.py,api/mcp_server.py}`（`memory/disciplines/*.md` 四类记录、版本/撤销/过期/替代、`/memory/scene`）、`identity/api/user_routes.py`（owner 规则写入口 + 纪律确认/修改/撤销 + 最近复核）、`admin_agent_routes.py`（只读诊断）、`listener` prompt/config 指针（1.2.22→1.2.23）、MCP 工具 98→101、前端用户端规则卡/纪律面板与管理端诊断卡。无迁移（不新增表）。
@@ -1680,8 +1713,6 @@ code_anchor: []
 - **文档**：`docs/agent-wake-flow.md`（服务端合批/上限/续批 + 静默补看时序）、`docs/event-subscription-flow.md`、`docs/agent-listener.md`、`docs/data-model.md`（`run_record.quiet_backlog`）、`docs/mcp-tools.md`（取明细/`reason` 口径）。
 - **验证（本机、隔离 schema `wake_batch_20261216`，`ARENA_TEST_DATABASE_URL` 指测试库，全程去代理；未碰共享开发库）**：定向 `pytest tests/test_wake_batch_merge_db.py tests/test_quiet_backlog_db.py -q -p no:randomly` → **20 passed**；相关回归（`test_market_feed.py` / `test_mcp_event_list.py` / `test_agent_events_scope.py` / `test_event_hub.py` / `test_subscription_delivery_history.py` / `test_listener*.py`）全绿；全量 `pytest tests -q -p no:randomly` → **48 failed / 7804 passed / 82 skipped**，同一批 48 条在 base `1e32ef43` 干净 worktree 上**逐条一致**（`comm` 双向差集为空），根因是本机 `backend/.env` 的 `SOURCE_ROUTING_MODE=routed` 指向空的 `market_source` 目录（`test_argument_guard`）、Git Bash `sh` / PowerShell 安装脚本（39 条 `test_install_integrity.py`）、去代理后无行情源（3 条 trading skip visibility）、`roll-t1` 与 `test_migration_locking` 的 503、`h11` 超限握手、`test_partial_index_bare_predicates_db`、`test_acp_session_reuse`；把 `backend/.env` 复制进干净 worktree 即可复现，本分支零回归。迁移在一次性隔离库上全链往返 **443 步 ok**（148 upgrade / 148 downgrade / 147 recover，2 条已登记 skip），`public.alembic_version` 前后未被改动；`check_alembic_at_head` → **EXIT 0**（库已在 head）；`alembic heads` 单头 `20261299_quiet_backlog`。`ruff check app tests` / `ruff check scripts` → **All checks passed**（PR 描述里「scripts 3 条存量」已过时）；`mypy app tests` → **4998 errors / 446 files**（base 5007 / 446，按「文件 + 消息」去行号比对：**新增 0、消失 9**）；前端 `npm run lint` / `npx tsc -b` / `npx vite build` / `node --test "src/**/*.test.ts"`（**582 passed**）全 EXIT 0；`check_docs.py` → 0 error / 0 warning；`check_listener_version_bump` → `[OK]`。**真实浏览器点验**（ego-browser 独立 TaskSpace，Vite `127.0.0.1:5199` + 合成 mock API `127.0.0.1:8899`，未连真实后端/账号/数据）：用户端订阅事件流展开后 `#9101` 显示「静默期未读 · 已在 <时刻> 随唤醒补看」、`#9102` 显示「待静默结束后的下一次普通唤醒补看」、`#9103` 普通批无静默行；空态「此类型暂无符合条件的记录」、错误态「投递记录服务暂时不可用」+ 重试后恢复；手机 375×812 下 `scrollWidth=375` 无横向溢出、无 console 错误；Admin 运行记录已结算 run 显示「静默补看 附带 3 条 · 已标已读 3 条」、未结算 run 显示「附带 2 条 · 未结算」。截图在仓库外 `.tmp_testenv/shots/`。
 - **未覆盖/边界**：`attach_ready_market_event` 的 payload 预算只统计既有成员、不含根事件 payload（`freeze_members` 是含根的），影响面仅「多并一个成员」，无丢失、无错关、prompt 仍被 `_clip` 截断；旧 listener（未声明 `event_receipts`）仍只收单条，不降级吞成员；补看不重生未来排程、不把静默期旧行情当实时信号。
-
-
 
 ### ✅ 已落地：Agent 主动记忆第一片——会话续用策略、软配置每轮生效与可靠交接（#364，2026-12-16）
 
@@ -1845,7 +1876,6 @@ code_anchor: []
 - **门禁（正确性复评增量收口后重跑；合入 `origin/develop`@`2d70e3df` 即 #357 测试夹具热修 + #348，普通 merge，未 force-push）**（临时库 `arena_ops1r4_full_9b5902c3`：`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`alembic upgrade head`（5.7s，145 个迁移）、`ARENA_TEST_ALLOW_EMPTY_DB=1`、全程去代理变量；跑完 `DROP DATABASE … WITH (FORCE)`）：全量 `pytest -q -p no:randomly` → **7579 passed / 71 skipped / 0 failed（432.04s）**（#357 已修 develop 既有的 48 条 `test_event_delivery_authorization_db` 失败）；合入前在 `085cda66` 上同一代码跑过一次：7484 passed / 71 skipped / 49 failed = 上述 48 条既有失败 + 1 条 `test_listener_posix_supervisor.py::test_stop_listener_kills_when_python_ignores_term`（并发套件下的时序抖动，单跑 18 passed / 82.6s，合入后全量也 0 failed）；本片相关 `test_migration_locking` / `test_migration_lock_config` / `test_migration_lock_timeout` / `test_auth_rate_limit` 单跑 **48 passed（33.55s）**；`ruff check app tests` → All checks passed；`ruff check app tests scripts alembic` → 64（基线 64，新增 0）；`mypy app` → **533 errors / 118 files**（干净 `2d70e3df` 同跑同为 533 / 118，归一化后逐条 diff 为空）；`check_docs.py` → 0 error / 0 warning；`check-layering.py` → 0 新增 / 4 存量；`check-migration.py` → 145 迁移 / 0 新增 / 1 存量 / 单头；`alembic check` → No new upgrade operations detected；`alembic heads` → `20261295_cred_version_split`；`alembic_roundtrip_smoke --from-rev 20261263_etl_source_merge --to-rev 20261264_execution_chain` → 7 步全过；`check_changelog_monotonic` → 基线 `origin/develop`（`2d70e3df`）622 段 → HEAD 623 段（纯新增，`[OK]`）。
 - **未做 / 残余**：`start-dev.ps1` 仍只做静态检查（本机无 PowerShell）；`start-dev.sh` 的 rc=3 分支用真实持锁场景走过（31.5s 退出 3 → 判未到 head → `exit 1`），但整脚本未起服务跑通；**杀掉取锁连接 = 静默失去互斥**是会话锁的固有性质：已用 `application_name` 可识别 + 拿锁后复核 + `release()` 不掩盖结果 + runbook 警告兜住，但迁移中途被 terminate 时无法强行中止迁移，只能事后按 runbook 核对；分区场景由**服务端** keepalive GUC 压到 ≈90 秒上界（`SHOW` 回读 60/10/3/30000；未在真实网络分区上触发，仅验证服务端 GUC 已生效）；备份/PITR 的 compose override 只给块不默认启用；同步取锁路径不主动 unlock，要求调用方用 `NullPool`/一次性连接（docstring）；`run.py` 启动时不校验 schema 版本（评审 §3 的放大因素，属产品改动未做）；`verify.sh` / `smoke` 的退出码 3 分支只做静态检查 + 语法检查，未真实触发；`start-dev` sh/ps1 两份逻辑无法合并（不同 shell），共享的是同一个 python 判定脚本。
 
-
 ### ✅ 已落地：请求体墙钟零字节 slowloris 修复 + trace 校验/配置边界（2026-12-15）
 
 - **复评 P2-new / P1：CL>0 但零字节不发的请求墙钟永不启动**：恢复 `Content-Length > 0` 从首次 `receive()` 就启动计时（零字节 `POST /auth/register` 等读 body 路由预算到点 408 + `http.disconnect`，不再无限占连接）；**应用一旦发出 `http.response.start` 立即解除计时**（伪 `Content-Length` 的 GET/SSE 先发响应头，不会被 408 误断）；`more_body=False` 立即解除，**空块不解除**（文档措辞与代码对齐）。新增 `test_declared_length_with_zero_bytes_times_out`、`test_declared_length_empty_frame_then_zero_bytes_times_out`；变异验证：删「CL>0 启动」→ 零字节 POST 用例红（超时），删「响应开始解除」→ 伪 CL SSE 用例红（408）。
@@ -1985,7 +2015,6 @@ code_anchor: []
   - 合并前 head `fc0dfe1e`：相关域 **376 passed / 3 skipped**；全量 **7270 passed / 71 skipped / 0 failed（464.91s）**；mypy 基线 `a6932c59` 534，逐行 diff 0 新增 / 0 消失。
   - 合并 `origin/develop`（`8b940086` → `4c0f2e4c` → `8db57dcf` → `4f3d936c`，最终 head `51b7e6bb`）后：相关域 **483 passed / 3 skipped**；全量 **7304 passed / 71 skipped / 0 failed（611.51s，exit 0）**（中途一轮复跑 1 failed 为既有 `test_listener_posix_supervisor::test_same_version_reinstall_waits_old_soft_wrap_then_succeeds` 满载时序抖动：单跑 2/3 通过、文件级 18 passed，该抖动已在本文件历史段落登记，非本片引入）；`ruff check app tests` 全绿；mypy **534 errors / 119 files**（基线 `4f3d936c` 同为 534，归一化逐行 diff **0 新增 / 0 消失**）；`check_docs.py` 0 error / 0 warning；layering 0 新增 / 4 存量；`check-migration.py` 140 迁移 / 0 新增 / 1 存量 + 单头；`alembic check` 无漂移；`check_changelog_monotonic a6932c59 HEAD` → [OK] 一段不少（本片净增 1 段；develop 段数随合并递增）。
   - 死锁修复 + 合并 `origin/develop` `1f0af0d5` 后的最终 head `c5db4fb4`（合并段只动前端/文档）：相关域 **486 passed / 3 skipped**（含新增的 HTTP 软删守卫用例）；全量 **7307 passed / 71 skipped / 0 failed（409.91s，exit 0）**；`ruff check app tests` 全绿；mypy **534 errors / 119 files**（合并的 develop 段无后端 diff，基线不变，0 新增）；`check_docs.py` 0 error / 0 warning；layering 0 新增 / 4 存量；`check-migration.py` **142 迁移** / 0 新增 / 1 存量 + 单头；`alembic check` 无漂移（含新索引迁移）；`check_changelog_monotonic a6932c59 HEAD` → [OK]（587 → 600 段）。迁移头 `20261293_identity_purge_indexes` 在临时库做过 downgrade → upgrade 往返。
-
 
 ### ✅ 已落地：前端依赖跨大版本升级（react-router 7 / Vite 6 / ECharts 6，2026-12-15）
 
@@ -2147,7 +2176,6 @@ code_anchor: []
 - **浏览器验收（ego-browser，独立 TaskSpace「w7b-admin-desktop-1440x900」，Vite `127.0.0.1:18711` + 合成 mock API `127.0.0.1:18710`，未连真实账号/数据/后端）**：1440×900 验 `/admin`（成本 500 显示「暂不可用」+ 局部重试、health 500 整页错误）、`/admin/events`（中文「涨停」选中后请求 `type=market.limit_up`；行 Enter 展开 `aria-expanded=true`；Tabs 切换 `aria-selected` 正确）、`/admin/audit`（行 Enter 展开 IP/UA/detail）、`/admin/notifications`（行 Enter 打开详情 Sheet；发送成功 toast 一次；500 时弹窗保留并显示「发送失败：服务暂时不可用，请稍后重试」）、`/admin/config`（保存成功 toast 且关窗；500 时弹窗与输入保留）、`/admin/tasks`（执行成功 toast 一次）、`/admin/{admins,users,agents,risk}` 渲染与操作入口正常。W6 `8354ef75` 合入后按同一 TaskSpace/端口的合成环境复跑：成本 500→「暂不可用」、事件中文筛选请求 `type=market.limit_up` + 行展开 + Tabs、审计/通知行键盘、发送通知/保存配置/执行任务各一次 toast，均通过（`22-rebase-*`…`27-rebase-*` 截图）。通知收件人输入非法 UUID 时显示「筛选条件不合法，已暂停加载」且 mock 无带 `recipient_user_id` 的请求，清空后列表自动恢复（`28`/`29` 截图）。截图与脚本在仓库外 `C:\\Users\\Administrator\\AppData\\Local\\Temp\\arena-rollout-w7b-c2e2bafb7829414f95f4b4ade9a3a097\\evidence\\`。
 - **未测 / 剩余风险**：仅 Admin 桌面 1440×900，未做手机适配；未连真实后端/真实管理员，真实 403/401 的 body 差异只按现有契约与合成 mock 验证；未做读屏软件实测；`AdminContextSessionPage` 依赖 agentId+sessionKey，未构造浏览器深链场景，只做了错误映射与单测/静态覆盖。
 
-
 ### ✅ 已落地：表单、弹窗与高影响操作可理解并可恢复（I01/I21/I22/I23/I41，2026-12-15）
 
 - **范围**：只改前端表单/弹窗与 Admin 对话框：`components/portfolio/{order-panel.tsx,order-submit-reason.ts,order-submit-reason.test.ts}`、`components/ui/{dialog,sheet,select,checkbox}.tsx`、5 个原生 select 与 4 个裸 checkbox 的实际调用点、`pages/admin/{AdminConfigPage,AdminRiskPage,AdminUsersPage,AdminEventsPage}.tsx`，以及 `docs/standards/ui-components.md`。不动后端/API/权限/资金/订单/风控/赛事语义，不引入依赖、不改锁文件。开工基线 `891867a0`，PR 前 fetch 后 rebase 最新 `origin/develop` `41a8f66f`（W4/#345 已合入；`KlineChart.tsx` 共用文件自动合并保留 W4 图表摘要，`docs/changelog.md` 顶部条目冲突两侧均保留，W4 的 table/data-table/chart 内容未覆盖）。
@@ -2202,7 +2230,6 @@ code_anchor: []
 - **门禁（cwd `frontend/`）**：`npm run typecheck` exit 0；`npm test` exit 0（495/495）；`npm run lint` exit 0（10 处命中全为存量、新增 0）；`npm run build` exit 0；`check-frontend.sh` exit 0；`check-wire-names.py` exit 0；`python scripts/check_docs.py` 0 error/0 warning；`check_changelog_monotonic` exit 0；`git diff --check` exit 0。`lint:card-spacing` 10 条、`check-copy.mjs` / `check-page.mjs` 命中项均与基线 `f46c8c49` 逐条对拍为本分支未触碰文件的存量，未改 baseline、未降断言。
 - **浏览器验收（ego-browser，独立 TaskSpace `w3-shell-responsive-acceptance`，Vite dev + 127.0.0.1:18700 合成夹具，未连真实后端/账号）**：1440×900 与 375×812 实测 `/market`、`/market/stocks`、`/market/stock/600519`、`/chat`；另一轮 1024×768 / 900×800 验对话断点。页面级 `scrollWidth == clientWidth`；行情子导航 current 正确且容器内可滚到末项；个股详情返回为 `<a href="/market/stocks">`；长会话（40 条）页面不滚、仅消息区滚动（1440 sh 4154/ch 654，375 sh 6657/ch 518），输入框 bottom 864/728 在视口内；375 会话选择器弹层 right 367 < 375、bottom 669 < 812。证据（截图 + JSON DOM 测量）在本分支外 `arena-rollout-w3-93c89fa6d81e417d9b2e29547f583cc6/evidence/`。
 - **未测 / 剩余风险**：I10 的审计 425px 在合成数据下不可复现，真实生产数据（如更长指数名/更多外盘行）未再验证；`/chat` 仅用合成夹具与注入 token，未连真实登录/历史消息；Admin 移动端按任务不纳入；I35 未改兜底，未匹配路径仍静默落 `/chat`；行情子导航在 375 需横向滑动（容器内，末项可达但无渐变提示）。
-
 
 ### ✅ 已落地：UI 视觉语言 W2——表头对齐、标题层级、状态语义色与抽屉关闭（I06/I16/I17/I42，2026-12-15）
 
@@ -2484,7 +2511,6 @@ code_anchor: []
   - **剩余 P3**：① 4 个匿名运维接口（`system/pulse`、`system/schedule/run`、`system/expire-plans`、`trading/roll-t1`）运行时鉴权属安全整改 A，本 PR 只如实声明；② 非 dev `OPENAPI_ENABLED=true` 匿名公开；③ 文档 CSP 依赖 jsdelivr/Google Fonts；④ SSE 实时端点未在真 uvicorn 端到端；⑤ `_AUTH_DEP_NAMES` 手维护（新增鉴权依赖需登记，给既有公开路由补依赖只能靠 review）；⑥ 审计的 `X-Forwarded-For` 仍取最左段，客户端自带 XFF + 反代追加时可被伪造，后续建议改为「自右往左第一个非可信代理」语义（与 uvicorn 的 trusted-host 解析对齐）。
 - **验证（复评修复后全量门禁，临时库 `arena_r132g_1527806_1ca1e91a7ba6`，126 表 / head `20261290_order_skip_visibility`，`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、去代理变量、用完 drop）**：`pytest tests -q -p no:randomly` → **6962 passed / 70 skipped / 0 failed（350.25s，exit 0）**；`pytest tests/test_security_headers_openapi.py` → **49 passed**；`ruff check app tests` → All checks passed；`mypy app` → 540 errors / 119 files，对基线逐条归一化 diff **0 新增 / 0 修复**；`../scripts/check_docs.py` → 0 error / 0 warning；`check-layering.py` → 0 新增 / 4 存量；`check-migration.py` → 138 个迁移、0 新增 / 1 存量、单头；`python -m alembic check` → No new upgrade operations detected；`check_changelog_monotonic` → 追加且不删原段；`test_skill_package.py` → 17 passed。
 
-
 ### ✅ 已落地：MCP 工具错误透传结构化拒因 detail（roadmap 三·五 #5 局部，design §9 最小切片，2026-12-15）
 
 - **缺陷**：REST 拒因是 `{code, message, data:{code, message, detail}}`，`detail` 里带着可操作的事实——`required/available/est_fee`（差多少钱）、`expected/suggest`（改哪个参数）、`phase/trade_date/as_of`（哪个时段）、`price/limit_up/limit_down`（价格区间到哪）。但 `backend/app/agent/api/mcp_server.py::_request` 在 HTTP≥400 时只取 `data.code` 与 `message` 构造 `ArenaError`，`_gap()` 渲染成一行 `[code] message｜下一步：<hint>`：**detail 整段丢弃**。agent 只知道「被拒了」，只能原样重试或多打一次查询工具去猜原因——正是 `docs/design/execution-chain.md` §9 要解决的断点。
@@ -2567,7 +2593,6 @@ code_anchor: []
 - **变异 / 用例**：单测 22 条、真库 6 条；新增未知码兜底、日志限流、0 行、锁内失败隔离、写上界、`book.limit_up_queued` 与部分成交并存。
 - **门禁（第三轮评审重跑）**（临时库 `ashare_arena_skipvis3`，126 张表 / `20261290_order_skip_visibility`；`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`ARENA_TEST_ALLOW_EMPTY_DB=1`、去代理）：全量 `pytest tests -q` **6857 passed / 70 skipped（305.05s，exit 0）**；`ruff check app tests` green；`mypy app` **540**（`origin/develop` @ `6ffe953f` 基线 540；归一化集合 diff **新增 0 / 消失 0**）；`check_docs.py` 0 error 0 warning；`check-layering.py` 0 个新增 / 4 个存量；`check-migration.py` 138 / 0 新增 / 1 存量、单头；`alembic check` 无漂移；`alembic_roundtrip_smoke` 416 步。
 
-
 ### ✅ 已落地：跳过可见性评审修复轮——恢复后清旧因、plan gap 落库、工具描述与码表（roadmap #17，2026-12-15）
 
 - **P2-1 部分成交后仍显示旧 `book.stale`**：旧实现只在「跳过」时写，盘口恢复、部分成交后列表仍挂着数据不可用原因。改为**数据可用的轮次统一刷新状态**：本轮 `plan.gaps` 有可落库原因（如 `book.no_fill_in_limit` / `risk.cash`）就覆盖；没有（本轮没有任何可落库 gap，典型是纯部分成交或只有 `slippage`）就清空 `last_match_skip` 并刷新 `last_match_at`（本轮仍成立的持久化 gap 如 `book.limit_up_queued` 会保留）。`slippage` 是成交质量指标、部分成交不是原因码，均不落库。
@@ -2577,7 +2602,6 @@ code_anchor: []
 - **P3**：`_record_skip_in_txn` 改为使用仓储返回值——0 行更新（订单已终态）按正常路径处理，不更新内存、不提交；早退分支只在真的写了才 commit；锁外/锁内可见性写失败在**跳过轮** catch + warning，回滚后照常按原原因跳过，不再把该单变成 `error` 顺延（成交轮与成交同事务，失败即整轮回滚）；写入放大边界（每轮每单最多一次、同原因 ≤1 次/60s、翻转最坏 ≈ 批大小×轮次）写进 `trading-engine.md`。
 - **红→绿 / 变异**：单测新增「部分成交清空旧因」「部分成交 + slippage 不落库」「plan gap 落库且不额外写」「可见性写失败保留原因」「落库码表排除 slippage」；真库新增「plan gap 落库」「book.stale → 恢复 → 部分成交清空」。变异：① 恢复「部分成交不清」→ 单测/真库红；② 禁用 plan gap 写入 → 单测/真库红；③ `_record_skip` 去掉 try/except → 失败隔离用例红；④ 落库改用 `plan.gaps[0]`（不过滤 slippage）→ slippage 用例红。
 - **门禁（评审修复轮重跑）**（临时库 `ashare_arena_skipvis2`，126 张表 / `20261290_order_skip_visibility`；`DATABASE_URL` 与 `ARENA_TEST_DATABASE_URL` 同指、`ARENA_TEST_ALLOW_EMPTY_DB=1`、去代理）：全量 `pytest tests -q` **6850 passed / 70 skipped（298.74s，exit 0）**；`ruff check app tests` green；`mypy app` **540**（`origin/develop` @ `6ffe953f` 基线 540；归一化集合 diff **新增 0 / 消失 0**）；`check_docs.py` 0 error 0 warning；`check-layering.py` 0 个新增 / 4 个存量；`check-migration.py` 138 / 0 新增 / 1 存量、单头；`alembic check` 无漂移；`alembic_roundtrip_smoke` 416 步。
-
 
 ### ✅ 已落地：委托暴露最近撮合跳过原因与尝试时间（roadmap #17，2026-12-15）
 
@@ -2684,7 +2708,6 @@ code_anchor: []
 - **A4 测试/文档补齐**：新增过期 JWT、畸形 JWT → 401 `auth.token_invalid`；A 读 B 的 soft-deleted agent → 404；`/my/agents` 仍只列活 agent。`api-reference.md` 补软删口径，`security.md`/roadmap 与实现对齐；roadmap #23 改为「评审中（PR #321 draft，未合并）」。
 - **A5 软删写路径不得复活**（对抗评审 P2-2，存量）：`POST /my/agents/{id}/status`、`PATCH /my/agents/{id}`、web-access、unbind、pairing-code、apikey 签发、日历/议程写入口、账户绑定写入口、配置申请审批统一按「agent 不存在」404 `agent.not_owned`；`_owned_agent` 默认保留软删以服务只读/幂等删除入口，写入口显式传 `include_deleted=False`。用例断言软删 agent 的 status/PATCH 均 404 且库里 `deleted_at`/`status`/`name` 不变；活 agent 正常改；A/B 隔离不变。变异 M9（去掉两处 `deleted_at IS NULL` 过滤）→ **5 failed / 11 passed**，用例真实咬住软删语义。
 - **门禁（评审修复轮，原始输出）**：全量 `pytest tests -q` → **6784 passed / 70 skipped / 19 warnings in 336.68s**；`pytest tests/test_agents_read_auth.py -q` → **16 passed**；`ruff check app tests` → All checks passed；`mypy app` → **543 errors / 119 files**（与 `c9e092c8` 基线 543 逐行集合 diff **0 新增 / 0 消失**）；`scripts/check_docs.py` → 0 error / 0 warning；`check-layering.py` → 0 个新增违规 / 4 个存量；`check-migration.py` → 137 个迁移 / 0 新增 / 1 存量、单头；`alembic check` → No new upgrade operations detected；`check_changelog_monotonic` → 基线 565 段 → HEAD 566 段（新增 1 段）；`pytest --collect-only` 对拍 → 基线 6837 → 本分支 6854（**丢失 0 条**，净增 17 条）。临时库 `ashare_arena_agentsread2_151357`，结束 DROP。
-
 
 #### 🛠 第二轮修复：B1–B3（2026-12-14）
 
@@ -2917,7 +2940,6 @@ code_anchor: []
   - 门禁：`ruff check app tests` All checks passed；`scripts/check_docs.py` 0 error 0 warning；`alembic heads` 单头 `20261288_board_rank_precision`、`check-migration.py` 136 迁移 0 新增；`check_changelog_monotonic`（提交后复跑，段数 +1）；前端 `tsc -b` 0 error、`node --test` 425 passed、`npm run build` 通过；listener 无改动跳过。
 - **文档**：`docs/contest-config.md`（取消退费顺序改写、收口一致性§补二次折算增量入账/结算闸门/名次冻结/冻结日规则/管理端四入口统一判据）、`docs/api-reference.md`（settle 名次与 `settlement.prize_pool_unfunded`、admin delete 闸门、错误码表补 `settlement.prize_pool_unfunded` 与统一判据）、`docs/roadmap.md`（#28/#29/#30 增补评审收口、新开 #31 登记残余）。
 
-
 ### ✅ 已落地：竞赛审计 P2 第二批 B（一）——取消赛事两段收口 / 归档账户异常识别 / 比赛账户管理闸门 / 报名资金口径（Orca 跟踪项 109，2026-12-12）
 
 - **来源与范围**：`/tmp/audit-competition.md` 的 P2-12 / P2-14 与 PR #310 增量复评（`/tmp/review-310-adversarial.md` 的 adv P2-4/P2-5、`/tmp/review-310-correctness.md` 的 P3-6/P3-3），对应 `docs/roadmap.md` 缺口 #28/#29/#30。基线 `origin/develop 65ace7d8`。**不改**结算冻结/并列/推进作业（#311 已定）、不改 #310 的报名扣费/建户顺序语义。本轮无迁移。
@@ -2936,7 +2958,6 @@ code_anchor: []
   - 全量 `pytest tests -q`：**6584 passed / 70 skipped / 0 failed**（245s，本片 head，全新临时库 `arena_fix109b_main`，去代理）。
   - `ruff check app tests` All checks passed（`ruff check scripts` 的 8 条为 `develop` 既有基线、非本片引入）；`scripts/check_docs.py` 0 error 0 warning；`alembic heads` 单头 `20261288_board_rank_precision`、`check-migration.py` 136 迁移 0 新增、单头 + down_revision 链完整（**无新迁移**）；前端 `tsc -b` 0 error、`node --test` **425 passed**、`npm run build` 通过；`check_listener_version_bump` 无 listener 改动跳过。
 - **文档**：`docs/contest-config.md`（§结算「取消赛事先收口后统一退费」、新§收口一致性/账户闸门/报名资金口径、爆仓巡检归档账户 gap）、`docs/data-model.md`（`capital_account` 的比赛账户管理端闸门与收口一致性注记）、`docs/api-reference.md`（admin archive/unarchive/rules 与 join 的 409/422、错误码表补 `account.contest_rules` / `contest.capital_changed`）、`docs/roadmap.md`（#28/#29/#30 销账）。
-
 
 ### ✅ 已落地：PR #311 评审收口——列表窗口回归 / 快照精度两套话 / 推进作业部分提交（Orca 跟踪项 109 评审，2026-12-12）
 
@@ -5238,7 +5259,6 @@ $ python -m scripts.check_changelog_monotonic
   前端 `npm run typecheck` / `npm run lint`（存量 12，**新增 0**）/ `npm test`（**349 passed**）/ `npm run build` 全绿。
 - **未做 / 边界**：只做飞书/企微共用账本的管理面，**企微 adapter 另立 S6b**；重投不提供批量操作、不改 `max_attempts`；
   进程内无并发压测（重投与 dispatcher 认领的竞争靠 `WHERE status IN (...)` 的行锁兜底，未做显式锁测试）。
-
 
 ### ✅ 已落地：渠道配置面 · S5 配对码 + 身份写（2026-12-06）
 
@@ -8116,7 +8136,6 @@ $ python -m scripts.check_changelog_monotonic
 - 验证（真实退出码）：`ruff check app tests` / `ruff check scripts` → All checks passed，EXIT=0；一次性 PG16（WSL `initdb -A trust /tmp/dg_eelpout`，端口 55461，`alembic upgrade head` EXIT=0，`alembic heads` 单头 `20261253_index_catalog_seed`，`alembic check` No new upgrade operations）全量 `pytest tests -q`（`ARENA_TEST_ALLOW_EMPTY_DB=1 ARENA_DISPOSABLE_TEST_DB=1`）→ **3954 passed, 36 skipped**（rebase 到 `9da7963` 后），EXIT=0；`python scripts/check_docs.py` 0 error 0 warning，EXIT=0；`python -m scripts.check_changelog_monotonic` EXIT=0。
 - 剩余风险：① 缓存与熔断计数都是进程内的，多 worker 部署时上游次数按 worker 数线性放大，需换 Redis 或单一采集进程供数；② `ulist` 只有东财一个源，它整段不可用时顶栏回落日线（无备用实时源）；③ 熔断阈值 3/60s 是经验值，封禁判据变化时要重估；④ 前端 10s 轮询未动，服务端缓存生效后如需再压仍需另评估。
 
-
 ### ✅ 已落地：静默时段资讯累计到窗口结束 + 盘中与行情批互斥（item 323/325，2026-11-30）
 
 - 背景：`quiet_hours` 命中的事件在 `publish.py` 里直接 `skip(SKIP_QUIET_HOURS) + continue`——事件落库但既不叫醒也不累计，窗口结束后没人补投；同时开启实时行情的 agent 在盘中会被资讯批和 `market.minute` 批各叫一次。
@@ -9867,7 +9886,6 @@ $ python -m scripts.check_changelog_monotonic
 - 前端：`pages/admin/AdminAuditPage.tsx` 替换占位——action 输入 + 起止时间 `datetime-local` + actor_type/result 按钮组 + 重置，表格（时间 / 来源 / 动作 / 对象 / 结果 / trace）行点击展开 `detail` JSON，底部统一 `Pagination`（含 20/50/100 每页切换）。`lib/admin-api.ts` 增 `listAdminAudit()` + `AdminAuditPage` 类型（`AdminAuditRow` 补 `subject_type`/`subject_id`），`App.tsx` 换路由；`admin-nav.ts` 里该项原本就在。
 - 测试：`backend/tests/test_admin_audit_read.py`（15 条）——count 与数据页同一 where（逐个谓词断言编译后的 SQL + 绑定参数）、无过滤时不带 where、`total_pages`/`OFFSET` 计算、越界页收敛、`detail` 原样、`since` 时区归一（`+08:00` 与 naive 两条）、四类非法过滤值 400、未登录 401、角色无权限 403、路由只读且挂对权限点。不连库（`FakeSession` 记录语句）。
 - 验证：`pytest` 661 passed、`ruff check app tests` 干净（alembic/scripts 的历史 I001 与本片无关）、`scripts/check_docs.py` 0 error / 0 warning、`tsc -b` + `npm run build` 通过。
-
 
 - 断链：kill-switch / breakers 只有 owner 通道 API、后台无操作页；`anomaly_pause` 在事件目录与文档里被反复引用，代码里没有实现（`roadmap.md` §三 #3）。
 - 领域：`app/trading/domain/anomaly.py` —— `AnomalyRule`（`order_notional` / `order_rate` / `daily_orders`）、`AnomalyThresholds`（20 万 / 20 笔每小时 / 100 笔每日，写死，后台只读）、`AnomalyTrip`（命中证据：规则 + 实际值 + 阈值）、`detect_anomaly`（固定优先级，笔数用「本单之前」存量）、拒单码 `risk.breaker.anomaly_pause`。`BreakerKind` 增加 `ANOMALY_PAUSE`（复用 `risk_breaker` 表，`kind` 是 TEXT 列，**不需要迁移**）。

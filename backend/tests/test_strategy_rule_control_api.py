@@ -505,3 +505,63 @@ async def test_single_version_retire_keeps_rule_active_and_repeat_whole_rule_409
     assert again_v.status_code == 409, again_v.text
     after = await _audit_actions("strategy.rule.retired")
     assert after.count("strategy.rule.retired") == before
+
+
+async def test_standby_expired_gate_rerun_keeps_status_then_resume(
+    env: Env, api_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """standby 版本门槛过期：可原地重跑门槛（保持 standby，仅更新 replay_gate_id），随后可恢复 active。"""
+    _set_replay(monkeypatch, "pass")
+    tenant, headers = env.o, env.o_user_headers
+    rule_id, version = await _activate(api_client, headers, tenant)
+    base = f"/api/v1/strategy/rules/{rule_id}/versions/{version}"
+    vid = await _version_id(rule_id, version)
+
+    # 模拟同规则新版本激活把 v1 降级为 standby
+    async with session_scope() as session:
+        await session.execute(
+            text("UPDATE strategy_rule_version SET status = 'standby' WHERE id = :vid"),
+            {"vid": vid},
+        )
+        await session.execute(
+            text("UPDATE strategy_rule SET status = 'standby' WHERE id = :rid"),
+            {"rid": rule_id},
+        )
+        old_gate_id = (
+            await session.execute(
+                text(
+                    "SELECT replay_gate_id FROM strategy_rule_version WHERE id = :vid"
+                ),
+                {"vid": vid},
+            )
+        ).scalar_one()
+        await session.execute(
+            text(
+                "UPDATE strategy_replay_gate SET created_at = now() - interval '31 days' "
+                "WHERE version_id = :v"
+            ),
+            {"v": vid},
+        )
+
+    # 门槛过期 → resume 409 strategy.gate_expired
+    expired = await api_client.post(f"{base}/resume", headers=headers, json={})
+    assert expired.status_code == 409, expired.text
+    assert expired.json()["data"]["code"] == "strategy.gate_expired"
+
+    # standby 可重跑门槛：通过后保持 standby（不转 replay_checked），最新 gate 生效
+    rerun = await api_client.post(f"{base}/replay-gate", headers=headers, json={})
+    assert rerun.status_code == 200, rerun.text
+    rfact = rerun.json()["data"]["fact"]
+    assert rfact["status"] == "standby"
+    assert rfact["conclusion_allowed"] is True
+    assert rfact["replay_gate"]["gate_valid"] is True
+    assert rfact["replay_gate"]["id"] != old_gate_id
+    assert (await _version_status(rule_id, version))[0] == "standby"
+
+    # 门槛有效后恢复 → active
+    resumed = await api_client.post(f"{base}/resume", headers=headers, json={})
+    assert resumed.status_code == 200, resumed.text
+    r = resumed.json()["data"]["fact"]
+    assert r["status"] == "active"
+    assert r["standby"] is False
+    assert (await _version_status(rule_id, version))[0] == "active"
