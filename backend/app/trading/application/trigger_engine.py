@@ -704,15 +704,31 @@ class TriggerEngine:
             stale = (now - trigger.firing_since).total_seconds()
             if stale <= FIRE_CLAIM_TIMEOUT_SECONDS:
                 continue
-            await self._recover_one(repo, trigger, now)
-            summary.recovered += 1
+            if await self._recover_one(repo, trigger, now, summary):
+                summary.recovered += 1
 
     async def _recover_one(
-        self, repo: TradingRepository, trigger: OrderTrigger, now: datetime
-    ) -> None:
+        self,
+        repo: TradingRepository,
+        trigger: OrderTrigger,
+        now: datetime,
+        summary: TriggerRunSummary,
+    ) -> bool:
+        """单腿超时恢复。返回 True = 本轮对这条腿做了真实回写。
+
+        A1 第 3 轮 P2：死子单分支要按 `on_child_terminal` 既有口径收 OCO 兄弟腿
+        （`resume_siblings`）——认领已把兄弟腿置 `paused`，不收口它就永远出不去。
+        兄弟腿行写必须与认领/清算同序「先账户 advisory 再行锁」，否则会和
+        「持 advisory 等本腿行锁」的认领成环；advisory 拿不到本轮整体跳过
+        （腿保持 firing，下一轮恢复再来，自愈），不写任何状态。
+        """
+        if not await repo.try_lock_account(trigger.account_id):
+            summary.blocked += 1
+            summary.gaps.append(f"trigger:{trigger.id}:account.busy")
+            return False
         fresh = await repo.get_trigger_for_update(trigger.id) if trigger.id else None
         if fresh is None or fresh.status is not TriggerStatus.FIRING:
-            return
+            return False
         child = None
         if fresh.child_idempotency_key:
             child = await repo.find_order_by_idempotency(fresh.child_idempotency_key)
@@ -726,7 +742,7 @@ class TriggerEngine:
             fresh.updated_at = now
             await repo.save_trigger(fresh)
             logger.warning("trigger %s firing 超时且无子单，退回 armed（保留幂等键）", fresh.id)
-            return
+            return True
         # 崩溃补发（§8.8 风险 1）：子单已确定但 `_fire` 没来得及提交事件。
         # 同一 `fire_seq` 的 dedupe_key 让「其实已经发过」的补发被事件中枢丢掉。
         position = await _maybe_position(repo, fresh)
@@ -751,13 +767,13 @@ class TriggerEngine:
             fresh.child_order_id = child.id
             fresh.firing_since = None
             await repo.save_trigger(fresh)
-            return
+            return True
         if child.status.is_open:
             fresh.status = TriggerStatus.CHILD_LIVE
             fresh.child_order_id = child.id
             fresh.firing_since = None
             await repo.save_trigger(fresh)
-            return
+            return True
         # 子单已撤/废：回 armed 重试（次数上限与正常终态一致）。该键对应的子单已
         # 终结且**留在库里**——必须清键，让下一轮 `_claim` 换新 `fire_seq`/新键，
         # 否则幂等回放会命中这张死子单、腿永远出不去新单。
@@ -770,3 +786,8 @@ class TriggerEngine:
         else:
             fresh.status = TriggerStatus.REJECTED
         await repo.save_trigger(fresh)
+        # A1 第 3 轮 P2：死子单与 `on_child_terminal` 同一收口口径——恢复本腿的
+        # 同时把认领时 paused 的 OCO 兄弟腿 resume 回 armed（`resume_siblings` 只动
+        # paused 腿，重复执行是 no-op，幂等）；漏这一步会让兄弟腿永久停在 paused。
+        await protection.resume_siblings(repo, fresh, now=now)
+        return True

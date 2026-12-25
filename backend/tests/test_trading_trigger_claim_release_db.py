@@ -34,6 +34,7 @@ from app.trading.application.trigger_engine import (
     TriggerEngine,
     TriggerRunSummary,
 )
+from app.trading.domain.models import Order, OrderStatus
 from app.trading.domain.trigger import (
     OcoRole,
     OrderTrigger,
@@ -565,5 +566,88 @@ async def test_recover_keeps_key_late_fire_and_reclaim_place_single_child() -> N
         assert child_id == children[0][0], (
             "trigger 记录的 child_order_id 必须与实际落库子单一致"
         )
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_recover_terminal_child_resumes_oco_sibling() -> None:
+    """A1 第 3 轮 P2-2：超时恢复的「子单已撤/废」分支必须按 `on_child_terminal` 口径收兄弟腿。
+
+    基线缺陷：`_claim` 认领时把 OCO 兄弟腿置 `paused`；`_recover_one` 的
+    死子单分支只 `save_trigger`（本腿回 armed/超次数 rejected），漏了
+    `protection.resume_siblings`——引擎只扫 armed，兄弟腿永远停在 paused。
+    `protection.release_claim` docstring 自己写明「否则 OCO 兄弟腿会停在
+    paused」，这是已声明不变量在恢复路径失守。
+    红（修复前）：本腿回 armed 后兄弟腿状态仍是 "paused"，核心断言红。
+    绿（修复后）：兄弟腿回 armed；第二轮 recover 腿已非 firing，幂等不再
+    改动状态/重试计数。锁口径：恢复要写兄弟腿行，必须与认领/清算同序先持
+    账户 advisory（拿不到本轮跳过、下一轮再来）——本用例 advisory 空闲，
+    不构成窗口。变异守卫：删掉 `_recover_one` 里的 `resume_siblings` → 红。
+    """
+    principal_id = OWNER_PRINCIPAL_ID
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    await _seed_position(account_id, qty=200)
+    stop_id, profit_id = await _seed_oco(account_id)
+    try:
+        engine = _plain_engine()
+        async with session_scope() as session:
+            stop = await SqlTradingRepository(session).get_trigger(stop_id)
+        claimed = await engine._claim(stop, _quote(), NOW)
+        assert claimed is not None
+        expected_key = f"protect:{stop_id}:1"
+        assert claimed.child_idempotency_key == expected_key
+        assert (await _trigger_state(profit_id))[0] == "paused", "认领后兄弟腿应先 paused"
+
+        # 死子单：幂等键与本轮认领一致、状态已是终态 cancelled——模拟「认领后
+        # 崩溃，子单已落库并被撤/废」的恢复输入。
+        async with session_scope() as session:
+            repo = SqlTradingRepository(session)
+            await repo.add_order(
+                Order(
+                    account_id=account_id,
+                    code=CODE,
+                    side=Side.SELL,
+                    price=Decimal("9.00"),
+                    qty=100,
+                    status=OrderStatus.CANCELLED,
+                    reason="A1 P2-2 死子单",
+                    idempotency_key=expected_key,
+                    submitted_at=NOW,
+                    cancelled_at=NOW,
+                    origin="risk_trigger",
+                    parent_trigger_id=stop_id,
+                    priority=10,
+                )
+            )
+            await session.commit()
+
+        later = NOW + timedelta(seconds=FIRE_CLAIM_TIMEOUT_SECONDS + 1)
+        async with session_scope() as session:
+            repo = SqlTradingRepository(session)
+            summary = TriggerRunSummary()
+            await engine._recover(repo, later, summary)
+            await repo.commit()
+        assert summary.recovered == 1, summary.as_dict()
+
+        status, retry, child_id, _seq = await _trigger_state(stop_id)
+        assert status == "armed", status
+        assert retry == 1, "死子单恢复与正常终态一致消耗一次重试"
+        assert child_id is not None, "恢复应回填 child_order_id"
+        # P2-2 核心断言：兄弟腿必须随恢复收口回 armed。
+        assert (await _trigger_state(profit_id))[0] == "armed", (
+            "恢复路径死子单分支漏 resume_siblings，OCO 兄弟腿永久停在 paused"
+        )
+
+        # 重入幂等：腿已非 firing，第二轮 recover 不再改任何状态。
+        async with session_scope() as session:
+            repo = SqlTradingRepository(session)
+            again = TriggerRunSummary()
+            await engine._recover(repo, later + timedelta(seconds=1), again)
+            await repo.commit()
+        assert again.recovered == 0, again.as_dict()
+        status2, retry2, _c, _s = await _trigger_state(stop_id)
+        assert (status2, retry2) == ("armed", 1)
+        assert (await _trigger_state(profit_id))[0] == "armed"
     finally:
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)
