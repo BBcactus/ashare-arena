@@ -32,6 +32,9 @@ from decimal import Decimal
 import pytest
 from sqlalchemy import select, text
 
+from app.competition.application.agent_exit import (
+    ReleaseContestAccountsOnAgentExit,
+)
 from app.competition.application.audit import AuditRegistrar
 from app.competition.application.contest_autonomy import (
     SKIP_BEFORE_REFLECT,
@@ -1663,3 +1666,57 @@ async def test_cancel_entry_rolls_back_entirely_when_audit_write_fails() -> None
 async def test_withdraw_rolls_back_entirely_when_audit_write_fails() -> None:
     """F-A6（三）：退赛的审计写失败 → WITHDRAWN 状态回滚，不出现「退了赛没人知道」。"""
     await _money_route_rolls_back_when_audit_write_fails("withdraw")
+
+
+# ---------------- 四轮评审 F-A4：删除 agent 的收口与结算抢同一把行锁
+
+
+async def test_agent_exit_closeout_does_not_overwrite_settled_entry() -> None:
+    """F-A4：结算在「名单已读、写回之前」的窗口里落库 → 退场收口不得顶掉其终态。
+
+    窄窗口编排：`ReleaseContestAccountsOnAgentExit` 在 `list_entries_by_agent` 返回后
+    停在 release 上（此刻 entry 的 ACTIVE 副本已进会话身份映射）；另一条事务把结算
+    **整段跑完提交**（entry→finished、settled_at 落库）；再放行收口。
+
+    - 红版（无锁无重读）：收口拿陈旧 ACTIVE 副本把 finished 改回 withdrawn——终态静默
+      回退，与刚落的结算事实矛盾（钱不发错靠的是身份闸，状态机没人守）。
+    - 绿版（持赛行锁 + `get_entry_refreshed` 重读）：看到 finished 即空操作跳过。
+    """
+    seeded = await _seed_agent(pool_available=INITIAL * 2)
+    contest_id = 0
+    ready = asyncio.Event()
+    release = asyncio.Event()
+    holder = {"fired": False}
+
+    class _ExitListGate(SqlContestRepository):
+        async def list_entries_by_agent(self, agent_id):
+            rows = await super().list_entries_by_agent(agent_id)
+            if not holder["fired"]:
+                holder["fired"] = True
+                ready.set()
+                await asyncio.wait_for(release.wait(), timeout=180)
+            return rows
+
+    try:
+        contest_id = await _seed_settleable_contest(seeded.agent_id)
+
+        async def _exit() -> dict:
+            async with session_scope() as session:
+                return await ReleaseContestAccountsOnAgentExit(
+                    _ExitListGate(session), _trading()
+                ).execute(agent_id=seeded.agent_id, reason="测试删除")
+
+        task = asyncio.create_task(_exit())
+        await asyncio.wait_for(ready.wait(), timeout=60)
+        # 收口停在窗口里：结算整段跑完（含资金与状态）。
+        settle = await _settle(contest_id)
+        assert settle["paid"], "结算本身要成立，否则测不出顶掉终态"
+        release.set()
+        result = await asyncio.wait_for(task, timeout=240)
+
+        assert result["count"] == 0, (
+            "结算已把 entry 收到 finished：退场收口必须空操作，不得顶掉终态（F-A4）"
+        )
+        assert await _entry_status(contest_id, seeded.agent_id) == "finished"
+    finally:
+        await _drop([contest_id], seeded)

@@ -258,6 +258,17 @@ class SqlContestRepository:
         row = await self.session.get(EntryRow, entry_id)
         return None if row is None else _entry(row)
 
+    async def get_entry_refreshed(self, entry_id: int) -> ContestEntry | None:
+        # 身份映射里可能已有早先加载的陈旧对象（`session.get` 不发 SQL）；这里必须
+        # 用新 SELECT + populate_existing 拿到当前事务视角下已提交的行（评审 F-A4）。
+        stmt = (
+            select(EntryRow)
+            .where(EntryRow.id == entry_id)
+            .execution_options(populate_existing=True)
+        )
+        row = (await self.session.execute(stmt)).scalar_one_or_none()
+        return None if row is None else _entry(row)
+
     async def list_entries(self, contest_id: int) -> list[ContestEntry]:
         stmt = (
             select(EntryRow)
