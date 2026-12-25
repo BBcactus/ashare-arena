@@ -1906,7 +1906,14 @@ def _frozen_ranks(
 
 
 def _frozen_as_of(final_date: date) -> datetime:
-    """冻结快照的事实时点：快照由 15:10 收盘作业写入，不是调用时刻。"""
+    """冻结快照的事实时点口径：赛末交易日 15:10 收盘定格，不是调用时刻（F-A9）。
+
+    为什么这个合成时刻不是「假时点」：`ContestSessionClose` 的收盘闸门（四轮 F-A5）
+    拒绝休市日写入、并拒绝早于 `REFLECT_AT` 的写入，而 `save_rank_snapshots` 是首写
+    即定格（ON CONFLICT DO NOTHING）——所以 `final_date` 这一行只可能在该交易日
+    ≥15:10 的收盘作业里落库。`as_of` 表达的是「收盘定格口径」而非任意写入时刻；
+    它替代了调用方读榜单时的 `now_cn()`，让结算/榜单的时点标签稳定可复现。
+    """
     return datetime.combine(final_date, REFLECT_AT, tzinfo=CN_TZ)
 
 
