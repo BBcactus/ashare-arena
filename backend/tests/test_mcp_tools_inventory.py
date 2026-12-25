@@ -62,7 +62,7 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: 2026-12-25 策略试验预算（item 635）：trial_budget_create/list/get/update/pause/resume/
 #: retire/evaluate：122 → 130。
 #: 2026-12-25 策略规则 S1（item 637）：strategy_rule_create/save_draft/validate/get/list：130 → 135。
-EXPECTED_TOOL_COUNT = 135
+EXPECTED_TOOL_COUNT = 138
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -179,6 +179,19 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     ),
     "strategy_rule_get": ("GET", "/api/v1/strategy/rules/{rule_id}"),
     "strategy_rule_list": ("GET", "/api/v1/strategy/rules"),
+    # item 640 S2：回放门槛 / 进影子 / 启用（影子不下单）
+    "strategy_rule_run_gate": (
+        "POST",
+        "/api/v1/strategy/rules/{rule_id}/versions/{version}/replay-gate",
+    ),
+    "strategy_rule_shadow": (
+        "POST",
+        "/api/v1/strategy/rules/{rule_id}/versions/{version}/shadow",
+    ),
+    "strategy_rule_activate": (
+        "POST",
+        "/api/v1/strategy/rules/{rule_id}/versions/{version}/activate",
+    ),
 }
 
 #: 必填参数（调用时补上，其它工具全用默认值）。
@@ -281,6 +294,10 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
     "strategy_rule_save_draft": {"rule_id": 1, "version": 1, "spec": {"schema_version": 1}},
     "strategy_rule_validate": {"rule_id": 1, "version": 1},
     "strategy_rule_get": {"rule_id": 1},
+    # item 640 S2：门槛日期与 config 可选，必填只有 rule_id + version
+    "strategy_rule_run_gate": {"rule_id": 1, "version": 1},
+    "strategy_rule_shadow": {"rule_id": 1, "version": 1},
+    "strategy_rule_activate": {"rule_id": 1, "version": 1},
 }
 
 
@@ -336,7 +353,7 @@ async def test_catalog_read_tools_still_registered() -> None:
     """角色/打法目录读 4 个仍在注册表里（工具全放开后可见性分层下线，注册面不变）。"""
     names = set(await _tool_names())
     assert {"role_list", "role_get", "playbook_list", "playbook_get"} <= names
-    assert EXPECTED_TOOL_COUNT == 135
+    assert EXPECTED_TOOL_COUNT == 138
 
 
 async def test_all_new_tools_registered() -> None:

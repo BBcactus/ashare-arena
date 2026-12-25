@@ -109,8 +109,11 @@ export type AuditSubjectType =
   | "room"
   | "stream_subscription"
   | "strategy_account_switch"
+  | "strategy_replay_gate"
   | "strategy_rule"
   | "strategy_rule_version"
+  | "strategy_shadow_observation"
+  | "strategy_signal"
   | "task"
   | "trade_rule"
   | "trial_budget"
@@ -330,8 +333,11 @@ export const AUDIT_SUBJECT_LABEL: Record<AuditSubjectType, string> = {
   room: "群聊房间",
   stream_subscription: "行情流订阅",
   strategy_account_switch: "账户策略开关",
+  strategy_replay_gate: "回放门槛记录",
   strategy_rule: "策略规则",
   strategy_rule_version: "策略规则版本",
+  strategy_shadow_observation: "影子观察",
+  strategy_signal: "策略信号",
   task: "定时任务",
   trade_rule: "交易规则",
   trial_budget: "试验预算",

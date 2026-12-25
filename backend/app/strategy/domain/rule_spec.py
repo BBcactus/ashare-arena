@@ -17,6 +17,7 @@ import hashlib
 import json
 import math
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
@@ -779,6 +780,24 @@ def validate_rule_spec(spec: Any) -> tuple[dict[str, Any] | None, list[RuleSpecE
     return normalized, []
 
 
+def hhmm_minutes(value: Any) -> int | None:
+    """把 ``HH:MM`` 字符串解析成当日分钟数；非法格式返回 None（供窗口比较复用）。"""
+    return _hhmm_minutes(value)
+
+
+def in_entry_window(window: Mapping[str, Any], hhmm: str) -> bool:
+    """`entry.window` 是否覆盖上海时间 ``HH:MM``（闭区间 [start, end]）。
+
+    RuleReplayStrategy 与影子 runner 共用这一口径，保证回放/实时对入场窗口一致。
+    """
+    start = _hhmm_minutes(window.get("start"))
+    end = _hhmm_minutes(window.get("end"))
+    current = _hhmm_minutes(hhmm)
+    if start is None or end is None or current is None:
+        return False
+    return start <= current <= end
+
+
 def replay_warnings(spec: dict[str, Any]) -> list[dict[str, str]]:
     """回放门槛要提示的 warning（当前只标 633 历史 as-of 未做的特征）。"""
     features: list[str] = []
@@ -816,6 +835,8 @@ __all__ = [
     "SCHEMA_VERSION",
     "RuleSpecError",
     "canonical_json",
+    "hhmm_minutes",
+    "in_entry_window",
     "replay_warnings",
     "spec_hash",
     "validate_rule_spec",

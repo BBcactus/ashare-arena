@@ -331,9 +331,9 @@ TOOL_REF_ROUTES: tuple[tuple[str, str, str, str], ...] = (
     ),
     (
         "tools-strategy-rules.md",
-        "策略规则（建/草稿/校验/查询）",
-        "策略规则 JSON 建、存草稿、两层校验、查询（S1 不交易）",
-        "`strategy_rule_create` `strategy_rule_save_draft` `strategy_rule_validate`",
+        "策略规则（建/草稿/校验/门槛/影子/启用）",
+        "规则 JSON 建、存草稿、两层校验、636 回放门槛、进影子与启用（影子不下单）",
+        "`strategy_rule_create` `strategy_rule_save_draft` `strategy_rule_validate` `strategy_rule_run_gate`",
     ),
 )
 
@@ -500,11 +500,12 @@ _TOOL_REF_PLAN: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     ),
     (
         "tools-strategy-rules.md",
-        "策略规则工具（建规则/草稿/校验/查询）",
+        "策略规则工具（建规则/草稿/校验/回放门槛/影子/启用/查询）",
         (
             "把盘中可解释规则（universe/entry/exit/protect/limits/binding）登记成版本化策略规则，"
             "存草稿后两层校验（静态 DSL + 账户/预算/打法绑定），失败返回逐项 errors；"
-            "S1 只做规则 CRUD 与校验，不执行交易。"
+            "S2 增加 636 回放门槛（三条件 + 30 天有效期）、进影子观察（1800 秒 / 20 次评估 / 0 不变量错误）"
+            "与启用（shadow → active）；影子只评估写信号，不下单不冻结。"
         ),
         ("五之六、策略规则",),
     ),

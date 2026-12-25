@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
+from app.shared.kernel.errors import Conflict, DataUnavailable, Forbidden, InvalidArgument, NotFound
 
 
 class PlaybookNotFound(NotFound):
@@ -87,8 +87,34 @@ class JournalNotFound(NotFound):
     code = "strategy.journal.not_found"
 
 
+class FeatureDisabled(DataUnavailable):
+    """规则执行功能未开启（`strategy_rules_enabled=false`）：影子/启用写接口 503。"""
+
+    code = "strategy.feature_disabled"
+
+
+class GateExpired(Conflict):
+    """回放门槛已过期（`strategy_gate_valid_days` 自然日），需重跑门槛。"""
+
+    code = "strategy.gate_expired"
+
+
+class StateConflict(Conflict):
+    """版本状态不满足动作前置（未达影子资格/状态不可启用等），409。"""
+
+    code = "strategy.state_conflict"
+
+
+class SwitchBlocked(Conflict):
+    """总闸阻断（kill_switch / 账户开关 / autoexec / 预算非 active）。"""
+
+    code = "strategy.switch_blocked"
+
+
 __all__ = [
     "AccountSwitchForbidden",
+    "FeatureDisabled",
+    "GateExpired",
     "JournalNotFound",
     "PlaybookKeyConflict",
     "PlaybookNotFound",
@@ -103,6 +129,8 @@ __all__ = [
     "RuleNotFound",
     "RuleVersionLimitExceeded",
     "RuleVersionNotFound",
+    "StateConflict",
+    "SwitchBlocked",
     "TrialBudgetIdempotencyConflict",
     "TrialBudgetNotFound",
 ]
