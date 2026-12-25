@@ -701,3 +701,81 @@ async def test_auction_settled_event_revision_tracks_volume_amount_refresh() -> 
             )
         await _cleanup_settlements((CODE,), trade_date=AUCTION_DAY)
         await _cleanup(account_a, principal_a, security_inserted=security_inserted)
+
+
+# ---------------------------------------------------------- 第 4 轮 P2-C（汇总如实）
+
+
+class _FailOnLedgerWriteRepo(SqlTradingRepository):
+    """台账落库（`_record` → `upsert_auction_settlement`）时抛错。
+
+    注入点刻意落在「成交已 flush、批次未 commit、计数已累加」之后，与真实
+    DB 写失败同一条路径：`execute` 的 `except Exception` 会 `rollback()` 整批。
+    """
+
+    def __init__(self, session, *, fail_calls: int = 1) -> None:
+        super().__init__(session)
+        self._fail_calls = fail_calls
+        self.calls = 0
+
+    async def upsert_auction_settlement(self, settlement) -> None:
+        self.calls += 1
+        if self.calls <= self._fail_calls:
+            raise RuntimeError("injected: auction settlement ledger write failed")
+        await super().upsert_auction_settlement(settlement)
+
+
+async def test_auction_record_failure_reports_no_uncommitted_counts() -> None:
+    """P2-C：批次 `_record` 失败整批回滚后，返回汇总不得报出该批成交数。
+
+    红（修复前 `2b3837b3`）：`_settle_code` 在 `_record` **之前**执行
+    `summary.filled_orders += filled_orders` / `summary.filled_qty += filled_qty`，
+    而 `execute` 的 `except Exception` 只补一条 gap、不回滚计数 → 该轮汇总报
+    `filled_orders=2 / filled_qty=200 / prices={code: …}`，库里却是零成交零台账
+    （真回滚）。汇总与账务对不上，admin 任务与日志据此报出的数就是假报告。
+    绿（修复后）：本 code 的计数/gap/价格先写批次暂存，只有批次 commit 成功才
+    合并进对外汇总；失败轮如实报 0 成交 + `auction.settle_failed:batch`。
+    """
+    security_inserted = await _seed_security(CODE)
+    principal_id = uuid.uuid4()
+    account_id = await _seed_buyer(principal_id, frozen="2010.02")
+    order_1 = await _seed_auction_buy(account_id, at=AUCTION_PLACE_NOW)
+    order_2 = await _seed_auction_buy(
+        account_id, at=AUCTION_PLACE_NOW.replace(minute=17)
+    )
+    market = _market()
+    try:
+        first = await _settle(market, repo_override=_FailOnLedgerWriteRepo)
+        assert any(
+            f"{CODE}:{GAP_SETTLE_FAILED}" in gap for gap in first.gaps
+        ), first.gaps
+        assert first.filled_orders == 0, f"整批回滚，汇总不得计数：{first.to_payload()}"
+        assert first.filled_qty == 0, f"整批回滚，汇总不得计数：{first.to_payload()}"
+        assert first.prices == {}, f"回滚轮的开盘价不得报出：{first.prices}"
+
+        # 真回滚（不是只把数字抹掉）：零成交落库、无台账行、两张单仍在竞价池。
+        assert await _trades_for(order_1) == [], await _trades_for(order_1)
+        assert await _trades_for(order_2) == [], await _trades_for(order_2)
+        assert await _settlement_row() is None, "异常轮不得留下台账行"
+        assert await _order_row(order_1) == ("submitted", 0, True)
+        assert await _order_row(order_2) == ("submitted", 0, True)
+
+        # 移除注入后重跑：同一批正常提交，计数如实报出且与台账一致。
+        second = await _settle(market)
+        assert (second.filled_orders, second.filled_qty) == (2, 200), second.to_payload()
+        assert second.prices.get(CODE) is not None, second.prices
+        row = await _settlement_row()
+        assert row is not None and row[0] == "settled", row
+        assert (row[1], row[2]) == (2, 200), f"台账计数必须与返回汇总一致：{row}"
+        assert len(await _trades_for(order_1)) == 1
+        assert len(await _trades_for(order_2)) == 1
+    finally:
+        async with session_scope() as session:
+            await session.execute(
+                text("delete from event where type = 'trading.auction_settled'"
+                     " and subject_id = :c"),
+                {"c": CODE},
+            )
+            await session.commit()
+        await _cleanup_settlements((CODE,), trade_date=AUCTION_DAY)
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)

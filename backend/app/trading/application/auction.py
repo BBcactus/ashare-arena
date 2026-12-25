@@ -107,6 +107,19 @@ class AuctionSettleSummary:
         }
 
 
+def _merge_settle_summary(target: AuctionSettleSummary, batch: AuctionSettleSummary) -> None:
+    """把**已提交**的批次计数合并进对外汇总（A1 第 4 轮 P2-C）。
+
+    只在批次事务 `commit()` 成功后调用：整批回滚时这批零落库，计数与 gap 都不该
+    出现在返回值里（`execute` 的 except 分支会补一条 `{code}:batch` gap）。
+    """
+    target.filled_orders += batch.filled_orders
+    target.filled_qty += batch.filled_qty
+    target.skipped += batch.skipped
+    target.gaps.extend(batch.gaps)
+    target.prices.update(batch.prices)
+
+
 class SettleOpenAuction:
     """09:25:10 日任务：把竞价池里的委托按开盘价一次性撮合。"""
 
@@ -195,6 +208,11 @@ class SettleOpenAuction:
         now: datetime,
         summary: AuctionSettleSummary,
     ) -> None:
+        # A1 第 4 轮 P2-C：本 code 的计数与 gap 先写进批次暂存 `batch`，只有批次
+        # 事务 commit 成功才合并进对外 `summary`。成交与台账同事务、按 code 整批
+        # 回滚（`execute` 的 `except Exception` 只补 gap、不回滚计数），所以 commit
+        # 之前累加会让返回汇总报出「零落库的一批成交」——假报告。
+        batch = AuctionSettleSummary(trade_date=today)
         existing = await self._repo.get_auction_settlement(today, code)
         if existing is not None and existing.status == "settled":
             # 已无缺口收口：不重复成交（R10）。余额由订单复检与唯一索引兜底。
@@ -209,7 +227,7 @@ class SettleOpenAuction:
         )
         account_ids = sorted({order.account_id for order in orders}, key=str)
         if price is None:
-            summary.gaps.append(f"{code}:{GAP_PRICE_MISSING}")
+            batch.gaps.append(f"{code}:{GAP_PRICE_MISSING}")
             await self._record(
                 AuctionSettlement(
                     trade_date=today,
@@ -239,9 +257,10 @@ class SettleOpenAuction:
                 as_of=auction_end,
             )
             await self._repo.commit()
+            _merge_settle_summary(summary, batch)
             return
 
-        summary.prices[code] = {"price": str(price), "source": source}
+        batch.prices[code] = {"price": str(price), "source": source}
         eligible = [
             order
             for order in orders
@@ -258,11 +277,11 @@ class SettleOpenAuction:
         for order in eligible:
             if not _crosses(order.side, order.price, price):
                 # 未过开盘价：保持 open，09:30 由 matcher 清 pending 后转连续竞价。
-                summary.skipped += 1
+                batch.skipped += 1
                 continue
             qty = self._fill_qty(order.remaining_qty)
             if qty <= 0:
-                summary.skipped += 1
+                batch.skipped += 1
                 continue
             outcome, reason = await self._settle_order(
                 order=order,
@@ -270,7 +289,7 @@ class SettleOpenAuction:
                 qty=qty,
                 auction_end=auction_end,
                 now=now,
-                summary=summary,
+                summary=batch,
             )
             if outcome == _OUTCOME_FILLED:
                 filled_orders += 1
@@ -295,8 +314,9 @@ class SettleOpenAuction:
         status = "settled" if not blocker_reasons else "partial"
         cum_orders = prev_orders + filled_orders
         cum_qty = prev_qty + filled_qty
-        summary.filled_orders += filled_orders
-        summary.filled_qty += filled_qty
+        # 计数写进批次暂存，`commit()` 成功后才合并进 `summary`（见函数头注释）。
+        batch.filled_orders = filled_orders
+        batch.filled_qty = filled_qty
         await self._record(
             AuctionSettlement(
                 trade_date=today,
@@ -322,13 +342,14 @@ class SettleOpenAuction:
             cum_qty=cum_qty,
             gaps=[
                 gap.split(":", 1)[1]
-                for gap in summary.gaps
+                for gap in batch.gaps
                 if gap.startswith(f"{code}:")
             ],
             source=source,
             as_of=auction_end,
         )
         await self._repo.commit()
+        _merge_settle_summary(summary, batch)
 
     async def _emit_settled(
         self,
