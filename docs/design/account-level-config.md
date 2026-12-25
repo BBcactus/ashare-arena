@@ -81,7 +81,8 @@ owner 2026-11-27 原话（本次任务的输入）：
    所以比赛账户起手现金 == `initial_capital`；池子不够就不报名。
 5. 建 `ContestEntry`（带 `account_id`），`prize_pool += fee`；失败退费。
 
-- 审批制先落 `pending_approval`，审批通过（`ApproveEntry`，`:618`）再走扣费 + 建账户。
+- 审批制先落 `pending`（`EntryStatus.PENDING_APPROVAL` 的**值**是 `pending`，枚举名才叫
+  `PENDING_APPROVAL`，`domain/models.py:109`），审批通过（`ApproveEntry`，`:618`）再走扣费 + 建账户。
 - 账户上限：`MAX_ACTIVE_ACCOUNTS = 5`，但 `_assert_account_quota`（`backend/app/trading/application/capital.py:530`）只数 **`count_active_personal_accounts`（个人户）**，**比赛账户不计入 5 个上限**。
 
 **结论：比赛账户已经「从用户资金扣报名费 + 分配资金」，只差「把赛制规则写进账户 mandate / 板块权限」。**

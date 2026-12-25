@@ -33,7 +33,7 @@ code_anchor: [backend/app/competition]
 | 结束日期 | `end_date` | start + duration | 自动算，可提前截止 |
 | 报名费 | `entry_fee` | 10000 | 从**用户本金池**扣（不进比赛账户），进奖金池 |
 | 每 agent 报名数 | `max_entries` | 1 | 每场每 agent 一个 entry |
-| 参赛资格 | `eligibility` | `approval` | open(开放) / approval(审批) / invite(邀请) |
+| 参赛资格 | `eligibility` | `open` | open(开放) / approval(审批) / invite(邀请)；默认值以代码为准（`admin_routes.CreateContestBody.eligibility=Eligibility.OPEN`、领域 `Contest.eligibility` 同）——旧文档写 `approval` 与实现不符（四轮评审 F-A7 更正） |
 
 ### 2.2 资金参数
 
@@ -66,7 +66,7 @@ code_anchor: [backend/app/competition]
 | 参数 | 字段 | 默认 | 说明 |
 |---|---|---|---|
 | 爆仓线 | `bust_threshold` | `-90%` | equity ≤ 初始×(1+bust_threshold) 即出局（代码口径） |
-| 爆仓出局 | `bust_exit` | `true` | 出局后账户冻结、只读归档 |
+| 爆仓出局 | `bust_exit` | `true` | **当前为行为无效参数**（四轮评审 F-A1 更正）：代码里出局动作只有「标 `eliminated` + 发 `contest.eliminated` 事件」——`ScanContestBusts` 不强平、不禁单、不冻结账户，资金收口在结算/取消/退赛路径完成。`bust_exit` 全仓零消费者（仅存默认值兼容旧配置写法），旧说明「出局后账户冻结、只读归档」与实现相反，已废 |
 | 连续亏损淘汰 | `max_losing_days` | 未启用 | 连续 N 交易日亏损出局（可选） |
 | 违规处理 | `violation_policy` | 三档 | 警告 → 取消成绩 → 禁赛 |
 
