@@ -2526,11 +2526,11 @@ id              bigint PK
 trade_date      date
 code            text
 auction_price   Decimal(12,3) NULL  -- 真实开盘价；gap 时为空，不拿平台委托自算
-status          text        -- settled 已收口 / partial 本轮有未收口缺口（account_busy/settle_failed/settle_no_fill）/ gap 无开盘价跳过
+status          text        -- settled 已收口 / partial 本轮有未收口缺口（account_busy/settle_failed/settle_no_fill）/ gap 无开盘价跳过；settled 台账也可能带非重试注记 settle_terminated（R1：守卫终止单只进 gap 文案、不构成待重试缺口）
 source          text        -- auction_daily / quote
 filled_orders   int         -- 该 code 截至本轮累计成交委托数（跨重试轮累加）
 filled_qty      int
-gap             text        -- status=gap/partial 时的原因码（auction.price_missing / account_busy / settle_failed / settle_no_fill）
+gap             text        -- status=gap/partial 时填（settled 也可带非重试注记）原因码：auction.price_missing / account_busy / settle_failed / settle_no_fill / settle_terminated:{order_id}:{预算原因}（如 trial_budget_paused；auction.py 写台账 gap 文案，见 trading-engine §4.2 R1）
 created_at      timestamptz
 updated_at      timestamptz
 UNIQUE(trade_date, code)

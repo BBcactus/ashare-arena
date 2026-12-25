@@ -17,7 +17,8 @@
   （账户忙 / 结算失败 / 零成交）时台账写 `status="partial"` 而非 `"settled"`，
   后续重跑（admin 触发或补跑本任务）会把该 code 的缺口委托继续按定盘价结掉，
   台账计数跨轮累计。已成交委托重跑不会二次成交（`auction_pending` 已清 + 唯一索引）。
-  例外——委托若在 `settle_fills` 内被试验预算守卫终止（item 635），订单已是终态、
+  例外——委托若在 `settle_fills` 内被试验预算守卫（item 635）或策略执行守卫
+  （item 641）终止，订单已是终态、
   退出竞价池，**不回写** `auction_pending`（R1，见 `GAP_SETTLE_TERMINATED`）：
   这是正常退场不是待重试缺口，只进台账 gap 注记、不阻断 settled。
 
@@ -64,9 +65,10 @@ GAP_SETTLE_FAILED = "auction.settle_failed"
 #: `settle_fills` 被调用却没有产生成交（如账户现金并发异常不足）：委托必须留在
 #: 竞价池等重试，不能按「已结算」收口——按缺口计入，台账写 `partial`。
 GAP_SETTLE_NO_FILL = "auction.settle_no_fill"
-#: `settle_fills` 内部被试验预算守卫终止（item 635：`allow_trial_fill` →
+#: `settle_fills` 内部被试验预算守卫（item 635：`allow_trial_fill` →
 #: `cancel_open_buy_orders(prefer_order=同一对象)` → `enter_terminal(CANCELLED)`，
-#: R1）。订单已终态退出竞价池，**不是**可重试缺口：不得回写 `auction_pending`
+#: R1）或策略执行守卫（item 641，同型路径）终止。订单已终态退出竞价池，
+#: **不是**可重试缺口：不得回写 `auction_pending`
 #: （终态行不在 `clear_auction_pending` 清理范围，回写即永久污染索引与回执），
 #: 台账记入 gap 文案供回执如实反映，但不阻断 settled。
 GAP_SETTLE_TERMINATED = "auction.settle_terminated"
@@ -515,7 +517,8 @@ class SettleOpenAuction:
         if fresh.filled_qty == before_filled:
             if not fresh.status.is_open:
                 # R1：零成交不是「卡在池里等重试」，而是 `settle_fills` 内试验预算
-                # 守卫已把本单终止（`cancel_open_buy_orders` 复用同一领域对象，
+                # 守卫（item 635）或策略执行守卫（item 641）已把本单终止
+                # （`cancel_open_buy_orders` 复用同一领域对象，
                 # `enter_terminal` 已按不变式清掉 `auction_pending`）。此时绝不能把
                 # pending 写回——终态行不在 `clear_auction_pending` 的清理范围，回写
                 # 就是永久污染（cancelled 却留在竞价池索引）。记终止原因、不阻断

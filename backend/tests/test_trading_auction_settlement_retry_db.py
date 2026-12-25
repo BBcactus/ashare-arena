@@ -470,12 +470,12 @@ async def test_auction_settled_event_revision_rewakes_on_change_and_dedupes_on_r
 
     编排：账户 A 两张单（o1、o2）、账户 B 一张（o3，advisory 全程占锁）。
     轮1：A 现金只够 o1 → o2 `settle_no_fill`、B `account_busy` → partial(1,100)，
-        事件行 +3（每账户一条）。
-    轮2：给 A 补现金 → o2 成交，partial(2,200) 且 B 仍忙 → 累计计数变化 →
-        事件行 +3=6（R2 断言①）。
-    轮3：什么都不改（B 仍忙、A 无剩余）→ 台账累计/gap 集合与轮2 完全一致 →
-        dedupe 吞掉，事件行仍 =6（R2 断言②）。
-    轮4：放 B → settled(3,300) → 事件行 +3=9。
+        事件行 =2（A 一条 + B 一条）。
+    轮2：给 A 补现金 → o2 成交，partial(2,200) 且 B 仍忙 → 两账户回执内容都变 →
+        事件行 =4（R2 断言①）。
+    轮3：什么都不改（B 仍忙、A 无剩余在途单，A 不参与本轮发射）→ 台账累计/gap
+        集合与轮2 一致 → dedupe 吞掉，事件行仍 =4（R2 断言②）。
+    轮4：放 B → settled(3,300) → B 再叫醒一条，事件行 =5。
     """
     security_inserted = await _seed_security(CODE)
     principal_a = uuid.uuid4()
