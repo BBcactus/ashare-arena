@@ -41,7 +41,7 @@ code_anchor: [backend/app/system, backend/app/marketdata]
 | 15:07 | `emotion` 盘面情绪日表 | `emotion_daily` |
 | 15:10 | `minute` 5 分钟线（池子并集） | `kline_minute` |
 | 15:10 | `kline-daily` 个股日线回补（收盘后当日截面走 `clist` 批量快照，历史缺口逐只只补缺，见下节） | `kline_daily` |
-| 15:10 | `contest-session-close` 盘后赛事事件源：今日名次/收益 + 名次变化 + 对手调仓，落当日 `leaderboard_snapshot`（与结算 tie-break 同规则）；覆盖全部未结算赛事，**净值与身份每场各一次批量取**（`snapshots_bulk` / `get_many`，与榜单同一原语，批次按赛事切），回执带对账字段与 `failed`（A2 评审 F3 逐场隔离：单场抛错回滚本场半成品写与计数、不带走其余场次）；`failed` 非空带 `skipped=fetch_failed` 当天续排、整批失败另带 `failure` 记 error 行（N1） | `leaderboard_snapshot` / `event` / `wake_queue` |
+| 15:10 | `contest-session-close` 盘后赛事事件源：**先过收盘闸门**（A2 四轮评审 F-A5）——`trade_date_of(now)` 非交易日直接终局跳过 `skipped=non_trading_day`，时点早于收盘口径 `REFLECT_AT`(15:10) 返回可重试跳过 `skipped=before_reflect_window`（入 `RETRYABLE_SKIPS`，当天 15:10 的轮照常跑）；闸门拒绝发生在任何取数/发事件/写行之前，因为 `leaderboard_snapshot` 首写即定格（`ON CONFLICT DO NOTHING`），盘中或休市写一次就把那份状态永久固化成名次与结算事实源；跳过回执不落快照行、不改赛事状态。今日名次/收益 + 名次变化 + 对手调仓，落当日 `leaderboard_snapshot`（与结算 tie-break 同规则）；覆盖全部未结算赛事，**净值与身份每场各一次批量取**（`snapshots_bulk` / `get_many`，与榜单同一原语，批次按赛事切），回执带对账字段与 `failed`（A2 评审 F3 逐场隔离：单场抛错回滚本场半成品写与计数、不带走其余场次）；`failed` 非空带 `skipped=fetch_failed` 当天续排、整批失败另带 `failure` 记 error 行（N1） | `leaderboard_snapshot` / `event` / `wake_queue` |
 | 15:18 | `valuation-daily` 日频估值/量比/市值（全市场 `ulist` 56 批，universe=当日 `kline_daily`；覆盖率 <95% 记 `insufficient_rows` 缺口、<80% 记 `all_sources_failed`） | `fact_valuation` |
 | 15:20 / 15:21 | `flows` 个股资金流（**全市场**：当日 `kline_daily` 全体代码）/ `themes` 题材标签 | `stock_flow` / `stock_theme` / `theme_daily` |
 | 15:25 | `sector` 板块榜 | `sector_daily` |
