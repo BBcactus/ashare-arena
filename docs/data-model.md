@@ -2587,7 +2587,11 @@ UNIQUE(account_id, trade_date)
 ```
 id              bigint PK
 name            text          NOT NULL
-status          text          NOT NULL default 'pending'   -- pending 待开赛 / running 进行中 / finished 已结束 / cancelled 已取消（人工终止用；真实赛期由 start/end_date 推算）
+status          text          NOT NULL default 'pending'   -- 八态（ContestStatus，七态+取消）：draft 草稿 / published 已发布 / applying 报名中 /
+                                                              --   running 进行中 / settling 赛末结算中 / finished 已结算 / archived 已归档 / cancelled 已取消（任意未结算态可入）。
+                                                              --   列 server default 'pending' 是历史残留写法，应用从不写它（创建即显式给八态之一）。
+                                                              --   库内状态 ≠ 展示相位：`Contest.phase()` 人工终态优先、否则按 start/end_date 推导
+                                                              --   applying/running/settling（`to_payload.status`=推导值、`stored_status`=库内真值，审计 P2-05）
 duration        text          NOT NULL default 'season_90' -- week_7/sprint_30/season_90/half_180/annual_365
 start_date      date          NOT NULL
 end_date        date          NOT NULL                     -- 未传则 start_date + duration

@@ -277,7 +277,7 @@ draft → published → applying → running → settling → finished → archi
   比赛账户（含已归档），归档后重试建户会撞唯一索引、注资幂等键又按账户命中，重试会拿到 0 现金账户。
   entry 写失败时账户留给重试复用；进程崩溃留下的「注资了却没有报名」的账户由对账脚本的 `no_entry` 类
   **报告**（默认不收口，见「对账兜底」），重试按上一条补差验资即可自愈。
-- 结算 `POST /api/v1/contests/{id}/settle`（owner 通道，审计 `contest.settle`）：
+- 结算 `POST /api/v1/admin/contests/{contest_id}/settle`（管理员通道，权限点 `contest:settle:write`，审计 `admin.contest.settle`；owner 通道没有结算路由——旧文档写 `/api/v1/contests/{id}/settle` 是虚构路径，四轮补单 P2 更正。完整契约见 `api-reference.md` / `admin-console.md`）：
   **排名与收益只读赛末冻结快照** `leaderboard_snapshot`（15:10 收盘作业写入；取
   `trade_date <= end_date` 的最后一个快照交易日），不按结算时点的实时行情重估——
   赛后价格波动不能改写名次与奖金（审计 P1-07）。冻结快照里收益率 ≤ `bust_threshold`
