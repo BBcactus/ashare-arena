@@ -386,7 +386,7 @@ async def test_dragon_tiger_fallback_key_survives_colon_shifted_values() -> None
         names.append(rows[0].name)
     # 实测两行键：X=`#dt:6:6000002:A:1:B0:0:0:0:0:`、Y=`#dt:6:6000001:A2::B0:0:0:0:0:`；
     # name 段 `1:A`（Y）< `2:A:`（X）→ 恒选 Y 行（name="A"）。旧裸冒号拼接两行同键
-    # `#dt:600000:A::B::::::`——那正是本用例摘掉新编码时要变红的碰撞。
+    # `#dt:600000:A::B:::::`——那正是本用例摘掉新编码时要变红的碰撞。
     assert names == ["A", "A"], f"兜底键被冒号挪位碰撞，折叠退回输入序依赖: {names}"
 
 
