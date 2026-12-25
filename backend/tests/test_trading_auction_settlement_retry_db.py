@@ -779,3 +779,82 @@ async def test_auction_record_failure_reports_no_uncommitted_counts() -> None:
             await session.commit()
         await _cleanup_settlements((CODE,), trade_date=AUCTION_DAY)
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+class _FailOnCommitRepo(SqlTradingRepository):
+    """批次 `commit()` 时抛错（模拟提交冲突/连接断，A1 第 6 轮 P3-2）。
+
+    注入点落在「`_record` 已写、事务待提交、批次计数只进了 `batch`」的窗口——
+    这正是能钉住「commit 成功才 `_merge_settle_summary`」顺序的点位。旧夹具
+    `_FailOnLedgerWriteRepo` 注入在 commit 之前两步：把合并挪到 commit **前**
+    它照样绿，说明原用例没有钉住顺序本身。
+    """
+
+    def __init__(self, session, *, fail_calls: int = 1) -> None:
+        super().__init__(session)
+        self._fail_calls = fail_calls
+        self.commits = 0
+
+    async def commit(self) -> None:
+        self.commits += 1
+        if self.commits <= self._fail_calls:
+            raise RuntimeError("injected: auction settlement commit failed")
+        await super().commit()
+
+
+async def test_auction_commit_failure_keeps_summary_unmerged() -> None:
+    """P3-2：commit 失败（非落盘失败）时，汇总同样不得合并批次计数。
+
+    变异守卫（红）：把 `_settle_code` 正常分支的 `_merge_settle_summary(summary,
+    batch)` 挪到 `await self._repo.commit()` 之前 → 本用例红（commit 抛错后汇总
+    已报出 filled_orders=2/filled_qty=200，库里却是零提交）；旧夹具注入在
+    `_record`，对这种挪动无感——原「红→绿」没有钉住「提交成功后才合并」。
+    绿（现状）：合并只在 commit 成功后发生，失败轮报 0 成交 + settle_failed gap，
+    订单/台账/成交零变化；移除注入重跑补齐 (2, 200)。
+    """
+    security_inserted = await _seed_security(CODE)
+    principal_id = uuid.uuid4()
+    account_id = await _seed_buyer(principal_id, frozen="2010.02")
+    order_1 = await _seed_auction_buy(account_id, at=AUCTION_PLACE_NOW)
+    order_2 = await _seed_auction_buy(
+        account_id, at=AUCTION_PLACE_NOW.replace(minute=17)
+    )
+    market = _market()
+    try:
+        first = await _settle(market, repo_override=_FailOnCommitRepo)
+        assert any(
+            f"{CODE}:{GAP_SETTLE_FAILED}" in gap for gap in first.gaps
+        ), first.gaps
+        assert first.filled_orders == 0, (
+            f"commit 失败，汇总不得含未提交批次：{first.to_payload()}"
+        )
+        assert first.filled_qty == 0, (
+            f"commit 失败，汇总不得含未提交批次：{first.to_payload()}"
+        )
+        assert first.prices == {}, f"commit 失败的开盘价不得报出：{first.prices}"
+
+        # 无半写残留：台账行不存在、零成交落库、两张单仍在竞价池。
+        assert await _settlement_row() is None, "commit 失败轮不得留下台账行"
+        assert await _trades_for(order_1) == [], await _trades_for(order_1)
+        assert await _trades_for(order_2) == [], await _trades_for(order_2)
+        assert await _order_row(order_1) == ("submitted", 0, True)
+        assert await _order_row(order_2) == ("submitted", 0, True)
+
+        # 移除注入重跑：同一批正常提交，计数如实并入。
+        second = await _settle(market)
+        assert (second.filled_orders, second.filled_qty) == (2, 200), second.to_payload()
+        assert second.prices.get(CODE) is not None, second.prices
+        row = await _settlement_row()
+        assert row is not None and row[0] == "settled", row
+        assert len(await _trades_for(order_1)) == 1
+        assert len(await _trades_for(order_2)) == 1
+    finally:
+        async with session_scope() as session:
+            await session.execute(
+                text("delete from event where type = 'trading.auction_settled'"
+                     " and subject_id = :c"),
+                {"c": CODE},
+            )
+            await session.commit()
+        await _cleanup_settlements((CODE,), trade_date=AUCTION_DAY)
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
