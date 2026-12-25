@@ -83,6 +83,7 @@ from app.marketdata.domain.ports import (
     TradingCalendarPort,
     ZtReasonPort,
 )
+from app.marketdata.domain.quote_partitions import QuotePartition
 from app.shared.infra.calendar import TradingCalendar
 
 #: 全部 Port，conformance 测试按这张表逐个核对方法是否实现。
@@ -452,6 +453,14 @@ class TemplateAdapter:
     async def delete_auction_frames_before(self, cutoff: date) -> int:
         """删除 trade_date < cutoff 的竞价过程帧。返回删除行数；重跑幂等（删 0 行）。"""
         raise _todo("delete_auction_frames_before")
+
+    async def list_quote_partitions(self) -> list[QuotePartition]:
+        """当前 schema 下 `quote_tick` / `quote_book` 的全部分区子表。"""
+        raise _todo("list_quote_partitions")
+
+    async def drop_quote_partition(self, table: str, name: str) -> None:
+        """`DROP TABLE` 一个已校验的日分区（调用方负责保留期/交易日判断）。"""
+        raise _todo("drop_quote_partition")
 
     async def delete_sector_member_snapshots_before(
         self, cutoff: date, *, batch_dates: int = 1

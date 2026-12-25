@@ -102,6 +102,7 @@ export const STRATEGY_TABS = [
   { value: "playbooks", label: "打法" },
   { value: "journal", label: "交易日志" },
   { value: "trial-budgets", label: "试验预算" },
+  { value: "rules", label: "策略规则" },
 ] as const;
 
 export const ROLE_FORM_COPY = {

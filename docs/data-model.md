@@ -1498,6 +1498,14 @@ PRIMARY KEY (agent_id, playbook_id)   -- 同时挡住重复绑定
 > `channel_app.agent_id`（企微自建应用的 AgentId 文本，不是本平台 agent 引用）、
 > `agent_playbook_link`（FK `ON DELETE CASCADE` 级联）。`role` / `playbook` 仍按用户域资源
 > 处理，不随删号清（既有边界；F7 已知影响见 §9 role/playbook 说明）。
+> **2026-12 清单补齐（item 643）**：新增带 agent 引用的表按语义归位：
+> `HISTORY_TABLES` += `trade_journal` / `trade_journal_review`（agent 复盘产出）/ `trial_budget`
+> （预算基线 + append-only 生命周期事件/成交归属分片，属交易记录）/ `strategy_rule`（规则聚合根，
+> 删除级联版本/信号/门槛/影子/成交/持仓记录，因此同样强制走软删保留历史）；
+> `RUNTIME_TABLES` += `agent_capability_upgrade`（心跳写入的平台能力观测/告知投递台账，首次心跳即建基线行，
+> 不属 agent 决策产出，硬删/软删都清）。`SqlUserPurge` 按 `trade_journal_review → trade_journal →
+> strategy_rule → trial_budget → agent_capability_upgrade` 顺序清理（策略规则先于预算，规则版本引用预算
+> 仅 `SET NULL`；子表由 FK `ON DELETE CASCADE` 连带删除）。
 > **P2-4 非 `*_agent_id*` 列引用与删号补口（2026-12-16 复评）**：
 > - `channel_binding` / `channel_link_code` 的 `target_kind='agent' AND target_id=str(agent)`
 >   是文本列 agent 引用：`SqlAgentPurge.purge_runtime`（硬删/软删都清）与 `SqlUserPurge`
@@ -3270,6 +3278,8 @@ INDEX ix_oms_order_strategy_account_status (account_id, strategy_version_id, sta
 ```
 
 口径：`strategy_fill` 按 `trade_id` 唯一幂等（`SqlStrategyExecutionGuard.allocate_trade` 重放不重复记账）；`strategy_position` 买入移动平均 `(qty*avg_cost + amount + fee) / (qty + buy_qty)`（4 位），卖出 `realized_pnl = amount - fee - min(sell_qty, qty) * avg_cost`（清仓时 `qty/avg_cost` 归零）。`oms_order.origin` 新增取值 `strategy`（不加 CHECK 约束）；策略单一律 `session_access=held`，`place_order` 走既有全部风控/预算/审计/撮合，成交前 `allow_strategy_fill` fail-closed、成交后 `attribute_strategy_trade` 归因。`strategy_rule_version` 的 `auto_stop_reason` 在 S3 启用（9 个原因码；`standby`/`paused`/`retired` 状态由 `resume`/`pause`/`retire` 写）。`strategy_signal` 实盘信号 `mode='live'`（`leg=b/s/x`），`status` 依次为 `claimed → placed | rejected | error`；`claimed` 超 15s 由 runner 按 `find_order_by_idempotency` 恢复（补 `placed` 或记 `claim_unknown`）。
+
+**S4 只读观测口径（item 642）**：不新增表、列、索引或迁移。`GET /strategy/rules/{id}/versions/{v}/signals/{signal_id}` 按 `strategy_signal (id, version_id)` 取单行并校验归属该版本；`GET …/stats` 以 `(version_id, trade_date)` 在四张既有表做只读聚合：`strategy_signal` 按 `(trade_date, mode, status, leg, reject_code)` 计数（`placed_legs` 只计 live `placed`）、`strategy_fill` 按 `(trade_date, side)` 汇总笔数/数量/金额/费用/`realized_pnl`（全空时为 `null`）、`strategy_daily_state` 取逐日覆盖率/影子/限额/耗时列、`strategy_skip_stat` 按 `(trade_date, reason)` 求 `sum(count)`/`min(first_at)`/`max(last_at)`；聚合按日期并集外连接，缺某来源的字段保持 `null`/`[]` 不补 0（`gap` 说明缺口）。查询走既有索引 `ix_strategy_signal_version_day`、`ix_strategy_fill_version_day` 与 `uq_strategy_daily_state`/`uq_strategy_skip_stat` 前缀，无新增写路径。
 
 ### role（授权对象模板，供用户选 / 自定义）
 ```

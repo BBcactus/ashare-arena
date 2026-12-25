@@ -57,6 +57,8 @@ code_anchor: [frontend]
 | `/me/accounts/:id` 持仓 / 委托 / 成交 / 条件单 | 账户 | `accountTradeScope()` = 账户 + 它绑定的 agent；未绑定就明说查不了 | A + 明示绑定关系 |
 | `/me/roles` 角色 | 用户 | 不带（`/strategy/roles`，后端按 JWT 落 `user_id`）；归属只看 `can_edit` | A |
 | `/me/playbooks` 打法 | 用户 | 不带（`/strategy/playbooks`）；口径同角色 | A |
+| `/me/strategy-rules` 策略规则（item 642 S4） | 用户 | 不带（`/strategy/rules*`、`/strategy/strategy-health`、`/strategy/account-switches`）；后端按 JWT 取 owner 可见范围（自己账户 + 其 agent 自有规则），列表/详情同口径 | A |
+| `/me/strategy-rules/:ruleId` 策略规则详情（item 642 S4） | 规则（owner 可见） | 不带；详情/门槛/影子/信号/统计/控制接口按 `rule_id` 读，越权或不存在统一 404 | A |
 | `/capital` 本金池 / 资金流水 | 用户 | 不带（`/my/capital*`）；账户与流水都按用户聚合 | A |
 | 对话页活动抽屉 | 群聊/空会话＝用户；单聊＝会话 agent | 群聊走 `/my/activity`（用户，可再按 agent 筛）；单聊走 `/activity` + 会话 `agentId` | A（单聊本身就标着对话对象） |
 
