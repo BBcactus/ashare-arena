@@ -134,6 +134,36 @@ class PlaceOrderCommand:
     strategy_signal_id: int | None = None
 
 
+def _strategy_attribution_for_closeout(order: Order) -> dict:
+    """零剩余收口（`new_remaining == 0`）的策略归属透传，带完整性闸。
+
+    三列要么全空（存量/手工无归因单：本来就没归因，透传不改变行为）、要么全齐；
+    只缺其中若干列按 `strategy.guard_unavailable` 拒绝——与
+    `_authorize_strategy` 的完整闸同口径。零剩余旁路只豁免「新增买入敞口」的
+    版本状态校验，不是绕过归属完整性契约的口子（A1 第 4 轮 P2-B）。
+    """
+    rule_id = order.strategy_rule_id
+    version_id = order.strategy_version_id
+    signal_id = order.strategy_signal_id
+    if rule_id is None and version_id is None and signal_id is None:
+        return {"strategy_rule_id": None, "strategy_version_id": None, "strategy_signal_id": None}
+    if rule_id is None or version_id is None or signal_id is None:
+        raise InvalidArgument(
+            "策略订单归属字段不完整（strategy_rule_id/strategy_version_id/strategy_signal_id 需同时提供）",
+            code="strategy.guard_unavailable",
+            detail={
+                "strategy_rule_id": rule_id,
+                "strategy_version_id": version_id,
+                "strategy_signal_id": signal_id,
+            },
+        )
+    return {
+        "strategy_rule_id": int(rule_id),
+        "strategy_version_id": int(version_id),
+        "strategy_signal_id": int(signal_id),
+    }
+
+
 async def _authorize_strategy(
     strategy_guard: object | None,
     *,
@@ -211,8 +241,13 @@ async def _authorize_trial(
     playbook_version: int | None,
     now: datetime,
     account: object | None = None,
+    current_order: Order | None = None,
 ) -> dict:
-    """调用试验预算守卫解析订单归属（在已有硬风控之后；未装配时按无预算透传）。"""
+    """调用试验预算守卫解析订单归属（在已有硬风控之后；未装配时按无预算透传）。
+
+    `current_order`：改单路径传被改的原单，供守卫在预算已暂停/耗尽时只撤这一条
+    在途买单（不跨单批量撤，A1 第 4 轮 P2-A）；下单路径尚无订单，留空。
+    """
     if account_id is None:
         if trial_budget_id is not None:
             raise InvalidArgument(
@@ -255,6 +290,7 @@ async def _authorize_trial(
         playbook_version=playbook_version,
         now=now,
         account=account,
+        current_order=current_order,
     )
 
 
@@ -1922,33 +1958,44 @@ async def replace_order(
 
         # 改单继承原单的试验归属并重新过预算边界（与新单同口径：超限整笔回滚，
         # 不产生半成品）。卖出改单仅校验归属，不因暂停/停用被拦。
-        trial_attribution = await _authorize_trial(
-            trial_guard,
-            account_id=account.id,
-            agent_id=order.agent_id,
-            side=side,
-            code=code,
-            amount=money(price_dec * new_remaining),
-            est_fee=new_est_fee,
-            trial_budget_id=order.trial_budget_id,
-            playbook_key=order.playbook_key,
-            playbook_version=order.playbook_version,
-            now=now,
-            account=account,
-        )
-        # 策略版本闸门（item 641 S3）：只拦「新增买入敞口」。A1 第 3 轮 P2：
         # `new_remaining == 0`（改量到已成交量）= 「只取消剩余敞口」的收口动作，
-        # 与上方 F4 对 `_buy_risk_gates` 的例外同一口径（docs/trading-engine.md
-        # §9.4）——零剩余没有可被版本闸门约束的「新买的部分」，版本 paused/retired
-        # 也放行，归属三列随单透传；`new_remaining > 0` 仍完整过版本闸门
-        # （fail-closed 语义不变，见 `tests/test_trading_replace_strategy_close_db.py`）。
+        # 没有新增买入敞口（A1 第 4 轮 P2-A/P2-B）：
+        #  - 试验闸（item 635）与策略闸（item 641 S3）都走**零敞口旁路**——不进
+        #    暂停/耗尽/限额判定，也不让守卫代撤在途买单：收口的撤单与解冻由本函数
+        #    下方分支自己做，若进暂停分支会先被守卫撤单再抛 Conflict，纯收口请求
+        #    反而被拒（旧行为）。守卫侧的跨单批量撤也已在同一轮收窄为「只撤本次请求
+        #    对应的那条单」（`SqlTrialBudgetGuard.authorize_order` 的 `current_order`，
+        #    见 `new_remaining > 0` 分支传参）。试验/策略归属原样随单透传；
+        #  - **归属完整性闸保留**：策略归属三列要么全空（存量/手工无归因单，
+        #    本来就没归因，透传不破坏行为）、要么全齐，只缺若干列仍按
+        #    `strategy.guard_unavailable` 拒绝——零剩余旁路不是绕过 fail-closed
+        #    契约的口子（口径与 `_authorize_strategy` 一致，见
+        #    `tests/test_trading_replace_strategy_close_db.py` 与
+        #    `tests/test_trading_replace_trial_close_db.py`）。
+        # `new_remaining > 0` 仍完整过两道闸（fail-closed 语义不变）。
         if new_remaining == 0:
-            strategy_attribution = {
-                "strategy_rule_id": order.strategy_rule_id,
-                "strategy_version_id": order.strategy_version_id,
-                "strategy_signal_id": order.strategy_signal_id,
+            strategy_attribution = _strategy_attribution_for_closeout(order)
+            trial_attribution = {
+                "trial_budget_id": order.trial_budget_id,
+                "playbook_key": order.playbook_key,
+                "playbook_version": order.playbook_version,
             }
         else:
+            trial_attribution = await _authorize_trial(
+                trial_guard,
+                account_id=account.id,
+                agent_id=order.agent_id,
+                side=side,
+                code=code,
+                amount=money(price_dec * new_remaining),
+                est_fee=new_est_fee,
+                trial_budget_id=order.trial_budget_id,
+                playbook_key=order.playbook_key,
+                playbook_version=order.playbook_version,
+                now=now,
+                account=account,
+                current_order=order,
+            )
             strategy_attribution = await _authorize_strategy(
                 strategy_guard,
                 account_id=account.id,

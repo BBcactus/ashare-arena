@@ -1,4 +1,4 @@
-"""真库回归（A1 第 3 轮 P2）：策略归属买单的「零剩余改单收口」不得被策略版本闸拦。
+"""真库回归（A1 第 3 轮 P2 / 第 4 轮 P2-B）：零剩余改单收口与策略版本闸。
 
 `replace_order` 的 F4 口径（A1 第 1 轮）：`new_remaining == 0`（改量到已成交量）
 = 「只取消剩余敞口」的收口动作，不产生新增买入，跳过 `_buy_risk_gates` 直接按
@@ -21,7 +21,7 @@ import pytest
 from sqlalchemy import text
 
 from app.shared.infra.db import session_scope
-from app.shared.kernel.errors import Conflict
+from app.shared.kernel.errors import Conflict, InvalidArgument
 from app.strategy.infrastructure.models import (
     StrategyRuleRow,
     StrategyRuleVersionRow,
@@ -304,3 +304,137 @@ async def test_replace_with_remaining_still_blocked_by_strategy_gate() -> None:
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)
         if agent_id is not None:
             await _drop_strategy_rows(agent_id, rule_id)
+
+
+# ------------------------------------------------------------------ 第 4 轮 P2-B
+
+
+_ATTR_COLUMNS = ("strategy_rule_id", "strategy_version_id", "strategy_signal_id")
+
+
+async def _null_attribution_column(order_id: int, column: str) -> None:
+    """模拟存量/异常数据：归属三列只缺其中若干列（三列都可空，DB 不拦）。"""
+    assert column in _ATTR_COLUMNS, column
+    async with session_scope() as session:
+        await session.execute(
+            text(f"update oms_order set {column}=NULL where id=:oid"), {"oid": order_id}
+        )
+        await session.commit()
+
+
+async def test_replace_to_filled_qty_rejects_partial_strategy_attribution() -> None:
+    """P2-B：零剩余旁路必须保留「归属三列全空或全齐」的完整性闸。
+
+    红（修复前 `2b3837b3`）：旁路把三列原样复制给新单，只缺 `strategy_version_id`
+    的行照样收口成功，脏归属继续往下传（`oms_order` 三列都可空、迁移也没加约束，
+    `sql_repository` 直接映射，没有完整性校验）。
+    绿（修复后）：按 `strategy.guard_unavailable` 拒（与 `_authorize_strategy`
+    同码同口径），且零副作用——旧单仍是 partial、资金不动。
+    """
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    agent_id = rule_id = version_id = None
+    try:
+        agent_id, rule_id, version_id = await _seed_paused_strategy(account_id, principal_id)
+        order_id = await _place_partial_strategy_buy(
+            principal_id, account_id, rule_id, version_id
+        )
+        await _null_attribution_column(order_id, "strategy_version_id")
+        await _pause_version(version_id)
+        cash_before, frozen_before = await _account_state(account_id)
+
+        market = FakeMarket(_quote(), _book())
+        async with session_scope() as session:
+            repo = SqlTradingRepository(
+                session, strategy_guard=SqlStrategyExecutionGuard(session)
+            )
+            with pytest.raises(InvalidArgument) as exc:
+                await replace_order(
+                    repo,
+                    market,
+                    _settings(),
+                    ReplaceOrderCommand(
+                        order_id=order_id,
+                        price=Decimal("10.00"),
+                        qty=300,  # == filled_qty：零剩余收口
+                        reason="A1 第 4 轮 P2-B",
+                    ),
+                    principal_id=principal_id,
+                    now=NOW,
+                    strategy_guard=SqlStrategyExecutionGuard(session),
+                )
+        assert exc.value.code == "strategy.guard_unavailable", exc.value.code
+        old = await _order_row(order_id)
+        assert old["status"] == "partial", "拒改后旧单不得动"
+        cash_after, frozen_after = await _account_state(account_id)
+        assert (cash_after, frozen_after) == (cash_before, frozen_before), "拒改必须零副作用"
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+        if agent_id is not None:
+            await _drop_strategy_rows(agent_id, rule_id)
+
+
+async def test_replace_to_filled_qty_passes_for_orders_without_attribution() -> None:
+    """P2-B 边界：三列**全空**（存量/手工单）是合法形态，旁路必须照常放行。
+
+    完整性闸只拦「只缺若干列」，不能把无归因单的收口也一起拒掉——否则收口路径
+    对历史单直接不可用。本用例修复前后都应绿（回归守卫）。
+    """
+    principal_id = uuid.uuid4()
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    try:
+        market = FakeMarket(_quote(), _book())
+        async with session_scope() as session:
+            repo = SqlTradingRepository(session)
+            placed = await place_order(
+                repo,
+                market,
+                _settings(),
+                PlaceOrderCommand(
+                    code=CODE,
+                    side="buy",
+                    price=Decimal("10.00"),
+                    qty=500,
+                    reason="A1 第 4 轮 P2-B 手工单",
+                ),
+                principal_id=principal_id,
+                now=NOW,
+            )
+            order_id = placed.fact["id"]
+            await session.execute(
+                text(
+                    "update oms_order set status='partial', filled_qty=300,"
+                    " filled_amount=3000.00 where id=:oid"
+                ),
+                {"oid": order_id},
+            )
+            await session.commit()
+        old = await _order_row(order_id)
+        assert [old[c] for c in _ATTR_COLUMNS] == [None, None, None], (
+            f"手工单归属三列应全空，实得 {old}"
+        )
+
+        async with session_scope() as session:
+            repo = SqlTradingRepository(session)
+            result = await replace_order(
+                repo,
+                FakeMarket(_quote(), _book()),
+                _settings(),
+                ReplaceOrderCommand(
+                    order_id=order_id,
+                    price=Decimal("10.00"),
+                    qty=300,
+                    reason="A1 第 4 轮 P2-B 零剩余收口",
+                ),
+                principal_id=principal_id,
+                now=NOW,
+            )
+        assert result.fact["status"] == "filled", result.fact
+        new = await _order_row(result.fact["new_order_id"])
+        assert [new[c] for c in _ATTR_COLUMNS] == [None, None, None], (
+            f"无归因单收口后仍应三列全空，实得 {new}"
+        )
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
