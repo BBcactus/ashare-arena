@@ -32,6 +32,7 @@ import {
   resumeDialogDescription,
   resumeDialogTitle,
   resumeHint,
+  resumeOutcomeNotice,
   retireOutcomeNotice,
   shadowProgressText,
   signalOffsetForVersion,
@@ -93,6 +94,42 @@ test("恢复相关文案按状态区分，不给无关状态出提示", () => {
   for (const status of ["paused", "standby", "auto_stopped"]) {
     assert.match(resumeDialogDescription(status), /门槛/);
   }
+});
+
+test("恢复结果提示以 fact.status 为准：active 显示运行，standby 显示待命，gap 如实附带", () => {
+  const active = resumeOutcomeNotice(
+    { status: "active", version: 3, standby: false },
+    null,
+  );
+  assert.equal(active.tone, "success");
+  assert.equal(active.text, "已恢复版本 v3 运行");
+  assert.doesNotMatch(active.text, /待命/);
+
+  const standby = resumeOutcomeNotice(
+    { status: "standby", version: 2, standby: true },
+    null,
+  );
+  assert.equal(standby.tone, "success");
+  assert.match(standby.text, /已恢复版本 v2 到待命/);
+  assert.match(standby.text, /同规则已有运行中版本/);
+  assert.doesNotMatch(standby.text, /运行中$/);
+
+  const withGap = resumeOutcomeNotice(
+    { status: "active", version: 1, standby: false },
+    "  撤单回执缺失：account.busy  ",
+  );
+  assert.equal(withGap.tone, "warning");
+  assert.match(withGap.text, /已恢复版本 v1 运行/);
+  assert.match(withGap.text, /后端提示：撤单回执缺失：account\.busy/);
+
+  const standbyGap = resumeOutcomeNotice({ status: "standby", version: 4 }, "影子进度已重置");
+  assert.equal(standbyGap.tone, "warning");
+  assert.match(standbyGap.text, /到待命/);
+  assert.match(standbyGap.text, /后端提示：影子进度已重置/);
+
+  const unknown = resumeOutcomeNotice(null, null);
+  assert.equal(unknown.tone, "success");
+  assert.equal(unknown.text, "恢复请求已提交");
 });
 
 test("信号分页游标：切版本重置为 0，同版本保留偏移", () => {

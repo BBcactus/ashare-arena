@@ -2,7 +2,8 @@
  * 策略规则详情页的纯逻辑：状态 → 可用操作/文案、信号分页状态。
  *
  * 与后端口径一一对应（`docs/design/intraday-strategy-execution.md` §5.2）：
- * - resume（#15）：`paused / standby / auto_stopped → active`；
+ * - resume（#15）：`paused / standby / auto_stopped → active`，但同规则已有其它 active
+ *   版本时本版本回 `standby`（结果提示以响应 `fact.status` 为准）；
  * - pause（#14）：`active / standby → paused`；
  * - 重跑门槛（#9）：`validated / replay_checked / shadow / paused / standby / auto_stopped`
  *   （standby 原地重跑保持原状态，只更新 replay_gate_id）；
@@ -294,6 +295,42 @@ export function retireOutcomeNotice(
     targetVersions: opts.targetVersions,
     cancelRequested: true,
   });
+}
+
+export interface ResumeOutcomeFact {
+  status?: string | null;
+  version?: number | null;
+  standby?: boolean | null;
+}
+
+/**
+ * 恢复（#15）结果提示：以响应 `fact.status` 为准。
+ * 同规则已有其它 `active` 版本时后端把本版本留在 `standby`（`standby=true`），
+ * 不能一律提示「运行中」；`gap` 非空时如实附带并降为 warning。
+ */
+export function resumeOutcomeNotice(
+  fact: ResumeOutcomeFact | null | undefined,
+  gap: string | null | undefined,
+): ControlOutcomeNotice {
+  const status = typeof fact?.status === "string" ? fact.status : "";
+  const version = typeof fact?.version === "number" ? `v${fact.version}` : null;
+  const lines: string[] = [];
+  if (status === "active") {
+    lines.push(version ? `已恢复版本 ${version} 运行` : "已恢复运行");
+  } else if (status === "standby") {
+    lines.push(
+      version
+        ? `已恢复版本 ${version} 到待命（同规则已有运行中版本）`
+        : "已恢复到待命（同规则已有运行中版本）",
+    );
+  } else if (status) {
+    lines.push(version ? `恢复请求已提交，版本 ${version} 当前状态：${status}` : `恢复请求已提交，当前状态：${status}`);
+  } else {
+    lines.push("恢复请求已提交");
+  }
+  const trimmedGap = typeof gap === "string" ? gap.trim() : "";
+  if (trimmedGap) lines.push(`后端提示：${trimmedGap}`);
+  return { tone: trimmedGap ? "warning" : "success", text: lines.join("；") };
 }
 
 export interface SwitchDialogCopy {

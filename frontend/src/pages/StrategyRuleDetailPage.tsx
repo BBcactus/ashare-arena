@@ -57,12 +57,14 @@ import {
   resumeDialogDescription,
   resumeDialogTitle,
   resumeHint,
+  resumeOutcomeNotice,
   resolveSpecOnVersionChange,
   signalOffsetForVersion,
   signalPageAt,
   type ActivationCheck,
   type ControlOutcomeFact,
   type ControlOutcomeNotice,
+  type ResumeOutcomeFact,
   type SpecEditorState,
 } from "@/lib/strategy-rule-actions";
 import { listTrialBudgets } from "@/lib/trial-budget-api";
@@ -430,7 +432,7 @@ function RuleDetailContent({ ruleId }: { ruleId: number }) {
               cancelRequested: cancelOpenBuys,
             })
           : action === "resume"
-            ? { tone: "success", text: `已恢复版本 v${versionNo} 运行` }
+            ? resumeOutcomeNotice(result.fact as unknown as ResumeOutcomeFact, result.gap)
             : retireOutcomeNotice(result.fact as unknown as ControlOutcomeFact, result.gap, {
                 targetVersions: versionNo != null ? [versionNo] : [],
               });
