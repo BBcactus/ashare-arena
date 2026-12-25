@@ -79,6 +79,25 @@ def _parse_signal_date(value: Any) -> date | None:
     )
 
 
+def resolve_signal_trade_date(
+    trade_date: Any = None, date_alias: Any = None
+) -> date | None:
+    """合并信号列表的 `trade_date` 规范名与 `date` 历史别名。
+
+    两个名字都按同一个严格解析口径（非法值报 `strategy.signal.invalid_filter`，
+    保持既有 REST/MCP 错误码）；都给出且不是同一天时报
+    `invalid_argument.conflicting_trade_date`，不静默选一个。
+    """
+    canonical = _parse_signal_date(trade_date)
+    alias = _parse_signal_date(date_alias)
+    if canonical is not None and alias is not None and canonical != alias:
+        raise InvalidArgument(
+            f"trade_date={canonical.isoformat()} 与 date={alias.isoformat()} 不一致",
+            code="invalid_argument.conflicting_trade_date",
+        )
+    return canonical if canonical is not None else alias
+
+
 def _ensure_feature_enabled(settings: Settings) -> None:
     if not settings.strategy_rules_enabled:
         raise FeatureDisabled(

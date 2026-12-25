@@ -112,6 +112,13 @@ _PURGE_SQL: tuple[str, ...] = (
     _by_agent("agent_memory_file"),
     _by_agent("agent_output"),
     _by_agent("agent_config_request"),
+    # 2026-12 新增 agent 引用表：日志评审先于日志，策略规则先于试验预算（规则版本引用预算）。
+    # 策略规则级联版本/信号/门槛/影子/成交/持仓；试验预算级联生命周期事件/成交归属分片。
+    _by_agent("trade_journal_review"),
+    _by_agent("trade_journal"),
+    _by_agent("strategy_rule"),
+    _by_agent("trial_budget"),
+    _by_agent("agent_capability_upgrade"),
     _by_agent("trade_rule"),
     _by_agent("leaderboard_snapshot"),
     _by_agent("news_batch_event"),

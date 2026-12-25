@@ -97,6 +97,11 @@ HISTORY_TABLES: tuple[str, ...] = (
     # 主动记忆第二片：摘要水位与条目（派生自对话，但水位丢了会重复摘要/丢区间）
     "agent_session_digest",
     "agent_session_digest_item",
+    # ---- 2026-12 新增：交易日志 / 试验预算 / 声明式策略规则（item 631–642）----
+    "trade_journal",  # agent 盘后复盘（交易记录/决策产出）
+    "trade_journal_review",  # 对交易日志的复盘评审（挂在日志下，日志在则评审同在）
+    "trial_budget",  # 试验预算：基线快照 + append-only 生命周期事件 + 成交归属分片
+    "strategy_rule",  # 策略规则聚合根；删除会级联版本/信号/门槛/影子/成交/持仓记录
 )
 
 #: 历史表的归属列（该 agent 的引用列）；默认 `agent_id`，协作任务板是双向引用。
@@ -132,6 +137,9 @@ RUNTIME_TABLES: tuple[str, ...] = (
     "agent_readonly_tool",
     # ACP 自定义模型选择是可重建配置（下一轮握手可重新广告），随 agent 硬删/软删清掉
     "agent_model_selection",
+    # 平台能力（skill/listener）版本观测与告知投递台账：心跳首次观测即写基线行，
+    # 属可重建的运行态观测（不是 agent 决策/产出）；软删/硬删都清，避免悬空 agent_id。
+    "agent_capability_upgrade",
 )
 
 # 少数运行时表没有 `agent_id`，只能经 agent 的 principal 间接归属（item 151）。

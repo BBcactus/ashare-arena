@@ -81,13 +81,25 @@ def _query_aliases(dependant: Any) -> set[str]:
     return aliases
 
 
+#: 行情/分析域之外显式纳入交易日别名契约的最小路由白名单。
+#: 策略信号列表按交易日过滤（`strategy_signal.trade_date` 即交易日 YYYY-MM-DD），
+#: 语义与行情/分析一致，因此同样必须同时接收 `trade_date` 与 `date`；只放这一条，
+#: 不把整个 `/api/v1/strategy` 域纳入（其它策略接口的日期参数不一定是交易日口径）。
+STRATEGY_TRADE_DATE_ROUTES = frozenset(
+    {"/api/v1/strategy/rules/{rule_id}/versions/{version}/signals"}
+)
+
+
 def _trade_date_routes() -> list[tuple[str, set[str]]]:
     rows: list[tuple[str, set[str]]] = []
     for route in _walk_api_routes(app.routes):
         aliases = _query_aliases(route.dependant)
         if not (aliases & {"date", "trade_date"}):
             continue
-        assert route.path.startswith(("/api/v1/market", "/api/v1/analysis")), (
+        in_market_or_analysis = route.path.startswith(
+            ("/api/v1/market", "/api/v1/analysis")
+        )
+        assert in_market_or_analysis or route.path in STRATEGY_TRADE_DATE_ROUTES, (
             f"{route.path} 用了交易日参数，但不在行情/分析域——别在别处自造日期参数"
         )
         rows.append((route.path, aliases))

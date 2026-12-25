@@ -54,6 +54,40 @@ class _Repo:
         return None
 
 
+class _AttributionRepo(_Repo):
+    """额外装配归属钩子的 fake：钩子与 `add_trade` 都可能返回 None。"""
+
+    def __init__(self, *, stored_trade_id: int | None) -> None:
+        super().__init__()
+        self.stored_trade_id = stored_trade_id
+        self.attributed: list[tuple[str, int | None]] = []
+        self.notified_trade_ids: list[list[int]] = []
+
+    async def add_trade(self, trade: Any) -> Any:
+        self.trades.append(trade)
+        if self.stored_trade_id is None:
+            return None
+        trade.id = self.stored_trade_id
+        return trade
+
+    async def attribute_trial_trade(
+        self, *, order: Order, trade: Any, now: datetime
+    ) -> Any:
+        self.attributed.append(("trial", trade.id))
+        return None
+
+    async def attribute_strategy_trade(
+        self, *, order: Order, trade: Any, now: datetime
+    ) -> Any:
+        self.attributed.append(("strategy", trade.id))
+        return None
+
+    async def notify_trial_settled(
+        self, *, order: Order, account: Account, trade_ids: list[int], now: datetime
+    ) -> None:
+        self.notified_trade_ids.append(list(trade_ids))
+
+
 def _matcher() -> OrderMatcher:
     @asynccontextmanager
     async def scope():
@@ -83,8 +117,7 @@ def _quote() -> QuoteView:
     )
 
 
-async def test_settle_passes_quote_into_filled_event() -> None:
-    repo = _Repo()
+async def _settle(repo: _Repo) -> None:
     order = Order(
         account_id=ACCOUNT_ID,
         code="600459",
@@ -109,6 +142,11 @@ async def test_settle_passes_quote_into_filled_event() -> None:
         protection_enabled=False,
     )
 
+
+async def test_settle_passes_quote_into_filled_event() -> None:
+    repo = _Repo()
+    await _settle(repo)
+
     assert len(repo.events) == 1
     event = repo.events[0]
     assert event.type == "trading.order_filled"
@@ -119,3 +157,32 @@ async def test_settle_passes_quote_into_filled_event() -> None:
         "price": "9.99",
         "prev_close": "15.55",
     }
+
+
+async def test_settle_keeps_trade_when_add_trade_and_attribution_return_none() -> None:
+    """`add_trade` 与归属钩子都返回 None：不崩、不丢成交事件与账务。"""
+    repo = _AttributionRepo(stored_trade_id=None)
+    await _settle(repo)
+
+    assert repo.attributed == [("trial", None), ("strategy", None)]
+    assert len(repo.trades) == 1
+    assert len(repo.ledgers) == 2  # 成交入账 + 费用入账
+    assert len(repo.events) == 1
+    event = repo.events[0]
+    assert event.type == "trading.order_filled"
+    assert event.payload["last_trade"]["price"] == "9.99"
+    assert event.payload["last_trade"]["qty"] == 100
+    assert event.payload["quote"]["price"] == "9.99"
+    assert repo.notified_trade_ids == []  # 无成交 id 时通知不带空 id 落库
+
+
+async def test_settle_keeps_stored_trade_id_when_attribution_returns_none() -> None:
+    """真实 Trade id 落库后归属钩子返回 None：保留 id 供试验结算通知使用。"""
+    repo = _AttributionRepo(stored_trade_id=101)
+    await _settle(repo)
+
+    assert repo.attributed == [("trial", 101), ("strategy", 101)]
+    assert repo.trades[0].id == 101
+    assert repo.notified_trade_ids == [[101]]
+    assert len(repo.events) == 1
+    assert repo.events[0].payload["last_trade"]["price"] == "9.99"
