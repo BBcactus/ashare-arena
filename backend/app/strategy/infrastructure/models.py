@@ -24,6 +24,7 @@ from sqlalchemy import (
     Numeric,
     UniqueConstraint,
     Uuid,
+    desc,
     func,
     text,
 )
@@ -794,6 +795,81 @@ class StrategySkipStatRow(Base):
     first_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
     last_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
     sample: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+
+
+class StrategyFillRow(Base):
+    """策略模拟盘成交归属（item 641 S3，§8.4）：一笔 `oms_trade` 至多一条（`trade_id` 唯一）。
+
+    幂等：重复结算/重放按 `trade_id` 跳过；不改账务与 `oms_trade`，只做策略口径归因。
+    """
+
+    __tablename__ = "strategy_fill"
+    __table_args__ = (
+        UniqueConstraint("trade_id", name="uq_strategy_fill_trade_id"),
+        Index("ix_strategy_fill_version_day", "version_id", "trade_date"),
+        Index(
+            "ix_strategy_fill_account_traded",
+            "account_id",
+            desc("traded_at"),
+        ),
+        CheckConstraint("side IN ('buy', 'sell')", name="ck_strategy_fill_side"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    trade_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    order_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    rule_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    version_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("strategy_rule_version.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    signal_id: Mapped[int | None] = mapped_column(BigInteger)
+    account_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    code: Mapped[str] = mapped_column(TEXT, nullable=False)
+    side: Mapped[str] = mapped_column(TEXT, nullable=False)
+    qty: Mapped[int] = mapped_column(Integer, nullable=False)
+    price: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    amount: Mapped[Decimal] = mapped_column(Numeric(16, 2), nullable=False)
+    fee: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2), nullable=False, server_default=text("0")
+    )
+    realized_pnl: Mapped[Decimal | None] = mapped_column(Numeric(16, 2))
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False)
+    traded_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+
+
+class StrategyPositionRow(Base):
+    """策略版本级持仓（移动平均成本，§8.4）：`(version_id, code)` 唯一。"""
+
+    __tablename__ = "strategy_position"
+    __table_args__ = (
+        UniqueConstraint("version_id", "code", name="uq_strategy_position"),
+        Index("ix_strategy_position_account", "account_id", "version_id"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    version_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("strategy_rule_version.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    rule_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    account_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    code: Mapped[str] = mapped_column(TEXT, nullable=False)
+    qty: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    avg_cost: Mapped[Decimal] = mapped_column(
+        Numeric(12, 4), nullable=False, server_default=text("0"), default=Decimal(0)
+    )
+    last_trade_at: Mapped[datetime | None] = mapped_column(TZ)
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now()
     )

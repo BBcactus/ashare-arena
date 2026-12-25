@@ -12,12 +12,15 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
+
+from app.strategy.domain.rule_features import FEATURE_CATALOG_VERSION
+from app.strategy.domain.rule_spec import DSL_VERSION
 
 #: 636 回放引擎版本；门槛只接受这一版引擎的输出（设计 §5.3 条件 2）。
 REQUIRED_ENGINE_VERSION = "intraday-replay/1"
@@ -389,6 +392,61 @@ def _encoded_size(payload: Mapping[str, Any]) -> int:
     )
 
 
+def _score_for(value: Any, code: str) -> Any:
+    """温度/微观分既支持统一标量，也支持按代码映射；缺失返回 None（Unknown，不补 0）。"""
+    if value is None:
+        return None
+    if isinstance(value, Mapping):
+        value = value.get(code)
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (Decimal, float, int)):
+        return str(value)
+    return value
+
+
+def build_market_ctx(
+    *,
+    temperature: Mapping[str, Any] | None,
+    code: str,
+    features: Mapping[str, Any] | None = None,
+    temperature_gaps: Sequence[str] = (),
+    frame_lookback_seconds: float = 360.0,
+) -> dict[str, Any]:
+    """影子/实盘共用的市场上下文（§7.2）：两侧键集与温度兜底口径必须同源。"""
+    stock_value = (
+        _score_for(temperature.get("stock_microstructure_score"), code)
+        if temperature is not None
+        else None
+    )
+    if stock_value is None and features is not None:
+        # 无 633 provider 时个股微观分仍由回放/实时同源的可见帧纯函数算出
+        fallback = features.get("stock_microstructure_score")
+        if isinstance(fallback, Decimal):
+            stock_value = str(fallback)
+    source = (
+        temperature.get("source") if isinstance(temperature, Mapping) else None
+    )
+    return {
+        "market_temperature_score": (
+            _score_for(temperature.get("market_temperature_score"), code)
+            if temperature is not None
+            else None
+        ),
+        "sector_temperature_score": (
+            _score_for(temperature.get("sector_temperature_score"), code)
+            if temperature is not None
+            else None
+        ),
+        "stock_microstructure_score": stock_value,
+        "feature_catalog_version": FEATURE_CATALOG_VERSION,
+        "dsl_version": DSL_VERSION,
+        "frame_lookback_seconds": float(frame_lookback_seconds),
+        "temperature_source": source or ("unavailable" if temperature is None else "633"),
+        "temperature_gaps": [str(item) for item in temperature_gaps],
+    }
+
+
 def feature_payload(features: Mapping[str, Any]) -> dict[str, Any]:
     """特征快照：Decimal 转字符串，None 原样保留（Unknown 不补 0）。"""
     return {
@@ -487,6 +545,7 @@ __all__ = [
     "StrategyReplayGate",
     "StrategyShadowObservation",
     "StrategySignal",
+    "build_market_ctx",
     "build_shadow_snapshot",
     "evaluate_replay_gate",
     "feature_payload",

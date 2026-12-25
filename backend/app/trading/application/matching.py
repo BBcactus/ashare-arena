@@ -925,7 +925,16 @@ class OrderMatcher:
             )
             if not allowed:
                 return
+        # 策略版本闸门（item 641 S3）：版本非 active/账户总闸启用/守卫缺失时撤单不成交。
+        allow_strategy_fill = getattr(repo, "allow_strategy_fill", None)
+        if is_buy and callable(allow_strategy_fill):
+            allowed = await allow_strategy_fill(
+                order=order, account=account, position=position, now=now
+            )
+            if not allowed:
+                return
         attribute_trial_trade = getattr(repo, "attribute_trial_trade", None)
+        attribute_strategy_trade = getattr(repo, "attribute_strategy_trade", None)
         trade_ids: list[int] = []
 
         prior_amount = order.filled_amount
@@ -990,6 +999,11 @@ class OrderMatcher:
             last_trade = await repo.add_trade(last_trade)
             if callable(attribute_trial_trade):
                 last_trade = await attribute_trial_trade(
+                    order=order, trade=last_trade, now=now
+                )
+            # 策略归属（item 641 S3）：写 strategy_fill + strategy_position（幂等，不改账务）。
+            if callable(attribute_strategy_trade):
+                last_trade = await attribute_strategy_trade(
                     order=order, trade=last_trade, now=now
                 )
             if last_trade.id is not None:

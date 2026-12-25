@@ -297,6 +297,11 @@ class Order:
     trial_budget_id: int | None = None
     playbook_key: str | None = None
     playbook_version: int | None = None
+    # 策略模拟盘归属（item 641 S3）：由策略执行守卫下单时写入，随单不可变；
+    # SELL 与 OCO 保护子单继承同版本，成交后按版本归属 `strategy_fill`。
+    strategy_rule_id: int | None = None
+    strategy_version_id: int | None = None
+    strategy_signal_id: int | None = None
 
     @property
     def remaining_qty(self) -> int:

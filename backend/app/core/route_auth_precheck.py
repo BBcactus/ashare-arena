@@ -37,7 +37,8 @@ body 路由不入索引，行为不变；`POST /admin/auth/login`（CSRF 依赖�
 只处理 `http` scope；`OPTIONS` 预检由外层 `CORSMiddleware` 直接应答；WebSocket /
 SSE / 流式响应 / 长下载没有 body 读取阶段，不受影响。MCP 挂载（`/mcp`、
 `/mcp/account`）不在 APIRoute 索引内，其 `McpAuthMiddleware` 本身就在 ASGI 层
-先于 body 读取鉴权。
+先于 body 读取鉴权；它的 apikey touch 延后由同一个 `wrap_send_with_auth_flush`
+实现（两个面共享「2xx/3xx 才落副作用」这一条判据）。
 
 放在 CORS 内层（401 也带 CORS 头）、RequestBodyLimit 外层（匿名超限请求先 401，
 不出现 413/422）；安全响应头由最外层 `SecurityHeadersMiddleware` 照常下发。
@@ -70,6 +71,7 @@ from app.core.error_responses import domain_error_response, unhandled_error_resp
 from app.shared.kernel.errors import DomainError
 from app.shared.kernel.trace import trace_id_for_headers
 from app.shared.security.auth_dependency import (
+    AuthRequestState,
     auth_result_cache,
     flush_auth_side_effects,
     is_auth_dependency,
@@ -119,6 +121,38 @@ async def _flush_side_effects_after_start(
             json.dumps(path, ensure_ascii=True),
             exc_info=True,
         )
+
+
+def wrap_send_with_auth_flush(
+    send: Send, state: AuthRequestState, *, trace_id: str, method: Any, path: Any
+) -> Send:
+    """包一层 `send`：首个 2xx/3xx `http.response.start` 之后 flush 鉴权副作用，只 flush 一次。
+
+    预检中间件与 `/mcp` 的 `McpAuthMiddleware` 共用这一个实现（REST 面与 MCP ASGI
+    面同一条不变量：副作用只在请求被受理后落地），判据不再两处各写一份。
+    401/403/422/其它 4xx/5xx 与「没走到响应」的请求都不执行；flush 失败按
+    :func:`_flush_side_effects_after_start` 降级为 warning。
+    """
+    flush_state = {"attempted": False}
+
+    async def send_with_side_effects(message: Message) -> None:
+        if message["type"] != "http.response.start" or flush_state["attempted"]:
+            await send(message)
+            return
+        flush_state["attempted"] = True
+        status = int(message.get("status", 500))
+        await send(message)
+        if not _should_flush_side_effects(status):
+            return
+        await _flush_side_effects_after_start(
+            state,
+            trace_id=trace_id,
+            status=status,
+            method=method,
+            path=path,
+        )
+
+    return send_with_side_effects
 
 
 @dataclass(frozen=True)
@@ -315,35 +349,14 @@ class RouteAuthPrecheckMiddleware:
             if rejection is not None:
                 await rejection(scope, receive, send)
                 return
-            # 预检通过：读取 body、求解真实依赖时副作用只登记（item 158 P2-B /
-            # item 161 R2）。FastAPI 的 body 字段校验发生在依赖求解**之后**，在
-            # 依赖里 flush 仍会让「{}（合法 JSON、缺必填字段）」的 422 记一次凭证
-            # 使用；所以 flush 挪到响应阶段：只有请求被受理（2xx/3xx）才执行。
-            #
-            # item 161 R3（P2-D）：flush 在 `http.response.start` **之后**执行。
-            # 响应状态一旦交给外层（日志/CORS/连接复用都已按 2xx 决策），副作用
-            # 写失败就只能降级——记 `auth_side_effects.flush_failed` warning 后
-            # 继续把响应送完，绝不把已经确定的 2xx 覆盖成 500（handler 的业务写
-            # 早已提交/回滚完毕，flush 只是凭证使用时间戳/会话滑动）。
-            flush_state = {"attempted": False}
-
-            async def send_with_side_effects(message: Message) -> None:
-                if message["type"] != "http.response.start" or flush_state[
-                    "attempted"
-                ]:
-                    await send(message)
-                    return
-                flush_state["attempted"] = True
-                status = int(message.get("status", 500))
-                await send(message)
-                if not _should_flush_side_effects(status):
-                    return
-                await _flush_side_effects_after_start(
-                    state,
-                    trace_id=trace_id,
-                    status=status,
-                    method=scope.get("method"),
-                    path=scope.get("path"),
-                )
-
-            await self.app(scope, receive, send_with_side_effects)
+            # flush 挪到响应阶段：只有请求被受理（2xx/3xx）才执行，且发生在
+            # `http.response.start` 之后、写失败降级为 warning（判据见
+            # `wrap_send_with_auth_flush`，与 `/mcp` 的 `McpAuthMiddleware` 共用）。
+            wrapped_send = wrap_send_with_auth_flush(
+                send,
+                state,
+                trace_id=trace_id,
+                method=scope.get("method"),
+                path=scope.get("path"),
+            )
+            await self.app(scope, receive, wrapped_send)
