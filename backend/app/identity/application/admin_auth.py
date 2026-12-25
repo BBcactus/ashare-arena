@@ -154,10 +154,14 @@ ADMIN_BAD_CREDENTIALS_MESSAGE = "用户名或密码错误"
 ADMIN_RATE_LIMITED_MESSAGE = "登录尝试过于频繁，请稍后再试"
 
 
-def _audit_linked(exc: DomainError, admin_user_id: str | None) -> DomainError:
-    """把已知管理员的 UUID 挂到异常上，只供 HTTP 层写审计，不进对外 detail。"""
+def _audit_linked(
+    exc: DomainError, admin_user_id: str | None, *, reason: str | None = None
+) -> DomainError:
+    """把已知管理员的 UUID（和内部拒绝原因）挂到异常上，只供 HTTP 层写审计，不进对外 detail。"""
     if admin_user_id:
         exc.audit_actor_id = str(admin_user_id)  # type: ignore[attr-defined]
+    if reason:
+        exc.audit_reason = reason  # type: ignore[attr-defined]
     return exc
 
 
@@ -167,7 +171,8 @@ class LoginAdmin:
 
     对外语义与用户登录对齐：
     - 失败一律 401 `用户名或密码错误`，**不带 admin_user_id / 剩余次数等**可区分
-      账号是否存在的 detail；
+      账号是否存在的 detail；「账号存在 + 口令正确 + 已停用」也返回同一 401 同文案
+      （BF2：登录面不区分停用，`reason=disabled` 只写进审计 detail）；
     - 锁定中 → 429 `auth.rate_limited` + `Retry-After`，口令正确也拒；
     - 不存在的用户名同样跑一次 scrypt（时序收敛）并记账号/IP 失败计数，行为与
       存在账号一致；
@@ -255,8 +260,12 @@ class LoginAdmin:
             )
 
         if not user.active:
-            # 对外不暴露 admin_user_id（存在性/关联信息进审计，不进 HTTP body）
-            raise _audit_linked(Forbidden("管理员账号已停用"), user.id)
+            # 停用账号口令正确才走到这里；对外与错口令不可区分（同 401 同文案，
+            # BF2 与用户登录侧同口径）。不回显 admin_user_id，停用原因只以
+            # `audit_reason` 随异常挂进 `admin.login.failed` 审计的 detail。
+            raise _audit_linked(
+                Unauthorized(ADMIN_BAD_CREDENTIALS_MESSAGE), user.id, reason="disabled"
+            )
 
         # 并发下本次校验期间可能被别的失败请求锁上：签发前再确认一次
         await self._ensure_unlocked(account_key, now=now)

@@ -38,7 +38,7 @@ from app.trading.application import orders as order_uc
 from app.trading.application import protection
 from app.trading.application.events import rejection_payload, triggered_event
 from app.trading.application.orders import PlaceOrderCommand
-from app.trading.domain.models import BookView, OrderStatus, Position, QuoteView
+from app.trading.domain.models import BookView, Order, OrderStatus, Position, QuoteView
 from app.trading.domain.ports import MarketReadPort, TradingRepository
 from app.trading.domain.trigger import (
     ActionPrice,
@@ -459,6 +459,7 @@ class TriggerEngine:
                 None,
                 None,
             )
+            parent: Order | None = None
             if trigger.parent_order_id is not None:
                 try:
                     parent = await repo.get_order(trigger.parent_order_id)
@@ -470,6 +471,18 @@ class TriggerEngine:
                         parent.playbook_key,
                         parent.playbook_version,
                     )
+            # 策略归属（item 641 S3）：保护/退出子单继承父单的 strategy 三列。
+            parent_strategy: tuple[int | None, int | None, int | None] = (
+                None,
+                None,
+                None,
+            )
+            if parent is not None:
+                parent_strategy = (
+                    parent.strategy_rule_id,
+                    parent.strategy_version_id,
+                    parent.strategy_signal_id,
+                )
             cmd = PlaceOrderCommand(
                 code=trigger.code,
                 side=str(Side.SELL),
@@ -485,6 +498,9 @@ class TriggerEngine:
                 trial_budget_id=parent_trial[0],
                 playbook_key=parent_trial[1],
                 playbook_version=parent_trial[2],
+                strategy_rule_id=parent_strategy[0],
+                strategy_version_id=parent_strategy[1],
+                strategy_signal_id=parent_strategy[2],
             )
             try:
                 result = await order_uc.place_order(
@@ -495,6 +511,7 @@ class TriggerEngine:
                     principal_id=None,
                     now=now,
                     trial_guard=getattr(repo, "trial_guard", None),
+                    strategy_guard=getattr(repo, "strategy_guard", None),
                 )
             except DomainError as exc:
                 if exc.code == "account.busy":

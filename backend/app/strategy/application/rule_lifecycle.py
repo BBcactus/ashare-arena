@@ -14,7 +14,9 @@ S1 只落地：创建规则（v1 draft）、存草稿、两层校验（draft →
 from __future__ import annotations
 
 import copy
+import logging
 import secrets
+from collections.abc import Awaitable, Callable
 from typing import Any, cast
 from uuid import UUID
 
@@ -58,6 +60,8 @@ from app.strategy.domain.rule_spec import (
     validate_rule_spec,
 )
 from app.strategy.domain.rule_state import RuleStateInvalidTransition
+
+logger = logging.getLogger(__name__)
 
 MAX_SWITCH_REASON_LENGTH = 500
 STATIC_EVIDENCE = "strategy_rule_spec: static whitelist validation (strategy-features.v1)"
@@ -641,11 +645,23 @@ class CreateRuleVersion:
 
 
 class SetAccountSwitch:
-    """#8 账户策略开关 upsert（owner 自己账户 / admin 任意账户；agent 403）。"""
+    """#8 账户策略开关 upsert（owner 自己账户 / admin 任意账户；agent 403）。
 
-    def __init__(self, repo: RuleRepositoryPort, facts: RuleFactsPort) -> None:
+    开启开关（`enabled=True`）时是账户级「止血」：状态落库优先，随后 best-effort 撤销
+    该账户下所有未成交策略 BUY（含 paused/standby 等版本，§5.5 第 3 层）。撤单失败只记
+    `gap` 与 WARNING，不丢开关状态（成交前守卫 `allow_strategy_fill` 仍 fail-closed。
+    """
+
+    def __init__(
+        self,
+        repo: RuleRepositoryPort,
+        facts: RuleFactsPort,
+        *,
+        cancel_open_buys: Callable[..., Awaitable[list[int]]] | None = None,
+    ) -> None:
         self._repo = repo
         self._facts = facts
+        self._cancel_open_buys = cancel_open_buys
 
     async def execute(
         self,
@@ -698,11 +714,49 @@ class SetAccountSwitch:
             by_actor_id=viewer.label,
             now=now,
         )
-        return ok(
-            {
-                "account_switch": switch.to_payload(account_name=snapshot.get("name")),
-                "changed": changed,
-            },
+        cancelled_orders = 0
+        gaps: list[str] = []
+        if enabled:
+            if self._cancel_open_buys is None:
+                gaps.append(
+                    "策略执行守卫未装配：未撤销账户未成交策略 BUY（开关已落库，成交前守卫仍 fail-closed）"
+                )
+            else:
+                cancel_reason = (
+                    f"账户策略开关开启：{cleaned_reason}"
+                    if cleaned_reason
+                    else "账户策略开关开启（账户止血）"
+                )
+                try:
+                    nested = getattr(self._repo, "begin_nested", None)
+                    if callable(nested):
+                        async with nested():
+                            ids = await self._cancel_open_buys(
+                                account_id=account_id, now=now, reason=cancel_reason
+                            )
+                    else:
+                        ids = await self._cancel_open_buys(
+                            account_id=account_id, now=now, reason=cancel_reason
+                        )
+                    cancelled_orders = len(ids or [])
+                except Exception as exc:  # 撤单失败不得丢开关状态
+                    logger.warning(
+                        "strategy.account_switch.cancel_failed account_id=%s error=%s",
+                        account_id,
+                        exc,
+                        exc_info=True,
+                    )
+                    gaps.append(
+                        f"账户开关已落库，但撤销未成交策略 BUY 失败：{str(exc)[:120]}"
+                    )
+        fact = {
+            "account_switch": switch.to_payload(account_name=snapshot.get("name")),
+            "changed": changed,
+            "cancelled_orders": cancelled_orders,
+        }
+        return ToolResult(
+            fact=fact,
+            gap="; ".join(gaps) or None,
             evidence=ACCOUNT_SWITCH_EVIDENCE,
             as_of=now,
         )

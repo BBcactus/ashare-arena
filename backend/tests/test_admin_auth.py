@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 import pytest
 
 from app.identity.application.admin_auth import (
+    ADMIN_BAD_CREDENTIALS_MESSAGE,
     AdminAuthPolicy,
     AuthenticateAdminSession,
     ChangeAdminPassword,
@@ -28,7 +29,7 @@ from app.identity.domain.admin import (
     AdminUser,
     has_permission,
 )
-from app.shared.kernel.errors import Forbidden, InvalidArgument, RateLimited, Unauthorized
+from app.shared.kernel.errors import InvalidArgument, RateLimited, Unauthorized
 from app.shared.kernel.time import now_utc
 from tests.auth_throttle_fakes import InMemoryAuthThrottle
 
@@ -417,14 +418,32 @@ async def test_admin_ip_level_rate_limit_covers_unknown_usernames() -> None:
 
 
 async def test_disabled_admin_cannot_login() -> None:
+    """停用 + 正确口令对外与错口令不可区分（BF2）；原因只挂内部审计属性。"""
     repo = FakeAdminRepo()
     policy = AdminAuthPolicy()
     user = await CreateAdmin(repo).execute(username="ops", password=PASSWORD, policy=policy)
     repo.users[user.id] = replace(repo.users[user.id], status=AdminStatus.DISABLED)
-    with pytest.raises(Forbidden, match="停用"):
+    with pytest.raises(Unauthorized) as disabled:
         await _login_admin(repo).execute(
             username="ops", password=PASSWORD, ip=None, user_agent=None, policy=policy
         )
+    # 与错口令完全同形态：同异常类（401）、同文案、同错误码
+    with pytest.raises(Unauthorized) as wrong:
+        await _login_admin(repo).execute(
+            username="ops",
+            password="wrong-password-9",
+            ip=None,
+            user_agent=None,
+            policy=policy,
+        )
+    assert type(disabled.value) is type(wrong.value)
+    assert disabled.value.http_status == wrong.value.http_status == 401
+    assert disabled.value.code == wrong.value.code
+    assert disabled.value.message == wrong.value.message == ADMIN_BAD_CREDENTIALS_MESSAGE
+    # 审计联动仍完整：UUID 与停用原因只挂内部属性，不进对外 detail
+    assert getattr(disabled.value, "audit_actor_id", None) == user.id
+    assert getattr(disabled.value, "audit_reason", None) == "disabled"
+    assert "disabled" not in str(disabled.value.detail)
 
 
 async def test_expired_idle_session_is_rejected() -> None:

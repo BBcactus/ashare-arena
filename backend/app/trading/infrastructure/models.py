@@ -146,6 +146,14 @@ class OmsOrder(Base):
             "trial_budget_id",
             "status",
         ),
+        # 策略模拟盘执行归属（item 641 S3）：按版本查在途买单、按账户+版本查单。
+        Index("ix_oms_order_strategy_version_id", "strategy_version_id"),
+        Index(
+            "ix_oms_order_strategy_account_status",
+            "account_id",
+            "strategy_version_id",
+            "status",
+        ),
         # 开盘竞价待结算单：09:25 结算与 09:30 兜底清理都按这个部分索引扫。
         # 索引列对齐库（迁移 20261279 建的是 `(submitted_at) WHERE auction_pending`）：
         # 查询按 `submitted_at` 区间过滤并按其排序，布尔列本身做索引列没有选择性；
@@ -228,6 +236,11 @@ class OmsOrder(Base):
     trial_budget_id: Mapped[int | None] = mapped_column(BigInteger)
     playbook_key: Mapped[str | None] = mapped_column(TEXT)
     playbook_version: Mapped[int | None] = mapped_column(Integer)
+    # 策略模拟盘归属（item 641 S3，设计 §8.4）：只做归因/守卫/自动停用撤单，
+    # 不建外键、不改既有交易约束与资金模型；SELL 含 OCO 子单继承同版本。
+    strategy_rule_id: Mapped[int | None] = mapped_column(BigInteger)
+    strategy_version_id: Mapped[int | None] = mapped_column(BigInteger)
+    strategy_signal_id: Mapped[int | None] = mapped_column(BigInteger)
 
 
 class OmsOrderTrigger(Base):

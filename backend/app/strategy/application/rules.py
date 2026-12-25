@@ -12,7 +12,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any, Protocol
@@ -306,6 +306,56 @@ class RuleRepositoryPort(Protocol):
 
     async def list_skip_stats(
         self, version_id: int, trade_date: date | None = None
+    ) -> list[dict[str, Any]]: ...
+
+    # ---------------------------------------------------------------- S3：控制/健康/实盘
+
+    async def pause_versions(
+        self, *, rule_id: int, version_ids: Sequence[int], now: datetime
+    ) -> list[StrategyRuleVersion]: ...
+
+    async def resume_version(
+        self, *, version_id: int, now: datetime
+    ) -> StrategyRuleVersion: ...
+
+    async def retire_versions(
+        self, *, rule_id: int, version: int | None, now: datetime
+    ) -> tuple[StrategyRule, list[StrategyRuleVersion]]: ...
+
+    async def list_active_versions(
+        self,
+    ) -> list[tuple[StrategyRule, StrategyRuleVersion]]: ...
+
+    async def list_evaluation_versions(
+        self,
+    ) -> list[tuple[StrategyRule, StrategyRuleVersion]]: ...
+
+    async def list_all_versions(
+        self,
+    ) -> list[tuple[StrategyRule, StrategyRuleVersion]]: ...
+
+    async def count_shadow_versions(
+        self, *, version_ids: Sequence[int] | None = None
+    ) -> int: ...
+
+    async def count_claimed_stale(
+        self, *, before: datetime, version_ids: Sequence[int] | None = None
+    ) -> int: ...
+
+    async def count_auto_stopped_since(
+        self, since: datetime, *, version_ids: Sequence[int] | None = None
+    ) -> int: ...
+
+    async def count_expired_gates(
+        self,
+        *,
+        now: datetime,
+        valid_days: int,
+        version_ids: Sequence[int] | None = None,
+    ) -> int: ...
+
+    async def list_orphan_positions(
+        self, *, version_ids: Sequence[int] | None = None
     ) -> list[dict[str, Any]]: ...
 
 
