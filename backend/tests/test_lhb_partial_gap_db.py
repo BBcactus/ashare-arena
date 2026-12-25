@@ -15,12 +15,17 @@
 6. 第 7 轮 §3：读侧 record `reopen=False`——已收口的缺口行只留痕不重开；
    采集侧默认 `reopen=True` 保持「resolve 后再采到 partial 重新开」语义。
 
+7. 第 8 轮 C8-P3-3：本文件真库用例带 `ARENA_DISPOSABLE_TEST_DB=1` 一次性库护栏
+   （同 `test_server_prompt_snapshot.py` 惯例），且 `_cleanup` 的缺口删除按自产行
+   标识（`code="partial"` + `source=""`）收窄，删不到同日期上其他写入方的行。
+
 「库里原有行、下一轮覆盖」只有真库看得见，沿用 `test_lhb_derived_guard.py` 的
 2099 年探针日期 + 用例后清理。
 """
 
 from __future__ import annotations
 
+import os
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
@@ -41,7 +46,7 @@ LOOP_SCOPE = "session"
 DAY = date(2099, 3, 4)  # 探针日：与真实行情永不撞日
 # 读侧探针日必须是**早于当下**的过去日：`snapshot_as_of` 拒未来交易日
 # （as_of 不能晚于当下）；2099 探针日只适用于不经 as_of 校验的采集路径。
-# 一次性空库（`c6r_*`）里该日无真实行情，不与其他用例撞日。
+# 一次性空库（带 `ARENA_DISPOSABLE_TEST_DB=1`，见本文件护栏）里该日无真实行情，不与其他用例撞日。
 READ_DAY = date(2025, 3, 4)
 READ_DAY2 = date(2025, 3, 5)  # 第 7 轮 P3a：同键合并的反向序用例（读侧先、采集后）用
 NOW = datetime(2099, 3, 4, 17, 0, tzinfo=UTC)
@@ -121,6 +126,13 @@ async def _cleanup() -> None:
                 # READ_DAY* 的缺口行从没被清过——同键用例串味（第 6 轮只有 DAY
                 # 断言用到缺口、READ_DAY 泄漏未暴露）。日集合以 in_ 为准。
                 orm.MarketDataGap.trade_date.in_([DAY, READ_DAY, READ_DAY2]),
+                # 第 8 轮 C8-P3-3：再按本文件自产行的标识收窄——本文件所有写入方
+                # （SyncLhb `_settle_partial_gap` / 读侧 record）都落
+                # `(code="partial", source="")`。不加这两条时，探针实测
+                # `_cleanup` 会把同日期上别人写的 `(lhb, partial, source=其他)`
+                # 与 `(lhb, code="", ...)` 行一并删掉（共享库上吃别人的缺口行）。
+                orm.MarketDataGap.code == PARTIAL_GAP_CODE,
+                orm.MarketDataGap.source == "",
             )
         )
         await session.commit()
@@ -248,6 +260,10 @@ async def _collect_full(day: date) -> None:
         await session.commit()
 
 
+@pytest.mark.skipif(
+    os.getenv("ARENA_DISPOSABLE_TEST_DB") != "1",
+    reason="needs a disposable migrated database",
+)
 async def test_dragon_tiger_read_side_lands_open_partial_gap_row():
     """第 6 轮评审 P3：列表读侧未取尽 → 真库落未收口 `(lhb, partial)` 行并翻转已发布口径。
 
@@ -314,6 +330,10 @@ async def test_dragon_tiger_read_side_lands_open_partial_gap_row():
         await _cleanup()
 
 
+@pytest.mark.skipif(
+    os.getenv("ARENA_DISPOSABLE_TEST_DB") != "1",
+    reason="needs a disposable migrated database",
+)
 async def test_partial_batch_lands_rows_but_not_landed():
     await _require_db()
     await _cleanup()
@@ -344,6 +364,10 @@ async def test_partial_batch_lands_rows_but_not_landed():
         await _cleanup()
 
 
+@pytest.mark.skipif(
+    os.getenv("ARENA_DISPOSABLE_TEST_DB") != "1",
+    reason="needs a disposable migrated database",
+)
 async def test_next_complete_batch_resolves_gap_and_stops_polling():
     await _require_db()
     await _cleanup()
@@ -381,6 +405,10 @@ async def test_next_complete_batch_resolves_gap_and_stops_polling():
     await _cleanup()
 
 
+@pytest.mark.skipif(
+    os.getenv("ARENA_DISPOSABLE_TEST_DB") != "1",
+    reason="needs a disposable migrated database",
+)
 async def test_port_without_batch_contract_is_conservatively_partial():
     """端口没实现 `get_lhb_batch`：不能把未知当完整——按 partial 落缺口，等补齐契约。"""
     await _require_db()
@@ -402,6 +430,10 @@ async def test_port_without_batch_contract_is_conservatively_partial():
         await _cleanup()
 
 
+@pytest.mark.skipif(
+    os.getenv("ARENA_DISPOSABLE_TEST_DB") != "1",
+    reason="needs a disposable migrated database",
+)
 async def test_read_and_collect_partial_records_hit_same_gap_row():
     """第 7 轮 P3a：读侧与采集侧必须落**同一行**（`source=''` 同键），attempts 合流。
 
@@ -410,7 +442,7 @@ async def test_read_and_collect_partial_records_hit_same_gap_row():
     `uq_market_data_gap` 含 source，同一缺口开两行（`''` 与 `eastmoney` 各
     attempts=1）、attempts 分裂、管理端重复点名，事件 subject_id 也不稳定。
     正/反两序各验一次合并，再验完整批次一次 resolve 收口该日全部缺口行。
-    当前实现下本用例红（两行 `[("", 1), ("eastmoney", 1)]`，非 `[("", 2)]`）。
+    第 6 轮实现下本用例红（两行 `[("", 1), ("eastmoney", 1)]`，非 `[("", 2)]`），第 7 轮同键修复后绿。
     """
     await _require_db()
     await _cleanup()
@@ -436,6 +468,10 @@ async def test_read_and_collect_partial_records_hit_same_gap_row():
         await _cleanup()
 
 
+@pytest.mark.skipif(
+    os.getenv("ARENA_DISPOSABLE_TEST_DB") != "1",
+    reason="needs a disposable migrated database",
+)
 async def test_read_side_record_does_not_reopen_resolved_gap():
     """第 7 轮评审 §3：读侧证据不得重开已收口缺口——reopen=False 只留痕。
 
@@ -473,6 +509,10 @@ async def test_read_side_record_does_not_reopen_resolved_gap():
         await _cleanup()
 
 
+@pytest.mark.skipif(
+    os.getenv("ARENA_DISPOSABLE_TEST_DB") != "1",
+    reason="needs a disposable migrated database",
+)
 async def test_collect_record_reopens_resolved_gap():
     """第 7 轮评审 §3（默认口径钉桩）：采集侧 reopen=True，收口后再 partial 必须重开。
 
@@ -497,13 +537,17 @@ async def test_collect_record_reopens_resolved_gap():
         await _cleanup()
 
 
+@pytest.mark.skipif(
+    os.getenv("ARENA_DISPOSABLE_TEST_DB") != "1",
+    reason="needs a disposable migrated database",
+)
 async def test_read_cache_hit_keeps_gap_open_and_landed_false():
     """第 7 轮 P3d（钉口径，真库）：TTL 命中不重复写缺口行，open 行持续翻转已发布判据。
 
     一次 fetch 落 `(lhb, partial)` open 行后，同 adapter TTL 内重复读命中缓存
     （captured log 只有一轮 warning）：缺口行仍是这一条、`source=''` 同键，
     `lhb_landed` 持续 False——「当天不完整」的可见性由 open 行承载，与读多少次
-    无关。当前（第 6 轮）实现下本用例红在键上：读侧带 `source="eastmoney"`，
+    无关。（第 6 轮）实现下本用例红在键上：读侧带 `source="eastmoney"`，
     行清单为 `[("eastmoney", 1)]`；若后续改成命中补写则红在 attempts 虚增。
     提前收口不可能发生——读侧从不 resolve。
     """
