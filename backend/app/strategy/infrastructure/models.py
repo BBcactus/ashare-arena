@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -17,6 +17,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
+    Date,
     ForeignKey,
     Index,
     Integer,
@@ -531,6 +532,268 @@ class StrategyAccountSwitchRow(Base):
     reason: Mapped[str | None] = mapped_column(TEXT)
     by_type: Mapped[str] = mapped_column(TEXT, nullable=False)
     by_actor_id: Mapped[str] = mapped_column(TEXT, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+
+
+#: 信号腿与状态枚举（与设计 §7.3 一致）。
+_SIGNAL_LEGS_SQL = "('b', 's', 'x')"
+_SIGNAL_MODES_SQL = "('live', 'shadow')"
+_SIGNAL_STATUSES_SQL = "('claimed', 'shadow', 'placed', 'rejected', 'error')"
+
+
+class StrategyReplayGateRow(Base):
+    """回放门槛记录（item 640 S2，append-only）：636 回放结论与指纹。"""
+
+    __tablename__ = "strategy_replay_gate"
+    __table_args__ = (
+        Index("ix_strategy_replay_gate_version", "version_id", text("id DESC")),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    rule_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    version_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("strategy_rule_version.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    account_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    spec_hash: Mapped[str] = mapped_column(TEXT, nullable=False)
+    engine_version: Mapped[str] = mapped_column(TEXT, nullable=False)
+    conclusion_allowed: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    exit_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    trading_days: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    missing_data_ratio: Mapped[Decimal | None] = mapped_column(Numeric(6, 4))
+    reason_code: Mapped[str | None] = mapped_column(TEXT)
+    data_fingerprint: Mapped[str | None] = mapped_column(TEXT)
+    request: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    summary: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    warnings: Mapped[list[Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb"), default=list
+    )
+    as_of: Mapped[datetime | None] = mapped_column(TZ)
+    created_by_actor: Mapped[str] = mapped_column(TEXT, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+
+
+class StrategyShadowObservationRow(Base):
+    """影子资格观测（item 640 S2）：单版本一行累计，跨日不清零。"""
+
+    __tablename__ = "strategy_shadow_observation"
+
+    version_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("strategy_rule_version.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    rule_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    started_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    last_eval_at: Mapped[datetime | None] = mapped_column(TZ)
+    last_code_tick_at: Mapped[datetime | None] = mapped_column(TZ)
+    covered_seconds: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    evaluations: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    triggers: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    triggers_today: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    trade_date: Mapped[date | None] = mapped_column(Date)
+    gaps_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    invariant_errors: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    qualified_at: Mapped[datetime | None] = mapped_column(TZ)
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+
+
+class StrategySignalRow(Base):
+    """策略信号（item 640 S2）：影子触发先落行；S3 复用作认领/下单记录。"""
+
+    __tablename__ = "strategy_signal"
+    __table_args__ = (
+        UniqueConstraint(
+            "idempotency_key", name="uq_strategy_signal_idempotency_key"
+        ),
+        Index("ix_strategy_signal_version_day", "version_id", "trade_date", text("id DESC")),
+        Index(
+            "ix_strategy_signal_account_created", "account_id", text("created_at DESC")
+        ),
+        Index(
+            "ix_strategy_signal_claimed",
+            "version_id",
+            "created_at",
+            postgresql_where=text("status = 'claimed'"),
+        ),
+        CheckConstraint(f"leg IN {_SIGNAL_LEGS_SQL}", name="ck_strategy_signal_leg"),
+        CheckConstraint(f"mode IN {_SIGNAL_MODES_SQL}", name="ck_strategy_signal_mode"),
+        CheckConstraint(
+            f"status IN {_SIGNAL_STATUSES_SQL}", name="ck_strategy_signal_status"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    version_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("strategy_rule_version.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    rule_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    account_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    code: Mapped[str] = mapped_column(TEXT, nullable=False)
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False)
+    fire_seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    leg: Mapped[str] = mapped_column(TEXT, nullable=False)
+    mode: Mapped[str] = mapped_column(TEXT, nullable=False)
+    status: Mapped[str] = mapped_column(TEXT, nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(TEXT, nullable=False)
+    order_id: Mapped[int | None] = mapped_column(BigInteger)
+    reject_code: Mapped[str | None] = mapped_column(TEXT)
+    ref_price: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
+    intent_price: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
+    intent_qty: Mapped[int | None] = mapped_column(Integer)
+    sizing_pct: Mapped[Decimal | None] = mapped_column(Numeric(6, 2))
+    features: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb"), default=dict
+    )
+    snapshot: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb"), default=dict
+    )
+    as_of: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+    placed_at: Mapped[datetime | None] = mapped_column(TZ)
+    settled_at: Mapped[datetime | None] = mapped_column(TZ)
+
+
+class StrategyCodeStateRow(Base):
+    """逐代码状态（item 640 S2）：`fire_seq`（跨日不清零）/ 冷却 / 当日代码级计数。"""
+
+    __tablename__ = "strategy_code_state"
+    __table_args__ = (
+        UniqueConstraint("version_id", "code", name="uq_strategy_code_state"),
+        Index("ix_strategy_code_state_last_entry", "last_entry_at"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    version_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("strategy_rule_version.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    code: Mapped[str] = mapped_column(TEXT, nullable=False)
+    trade_date: Mapped[date | None] = mapped_column(Date)
+    fire_seq: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    entries_today: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    last_entry_at: Mapped[datetime | None] = mapped_column(TZ)
+    last_exit_at: Mapped[datetime | None] = mapped_column(TZ)
+    last_shadow_at: Mapped[datetime | None] = mapped_column(TZ)
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+
+
+class StrategyDailyStateRow(Base):
+    """逐版本逐交易日限额计数与覆盖统计（item 640 S2）。"""
+
+    __tablename__ = "strategy_daily_state"
+    __table_args__ = (
+        UniqueConstraint("version_id", "trade_date", name="uq_strategy_daily_state"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    version_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("strategy_rule_version.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False)
+    entries: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    orders: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    rejects_autostop: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    rejects_other: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    evaluations: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    evaluated_codes: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    gap_ticks: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    shadow_evals: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    shadow_triggers: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    duration_ms_total: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    duration_ms_max: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    last_run_at: Mapped[datetime | None] = mapped_column(TZ)
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+
+
+class StrategySkipStatRow(Base):
+    """未触发原因聚合（item 640 S2）：`(version_id, trade_date, reason)` 唯一。"""
+
+    __tablename__ = "strategy_skip_stat"
+    __table_args__ = (
+        UniqueConstraint(
+            "version_id", "trade_date", "reason", name="uq_strategy_skip_stat"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    version_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("strategy_rule_version.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False)
+    reason: Mapped[str] = mapped_column(TEXT, nullable=False)
+    count: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
+    first_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    last_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    sample: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now()
     )

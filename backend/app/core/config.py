@@ -382,6 +382,25 @@ class Settings(BaseSettings):
     quote_stream_subscribe_min_ttl_seconds: int = Field(default=30, ge=10, le=3600)
     quote_stream_subscribe_max_ttl_seconds: int = Field(default=1800, ge=30, le=3600)
     quote_stream_subscribe_max_codes: int = Field(default=50, ge=1, le=100)
+    # 声明式盘中策略执行（设计 docs/design/intraday-strategy-execution.md §8.6）：默认总闸关闭；
+    # `strategy_rules_enabled=false` 时不注册 runner、影子/启用写接口 503 `strategy.feature_disabled`。
+    strategy_rules_enabled: bool = False
+    strategy_rule_runner_interval_seconds: float = Field(default=3.0, ge=1.0, le=30.0)
+    strategy_rule_runner_tick_budget_seconds: float = Field(default=1.0, gt=0)
+    strategy_rule_runner_eval_budget_seconds: float = Field(default=0.3, gt=0)
+    strategy_quote_max_age_seconds: float = Field(default=15.0, gt=0)
+    strategy_frame_lookback_seconds: float = Field(default=360.0, ge=0)
+    strategy_claim_timeout_seconds: float = Field(default=15.0, gt=0)
+    strategy_stats_flush_interval_seconds: float = Field(default=10.0, gt=0)
+    strategy_skip_log_interval_seconds: float = Field(default=300.0, gt=0)
+    strategy_shadow_min_seconds: int = Field(default=1800, ge=0)
+    strategy_shadow_min_evals: int = Field(default=20, ge=0)
+    strategy_shadow_max_signals_per_day: int = Field(default=2000, ge=1)
+    strategy_gate_valid_days: int = Field(default=30, ge=1)
+    strategy_max_active_versions: int = Field(default=200, ge=1)
+    strategy_max_versions: int = Field(default=20, ge=1)
+    strategy_default_max_rejects_per_day: int = Field(default=5, ge=1)
+    strategy_signal_retention_days: int = Field(default=90, ge=1)
     # 资讯周期采集（同花顺 7×24 → news 表）：源站不翻页，间隔过大会永久丢消息
     news_enabled: bool = True
     news_interval_seconds: float = 180.0  # 3 分钟：单页 50 条只够 2 小时，间隔越大挤掉越多

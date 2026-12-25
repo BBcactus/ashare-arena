@@ -5,16 +5,20 @@
 """
 from __future__ import annotations
 
+import uuid
 from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import delete, select, text
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.core.config import get_settings
 from app.marketdata.infrastructure import sync_repository
 from app.marketdata.infrastructure.models import (
     SectorMember,
     SectorMemberSnapshot,
     SectorMemberSnapshotBatch,
+    SectorMeta,
 )
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
 from app.shared.infra.db import session_scope
@@ -326,3 +330,68 @@ async def test_savepoint_rollback_between_chunks_is_detected_on_real_session(mon
         assert await _members() == {"600000"}
     finally:
         await _cleanup()
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_sector_members_by_board_filters_kind_and_orders_deterministically():
+    """`sector_meta.kind` 过滤：概念/无类型板块不混入行业映射，输出按 board_code、code 升序。
+
+    隔离 schema 建表后 DROP，不触碰共享测试库业务数据。
+    """
+    settings = get_settings()
+    schema = f"sector_members_{uuid.uuid4().hex[:12]}"
+    admin_engine = create_async_engine(settings.database_url)
+    try:
+        async with admin_engine.connect() as conn:
+            await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+            await conn.commit()
+    except Exception as exc:  # noqa: BLE001 - 连不上库（无 PG）时跳过
+        await admin_engine.dispose()
+        pytest.skip(f"需要真库：{exc}")
+    scoped = create_async_engine(
+        settings.database_url,
+        connect_args={"server_settings": {"search_path": f'"{schema}", pg_catalog'}},
+    )
+    try:
+        async with scoped.begin() as conn:
+            for table in (SectorMeta.__table__, SectorMember.__table__):
+                await conn.run_sync(lambda sync_conn, t=table: t.create(sync_conn))
+            await conn.execute(
+                text(
+                    "INSERT INTO sector_meta (board_code, board_name, kind, ingested_at) VALUES "
+                    "('BKI002', '行业二', 'industry', now()), "
+                    "('BKI001', '行业一', 'industry', now()), "
+                    "('BKC001', '概念一', 'concept', now()), "
+                    "('BKNULL', '无类型', NULL, now())"
+                )
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO sector_member (board_code, code, ingested_at) VALUES "
+                    "('BKI002', '600000', now()), "
+                    "('BKI001', '600000', now()), "
+                    "('BKC001', '600000', now()), "
+                    "('BKNULL', '000001', now()), "
+                    "('BKI001', '000001', now())"
+                )
+            )
+        session_factory = async_sessionmaker(scoped, expire_on_commit=False)
+        async with session_factory() as session:
+            repo = SqlSyncRepository(session)
+            industry = await repo.sector_members_by_board(kind="industry")
+            assert industry == {
+                "BKI001": ["000001", "600000"],
+                "BKI002": ["600000"],
+            }
+            assert "BKC001" not in industry and "BKNULL" not in industry
+            # 不传 kind 保持既有全量口径
+            everything = await repo.sector_members_by_board()
+            assert set(everything) == {"BKI001", "BKI002", "BKC001", "BKNULL"}
+    finally:
+        try:
+            async with admin_engine.connect() as conn:
+                await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+                await conn.commit()
+        finally:
+            await scoped.dispose()
+            await admin_engine.dispose()

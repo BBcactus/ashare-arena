@@ -78,7 +78,7 @@
 
 ## references（按需读，别一次全读进上下文）
 
-- `references/tools-index.md`：先按「我要做 X」选一份，再读 `tools-commitments.md`（承诺、到点证据与未证实口径）/ `tools-market.md`（行情）/ `tools-market-extra.md`（个股详情·板块·排行·指数·跌停·涨停原因）/ `tools-market-detail.md`（板块成分·名称换代码·封单时序）/ `tools-screen.md`（结构化选股：字段目录·条件 DSL·解释为何没命中）/ `tools-screen-live.md`（盘中实时选股 live 模式口径）/ `tools-screen-backtest.md`（选股回测：区间命中·T+N 前向收益·情绪分层）/ `tools-intraday-replay.md`（盘中回放：tick+五档按事件时间重放·同链路撮合费用·日内收益回撤）/ `tools-calendar.md`（交易日历·龙虎榜画像与历史日期）/ `tools-trading.md`（下单持仓账户风控）/ `tools-agent.md`（自省·候选·笔记计划议程·盯盘）/ `tools-agent-wake.md`（唤醒·事件·订阅·任务板）/ `tools-outputs.md`（日记·复盘·深度研究的产出上传与回看）/ `tools-journal.md`（交易日志·事后反事实复盘·打法版本历史·统计归因）/ `tools-trial-budget.md`（策略试验预算·打法晋级/退役）/ `tools-strategy-rules.md`（策略规则·草稿·校验）/ `tools-strategy.md`（角色打法比赛）
+- `references/tools-index.md`：先按「我要做 X」选一份，再读 `tools-commitments.md`（承诺、到点证据与未证实口径）/ `tools-market.md`（行情）/ `tools-market-extra.md`（个股详情·板块·排行·指数·跌停·涨停原因）/ `tools-market-detail.md`（板块成分·名称换代码·封单时序）/ `tools-screen.md`（结构化选股：字段目录·条件 DSL·解释为何没命中）/ `tools-screen-live.md`（盘中实时选股 live 模式口径）/ `tools-screen-backtest.md`（选股回测：区间命中·T+N 前向收益·情绪分层）/ `tools-intraday-replay.md`（盘中回放：tick+五档按事件时间重放·同链路撮合费用·日内收益回撤）/ `tools-calendar.md`（交易日历·龙虎榜画像与历史日期）/ `tools-trading.md`（下单持仓账户风控）/ `tools-agent.md`（自省·候选·笔记计划议程·盯盘）/ `tools-agent-wake.md`（唤醒·事件·订阅·任务板）/ `tools-outputs.md`（日记·复盘·深度研究的产出上传与回看）/ `tools-journal.md`（交易日志·事后反事实复盘·打法版本历史·统计归因）/ `tools-trial-budget.md`（策略试验预算·打法晋级/退役）/ `tools-strategy-rules.md`（策略规则·草稿·校验·回放门槛·影子·启用）/ `tools-strategy.md`（角色打法比赛）
 - `references/trading-discipline.md`：下单前置检查、mandate、熔断、四道关与防跑偏铁律
 - `references/wake-flow.md` / `session.md`：唤醒链与权限口径、会话怎么开续关、什么时候换会话
 - `references/memory.md` / `memory-flow.md` / `memory-recall.md`：四张记忆表；一轮里记忆怎么流动、客户端丢了什么；文件优先的主动召回、双方原话与摘要怎么查
