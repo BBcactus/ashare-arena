@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -48,6 +49,8 @@ from app.shared.kernel.jwt import encode_token
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, attach_pagination, clamp
 from app.shared.kernel.result import ToolResult, ok
 from app.shared.kernel.time import now_utc, to_beijing_iso
+
+logger = logging.getLogger(__name__)
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
 MIN_PASSWORD_LEN = 8
@@ -144,6 +147,11 @@ class RegisterUser:
 class LoginUser:
     """账号密码 → JWT。失败一律同一句话，不泄露「用户名是否存在」。
 
+    已停用账号即使口令正确也返回与未知用户/错口令完全一致的 403
+    `auth.bad_credentials`（评审 B 路线 BF2：停用原因只进服务端日志，
+    不在登录响应里区分「账号存在且被停用」）；`load_user` 对已登录会话
+    仍报 `auth.user_disabled`——那是持有效 JWT 的用户通道语义，不是枚举面。
+
     防爆破（VULN-05）：按用户名与来源 IP 两维记失败并临时锁定；锁定期内即便口令
     正确也拒绝（429 `auth.rate_limited` + `Retry-After`）；成功登录清零用户名计数。
     `throttle` 必须与 `repo` 共用同一事务 session——失败计数先 `commit()` 再抛错，
@@ -194,7 +202,15 @@ class LoginUser:
         if user is None or not password_ok:
             await self._record_failure(account_key, ip_key, now=now)
         if not user.active:
-            raise Forbidden("账号已停用", code="auth.user_disabled")
+            # 停用账号只有「掌握正确口令」才能走到这里（口令错误在上一行已经按
+            # bad_credentials 抛出），但对外仍不区分：登录面统一 403
+            # `auth.bad_credentials`，停用原因只进结构化日志——用户登录失败不写
+            # audit_log（`docs/security.md`「审计范围取舍」：匿名可触发，防放大），
+            # 不把 VULN-05 收敛掉的枚举通道重新打开。
+            logger.warning(
+                "login.refused reason=user_disabled uid=%s", user.id
+            )
+            raise Forbidden("用户名或口令不对", code="auth.bad_credentials")
         # 并发下本次校验期间可能被别的失败请求锁上：签发前再确认一次
         await self._ensure_unlocked(account_key, now=now)
         if ip_key is not None:

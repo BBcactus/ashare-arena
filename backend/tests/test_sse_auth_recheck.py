@@ -319,9 +319,12 @@ async def test_chat_stream_recheck_keeps_valid_connection_open(
     try:
         await asyncio.sleep(0.3)
         await _insert_message(agent_id, "still-valid-1")
-        await asyncio.sleep(1.2)
+        # BF3 后复查每轮多一次 agent 取数（0s 间隔用例放大成每轮 3 次 DB 往返）：
+        # 等待窗口取两个轮询周期以上，避免网络延迟把「消息最终会推」挤成边界 flaky。
+        # 用例意图不变：连接不被误杀、两条消息都不丢。
+        await asyncio.sleep(2.4)
         await _insert_message(agent_id, "still-valid-2")
-        await asyncio.sleep(1.2)
+        await asyncio.sleep(2.4)
         assert not task.done(), "有效连接被复查误杀"
     finally:
         task.cancel()
@@ -584,3 +587,132 @@ async def test_chat_stream_keeps_apikey_when_reset_keeps_credentials(
     text_out = "".join(chunks)
     assert AUTH_REVOKED not in text_out
     assert "kept-key-still-valid" in text_out
+
+
+# ---------------------------------------------------------------- 用户 JWT 流的 agent 终态复查（BF3）
+
+
+async def _jwt_identity(api_client: AsyncClient, tag: str, agent_id: uuid.UUID):
+    """用户 JWT 真实装配的身份（`user_identity` 的 JWT 分支），非手搓快照。"""
+    token = await _login(api_client, tag)
+    return await identity_deps.user_identity(token, str(agent_id))
+
+
+@module_loop
+async def test_chat_stream_user_jwt_stops_when_agent_disabled(
+    api_client: AsyncClient, monkeypatch
+) -> None:
+    """#344 的终态闸补上用户 JWT 面：管理员停用 agent 后，已建立的用户侧流收流。"""
+    monkeypatch.setattr(agent_routes, "SSE_AUTH_RECHECK_SECONDS", 0.0)
+    tag = _tag()
+    _user_id, agent_id = await _seed_user_and_agent(tag)
+    identity = await _jwt_identity(api_client, tag, agent_id)
+    assert identity.api_key_id is None and identity.auth_user_id is not None
+
+    task = await _run_and_collect_in_background(await _open_chat_stream(identity))
+    await _disable_agent(agent_id)
+    text_out = await task
+
+    assert AUTH_REVOKED in text_out
+    assert text_out.count(AUTH_REVOKED) == 1
+    assert '"code": "agent.disabled"' in text_out
+
+
+@module_loop
+async def test_chat_stream_user_jwt_stops_when_agent_soft_deleted(
+    api_client: AsyncClient, monkeypatch
+) -> None:
+    """软删优先于停用：用户 JWT 流拿到的 code 必须是 `agent.deleted`。"""
+    monkeypatch.setattr(agent_routes, "SSE_AUTH_RECHECK_SECONDS", 0.0)
+    tag = _tag()
+    _user_id, agent_id = await _seed_user_and_agent(tag)
+    identity = await _jwt_identity(api_client, tag, agent_id)
+
+    task = await _run_and_collect_in_background(await _open_chat_stream(identity))
+    await _soft_delete_agent(agent_id)
+    text_out = await task
+
+    assert AUTH_REVOKED in text_out
+    assert text_out.count(AUTH_REVOKED) == 1
+    assert '"code": "agent.deleted"' in text_out
+
+
+@module_loop
+async def test_turn_events_stream_user_jwt_stops_when_agent_disabled(
+    api_client: AsyncClient, monkeypatch
+) -> None:
+    """`/turns/{batch_id}/events` 与 chat 流同闸：agent 停用即收流。"""
+    monkeypatch.setattr(agent_routes, "SSE_AUTH_RECHECK_SECONDS", 0.0)
+    tag = _tag()
+    _user_id, agent_id = await _seed_user_and_agent(tag)
+    identity = await _jwt_identity(api_client, tag, agent_id)
+
+    response = await agent_routes.stream_turn_events(
+        batch_id="batch-bf3",
+        identity=identity,
+        request=_stream_request(),
+        after_sequence=None,
+        limit=500,
+    )
+    task = await _run_and_collect_in_background(response)
+    await _disable_agent(agent_id)
+    text_out = await task
+
+    assert AUTH_REVOKED in text_out
+    assert text_out.count(AUTH_REVOKED) == 1
+    assert '"code": "agent.disabled"' in text_out
+
+
+@module_loop
+async def test_chat_stream_user_jwt_keeps_paused_agent_open(
+    api_client: AsyncClient, monkeypatch
+) -> None:
+    """`paused` 只停唤醒不拦凭据（与 apikey 面同判据）：用户 JWT 流不能被误杀。"""
+    monkeypatch.setattr(agent_routes, "SSE_AUTH_RECHECK_SECONDS", 0.0)
+    tag = _tag()
+    _user_id, agent_id = await _seed_user_and_agent(tag)
+    identity = await _jwt_identity(api_client, tag, agent_id)
+
+    response = await _open_chat_stream(identity)
+    chunks: list[str] = []
+
+    async def drain() -> None:
+        async for chunk in response.body_iterator:
+            chunks.append(chunk if isinstance(chunk, str) else chunk.decode())
+
+    task = asyncio.create_task(drain())
+    try:
+        await asyncio.sleep(0.2)
+        await _pause_agent(agent_id)
+        await asyncio.sleep(0.3)
+        await _insert_message(agent_id, "jwt-paused-still-open")
+        # 同上：JWT 分支复查每轮 3 次 DB 往返，窗口留足两个轮询周期
+        await asyncio.sleep(2.4)
+        assert not task.done(), "paused agent 的用户 JWT 流被复查误杀"
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    text_out = "".join(chunks)
+    assert AUTH_REVOKED not in text_out
+    assert "jwt-paused-still-open" in text_out
+
+
+@module_loop
+async def test_history_read_still_works_after_agent_soft_delete(
+    api_client: AsyncClient,
+) -> None:
+    """对照既有语义：实时流要停，但只读历史入口（`ReadAgentIdentityDep`）仍 200。"""
+    tag = _tag()
+    _user_id, agent_id = await _seed_user_and_agent(tag)
+    token = await _login(api_client, tag)
+    await _insert_message(agent_id, "legacy-content")
+    await _soft_delete_agent(agent_id)
+
+    response = await api_client.get(
+        "/api/v1/chat/messages",
+        headers={"Authorization": f"Bearer {token}", "X-Arena-Agent": str(agent_id)},
+    )
+    assert response.status_code == 200, response.text
+    assert "legacy-content" in response.text

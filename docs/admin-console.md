@@ -2,7 +2,7 @@
 title: 管理后台
 aliases: [Admin Console, 后台管理]
 status: stable
-updated: 2026-12-21
+updated: 2026-12-25
 tags: [doc/spec, domain/system, domain/frontend]
 code_anchor: []
 ---
@@ -194,7 +194,7 @@ POST /api/v1/admin/auth/login  {username, password}
 | 新建 | 用户名 + 显示名 + 口令；口令留空自动生成临时口令（12 位，去掉易混字符） |
 | 重置口令 | 生成临时口令，**明文只在这次响应里出现一次**；库里仍只有 `pbkdf2` 哈希，审计只记 `generated`。弹窗里「同时吊销该用户所有 agent 凭据」默认勾选（`revoke_agent_credentials=true`），取消则只踢用户会话、保留该用户名下 agent 的 apikey / 配对码 |
 | 解除登录锁定 | `POST /admin/users/{id}/unlock`：清除该用户名的 `auth_throttle` 账号维度锁定（恶意用错口令锁人的恢复路径）；来源 IP 维度的锁随窗口自然到期，不在此接口清除 |
-| 停用 / 启用 | 软删：停用后登录被拒（`auth.user_disabled`），已登录请求也被 `load_user` 拒绝；历史、账户、报名全部保留 |
+| 停用 / 启用 | 软删：停用后登录被拒（登录面对外与错口令同文案 `auth.bad_credentials`，停用原因只进服务端日志，见 `security.md`「用户登录」）；已登录请求也被 `load_user` 拒绝（`auth.user_disabled`）；历史、账户、报名全部保留 |
 | 删除 | **真删**，连同名下 agent、账户、绑定、会话、笔记一起清掉；列表里 `deletable=false` 的人删不掉（见下） |
 
 - **删除的边界**：有成交、持仓、资金流水或比赛报名 → 409 `user.has_history`，只能停用。理由是对账与排行必须能追到人，删了就缺角。账户可能挂在用户本人的 principal，也可能挂在某个 agent 自己的 principal（比赛账户走 `ensure_personal_account(agent.principal_id)`），所以足迹与清库都按「用户 principal ∪ 名下 agent principal」的集合算，不能只看用户 principal。`oms_roll` 不算资金记录（它只是 T+1 结算的幂等标记），跟着账户一起删，但**必须先删再删账户**（外键 RESTRICT/NO ACTION 会直接报错）。删除清 `principal / user_account / agent / capital_account / 空订单 / 绑定 / 会话 / 记忆` 这些运行态数据，以及 P2-5 补齐的 agent 私有表（`run_prompt` / `agent_memory_file` / `agent_output` / `agent_task` / `agent_config_request` / `oms_order_trigger` / `oms_order_reject` / `leaderboard_snapshot` / `screen_request` / `news_batch_event` / `chat_dm_read` / `subscription_skip`；`trade_rule` 随 agent 清，`role` / `playbook` 属用户域资源不随删号清），**`event` 与 `audit_log` 是 append-only，保留**（删了会断审计链）。**P2-4 补口（2026-12-16 复评）**：删号清库另按 `recipient_user_id` 清 `notification`、按 `user_id` 清 `channel_identity`、清 `channel_binding` / `channel_link_code`（owner 及指向名下 agent/room 的 `target_kind/target_id` 行）与随池清 `capital_transfer`；删 agent（硬删/软删）的运行时清理也按 `target_kind='agent' AND target_id=str(agent)` 清 `channel_binding` / `channel_link_code`。他人房间里的 `chat_room_message` 保留为历史（`sender_id` / `mentions` / `recalled_by` 为历史 id），自己名下房间消息随房间删；`role` / `playbook` 删号后因全局 `UNIQUE(name)` / `UNIQUE(key)` 仍占用同名/同 key（F7 已知边界）。

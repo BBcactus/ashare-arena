@@ -21,6 +21,7 @@ from app.core.config import settings
 from app.identity.application.agents import (
     APIKEY_PREFIX,
     Authenticate,
+    agent_access_block_reason,
     apikey_identity_block,
     raise_agent_access_blocked,
 )
@@ -473,7 +474,10 @@ SSE_AUTH_RECHECK_SECONDS = 30.0
 async def identity_credentials_current(identity: AgentIdentity) -> str | None:
     """SSE 长连接复查：返回失效原因码（`None` = 仍有效）。
 
-    - 用户 JWT：`token_version` + 账号 active（与 `load_user` 同口径），失效 `auth.token_invalid`。
+    - 用户 JWT：`token_version` + 账号 active（与 `load_user` 同口径），失效 `auth.token_invalid`；
+      **并复查 agent 终态**（#344 同判据 `agent_access_block_reason`，deleted 优先，
+      `paused` 不拦）——管理员停用/软删 agent 后，已建立的用户侧流也必须收流，
+      不能只拦新建请求。只读历史入口（`ReadAgentIdentityDep`）不在此列，仍可读。
     - agent apikey：与 `Authenticate` 同一判据（共用 `apikey_identity_block`）——key 仍
       active、未过期、agent 未删除/停用（#343，deleted 优先）、owner 的
       `credential_version` 未变。**平台 agent（`owner_user_id IS NULL`）没有 owner 水位，
@@ -495,7 +499,12 @@ async def identity_credentials_current(identity: AgentIdentity) -> str | None:
         user = await repo.get_user_by_id(identity.auth_user_id)
         if user is None or not user.active or user.token_version != identity.auth_version:
             return "auth.token_invalid"
-    return None
+        # agent 终态复查与准入闸（`pick_owned_agent`→`raise_agent_access_blocked`）同判据：
+        # 建流时 agent 可用、流中被管理员停用/软删 → 下一次复查即收流（BF3）。
+        agent = await repo.get_agent(identity.agent.id)
+        if agent is None:
+            return "agent.deleted"
+        return agent_access_block_reason(agent)
 
 
 # ---------------------------------------------------------------- 双通道（owner / agent 共用）

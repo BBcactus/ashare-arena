@@ -11717,3 +11717,10 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 
 - 验证：前端 build / lint 通过、323 项前端测试通过；比赛与查询契约 195 项后端测试通过，覆盖模板 CRUD、版本冲突、恢复默认版本单调、权限、通知路由审计与真库重试去重。浏览器实测用户操作菜单、工具搜索及详情、模板预览、推送表单、390px 记录卡片；未向真实参赛者发送测试通知。专项 wire 检查无新增；全仓设计/分层脚本仍报告本次改动外的既有问题，未扩充 baseline。
 - 补充检查：14 项标签库存测试通过，三个新增审计动作均有中文标签；文档检查 0 error / 0 warning，diff 空白检查通过。默认日志单调检查比较 origin/develop 与 HEAD，当前基线落后远端 14 段日志，报告既有分支差异；本次仅追加日志。
+
+### 2026-12-25 · 鉴权面三条收口：MCP touch 延后 / 停用登录同码 / 用户 JWT 流复查 agent 终态（B 路线 BF1–BF3）
+
+- `/mcp` 的 `McpAuthMiddleware` 补上「鉴权副作用延后」不变量（item 158 P2-B 的 MCP 面对齐）：认证阶段在 `auth_result_cache()` 内只读校验，apikey `last_used_at` 改由共用的 `route_auth_precheck.wrap_send_with_auth_flush` 在首个 2xx/3xx 响应头交出后落库一次；有效 key 发畸形/被拒请求（4xx/5xx）不再留下凭证使用痕迹。REST 预检与 MCP 两条面共享同一判据实现，不再各写一份。
+- 停用账号登录面对外统一 `403 auth.bad_credentials`（用户侧 BF2）：此前「存在 + 口令正确 + 已停用」返回 `auth.user_disabled`「账号已停用」，与 `docs/security.md` 「失败统一、不暴露账号是否存在」的承诺相悖（VULN-05 枚举收敛留了道只有掌握口令才能触发的缝）；停用原因改记结构化日志（`login.refused reason=user_disabled`，用户登录失败按审计范围取舍不写 audit_log），`load_user` 对已登录会话仍报 `auth.user_disabled` 不变。管理员侧同口径：停用 + 正确口令改回与错口令同形 `401`，UUID 与 `reason=disabled` 只进 `admin.login.failed` 审计（新增 `_audit_linked(reason=…)` 内部属性）。锁定/限流计数行为未动。
+- 用户 JWT 建立的 SSE 流补 agent 终态复查（BF3，#344 的用户面补齐）：`identity_credentials_current` 的 JWT 分支在原「token_version + 账号 active」之上追加 `agent_access_block_reason`（deleted 优先，`paused` 不拦），管理员停用/软删 agent 后 `/chat/stream` 与 `/turns/{batch_id}/events` 在下一次 30s 复查推 `event: auth_revoked`（code=`agent.disabled`/`agent.deleted`）并收流；只读历史入口（`require_read_agent`）不受影响，「停用后还能看历史」语义保留。
+- 验证：新增/改写用例——`tests/test_mcp_touch_defer_db.py`（畸形 400 不 touch / initialize 200 恰好 touch 一次 / 无效 key 不 touch）、`tests/test_login_disabled_uniform_db.py`（未知用户 / 停用+错口令 / 停用+对口令 三者状态码与 `data.code`、文案全等且不发 token；active 对照照常 200）、`tests/test_sse_auth_recheck.py` 用户 JWT 组（停用→`agent.disabled`、软删→`agent.deleted`、paused 不误杀、turns 流同闸、软删后历史入口仍 200）、`tests/test_admin_auth.py` / `tests/test_user_auth.py` 停用断言改统一口径；红点注入（MCP 恢复立即 touch / 停用文案退回区分 / 去掉 agent 复查）分别对应变红。文档同步 `security.md`、`agent-bridge.md`、`admin-console.md`。
