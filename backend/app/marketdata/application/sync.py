@@ -16,6 +16,7 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from app.marketdata.domain import index_catalog
+from app.marketdata.domain.gap import LHB_DATA_POINT, PARTIAL_GAP_CODE, GapRecorderPort
 from app.marketdata.domain.models import (
     DtStock,
     IndexMetaRow,
@@ -290,14 +291,20 @@ class SyncLhb:
     记 `no_target_rows` warning 并保留既有行（P9 起两层对称）。
     """
 
-    def __init__(self, port: MarketSnapshotPort, repo: SyncRepository) -> None:
+    def __init__(
+        self,
+        port: MarketSnapshotPort,
+        repo: SyncRepository,
+        gap_recorder: GapRecorderPort | None = None,
+    ) -> None:
         self._port = port
         self._repo = repo
+        self._gap_recorder = gap_recorder
 
     async def execute(
         self, *, trade_date: date | None = None, skip_if_landed: bool = False
     ) -> ToolResult:
-        """`skip_if_landed`：该交易日已在库里就直接返回，不再爬东财。
+        """`skip_if_landed`：该交易日已**完整落库**就直接返回，不再爬东财。
 
         只给调度器的窗口轮询用（17:00–20:00 每 5 分钟一次）。手动 `sync_marketdata
         --what lhb` 不传这个开关，重跑仍然先删后插，能刷新上游订正。
@@ -307,11 +314,27 @@ class SyncLhb:
         if skip_if_landed and await self._repo.lhb_landed(target):
             return ok(
                 {"trade_date": target.isoformat(), "landed": True},
-                evidence="lhb_record 当天已有数据",
+                evidence="lhb_record 当天已有数据且无未收口的 partial 缺口",
                 as_of=ingested_at,
             )
+        # C 路线评审 F1：取数必须带「三报表是否翻页取尽」的元数据。优先走
+        # `get_lhb_batch`（东财适配器实现）；端口没有这个方法时**不能**默认完整——
+        # 保守按 partial 处理（不落「已完整落库」声明、fact 走可重试态），把契约
+        # 缺口显式暴露出来，而不是静默把未知当成功。
+        fetch_batch = getattr(self._port, "get_lhb_batch", None)
         try:
-            details: list[LhbDetail] = await self._port.get_lhb_detail(target)
+            if fetch_batch is None:
+                logger.warning(
+                    "lhb：取数端口 %s 未实现 get_lhb_batch（三报表完整性契约），"
+                    "本批按 partial 处理，不声明完整落库",
+                    type(self._port).__name__,
+                )
+                details: list[LhbDetail] = await self._port.get_lhb_detail(target)
+                partial_reports: tuple[str, ...] = ("contract_unknown",)
+            else:
+                batch = await fetch_batch(target)
+                details = list(batch.details)
+                partial_reports = tuple(batch.partial_reports)
         except DataUnavailable as exc:
             return missing(str(exc), evidence="东财 datacenter RPT_DAILYBILLBOARD_DETAILSNEW")
         if not details:
@@ -416,33 +439,103 @@ class SyncLhb:
                     for day, count in sorted(counts.items())
                 ),
             )
+        # 完整性收口（C 路线评审 F1）：只有「三报表都取尽」且「本批确实覆盖目标日」
+        # 才允许声明完整落库（resolve partial 缺口行）；否则保留/新记
+        # `market_data_gap`（data_point=lhb, code=partial）行，并在 fact 里写
+        # `skipped="fetch_failed"`——调度器既有 `_needs_another_round` 判据据此在
+        # 窗口内继续轮询补采，`lhb_landed` 也因这条缺口行不再放行跳过。已落库的
+        # 部分照留（下一轮整日替换覆盖），绝不静默把 partial 当成功。
+        complete = not partial_reports and bool(target_details)
+        if not complete:
+            logger.warning(
+                "lhb：%s 本批未完整落库（partial_reports=%s%s），已落库部分保留，"
+                "记 partial 缺口并允许窗口轮询继续补",
+                target.isoformat(),
+                list(partial_reports),
+                "" if target_details else "、且本批不含目标日明细",
+            )
+        await self._settle_partial_gap(
+            target,
+            complete=complete,
+            partial_reports=partial_reports,
+            ingested_at=ingested_at,
+        )
         await self._repo.commit()
+        fact: dict[str, Any] = {
+            "trade_date": target.isoformat(),
+            "records": records,
+            "seats": seats,
+            # fact 口径：`stats` / `orgs` / `market` / `primary_anomalies` 只统计
+            # 目标日；`records` / `seats` / `seats_empty` 是本批口径。
+            # `stats` = 个股统计行数、`orgs` = 营业部/席位统计行数，`market` = 本批
+            # 是否写出目标日全市场统计（1/0 标记，旧含义是营业部行数；0 = 本批未写，
+            # 其中 no_target_rows 分支里库里既有行仍保留）。目标日无明细时派生重写
+            # 被跳过（P9 守卫），三个字段均为 0、库里既有派生行保留。
+            "stats": len(stats),
+            "market": 1 if market is not None else 0,
+            "orgs": len(orgs),
+            # P9 可见性（审计/排障用，不改变写入与派生结果）：`primary_anomalies`
+            # = 目标日 is_primary 条数不为 1 的票（键为归一 code）→ 条数。
+            # 空对象在正常路径 = 全部正常；`no_target_rows` 跳过分支 = 未经校验
+            # （本批没有目标日明细），消费方不要读成「全部正常」。`seats_empty`
+            # = 本批明细非空但未写入任何席位行的 0/1 标记（成因不区分：报表为空 /
+            # 席位缺名 / TRADE_ID 归属不上）。见 docs/mcp-tools.md §9.5。
+            "primary_anomalies": primary_anomalies,
+            "seats_empty": 1 if seats_empty else 0,
+            # F1 起：`partial_reports` = 未取尽的报表名（空数组 = 完整）；
+            # 不完整时另带 `skipped="fetch_failed"`（调度器窗口内续跑判据）。
+            "partial_reports": list(partial_reports),
+        }
+        if not complete:
+            fact["skipped"] = "fetch_failed"
         return ok(
-            {
-                "trade_date": target.isoformat(),
-                "records": records,
-                "seats": seats,
-                # fact 口径：`stats` / `orgs` / `market` / `primary_anomalies` 只统计
-                # 目标日；`records` / `seats` / `seats_empty` 是本批口径。
-                # `stats` = 个股统计行数、`orgs` = 营业部/席位统计行数，`market` = 本批
-                # 是否写出目标日全市场统计（1/0 标记，旧含义是营业部行数；0 = 本批未写，
-                # 其中 no_target_rows 分支里库里既有行仍保留）。目标日无明细时派生重写
-                # 被跳过（P9 守卫），三个字段均为 0、库里既有派生行保留。
-                "stats": len(stats),
-                "market": 1 if market is not None else 0,
-                "orgs": len(orgs),
-                # P9 可见性（审计/排障用，不改变写入与派生结果）：`primary_anomalies`
-                # = 目标日 is_primary 条数不为 1 的票（键为归一 code）→ 条数。
-                # 空对象在正常路径 = 全部正常；`no_target_rows` 跳过分支 = 未经校验
-                # （本批没有目标日明细），消费方不要读成「全部正常」。`seats_empty`
-                # = 本批明细非空但未写入任何席位行的 0/1 标记（成因不区分：报表为空 /
-                # 席位缺名 / TRADE_ID 归属不上）。见 docs/mcp-tools.md §9.5。
-                "primary_anomalies": primary_anomalies,
-                "seats_empty": 1 if seats_empty else 0,
-            },
+            fact,
             evidence=f"东财 datacenter 龙虎榜 3 报表；source={current_source() or 'eastmoney'}",
             as_of=ingested_at,
         )
+
+    async def _settle_partial_gap(
+        self,
+        target: date,
+        *,
+        complete: bool,
+        partial_reports: tuple[str, ...],
+        ingested_at: datetime,
+    ) -> None:
+        """把当天 lhb 的 partial 缺口行收口：完整→resolve，不完整→record。
+
+        这行 `market_data_gap`（data_point=lhb, code=partial）是「当天已落库 ≠
+        当天完整落库」的持久事实源：`SqlSyncRepository.lhb_landed` 与评分侧
+        「已发布」判据都读它（见 docs/collection-schedule.md 龙虎榜窗口轮询）。
+        缺口记录失败不拦采集主流程（记录器本身也是容错设计），只在日志点名；
+        未配置记录器时仅 fact 的 skipped 态能撑住窗口内补采，跨进程的完整性
+        判定退化为「有行即 landed」（旧行为），生产装配（sync_runner）必须注入。
+        """
+        if self._gap_recorder is None:
+            return
+        try:
+            if complete:
+                await self._gap_recorder.resolve(
+                    trade_date=target,
+                    data_point=LHB_DATA_POINT,
+                    code=PARTIAL_GAP_CODE,
+                    now=ingested_at,
+                )
+            else:
+                await self._gap_recorder.record(
+                    trade_date=target,
+                    data_point=LHB_DATA_POINT,
+                    error_type="insufficient_rows",
+                    code=PARTIAL_GAP_CODE,
+                    detail={
+                        "partial_reports": list(partial_reports),
+                        "served_from": "scheduled_sync",
+                        "note": "三报表未全部翻页取尽，已落库部分保留、等窗口轮询继续补",
+                    },
+                    now=ingested_at,
+                )
+        except Exception:
+            logger.warning("lhb：%s partial 缺口收口失败", target, exc_info=True)
 
 
 class SyncSectorFlowHistory:

@@ -9,7 +9,7 @@ import logging
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import delete, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.marketdata.domain.gap import GAP_ERROR_TYPES
@@ -155,6 +155,32 @@ class SqlGapRecorder:
                 exc_info=True,
             )
             return 0
+
+    async def has_open(
+        self,
+        *,
+        trade_date: date,
+        data_point: str,
+        code: str = "",
+    ) -> bool:
+        """该数据点当天是否有未解决缺口行（只读，不加锁、不改行）。
+
+        查询失败返回 False 会放行「已完整」误判，与 `record` 的容错方向相反——
+        这里宁可抛错让调用方按「未知」保守处理：窗口轮询/落库判定拿不准时必须
+        继续补采，而不是静默当完成（`SyncLhb` / `CollectAuction` 捕获后按未完成走）。
+        """
+        async with self._scope() as session:
+            found = await session.execute(
+                select(MarketDataGap.id)
+                .where(
+                    MarketDataGap.trade_date == trade_date,
+                    MarketDataGap.data_point == data_point,
+                    MarketDataGap.code == code,
+                    MarketDataGap.resolved_at.is_(None),
+                )
+                .limit(1)
+            )
+            return found.first() is not None
 
     async def purge(
         self, *, retention_days: int = 30, now: datetime | None = None

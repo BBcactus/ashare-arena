@@ -30,6 +30,7 @@ from app.marketdata.domain.models import (
     FlowTick,
     IndexQuote,
     Kline,
+    LhbBatch,
     LhbDetail,
     LhbSeat,
     LiveScreenQuote,
@@ -110,6 +111,11 @@ _POOL_LABELS = {"zt": "涨停池", "zb": "炸板池", "dt": "跌停池"}
 POOL_PAGE_SIZE = 500
 # 兜底上限：单日 A 股全部标的也不过 5000 出头，20 页足够；只防上游 `tc` 乱跳导致死循环。
 POOL_MAX_PAGES = 20
+# 龙虎榜 datacenter 报表分页（C 路线评审 F1）：明细单日可 >500 行、席位报表每条记录
+# 最多 10 行，写死第一页会静默截断。上限取 40 页 = 2 万行/报表，远超单日实际量，
+# 只防上游 `count` 乱跳；触顶仍未取尽由 `_lhb_rows` 显式记 partial，不当完整。
+LHB_PAGE_SIZE = 500
+LHB_MAX_PAGES = 40
 
 QUOTE_FIELDS = "f43,f44,f45,f46,f47,f48,f57,f58,f59,f60,f86,f169,f170"
 # ulist.np/get 的字段编号与 stock/get 不同：f2 现价 / f3 涨跌幅% / f12 代码 /
@@ -1709,34 +1715,78 @@ class EastmoneyAdapter:
         return list(merged.values())
 
     async def get_lhb_detail(self, trade_date: date) -> list[LhbDetail]:
-        """龙虎榜明细 + 买卖前五席位（3 张报表：明细 / 买入席位 / 卖出席位）。"""
+        """龙虎榜明细 + 买卖前五席位（3 张报表：明细 / 买入席位 / 卖出席位）。
+
+        读侧兼容入口：只返回明细列表，**不带完整性元数据**。需要判定「本批是否
+        三报表取尽」的采集链路（`SyncLhb`）必须用 `get_lhb_batch`。
+        """
+        batch = await self.get_lhb_batch(trade_date)
+        return list(batch.details)
+
+    async def get_lhb_batch(self, trade_date: date) -> LhbBatch:
         return await self._cache.get_or_set(
             f"lhb_detail:{trade_date.isoformat()}",
             self._snapshot_ttl,
-            lambda: self._fetch_lhb_detail(trade_date),
+            lambda: self._fetch_lhb_batch(trade_date),
         )
 
-    async def _lhb_rows(self, report: str, trade_date: date, columns: str) -> list[dict]:
-        payload = await self._get_json(
-            f"{self._datacenter}/api/data/v1/get",
-            {
-                "reportName": report,
-                "columns": columns,
-                "filter": f"(TRADE_DATE='{trade_date.isoformat()}')",
-                "pageNumber": "1",
-                "pageSize": "500",
-                "source": "WEB",
-                "client": "WEB",
-            },
-            endpoint=f"datacenter/{report}",
-        )
-        result = (payload or {}).get("result")
-        if result is None:
-            return []
-        return result.get("data") or []
+    async def _lhb_rows(self, report: str, trade_date: date, columns: str) -> tuple[list[dict], bool]:
+        """按上游 `result.count` 翻页取尽一张报表，返回 `(rows, exhausted)`。
 
-    async def _fetch_lhb_detail(self, trade_date: date) -> list[LhbDetail]:
-        detail_rows = await self._lhb_rows(
+        为什么必须翻页（C 路线评审 F1）：单日明细或席位报表行数可以超过一页 500
+        （席位报表每条榜单记录最多 10 行，100+ 条记录就会越界）。旧实现写死
+        `pageNumber="1"`，首轮只落第一页，配合「当天已有任一行即 landed」的窗口
+        轮询，后续页永久缺失。口径对齐 `_fetch_pool_items`（item 265）：用上游
+        返回的总数自校验，安静少给也算不完整。`exhausted=False` 表示未取尽
+        （后续页拉取失败、或达到 `LHB_MAX_PAGES` 上限仍有剩余），调用方必须按
+        partial 处理，不得把已取到的行当完整批次落库。
+        """
+        rows: list[dict] = []
+        total: int | None = None
+        for page in range(1, LHB_MAX_PAGES + 1):
+            payload = await self._get_json(
+                f"{self._datacenter}/api/data/v1/get",
+                {
+                    "reportName": report,
+                    "columns": columns,
+                    "filter": f"(TRADE_DATE='{trade_date.isoformat()}')",
+                    "pageNumber": str(page),
+                    "pageSize": str(LHB_PAGE_SIZE),
+                    "source": "WEB",
+                    "client": "WEB",
+                },
+                endpoint=f"datacenter/{report}",
+            )
+            result = (payload or {}).get("result")
+            if result is None:
+                if page == 1:
+                    return [], True  # 未公布/无数据：空且「取尽」，由调用方判语义
+                # 后续页返回空 result：上游分页状态异常，剩余行数不明——按未取尽。
+                logger.warning(
+                    "lhb 报表 %s %s 第 %s 页返回 result=null，按未取尽处理",
+                    report, trade_date, page,
+                )
+                return rows, False
+            data = list(result.get("data") or [])
+            rows.extend(data)
+            if total is None:
+                total = _int(result.get("count"))
+            if total is not None:
+                if len(rows) >= total:
+                    return rows, True
+            elif not data or len(data) < LHB_PAGE_SIZE:
+                # 上游没给 count：短页即视为末页（与 `_fetch_pool_items` 同兜底）。
+                return rows, True
+            await asyncio.sleep(0.2)
+        # 翻页上限仍有剩余：显式 partial（不静默当完整）。
+        logger.warning(
+            "lhb 报表 %s %s 触到翻页上限 %s（已取 %s 行，total=%s），按未取尽处理",
+            report, trade_date, LHB_MAX_PAGES, len(rows), total,
+        )
+        return rows, False
+
+    async def _fetch_lhb_batch(self, trade_date: date) -> LhbBatch:
+        detail_rows, detail_ok = await self._lhb_rows(
             "RPT_DAILYBILLBOARD_DETAILSNEW",
             trade_date,
             (
@@ -1751,11 +1801,28 @@ class EastmoneyAdapter:
             "TRADE_ID,SECURITY_CODE,OPERATEDEPT_CODE,OPERATEDEPT_NAME,BUY,SELL,NET,"
             "TOTAL_BUYRIO,RISE_PROBABILITY_3DAY"
         )
-        buy_rows = await self._lhb_rows(
-            "RPT_BILLBOARD_DAILYDETAILSBUY", trade_date, seat_columns
-        )
-        sell_rows = await self._lhb_rows(
-            "RPT_BILLBOARD_DAILYDETAILSSELL", trade_date, seat_columns
+        # 席位报表取失败不再连坐整批（旧语义抛穿 `SyncLhb`、明细一行不落）：
+        # 已取到的明细照写，该报表记入 `partial_reports`——窗口轮询必须继续补。
+        try:
+            buy_rows, buy_ok = await self._lhb_rows(
+                "RPT_BILLBOARD_DAILYDETAILSBUY", trade_date, seat_columns
+            )
+        except DataUnavailable:
+            buy_rows, buy_ok = [], False
+        try:
+            sell_rows, sell_ok = await self._lhb_rows(
+                "RPT_BILLBOARD_DAILYDETAILSSELL", trade_date, seat_columns
+            )
+        except DataUnavailable:
+            sell_rows, sell_ok = [], False
+        partial_reports = tuple(
+            name
+            for name, ok in (
+                ("RPT_DAILYBILLBOARD_DETAILSNEW", detail_ok),
+                ("RPT_BILLBOARD_DAILYDETAILSBUY", buy_ok),
+                ("RPT_BILLBOARD_DAILYDETAILSSELL", sell_ok),
+            )
+            if not ok
         )
         # 前提（P8 复审登记，P9 加可见性）：席位行缺失（席位报表为空 / 未发布、席位
         # 缺名被丢弃、TRADE_ID 归属不上）时按「这些记录没有席位」处理，明细照写、不记
@@ -1799,7 +1866,16 @@ class EastmoneyAdapter:
             if prev is None or abs(item.net_buy) > abs(prev.net_buy):
                 best[item.code] = item
         primary_ids = {item.trade_id for item in best.values()}
-        return [replace(item, is_primary=item.trade_id in primary_ids) for item in items]
+        return LhbBatch(
+            details=tuple(
+                replace(item, is_primary=item.trade_id in primary_ids) for item in items
+            ),
+            partial_reports=partial_reports,
+        )
+
+    async def _fetch_lhb_detail(self, trade_date: date) -> list[LhbDetail]:
+        batch = await self._fetch_lhb_batch(trade_date)
+        return list(batch.details)
 
     @staticmethod
     def _parse_lhb_seat(row: dict[str, Any], *, side: str) -> LhbSeat:

@@ -1,0 +1,191 @@
+"""东财龙虎榜三报表翻页取尽与完整性元数据（C 路线评审 F1）。
+
+背景（评审定级 P1）：旧 `_lhb_rows` 写死 `pageNumber="1"`、`pageSize="500"`，单日
+明细/席位报表行数越界时只落第一页，配合「当天有任一行即 landed」的窗口轮询，
+后续页永久缺失；评分侧再把缺失股票当「已发布未上榜」真 0。
+
+修法口径：`_lhb_rows` 按上游 `result.count` 翻页取尽（有界 `LHB_MAX_PAGES`，
+触顶仍未取尽 = 未取尽）；`_fetch_lhb_batch` 汇总三报表的未取尽名单到
+`LhbBatch.partial_reports`；席位报表整报失败不再连坐明细。这里用桩替掉
+`_get_json` 断言四件事：
+1. count > 单页容量时按 pageNumber 逐页取到 total 为止（注入退回单页必红）；
+2. 首页成功、第 2 页失败 → 已取行保留、该报表记入 partial_reports；
+3. 触到翻页上限 → partial_reports 点名、不静默当完整；
+4. `get_lhb_detail` 的列表语义与「未公布抛 DataUnavailable」回归不变。
+"""
+
+from __future__ import annotations
+
+from datetime import date
+from typing import Any
+
+import httpx
+import pytest
+
+from app.marketdata.infrastructure.eastmoney import (
+    LHB_PAGE_SIZE,
+    EastmoneyAdapter,
+)
+from app.shared.kernel.errors import DataUnavailable
+
+TRADE_DATE = date(2026, 11, 25)
+DETAIL_REPORT = "RPT_DAILYBILLBOARD_DETAILSNEW"
+BUY_REPORT = "RPT_BILLBOARD_DAILYDETAILSBUY"
+SELL_REPORT = "RPT_BILLBOARD_DAILYDETAILSSELL"
+
+
+def _detail_row(seq: int) -> dict[str, Any]:
+    return {
+        "TRADE_ID": f"T{seq}",
+        "TRADE_MARKET": "上交所主板A股",
+        "SECURITY_CODE": f"6{seq:05d}",
+        "SECURITY_NAME_ABBR": f"股票{seq}",
+        "CLOSE_PRICE": 10.0,
+        "CHANGE_RATE": 5.0,
+        "TURNOVERRATE": 1.2,
+        "ACCUM_AMOUNT": 1_000_000,
+        "BILLBOARD_NET_AMT": 100_000,
+        "BILLBOARD_BUY_AMT": 500_000,
+        "BILLBOARD_SELL_AMT": 400_000,
+        "EXPLANATION": "日涨幅偏离值达7%",
+        "SECURITY_TYPE_CODE": "058001001",
+    }
+
+
+def _seat_row(trade_id: str, name: str) -> dict[str, Any]:
+    return {
+        "TRADE_ID": trade_id,
+        "SECURITY_CODE": "600000",
+        "OPERATEDEPT_CODE": f"D{name}",
+        "OPERATEDEPT_NAME": name,
+        "BUY": 1000,
+        "SELL": 0,
+        "NET": 1000,
+    }
+
+
+class _Stub:
+    """按 (报表, 页码) 编排返回的 `_get_json` 桩；`None` 页 = 抛 DataUnavailable。"""
+
+    def __init__(self) -> None:
+        self.pages: dict[tuple[str, int], list[dict] | None] = {}
+        self.counts: dict[str, int] = {}
+        self.calls: list[tuple[str, int]] = []
+
+    def serve(self, report: str, page: int, rows: list[dict] | None) -> None:
+        self.pages[(report, page)] = rows
+
+    def total(self, report: str, count: int) -> None:
+        self.counts[report] = count
+
+    def adapter(self) -> EastmoneyAdapter:
+        adapter = EastmoneyAdapter(httpx.AsyncClient(), install_edge=False)
+
+        async def fake_get_json(
+            url: str, params: dict[str, str], *, endpoint: str
+        ) -> dict[str, Any]:
+            report = params["reportName"]
+            page = int(params["pageNumber"])
+            self.calls.append((report, page))
+            rows = self.pages.get((report, page), [])
+            if rows is None:
+                raise DataUnavailable(f"stub fail {report} page {page}")
+            return {
+                "result": {
+                    "count": self.counts.get(report, len(rows)),
+                    "data": rows,
+                }
+            }
+
+        adapter._get_json = fake_get_json  # type: ignore[method-assign]
+        return adapter
+
+
+async def test_detail_pages_beyond_one_page_are_all_collected() -> None:
+    """count=500+23：明细报表必须翻到第 2 页取满 total（退回单页 → 本用例红）。"""
+    stub = _Stub()
+    first = [_detail_row(i) for i in range(LHB_PAGE_SIZE)]
+    second = [_detail_row(LHB_PAGE_SIZE + i) for i in range(23)]
+    stub.serve(DETAIL_REPORT, 1, first)
+    stub.serve(DETAIL_REPORT, 2, second)
+    stub.total(DETAIL_REPORT, LHB_PAGE_SIZE + 23)
+    stub.serve(BUY_REPORT, 1, [_seat_row("T0", "买一席位")])
+    stub.total(BUY_REPORT, 1)
+    stub.serve(SELL_REPORT, 1, [_seat_row("T0", "卖一席位")])
+    stub.total(SELL_REPORT, 1)
+
+    batch = await stub.adapter()._fetch_lhb_batch(TRADE_DATE)
+
+    detail_calls = [page for report, page in stub.calls if report == DETAIL_REPORT]
+    assert detail_calls == [1, 2]
+    assert len(batch.details) == LHB_PAGE_SIZE + 23
+    assert batch.complete, batch.partial_reports
+
+
+async def test_seat_report_second_page_failure_marks_partial_not_raise() -> None:
+    """首页成功、第 2 页失败：明细/其余报表照落，该报表记 partial（不连坐、不静默）。"""
+    stub = _Stub()
+    stub.serve(DETAIL_REPORT, 1, [_detail_row(1)])
+    stub.total(DETAIL_REPORT, 1)
+    stub.serve(BUY_REPORT, 1, [_seat_row("T1", f"买{i}席位") for i in range(LHB_PAGE_SIZE)])
+    stub.total(BUY_REPORT, LHB_PAGE_SIZE + 10)
+    stub.serve(BUY_REPORT, 2, None)  # 第 2 页炸
+    stub.serve(SELL_REPORT, 1, [])
+    stub.total(SELL_REPORT, 0)
+
+    batch = await stub.adapter()._fetch_lhb_batch(TRADE_DATE)
+
+    assert len(batch.details) == 1
+    assert batch.partial_reports == (BUY_REPORT,)
+    assert not batch.complete
+
+
+async def test_page_cap_hit_marks_partial(monkeypatch: pytest.MonkeyPatch) -> None:
+    """上游 total 超翻页上限：取满上限页后显式 partial，不死循环。
+
+    上限 monkeypatch 成 3 页只为把测试耗时压住（真实 `_lhb_rows` 页间有 0.2s 限速），
+    判据本身与常量取值无关。
+    """
+    monkeypatch.setattr("app.marketdata.infrastructure.eastmoney.LHB_MAX_PAGES", 3)
+    stub = _Stub()
+    full = [_detail_row(i) for i in range(LHB_PAGE_SIZE)]
+    for page in range(1, 6):
+        stub.serve(DETAIL_REPORT, page, full)
+    stub.total(DETAIL_REPORT, LHB_PAGE_SIZE * 5)
+    stub.serve(BUY_REPORT, 1, [])
+    stub.serve(SELL_REPORT, 1, [])
+
+    batch = await stub.adapter()._fetch_lhb_batch(TRADE_DATE)
+
+    assert (DETAIL_REPORT, 3) in stub.calls
+    assert (DETAIL_REPORT, 4) not in stub.calls
+    assert batch.partial_reports == (DETAIL_REPORT,)
+
+
+async def test_seat_report_total_failure_is_partial_not_fatal() -> None:
+    """席位报表整报失败（首页即炸）：明细照落、席位报缺，两份席位报表记 partial。"""
+    stub = _Stub()
+    stub.serve(DETAIL_REPORT, 1, [_detail_row(7)])
+    stub.total(DETAIL_REPORT, 1)
+    stub.serve(BUY_REPORT, 1, None)
+    stub.serve(SELL_REPORT, 1, None)
+
+    batch = await stub.adapter()._fetch_lhb_batch(TRADE_DATE)
+
+    assert len(batch.details) == 1
+    assert set(batch.partial_reports) == {BUY_REPORT, SELL_REPORT}
+
+
+async def test_unpublished_day_still_raises_and_list_entry_preserved() -> None:
+    """回归：三报表皆空仍抛 DataUnavailable（「未公布」语义不变）；
+    `get_lhb_detail` 继续返回 list（读侧形状不破坏）。"""
+    stub = _Stub()
+    adapter = stub.adapter()
+    with pytest.raises(DataUnavailable):
+        await adapter.get_lhb_detail(TRADE_DATE)
+
+    stub2 = _Stub()
+    stub2.serve(DETAIL_REPORT, 1, [_detail_row(2)])
+    stub2.total(DETAIL_REPORT, 1)
+    details = await stub2.adapter().get_lhb_detail(TRADE_DATE)
+    assert isinstance(details, list) and len(details) == 1

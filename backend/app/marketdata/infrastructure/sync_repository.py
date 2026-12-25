@@ -38,6 +38,7 @@ from app.marketdata.application.sector_flow_local import (
     is_dynamic_board,
     share_crowd,
 )
+from app.marketdata.domain.gap import LHB_DATA_POINT, PARTIAL_GAP_CODE
 from app.marketdata.domain.models import (
     AuctionFrame,
     AuctionTick,
@@ -90,6 +91,7 @@ from app.marketdata.infrastructure.models import (
     LhbSeatStats,
     LhbStockStat,
     MarginTradeDaily,
+    MarketDataGap,
     MarketIntraday,
     News,
     OverseasKline,
@@ -1277,17 +1279,36 @@ class SqlSyncRepository:
         return int(result.rowcount or 0)
 
     async def lhb_landed(self, trade_date: date) -> bool:
-        """该交易日是否已有榜单行（只读一次存在性，不拉全表）。
+        """该交易日是否已**完整落库**（只读存在性 + partial 缺口收口，不拉全表）。
 
-        调度器窗口轮询用它判断「今天已经落过库就停」——手动 CLI 补过、历史回补过
+        调度器窗口轮询用它判断「今天已经完整落过库就停」——手动 CLI 补过、历史回补过
         的日期也算，避免 17:00–20:00 每 5 分钟重复爬东财。
+
+        C 路线评审 F1 改口径：**有行 ≠ 完整**。判定 = 当天有 `lhb_record` 行 **且**
+        没有未收口的 partial 缺口行（`market_data_gap` data_point=lhb, code=partial）。
+        partial 行由 `SyncLhb` 在「三报表未全部取尽」时写入、在完整批次落库时 resolve；
+        没有它，首轮只落部分页的日子会永远被跳过、缺行静默成永久缺口。
         """
         stmt = (
             select(LhbRecord.trade_date)
             .where(LhbRecord.trade_date == trade_date)
             .limit(1)
         )
-        return (await self._session.execute(stmt)).first() is not None
+        if (await self._session.execute(stmt)).first() is None:
+            return False
+        open_partial = (
+            await self._session.execute(
+                select(MarketDataGap.id)
+                .where(
+                    MarketDataGap.trade_date == trade_date,
+                    MarketDataGap.data_point == LHB_DATA_POINT,
+                    MarketDataGap.code == PARTIAL_GAP_CODE,
+                    MarketDataGap.resolved_at.is_(None),
+                )
+                .limit(1)
+            )
+        ).first()
+        return open_partial is None
 
     async def replace_lhb(
         self,

@@ -4,13 +4,14 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Any
 
-from sqlalchemy import Boolean, Date, Integer, column, delete, func, select, table
+from sqlalchemy import Boolean, Date, Integer, column, delete, func, literal_column, select, table
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analysis.application.scoring import LHB_BACKFILL_ANCHOR_TIME, CandidateSource
 from app.analysis.domain.scoring import is_scoring_concept
 from app.analysis.infrastructure.models import CandidateRow
+from app.marketdata.domain.gap import LHB_DATA_POINT, PARTIAL_GAP_CODE
 from app.shared.infra.columns import AMOUNT, RATIO, TEXT, TZ
 from app.shared.kernel.time import combine_cn, to_cn
 
@@ -85,6 +86,49 @@ _LHB_RECORD = table(
     # 补扫窗口的新鲜度判据（`SqlLhbBackfillRepository`）：primary 行的入库时刻。
     column("ingested_at", TZ),
 )
+# 采集缺口表（跨域只读投影）：LHB 的 partial 收口行挂在这（data_point=lhb,
+# code=partial）。评分/补扫的「已发布」判据必须与采集侧 `lhb_landed` 读同一事实源
+# ——只看 primary 行存在会把「部分落库」误判成「完整发布」（C 路线评审 F1）。
+_MARKET_DATA_GAP = table(
+    "market_data_gap",
+    column("trade_date", Date),
+    column("data_point", TEXT),
+    column("code", TEXT),
+    column("resolved_at", TZ),
+)
+
+
+def _lhb_partial_open_exists():
+    """相关 EXISTS：`_LHB_RECORD` 所在行当日有未收口的 lhb partial 缺口行。"""
+    return (
+        select(literal_column("1"))
+        .select_from(_MARKET_DATA_GAP)
+        .where(
+            _MARKET_DATA_GAP.c.trade_date == _LHB_RECORD.c.trade_date,
+            _MARKET_DATA_GAP.c.data_point == LHB_DATA_POINT,
+            _MARKET_DATA_GAP.c.code == PARTIAL_GAP_CODE,
+            _MARKET_DATA_GAP.c.resolved_at.is_(None),
+        )
+        .correlate(_LHB_RECORD)
+        .exists()
+    )
+
+
+async def _lhb_partial_open(session: AsyncSession, trade_date: date) -> bool:
+    """该交易日是否有未收口的 lhb partial 缺口行（只读探测，口径见 `domain/gap.py`）。"""
+    found = await session.execute(
+        select(_MARKET_DATA_GAP.c.trade_date)
+        .where(
+            _MARKET_DATA_GAP.c.trade_date == trade_date,
+            _MARKET_DATA_GAP.c.data_point == LHB_DATA_POINT,
+            _MARKET_DATA_GAP.c.code == PARTIAL_GAP_CODE,
+            _MARKET_DATA_GAP.c.resolved_at.is_(None),
+        )
+        .limit(1)
+    )
+    return found.first() is not None
+
+
 _SECTOR_MEMBER = table(
     "sector_member",
     column("board_code", TEXT),
@@ -213,14 +257,16 @@ class SqlCandidateSource:
                 )
             ).all()
         }
-        # 「当日榜单是否已发布」：一条 primary 记录都没有 = 还没落库（采集窗口 17:00–20:00）。
-        # 必须与「已发布但该票未上榜」分开传给评分（score_lhb 三态），否则 15:35 的
-        # 「还没落库」会被写成「没上榜所以 0 分」的无声 0（违反「缺数据不当 0」）。
-        # **假设当日一次整日落库**：采集侧 `_lhb_rows` 只取 pageSize=500 第一页、不读上游
-        # total / 不翻页（eastmoney.py），上游若分次发布或单日明细 >500 行，这里会把
-        # 「部分落库」误判成「已完整发布」，缺的票按未上榜记真 0。采集侧完整性缺口登记在
-        # docs/roadmap.md（P17 已知限制），本片不改采集链路。
-        lhb_published = bool(lhb_records)
+        # 「当日榜单是否已完整发布」：存在 primary 记录 **且** 没有未收口的 partial
+        # 缺口行。必须与「已发布但该票未上榜」分开传给评分（score_lhb 三态），否则
+        # 15:35 的「还没落库」会被写成「没上榜所以 0 分」的无声 0（违反「缺数据不当
+        # 0」）。partial 判据消费采集侧 `SyncLhb` 写入的 `market_data_gap`
+        # （data_point=lhb, code=partial）行——三报表未全部翻页取尽的那批不算完整，
+        # 缺的票按未发布给 null，不按未上榜给真 0（C 路线评审 F1；旧注释里
+        # 「采集只取第一页、本片不改采集链路」的已知限制已随采集侧翻页修复关闭）。
+        lhb_published = bool(lhb_records) and not await _lhb_partial_open(
+            self._session, trade_date
+        )
 
         rows: list[dict[str, Any]] = []
         sector_counts: dict[str, int] = {}
@@ -366,25 +412,30 @@ class SqlLhbBackfillRepository:
     跨域只读 ``lhb_record`` / ``sector_member_snapshot*`` 走本文件顶部的 `table()` 投影
     （不 import marketdata ORM）；``candidates`` 是本域表，直接用 ``CandidateRow``。
 
-    「已发布」与评分侧同一判据——**存在 primary 行**：`lhb_primary_published_at`
-    只看 ``is_primary=true``，某日只剩非 primary 行时返回 None（未发布），补扫不会
-    拿「任意行 landed」把它重写成未发布态。
+    「已发布」与评分侧同一判据——**存在 primary 行且无未收口 partial 缺口行**：
+    `lhb_primary_published_at` 只看 ``is_primary=true`` 并排除当日仍有
+    `market_data_gap`（data_point=lhb, code=partial）未收口行的日期，某日只剩非
+    primary 行或只落了一半报表时返回 None（未发布），补扫不会拿「任意行 landed /
+    部分页 landed」把它重写成未发布态（C 路线评审 F1）。
     """
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
     async def recent_lhb_dates(self, *, before: date, limit: int) -> list[date]:
-        """最近 limit 个**已发布**（存在 primary 行）的 LHB 交易日，严格早于 before、倒序。
+        """最近 limit 个**已完整发布**（存在 primary 行、无未收口 partial 缺口）的
+        LHB 交易日，严格早于 before、倒序。
 
         只数已发布日：只有非 primary 行的日期不占窗口位（评分侧同样不认它已发布），
-        否则它会挤掉一个真实交易日、却在补扫时以 ``unpublished`` 空转。
+        部分落库（partial 缺口未收口）的日期同样不占——否则它会挤掉一个真实交易日、
+        却在补扫时以 ``unpublished`` 空转。
         """
         stmt = (
             select(_LHB_RECORD.c.trade_date)
             .where(
                 _LHB_RECORD.c.trade_date < before,
                 _LHB_RECORD.c.is_primary.is_(True),
+                ~_lhb_partial_open_exists(),
             )
             .distinct()
             .order_by(_LHB_RECORD.c.trade_date.desc())
@@ -393,11 +444,15 @@ class SqlLhbBackfillRepository:
         return list((await self._session.execute(stmt)).scalars().all())
 
     async def lhb_primary_published_at(self, trade_date: date) -> datetime | None:
-        """该日榜单发布时刻 = primary 记录 ``max(ingested_at)``；None = 未发布。
+        """该日榜单发布时刻 = primary 记录 ``max(ingested_at)``；None = 未发布/不完整。
 
         用 primary 行的最晚入库时刻做新鲜度基线：评分只读 primary 行，非 primary
-        行晚到不会改变分数，不应触发重算。
+        行晚到不会改变分数，不应触发重算。当日仍有未收口的 lhb partial 缺口行时
+        按「未完整发布」返回 None——部分页落库不配触发覆盖重算（与 ``recent_lhb_dates``、
+        评分侧 ``lhb_published`` 同一判据）。
         """
+        if await _lhb_partial_open(self._session, trade_date):
+            return None
         return await self._session.scalar(
             select(func.max(_LHB_RECORD.c.ingested_at)).where(
                 _LHB_RECORD.c.trade_date == trade_date,

@@ -36,11 +36,13 @@ from decimal import Decimal
 from typing import Any, ClassVar
 
 from app.marketdata.domain.models import (
+    AuctionFetch,
     AuctionTick,
     Depth,
     DragonTiger,
     DtStock,
     Kline,
+    LhbBatch,
     LhbDetail,
     News,
     NewsItem,
@@ -338,6 +340,14 @@ class TemplateAdapter:
         """
         raise _todo("get_lhb_detail")
 
+    async def get_lhb_batch(self, trade_date: date) -> LhbBatch:
+        """龙虎榜批量取数（带三报表完整性元数据，采集链路入口）。
+
+        返回：`LhbBatch`；`partial_reports` 收录未取尽的报表名，空 = 完整。
+        口径：`SyncLhb` 用它区分「已落库」与「完整落库」，partial 不得声明 landed。
+        """
+        raise _todo("get_lhb_batch")
+
     async def get_sector_flow(self, kind: str = "industry") -> list[SectorFlow]:
         """板块资金流（行业/概念）。
 
@@ -502,7 +512,7 @@ class TemplateAdapter:
         raise _todo("list_sector_flow_latest")
 
     async def lhb_landed(self, trade_date: date) -> bool:
-        """该交易日是否已有龙虎榜（采集窗口 17:00–20:00 轮询据此停手）。"""
+        """该交易日是否已**完整**落库龙虎榜（有行且无未收口 partial 缺口；窗口轮询据此停手）。"""
         raise _todo("lhb_landed")
 
     async def has_trade_data(self, data_point: str, trade_date: date) -> bool:
@@ -721,6 +731,14 @@ class TemplateAdapter:
         不实现：竞价回放/竞价强度转 gap。
         """
         raise _todo("fetch_auction")
+
+    async def fetch_auction_batch(self) -> AuctionFetch:
+        """集合竞价全市场翻页结果（带完整性元数据，采集链路入口）。
+
+        返回：`AuctionFetch`；`failed_pages`/`truncated` 任一非零/为真 = 本批不完整，
+        `CollectAuction` 据此拒绝声明「当天已采齐」，窗口内继续补采。
+        """
+        raise _todo("fetch_auction_batch")
 
     async def upsert_auction(
         self,
