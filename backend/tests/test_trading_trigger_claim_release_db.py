@@ -651,3 +651,235 @@ async def test_recover_terminal_child_resumes_oco_sibling() -> None:
         assert (await _trigger_state(profit_id))[0] == "armed"
     finally:
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+class _CountingLockRepo(SqlTradingRepository):
+    """记录本事务 `try_lock_account` 的实际调用次数（A1 第 6 轮 P2-② 探针）。
+
+    重放路径的 place_order 在 advisory 之前早返回，正常路径已持同一把事务级锁；
+    所以重放事务里计数为 0 = 回写发生在无锁状态下。沿用本文件
+    `_ReleaseAdvisoryOnBusyRepo`/`_CancelBeforeWritebackRepo` 的覆写探针手法。
+    """
+
+    def __init__(self, session: AsyncSession) -> None:
+        super().__init__(session)
+        self.lock_calls = 0
+
+    async def try_lock_account(self, account_id):
+        self.lock_calls += 1
+        return await super().try_lock_account(account_id)
+
+
+def _counting_engine() -> tuple[TriggerEngine, list[_CountingLockRepo]]:
+    created: list[_CountingLockRepo] = []
+
+    @asynccontextmanager
+    async def scope():
+        async with session_scope() as session:
+            repo = _CountingLockRepo(session)
+            created.append(repo)
+            yield repo
+
+    return TriggerEngine(scope, FakeMarket(_quote(), _book()), _settings()), created
+
+
+async def _seed_dead_child(
+    account_id: uuid.UUID,
+    stop_id: int,
+    key: str,
+    *,
+    filled: bool,
+) -> int:
+    """种一张与本腿本轮认领令牌同键的旧尝试子单（迟到提交形态）。"""
+    async with session_scope() as session:
+        repo = SqlTradingRepository(session)
+        child = await repo.add_order(
+            Order(
+                account_id=account_id,
+                code=CODE,
+                side=Side.SELL,
+                price=Decimal("9.00"),
+                qty=100,
+                status=OrderStatus.FILLED if filled else OrderStatus.CANCELLED,
+                filled_qty=100 if filled else 0,
+                filled_amount=Decimal("900.00") if filled else Decimal("0.00"),
+                reason="A1 第 6 轮 P2-① 迟到终态子单" if filled else "A1 第 6 轮 P2-① 死子单",
+                idempotency_key=key,
+                submitted_at=NOW,
+                filled_at=NOW if filled else None,
+                cancelled_at=None if filled else NOW,
+                origin="risk_trigger",
+                parent_trigger_id=stop_id,
+                priority=10,
+            )
+        )
+        await session.commit()
+    assert child.id is not None
+    return child.id
+
+
+async def _trigger_key(trigger_id: int) -> str | None:
+    async with session_scope() as session:
+        return (
+            await session.execute(
+                text(
+                    "select child_idempotency_key from oms_order_trigger where id = :tid"
+                ),
+                {"tid": trigger_id},
+            )
+        ).scalar_one()
+
+
+async def test_fire_replay_filled_child_waits_for_account_advisory() -> None:
+    """A1 第 6 轮 P2-①/②：幂等重放到已成交子单，回写必须在账户 advisory 内进行。
+
+    基线缺陷：重放路径走 `orders.py` place_order 取账户 advisory **之前**的幂等
+    早返回（`_fire` 里 fact_status=filled/cancelled 即此形态），本事务不持账户锁，
+    :579 起却直接 `get_trigger_for_update` 回写——cancelled 分支更要经
+    `on_child_terminal → resume_siblings` 跨兄弟腿写多行，违反 §5 锁表
+    「先 advisory 再行锁」的不变量（filled 分支单行、同批统一口径，防后续
+    在该分支加跨腿写时无声破约）。
+
+    变异守卫（先红，回退修复即可复现）：
+    ① busy 段——别会话持 advisory 时基线仍把腿写成 filled（应保持 firing）；
+    ② 自由段——基线重放事务内 `try_lock_account` 计数为 0。
+
+    修复后：busy 段以 `account.busy` 跳过本轮、本腿/兄弟腿/子单数零变化；释放后
+    重跑重放 → FILLED、reserved=0、child_order_id 指向重放子单、不出第二张子单、
+    兄弟腿不动（filled 收口不 resume——OCO 兄弟收口归成交结算路径）、计数 ≥1。
+    """
+    principal_id = OWNER_PRINCIPAL_ID
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    await _seed_position(account_id, qty=100)
+    stop_id, profit_id = await _seed_oco(account_id)
+
+    try:
+        engine = _plain_engine()
+        async with session_scope() as session:
+            stop = await SqlTradingRepository(session).get_trigger(stop_id)
+        claimed = await engine._claim(stop, _quote(), NOW)
+        assert claimed is not None
+        expected_key = f"protect:{stop_id}:1"
+        assert claimed.child_idempotency_key == expected_key
+        assert (await _trigger_state(profit_id))[0] == "paused"
+        child_id = await _seed_dead_child(account_id, stop_id, expected_key, filled=True)
+
+        # ① busy 段：advisory 被占，重放回写必须整体跳过（保持 firing）。
+        held = asyncio.Event()
+        release = asyncio.Event()
+        holder = asyncio.create_task(
+            _hold_advisory(account_id, held=held, release=release)
+        )
+        await asyncio.wait_for(held.wait(), timeout=10)
+        busy_summary = TriggerRunSummary()
+        await engine._fire(claimed, Decimal("9.00"), NOW, busy_summary)
+        release.set()
+        await asyncio.wait_for(holder, timeout=10)
+        status, retry, child_ref, _seq = await _trigger_state(stop_id)
+        assert status == "firing", f"advisory 被占时重放仍回写了腿：{status}（基线在此红）"
+        assert retry == 0 and child_ref is None
+        assert (await _trigger_state(profit_id))[0] == "paused", "busy 轮不得碰兄弟腿"
+        assert busy_summary.blocked == 1, busy_summary.as_dict()
+        assert any("account.busy" in gap for gap in busy_summary.gaps), busy_summary.gaps
+
+        # ② 自由段：重放回写发生在取到 advisory 的事务内，收口形态正确。
+        counting_engine, repos = _counting_engine()
+        free_summary = TriggerRunSummary()
+        await counting_engine._fire(claimed, Decimal("9.00"), NOW, free_summary)
+        assert any(r.lock_calls >= 1 for r in repos), (
+            "重放回写事务未取账户 advisory（基线在此红：计数为 0）"
+        )
+        status, retry, child_ref, _seq = await _trigger_state(stop_id)
+        assert status == "filled", status
+        assert child_ref == child_id, "child_order_id 应指向被回放的旧子单"
+        assert retry == 0
+        async with session_scope() as session:
+            reserved = (
+                await session.execute(
+                    text("select reserved_qty from oms_order_trigger where id = :tid"),
+                    {"tid": stop_id},
+                )
+            ).scalar_one()
+            n_children = (
+                await session.execute(
+                    text("select count(*) from oms_order where parent_trigger_id = :tid"),
+                    {"tid": stop_id},
+                )
+            ).scalar_one()
+        assert reserved == 0, "filled 收口必须把 reserved 归零"
+        assert n_children == 1, f"重放路径又落了一张新子单（{n_children} 张）"
+        assert (await _trigger_state(profit_id))[0] == "paused", (
+            "filled 收口不动兄弟腿：OCO 互撤归成交结算路径，不在重放分支做"
+        )
+        assert free_summary.blocked == 0, free_summary.as_dict()
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_fire_replay_cancelled_child_waits_for_account_advisory() -> None:
+    """A1 第 6 轮 P2-①/②：重放到已撤/废子单，跨兄弟腿收口前必须取到账户 advisory。
+
+    基线缺陷同 filled 用例；本用例盯的是跨腿那半：cancelled 分支经
+    `on_child_terminal → resume_siblings` 写本腿 + 兄弟腿至少两行，无 advisory
+    时与「持 advisory 等 trigger 行锁」的认领/清算构成反向边。
+
+    变异守卫（先红）：① busy 段基线把腿写成 armed 且把兄弟腿 resume 回 armed
+    （应保持 firing + paused）；② 自由段基线计数为 0。
+    修复后：自由段重放 → 本腿回 armed、retry_count+1、幂等键清空（下一轮换新
+    键，不复用死单）、child_order_id 置 NULL（`on_child_terminal` 口径）、
+    兄弟腿 paused → armed，计数 ≥1。
+    """
+    principal_id = OWNER_PRINCIPAL_ID
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    await _seed_position(account_id, qty=100)
+    stop_id, profit_id = await _seed_oco(account_id)
+
+    try:
+        engine = _plain_engine()
+        async with session_scope() as session:
+            stop = await SqlTradingRepository(session).get_trigger(stop_id)
+        claimed = await engine._claim(stop, _quote(), NOW)
+        assert claimed is not None
+        expected_key = f"protect:{stop_id}:1"
+        assert claimed.child_idempotency_key == expected_key
+        assert (await _trigger_state(profit_id))[0] == "paused"
+        await _seed_dead_child(account_id, stop_id, expected_key, filled=False)
+
+        # ① busy 段：持锁者在场时不得跨腿写。
+        held = asyncio.Event()
+        release = asyncio.Event()
+        holder = asyncio.create_task(
+            _hold_advisory(account_id, held=held, release=release)
+        )
+        await asyncio.wait_for(held.wait(), timeout=10)
+        busy_summary = TriggerRunSummary()
+        await engine._fire(claimed, Decimal("9.00"), NOW, busy_summary)
+        release.set()
+        await asyncio.wait_for(holder, timeout=10)
+        status, retry, child_ref, _seq = await _trigger_state(stop_id)
+        assert status == "firing", f"advisory 被占时重放仍跨腿收口：{status}（基线在此红）"
+        assert retry == 0 and child_ref is None
+        assert (await _trigger_state(profit_id))[0] == "paused", (
+            "busy 轮不得 resume 兄弟腿（基线在此红：on_child_terminal 无锁跑完）"
+        )
+        assert busy_summary.blocked == 1, busy_summary.as_dict()
+        assert any("account.busy" in gap for gap in busy_summary.gaps), busy_summary.gaps
+
+        # ② 自由段：advisory 内完成跨腿收口。
+        counting_engine, repos = _counting_engine()
+        free_summary = TriggerRunSummary()
+        await counting_engine._fire(claimed, Decimal("9.00"), NOW, free_summary)
+        assert any(r.lock_calls >= 1 for r in repos), (
+            "跨腿收口事务未取账户 advisory（基线在此红：计数为 0）"
+        )
+        status, retry, child_ref, _seq = await _trigger_state(stop_id)
+        assert status == "armed", status
+        assert retry == 1, "死子单重放与正常终态一致消耗一次重试"
+        assert child_ref is None, "on_child_terminal 口径：回 armed 时清 child_order_id"
+        assert await _trigger_key(stop_id) is None, "必须清幂等键，下一轮换新键出新单"
+        assert (await _trigger_state(profit_id))[0] == "armed", "兄弟腿必须随收口 resume"
+        assert free_summary.blocked == 0, free_summary.as_dict()
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)

@@ -576,6 +576,18 @@ class TriggerEngine:
                 return
             order_id = (result.fact or {}).get("id")
             fact_status = (result.fact or {}).get("status")
+            # 幂等重放（fact_status 为终态）走的是 `orders.py` place_order 取账户
+            # advisory **之前**的早返回，本事务此刻没有持锁；而下面的 cancelled/
+            # expired 分支经 `on_child_terminal → resume_siblings` 跨兄弟腿写多行，
+            # 必须与认领/拒单回写/恢复同序「先 advisory 再行锁」——否则和「持
+            # advisory 等本腿行锁」的并发路径成环（A1 第 6 轮 P2-①）。拿不到锁保持
+            # firing 不动：重放路径 place_order 无未提交写，腿与事件由 `_recover_one`
+            # 超时收口（崩溃补发同 dedupe 键）。正常下单路径 place_order 已持同一
+            # 事务级 advisory，这里的重复获取按引用计数恒真，不改变锁序也不引入等待。
+            if not await _try_lock_with_retry(repo, trigger.account_id):
+                summary.blocked += 1
+                summary.gaps.append(f"trigger:{trigger.id}:account.busy")
+                return
             fresh = await repo.get_trigger_for_update(trigger.id) if trigger.id else None
             # 只推进「仍处于本轮 firing 认领」的回写（状态 + 认领令牌双条件）：
             # 并发清算可能已把这条腿改成 cancelled（无条件回写 CHILD_LIVE 会复活它，
