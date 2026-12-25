@@ -2389,7 +2389,7 @@ queue_ref_volume bigint NULL       -- 上一快照的当日累计成交量（差
 queue_ref_seal  int NULL           -- 上一快照的封单量（涨停价买一 / 跌停价卖一）
 last_match_skip text NULL          -- 最近一次撮合跳过原因码（roadmap #17；与 trading-engine §八 gap 同口径）
 last_match_at   timestamptz NULL   -- 该状态的写入/清除时刻；数据可用的轮次刷新（本轮仍成立的持久化 gap 保留），终态必为 NULL
-origin          text        -- agent / risk_trigger / conditional / replace / admin / liquidation；历史行回填 agent|admin（PR-2）
+origin          text        -- agent / risk_trigger / conditional / replace / admin / liquidation / strategy（item 641 S3 策略模拟盘单，不加 CHECK）；历史行回填 agent|admin（PR-2）
 parent_trigger_id bigint NULL      -- 本单由哪条触发单下出（PR-2）
 replaces_order_id bigint NULL      -- 改单场景：被替换的原委托（PR-2 / S3）
 replaced_by_order_id bigint NULL   -- 改单场景：旧单被哪张新单替换（S3；旧单 cancelled 时写，新单为 NULL）
@@ -3203,6 +3203,60 @@ UNIQUE uq_strategy_skip_stat (version_id, trade_date, reason)
 ```
 
 口径：门槛三条件（`summary.conclusion_allowed==true`、`input.engine_version=="intraday-replay/1"`、`input.spec_hash==version.spec_hash` 且 `data_fingerprint` 非空）与 30 天有效期由 `strategy/domain/rule_gate.py` 纯函数判定；门槛记录 append-only，版本 `replay_gate_id` 指最新一条（通过或失败，**最新一条决定 `gate_valid`**）；允许在 `validated`/`replay_checked`/`shadow`/`paused`/`auto_stopped` 重跑（仅 `validated` 通过时推进到 `replay_checked`，其它状态只更新 `replay_gate_id`）。`strategy_daily_state.evaluated_codes` 为逐拍累加的“有效评估代码拍数”（每拍 `+= 本拍有效评估代码数`）；`strategy_shadow_observation.covered_seconds` 为墙钟口径（有有效评估的拍 `+ max(interval,1)`，不乘代码数）；`strategy_skip_stat.sample` 存**最近一次**上下文且序列化后 ≤2KB（超限按键截断，不保留首次样本）。影子 runner（`StrategyRuleRunner`，3s interval job，仅 `strategy_rules_enabled=true` 注册）在连续竞价时段（09:30–11:30、13:00–14:57，且为交易日；否则整拍 `ring_unavailable`）只读 `app.state.quote_stream_ring`、按 `strategy-features.v1` 计算特征（`market_temperature_score`/`sector_temperature_score` 由 `StrategyTemperatureProvider` 从 633 快照注入，拿不到时 Unknown + `temperature.*` gap，不补 0、不阻断其它特征；`high_day`/`low_day` 实时取 tick、回放按可见帧累计；`stock_microstructure_score` 走 633 纯函数同公式），写 `strategy_signal(mode='shadow', status='shadow')`（唯一幂等键 + 每版本每日 2000 上限，超额仅累计 triggers 记 `shadow_cap`），**任何路径不调用 `place_order`/下单/冻结/撤单**，不新增事件唤醒。`strategy_code_state`/`strategy_daily_state` 的实盘认领/下单计数列由 S3 使用，S2 仅维护影子评估相关计数。
+
+### strategy_fill / strategy_position（item 641 S3，含 `oms_order` 策略归属三列）
+
+迁移 `20261316_strategy_execution`（down_revision `20261315_strategy_gate_shadow`，单 head；设计见 `docs/design/intraday-strategy-execution.md` §8.4）。S3 只做模拟盘策略执行，不接真实券商/真实资金，不改既有账务与风控模型。ORM 见 `strategy/infrastructure/models.py`（`StrategyFillRow` / `StrategyPositionRow`）。
+
+```
+strategy_fill                            -- 策略成交归因分片（按 trade_id 幂等，append-only）
+id              bigserial PK
+trade_id        bigint NOT NULL          -- oms_trade.id（无 FK）
+order_id        bigint NOT NULL          -- oms_order.id
+rule_id         bigint NOT NULL
+version_id      bigint NOT NULL FK -> strategy_rule_version.id ON DELETE CASCADE
+signal_id       bigint NULL              -- strategy_signal.id（无 FK）
+account_id      uuid NOT NULL
+code            text NOT NULL
+side            text NOT NULL CHECK IN ('buy','sell')
+qty             int NOT NULL
+price           numeric(12,2) NOT NULL
+amount          numeric(16,2) NOT NULL    -- qty * price
+fee             numeric(12,2) NOT NULL DEFAULT 0
+realized_pnl    numeric(16,2) NULL        -- 仅 sell：amount - fee - 卖出数量 * avg_cost
+trade_date      date NOT NULL
+traded_at       timestamptz NOT NULL
+created_at      timestamptz NOT NULL DEFAULT now()
+UNIQUE uq_strategy_fill_trade_id (trade_id)
+INDEX ix_strategy_fill_version_day (version_id, trade_date)
+INDEX ix_strategy_fill_account_traded (account_id, traded_at DESC)
+```
+
+```
+strategy_position                        -- 策略口径持仓（移动平均成本；与 oms_position 分开口径）
+id              bigserial PK
+version_id      bigint NOT NULL FK -> strategy_rule_version.id ON DELETE CASCADE
+rule_id         bigint NOT NULL
+account_id      uuid NOT NULL
+code            text NOT NULL
+qty             int NOT NULL DEFAULT 0
+avg_cost        numeric(12,4) NOT NULL DEFAULT 0
+last_trade_at   timestamptz NULL
+updated_at      timestamptz NOT NULL DEFAULT now()
+UNIQUE uq_strategy_position (version_id, code)
+INDEX ix_strategy_position_account (account_id, version_id)
+```
+
+```
+oms_order 追加列（无 FK，nullable；历史行恒 NULL）
+strategy_rule_id     bigint NULL
+strategy_version_id  bigint NULL
+strategy_signal_id   bigint NULL
+INDEX ix_oms_order_strategy_version_id (strategy_version_id)
+INDEX ix_oms_order_strategy_account_status (account_id, strategy_version_id, status)
+```
+
+口径：`strategy_fill` 按 `trade_id` 唯一幂等（`SqlStrategyExecutionGuard.allocate_trade` 重放不重复记账）；`strategy_position` 买入移动平均 `(qty*avg_cost + amount + fee) / (qty + buy_qty)`（4 位），卖出 `realized_pnl = amount - fee - min(sell_qty, qty) * avg_cost`（清仓时 `qty/avg_cost` 归零）。`oms_order.origin` 新增取值 `strategy`（不加 CHECK 约束）；策略单一律 `session_access=held`，`place_order` 走既有全部风控/预算/审计/撮合，成交前 `allow_strategy_fill` fail-closed、成交后 `attribute_strategy_trade` 归因。`strategy_rule_version` 的 `auto_stop_reason` 在 S3 启用（9 个原因码；`standby`/`paused`/`retired` 状态由 `resume`/`pause`/`retire` 写）。`strategy_signal` 实盘信号 `mode='live'`（`leg=b/s/x`），`status` 依次为 `claimed → placed | rejected | error`；`claimed` 超 15s 由 runner 按 `find_order_by_idempotency` 恢复（补 `placed` 或记 `claim_unknown`）。
 
 ### role（授权对象模板，供用户选 / 自定义）
 ```

@@ -15,10 +15,11 @@ from __future__ import annotations
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Path, Query
+from fastapi import APIRouter, Path, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from app.core.config import settings as app_settings
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.result import ToolResult
 from app.strategy.api.routes import (
@@ -27,6 +28,13 @@ from app.strategy.api.routes import (
     _journal_viewer,
     _SessionDep,
     _ViewerDep,
+)
+from app.strategy.application.rule_control import (
+    GetStrategyHealth,
+    PauseRule,
+    ResumeRule,
+    RetireRule,
+    _cancel_versions_best_effort,
 )
 from app.strategy.application.rule_lifecycle import (
     CreateRule,
@@ -48,6 +56,7 @@ from app.strategy.application.rules import (
     GetAccountSwitches,
     GetRule,
     ListRules,
+    utcnow,
 )
 from app.strategy.domain.rule import MAX_RULE_KEY_LENGTH, MAX_RULE_NAME_LENGTH
 from app.strategy.domain.rule_state import STATUSES
@@ -55,6 +64,9 @@ from app.strategy.infrastructure.rule_replay_adapter import SqlRuleReplayRunner
 from app.strategy.infrastructure.rule_repository import (
     SqlRuleFacts,
     SqlRuleRepository,
+)
+from app.strategy.infrastructure.strategy_execution_guard import (
+    SqlStrategyExecutionGuard,
 )
 
 router = APIRouter(prefix="/api/v1/strategy", tags=["strategy"])
@@ -93,6 +105,23 @@ class RuleVersionCreateBody(BaseModel):
     copy_from_version: int | None = Field(
         None, ge=1, description="从该版本复制 spec；缺省取当前版本"
     )
+
+
+class RulePauseBody(BaseModel):
+    cancel_open_buys: bool = Field(
+        False, description="true 时追加 best-effort 撤该版本未成交 BUY（默认 drain-only 保留在途）"
+    )
+    reason: str | None = Field(None, description="暂停原因（≤500 字）")
+
+
+class RuleResumeBody(BaseModel):
+    reason: str | None = Field(None, description="恢复原因（≤500 字）")
+
+
+class RuleRetireBody(BaseModel):
+    version: int | None = Field(None, ge=1, description="仅退役该版本号；缺省整规则")
+    confirm: bool = Field(False, description="必须显式 true（不可逆终态）")
+    reason: str | None = Field(None, description="退役原因（≤500 字）")
 
 
 class AccountSwitchBody(BaseModel):
@@ -531,10 +560,30 @@ async def activate_rule_version(
     门槛有效、总闸/预算校验通过才转；仅 `shadow` 来源校验影子观察资格；
     同规则其它 `active` 版本在仓储层降级为 `standby`（S3 再 best-effort 撤其未成交买单）。
     """
-    result = await ActivateRule(_repo(session), _facts(session)).execute(
+    repo = _repo(session)
+    result = await ActivateRule(repo, _facts(session)).execute(
         _journal_viewer(actor), rule_id=rule_id, version=version
     )
     payload = result.fact if isinstance(result.fact, dict) else {}
+    # §5.2 #7：同规则被降级为 standby 的旧 active 版本 best-effort 撤未成交 BUY
+    gaps: list[str] = []
+    cancelled: dict[str, int] = {}
+    rule_row = await repo.fetch_rule(rule_id)
+    if payload.get("status") == "active" and rule_row is not None:
+        demoted = [
+            item
+            for item in await repo.list_versions(rule_id)
+            if item.status == "standby" and item.id != payload.get("version_id")
+        ]
+        if demoted:
+            guard = SqlStrategyExecutionGuard(session)
+            cancelled, gaps, _failures = await _cancel_versions_best_effort(
+                cancel_open_buys=guard.cancel_open_buy_orders,
+                rule=rule_row,
+                versions=demoted,
+                now=utcnow(),
+                reason_prefix="版本切换降级 standby 撤离",
+            )
     await _audit(
         session,
         actor,
@@ -547,10 +596,21 @@ async def activate_rule_version(
             "version": version,
             "status": payload.get("status"),
             "gate_expires_at": payload.get("gate_expires_at"),
+            "demoted_cancelled_orders": cancelled,
             "actor_scope": _actor_scope(actor),
         },
     )
     await session.commit()
+    if cancelled or gaps:
+        merged_gap = "; ".join([g for g in [result.gap, *gaps] if g]) or None
+        merged_fact = dict(payload)
+        merged_fact["demoted_cancelled_orders"] = cancelled
+        result = ToolResult(
+            fact=merged_fact,
+            gap=merged_gap,
+            evidence=result.evidence,
+            as_of=result.as_of,
+        )
     return api_ok(result.to_dict())
 
 
@@ -588,6 +648,184 @@ async def list_rule_signals(
         limit=limit,
         offset=offset,
     )
+    return api_ok(result.to_dict())
+
+
+# ------------------------------------------------------------------ #14 暂停
+
+
+@router.post("/rules/{rule_id}/versions/{version}/pause")
+async def pause_rule_version(
+    session: _SessionDep,
+    actor: _ActorDep,
+    rule_id: _RuleIdPath,
+    version: _VersionPath,
+    body: RulePauseBody | None = None,
+):
+    """暂停（§5.2 #8）：该版本与同规则 `active/standby` 一起 `active/standby → paused`。
+
+    默认 drain-only（已在途 BUY 可成交、退出/OCO 照常；新开仓停）；`cancel_open_buys=true`
+    才追加 best-effort 撤未成交 BUY。admin 可紧急暂停（不做只读 403）。
+    """
+    guard = SqlStrategyExecutionGuard(session)
+    result = await PauseRule(
+        _repo(session),
+        _facts(session),
+        settings=app_settings,
+        cancel_open_buys=guard.cancel_open_buy_orders,
+    ).execute(
+        _journal_viewer(actor),
+        rule_id=rule_id,
+        version=version,
+        cancel_open_buys=bool(body.cancel_open_buys) if body else False,
+        reason=body.reason if body else None,
+    )
+    payload = result.fact if isinstance(result.fact, dict) else {}
+    await _audit(
+        session,
+        actor,
+        action="strategy.rule.paused",
+        subject_type="strategy_rule_version",
+        subject_id=str(payload.get("version_id")),
+        detail={
+            "rule_id": rule_id,
+            "rule_key": payload.get("rule_key"),
+            "version": version,
+            "status": payload.get("status"),
+            "reason": payload.get("reason"),
+            "cancel_open_buys": payload.get("cancel_open_buys"),
+            "cancelled_orders": payload.get("cancelled_orders"),
+            "paused_versions": [
+                str(item.get("version")) for item in payload.get("paused_versions") or []
+            ],
+            "actor_scope": _actor_scope(actor),
+        },
+    )
+    await session.commit()
+    return api_ok(result.to_dict())
+
+
+# ------------------------------------------------------------------ #15 恢复
+
+
+@router.post("/rules/{rule_id}/versions/{version}/resume")
+async def resume_rule_version(
+    session: _SessionDep,
+    actor: _ActorDep,
+    rule_id: _RuleIdPath,
+    version: _VersionPath,
+    body: RuleResumeBody | None = None,
+):
+    """恢复（§5.2 #9）：`paused/standby/auto_stopped → active`。
+
+    重新校验门槛仍在有效期内、五层总闸、试验预算 active 且绑定一致与全局上限
+    （同规则已有其它 `active` 时本版本回 `standby`）。admin 只读 403。
+    """
+    result = await ResumeRule(
+        _repo(session), _facts(session), settings=app_settings
+    ).execute(
+        _journal_viewer(actor),
+        rule_id=rule_id,
+        version=version,
+        reason=body.reason if body else None,
+    )
+    payload = result.fact if isinstance(result.fact, dict) else {}
+    await _audit(
+        session,
+        actor,
+        action="strategy.rule.resumed",
+        subject_type="strategy_rule_version",
+        subject_id=str(payload.get("version_id")),
+        detail={
+            "rule_id": rule_id,
+            "rule_key": payload.get("rule_key"),
+            "version": version,
+            "status": payload.get("status"),
+            "standby": payload.get("standby"),
+            "reason": payload.get("reason"),
+            "actor_scope": _actor_scope(actor),
+        },
+    )
+    await session.commit()
+    return api_ok(result.to_dict())
+
+
+# ------------------------------------------------------------------ #16 退役
+
+
+@router.post("/rules/{rule_id}/retire")
+async def retire_rule(
+    session: _SessionDep,
+    actor: _ActorDep,
+    rule_id: _RuleIdPath,
+    body: RuleRetireBody,
+):
+    """退役（§5.2 #10）：任意非 `retired → retired`（单版本或整规则），不可逆。
+
+    `confirm=true` 必填；同 auto_stop 的撤离（best-effort 撤未成交 BUY + 成交前守卫拒 BUY，
+    退出/OCO 保留）。admin 可紧急退役。
+    """
+    guard = SqlStrategyExecutionGuard(session)
+    result = await RetireRule(
+        _repo(session),
+        _facts(session),
+        settings=app_settings,
+        cancel_open_buys=guard.cancel_open_buy_orders,
+    ).execute(
+        _journal_viewer(actor),
+        rule_id=rule_id,
+        version=body.version,
+        confirm=body.confirm,
+        reason=body.reason,
+    )
+    payload = result.fact if isinstance(result.fact, dict) else {}
+    retired = payload.get("retired_versions") or []
+    subject_type = (
+        "strategy_rule_version" if body.version is not None else "strategy_rule"
+    )
+    subject_id = (
+        str(retired[0].get("version_id")) if body.version is not None and retired else str(rule_id)
+    )
+    await _audit(
+        session,
+        actor,
+        action="strategy.rule.retired",
+        subject_type=subject_type,
+        subject_id=subject_id,
+        detail={
+            "rule_id": rule_id,
+            "rule_key": payload.get("rule_key"),
+            "rule_status": payload.get("rule_status"),
+            "scope": payload.get("scope"),
+            "version": body.version,
+            "reason": payload.get("reason"),
+            "cancelled_orders": payload.get("cancelled_orders"),
+            "retired_versions": [str(item.get("version")) for item in retired],
+            "actor_scope": _actor_scope(actor),
+        },
+    )
+    await session.commit()
+    return api_ok(result.to_dict())
+
+
+# ------------------------------------------------------------------ #17 健康快照
+
+
+@router.get("/strategy-health")
+async def strategy_health(
+    request: Request,
+    session: _SessionDep,
+    actor: _ViewerDep,
+):
+    """策略执行健康快照（§7.5）：只读 `{fact,gap,evidence,as_of}`，不写库不唤醒。"""
+    runner = getattr(request.app.state, "strategy_rule_runner", None)
+    runtime = getattr(runner, "runtime_snapshot", None) if runner is not None else None
+    result = await GetStrategyHealth(
+        _repo(session),
+        _facts(session),
+        settings=app_settings,
+        runtime=runtime,
+    ).execute(_journal_viewer(actor))
     return api_ok(result.to_dict())
 
 

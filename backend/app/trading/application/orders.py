@@ -128,6 +128,59 @@ class PlaceOrderCommand:
     trial_budget_id: int | None = None
     playbook_key: str | None = None
     playbook_version: int | None = None
+    #: 策略模拟盘归属（item 641 S3）：策略执行器下出的单带三列；普通单/手工单为 None。
+    strategy_rule_id: int | None = None
+    strategy_version_id: int | None = None
+    strategy_signal_id: int | None = None
+
+
+async def _authorize_strategy(
+    strategy_guard: object | None,
+    *,
+    account_id: UUID | None,
+    agent_id: UUID | None,
+    side: Side,
+    code: str,
+    strategy_rule_id: int | None,
+    strategy_version_id: int | None,
+    strategy_signal_id: int | None,
+    now: datetime,
+    account: object | None = None,
+) -> dict:
+    """调用策略执行守卫（S3）：仅 BUY 需要版本 active；SELL/保护腿一律放行。
+
+    守卫未装配却带了 `strategy_version_id` 时 fail-closed 拒单
+    （`strategy.guard_unavailable`）；未带策略归属的普通单原样透传。
+    """
+    if strategy_version_id is None and strategy_rule_id is None and strategy_signal_id is None:
+        return {
+            "strategy_rule_id": None,
+            "strategy_version_id": None,
+            "strategy_signal_id": None,
+        }
+    if strategy_guard is None:
+        raise InvalidArgument(
+            "策略执行守卫未装配，不能下策略归属单",
+            code="strategy.guard_unavailable",
+            detail={"strategy_version_id": strategy_version_id},
+        )
+    authorize = getattr(strategy_guard, "authorize_order", None)
+    if not callable(authorize):
+        raise InvalidArgument(
+            "策略执行守卫缺少 authorize_order",
+            code="strategy.guard_unavailable",
+        )
+    return await authorize(
+        account_id=account_id,
+        agent_id=agent_id,
+        side=side,
+        code=code,
+        strategy_rule_id=strategy_rule_id,
+        strategy_version_id=strategy_version_id,
+        strategy_signal_id=strategy_signal_id,
+        now=now,
+        account=account,
+    )
 
 
 async def _authorize_trial(
@@ -831,6 +884,7 @@ async def place_order(
     limit_up_history: LimitUpHistoryPort | None = None,
     scene_memory: SceneMemoryPort | None = None,
     trial_guard: object | None = None,
+    strategy_guard: object | None = None,
 ) -> ToolResult:
     now = now or now_cn()
     side = parse_side(cmd.side)
@@ -1138,6 +1192,20 @@ async def place_order(
             account=account,
         )
 
+        # 策略执行守卫（item 641 S3）：仅 BUY 校验版本 active/归属齐全；SELL/保护腿放行。
+        strategy_attribution = await _authorize_strategy(
+            strategy_guard,
+            account_id=account.id,
+            agent_id=cmd.agent_id,
+            side=side,
+            code=code,
+            strategy_rule_id=cmd.strategy_rule_id,
+            strategy_version_id=cmd.strategy_version_id,
+            strategy_signal_id=cmd.strategy_signal_id,
+            now=now,
+            account=account,
+        )
+
         # ---- 入队 + 冻结（冻结按限价算，成交按实际价算） ----
         order = Order(
             account_id=account.id,
@@ -1159,6 +1227,9 @@ async def place_order(
             trial_budget_id=trial_attribution.get("trial_budget_id"),
             playbook_key=trial_attribution.get("playbook_key"),
             playbook_version=trial_attribution.get("playbook_version"),
+            strategy_rule_id=strategy_attribution.get("strategy_rule_id"),
+            strategy_version_id=strategy_attribution.get("strategy_version_id"),
+            strategy_signal_id=strategy_attribution.get("strategy_signal_id"),
         )
         try:
             order = await repo.add_order(order)
@@ -1469,6 +1540,7 @@ async def replace_order(
     limit_up_history: LimitUpHistoryPort | None = None,
     scene_memory: SceneMemoryPort | None = None,
     trial_guard: object | None = None,
+    strategy_guard: object | None = None,
 ) -> ToolResult:
     """改单：单事务原子「撤旧 + 建新」（执行链 §7.1）。
 
@@ -1846,6 +1918,18 @@ async def replace_order(
             now=now,
             account=account,
         )
+        strategy_attribution = await _authorize_strategy(
+            strategy_guard,
+            account_id=account.id,
+            agent_id=order.agent_id,
+            side=side,
+            code=code,
+            strategy_rule_id=order.strategy_rule_id,
+            strategy_version_id=order.strategy_version_id,
+            strategy_signal_id=order.strategy_signal_id,
+            now=now,
+            account=account,
+        )
 
         if order.filled_qty == qty:
             new_status = OrderStatus.FILLED
@@ -1876,6 +1960,9 @@ async def replace_order(
             trial_budget_id=trial_attribution.get("trial_budget_id"),
             playbook_key=trial_attribution.get("playbook_key"),
             playbook_version=trial_attribution.get("playbook_version"),
+            strategy_rule_id=strategy_attribution.get("strategy_rule_id"),
+            strategy_version_id=strategy_attribution.get("strategy_version_id"),
+            strategy_signal_id=strategy_attribution.get("strategy_signal_id"),
         )
         if new_status is OrderStatus.FILLED:
             new_order.filled_at = order.filled_at or now

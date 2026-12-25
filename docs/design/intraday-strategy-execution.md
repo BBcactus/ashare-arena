@@ -873,3 +873,15 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
 - **策略层 stats 聚合到 635 评价**：把 `strategy_fill` 与 `trial_budget_trade` 对账展示，不改预算评价口径。
 - **保留期清理 job**：按 `strategy_signal_retention_days` 清理旧信号与 skip 统计。
 - **admin 规则写权限细分**：若新增 `strategy:rule:write` 权限串，再更新 admin 路由与界面。
+
+## 14. S3 落地记录与实现口径说明（item 641）
+
+- **已落地**：§10 S3（执行 runner、自动停用与总闸、REST #14–#17、MCP 139–142、迁移 `20261316_strategy_execution`、`strategy_fill` / `strategy_position` / `oms_order` 策略三列、守卫与生命周期控制用例）。实现文件：`strategy/application/rule_live.py`（实盘三段式 `StrategyRuleLiveExecutor`）、`strategy/application/rule_control.py`（pause/resume/retire/health 用例）、`strategy/domain/rule_execution.py`（拒单→auto_stop 映射、成交成本纯函数）、`strategy/infrastructure/strategy_execution_guard.py`（下单/成交前/归因/撤单窄守卫）。
+- **口径澄清/实现偏差**：
+  1. **成交前守卫放行 `active` 与 `paused`**：§5.6 规定人工暂停是 drain-only（保留在途 BUY 可成交），因此 `allow_buy_settlement` 在版本状态 ∈ {`active`, `paused`} 且规则账户归属一致时放行；`auto_stopped`/`standby`/`retired`/缺失/账户开关启用一律 fail-closed（同事务撤单 + `fill_rejected` gap + 返回拒绝）。§6.7 表格写「`active` 才放行」按此口径理解。
+  2. **自动停用后的 `standby` 撤单**：#7 激活新版本将同规则旧 active 降级为 `standby` 后，路由在激活成功后 best-effort 撤销被降级版本未成交 BUY（复用 `cancel_open_buy_orders`，失败记 `gap` 不阻塞激活）。
+  3. **`rule_runner.py` 保持 S2 零下单边界**：实盘执行通过可注入的 `live_executor` 委托到 `rule_live.py`；`rule_runner.py` 不 import `trading.*`、不出现 `place_order` 等下单调用名（S2 AST 守卫继续通过）。
+  4. **`strategy_signal` 认领失败时回滚而非提交**：A 段 `claim_live_trigger` 受并发/幂等影响返回空时，不提交 B/C 段外的事务；仅认领成功的信号进入独立下单事务。
+  5. **`x` 腿一天一次按 `(version_id, code, trade_date, leg='x')` 查重**：同代码当日已发过时间退出单即 `exit_already_sent`；条件退出 `s` 受 `exit.cooldown_seconds` 约束。
+  6. **健康快照范围**：`GetStrategyHealth` 读全量版本用于权限收敛（agent 只计自己可见规则；owner/admin 全局），`orphan_positions` 仅统计 `qty>0` 且版本状态 ∈ {`auto_stopped`, `retired`, `standby`} 的 `strategy_position`。
+  7. **`oms_order.origin` 增 `strategy` 值不加 DB CHECK**（与 §4.1 一致）。

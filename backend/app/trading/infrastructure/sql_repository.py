@@ -292,6 +292,9 @@ def _order(row: OmsOrder) -> Order:
         trial_budget_id=row.trial_budget_id,
         playbook_key=row.playbook_key,
         playbook_version=row.playbook_version,
+        strategy_rule_id=row.strategy_rule_id,
+        strategy_version_id=row.strategy_version_id,
+        strategy_signal_id=row.strategy_signal_id,
     )
 
 
@@ -479,11 +482,20 @@ def _is_order_idempotency_conflict(exc: IntegrityError) -> bool:
 
 
 class SqlTradingRepository:
-    def __init__(self, session: AsyncSession, *, trial_guard: object | None = None) -> None:
+    def __init__(
+        self,
+        session: AsyncSession,
+        *,
+        trial_guard: object | None = None,
+        strategy_guard: object | None = None,
+    ) -> None:
         self.session = session
         # 试验预算守卫（item 635）：只在下单/成交同事务里追加约束与自动停用，
         # 不替换任何既有风控。由 container 装配；测试可留空（不挂用预算）。
         self.trial_guard = trial_guard
+        # 策略模拟盘执行守卫（item 641 S3）：只对带 strategy_version_id 的单追加
+        # 版本闸门/成交归属/自动停用撤单；不替换既有风控与账务。
+        self.strategy_guard = strategy_guard
 
     async def notify_trial_settled(
         self,
@@ -556,6 +568,96 @@ class SqlTradingRepository:
                 now=now,
             )
         )
+
+    async def allow_strategy_fill(
+        self,
+        *,
+        order: Order,
+        account: Account,
+        position: Position | None,
+        now: datetime,
+    ) -> bool:
+        """撮合写入成交前校验策略版本闸门（BUY 且带策略归属才查；§6.7）。
+
+        - 版本 active 且账户策略总闸未启用 → True；
+        - 否则由守卫同事务撤剩余量 + `fill_rejected` gap 并返回 False；
+        - 守卫未装配但订单带 `strategy_version_id` → fail-closed 返回 False（不成交）。
+        """
+        if order.strategy_version_id is None:
+            return True
+        if str(getattr(order.side, "value", order.side)).lower() != "buy":
+            return True
+        guard = self.strategy_guard
+        if guard is None:
+            return False
+        callback = getattr(guard, "allow_buy_settlement", None)
+        if not callable(callback):
+            return False
+        return bool(
+            await callback(
+                repo=self,
+                order=order,
+                account=account,
+                position=position,
+                now=now,
+            )
+        )
+
+    async def attribute_strategy_trade(
+        self, *, order: Order, trade: Trade, now: datetime
+    ) -> Trade:
+        """为单笔策略归属成交写 `strategy_fill` 并更新 `strategy_position`（幂等，§6.7）。"""
+        if order.strategy_version_id is None:
+            return trade
+        guard = self.strategy_guard
+        callback = getattr(guard, "allocate_trade", None)
+        if guard is None or not callable(callback):
+            return trade
+        await callback(order=order, trade=trade, now=now)
+        return trade
+
+    async def has_open_strategy_order(
+        self,
+        account_id: UUID,
+        strategy_version_id: int,
+        *,
+        code: str,
+        side: str,
+    ) -> bool:
+        """该策略版本在某代码方向上是否已有在途单（runner 判 order_in_flight 用，只读）。"""
+        row = (
+            await self.session.execute(
+                select(OmsOrder.id)
+                .where(
+                    OmsOrder.account_id == account_id,
+                    OmsOrder.strategy_version_id == strategy_version_id,
+                    OmsOrder.code == code,
+                    OmsOrder.side == side.lower(),
+                    OmsOrder.status.in_(["submitted", "partial"]),
+                )
+                .limit(1)
+            )
+        ).first()
+        return row is not None
+
+    async def list_open_strategy_buy_orders(
+        self, account_id: UUID, strategy_version_id: int
+    ) -> list[Order]:
+        """该账户该策略版本剩余未成交买单（含部分成交，按 id 升序并加行锁）。"""
+        rows = (
+            await self.session.execute(
+                select(OmsOrder)
+                .where(
+                    OmsOrder.account_id == account_id,
+                    OmsOrder.strategy_version_id == strategy_version_id,
+                    OmsOrder.side == "buy",
+                    OmsOrder.status.in_(["submitted", "partial"]),
+                )
+                .order_by(OmsOrder.id.asc())
+                .with_for_update()
+            )
+        ).scalars().all()
+        return [_order(row) for row in rows]
 
     async def list_open_trial_buy_orders(
         self, account_id: UUID, trial_budget_id: int
@@ -1175,6 +1277,9 @@ class SqlTradingRepository:
             trial_budget_id=order.trial_budget_id,
             playbook_key=order.playbook_key,
             playbook_version=order.playbook_version,
+            strategy_rule_id=order.strategy_rule_id,
+            strategy_version_id=order.strategy_version_id,
+            strategy_signal_id=order.strategy_signal_id,
         )
         self.session.add(row)
         try:
@@ -1258,6 +1363,11 @@ class SqlTradingRepository:
             row.trial_budget_id = order.trial_budget_id
             row.playbook_key = order.playbook_key
             row.playbook_version = order.playbook_version
+        # 策略归属同理：首次落库确定，之后不可变。
+        if row.strategy_version_id is None and order.strategy_version_id is not None:
+            row.strategy_rule_id = order.strategy_rule_id
+            row.strategy_version_id = order.strategy_version_id
+            row.strategy_signal_id = order.strategy_signal_id
 
     async def record_match_skip(
         self,
