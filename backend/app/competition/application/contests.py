@@ -154,6 +154,17 @@ def _validate_prize_split(prize_split: list[float], *, existing_tiers: int = 0) 
     tiers = len(prize_split)
     if tiers == 0:
         raise InvalidArgument("奖金分配至少要 1 档", code="contest.prize_split_empty")
+    # 合计校验（四轮补单 P1）：Decimal 精确求和，入口零容差。旧实现 `sum(float) > 1.0001`
+    # 会放行 [0.33336]×3（合计 1.00008），而结算按逐档量化发钱就是超池真金超发
+    # （池 100.00 → 33.34×3=100.02）。容差只留在领域读守卫里兼容存量行
+    # （`models.Contest.__post_init__`，收紧它会让旧行读取即 500），发钱侧另有
+    # 结算硬闸 `settlement.prize_split_overpays` 兜底——容差不作用于钱。
+    total = sum((Decimal(str(s)) for s in prize_split), Decimal(0))
+    if total > Decimal(1):
+        raise InvalidArgument(
+            f"奖金分配比例合计为 {total}，超过 1（Decimal 精确求和）",
+            code="contest.prize_split_sum_exceeds_one",
+        )
     if tiers > MAX_LEADERBOARD_ROWS and tiers > existing_tiers:
         raise InvalidArgument(
             f"奖金分配档位数（{tiers}）不能超过排行榜接口可返回的名次上限"
@@ -2911,6 +2922,34 @@ class SettleContest:
                     "stale": entry.agent_id in stale_by_agent,
                     "stale_codes": list(stale_by_agent.get(entry.agent_id, ())),
                 }
+            )
+
+        # 发钱侧硬闸（四轮补单 P1）：逐档量化后的合计可能超过奖金池——旧容差放行的
+        # [0.33336]×3 在池 100.00 时三档各量化成 33.34，实发 100.02。入口校验此后零容差，
+        # 但存量容差行仍在库里；发奖前按与 credit 循环**同一判据**（在赛 + 赛末冻结快照
+        # + 有冻结名次）求应发合计，超池就整体拒绝结算并点名数字——宁可停下对账，
+        # 不许先发出任何一档再超（部分发奖后的状态比拒绝结算难收拾得多）。
+        planned_total = ZERO
+        for entry in eligible:
+            if entry.status is not EntryStatus.ACTIVE:
+                continue
+            record = frozen.get(entry.agent_id)
+            if record is None or record.trade_date != final_date:
+                continue
+            rank = ranks.get(entry.agent_id)
+            if rank is None:
+                continue
+            planned_total += stored.prize_for(rank, stored.prize_pool)
+        if planned_total > stored.prize_pool:
+            raise Conflict(
+                f"奖金档位量化后合计 {planned_total} 超过奖金池 {stored.prize_pool}，"
+                "拒绝结算（请先修正 prize_split 或对账后重跑）",
+                code="settlement.prize_split_overpays",
+                detail={
+                    "prize_pool": str(stored.prize_pool),
+                    "planned_total": str(planned_total),
+                    "prize_split": list(stored.prize_split),
+                },
             )
 
         # 2) 发奖：只给「合格在册 + 冻结名次 + 未爆仓」的报名；奖金进个人账户

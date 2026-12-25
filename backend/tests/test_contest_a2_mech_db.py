@@ -26,7 +26,7 @@ import asyncio
 import contextlib
 import json
 import uuid
-from datetime import time
+from datetime import time, timedelta
 from decimal import Decimal
 
 import pytest
@@ -41,6 +41,7 @@ from app.competition.application.contest_autonomy import (
 from app.competition.application.contests import (
     ApproveEntry,
     CancelContest,
+    CreateContest,
     GetLeaderboard,
     JoinContest,
     PushContestAnnouncement,
@@ -51,14 +52,14 @@ from app.competition.application.contests import (
     TransitionContest,
     _live_rank_key,
 )
-from app.competition.domain.models import ContestStatus
+from app.competition.domain.models import Contest, ContestStatus, Duration
 from app.competition.infrastructure.adapters import SqlAgentDirectory
 from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.core.config import settings
 from app.marketdata.domain.trading_days import previous_trading_day
 from app.shared.infra.db import session_scope
 from app.shared.infra.models import AuditLog
-from app.shared.kernel.errors import Conflict
+from app.shared.kernel.errors import Conflict, InvalidArgument
 from app.shared.kernel.time import combine_cn, now_cn, trade_date_of
 from app.system.application.scheduler import DataScheduler, Job
 from tests.calendar_fixtures import FakeCalendarPort, close_round_gate
@@ -88,6 +89,7 @@ from tests.test_contest_settlement_db import (
     _prize_ledger,
     _records,
     _seed_agent,
+    _settle,
     _settled_at,
     _trading,
     _write_snapshot,
@@ -1383,5 +1385,76 @@ async def test_intraday_close_rejected_and_auto_round_still_writes_close() -> No
         rows = await _snapshot_rows(contest_id)
         assert len(rows) == 1 and rows[0]["rank"] == 1
         assert await _event_count("contest.session_close", contest_id) == 1
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+# --------------------------- 四轮补单 P1：prize_split 逐档量化可超发奖金池
+
+
+async def test_prize_split_sum_over_one_rejected_at_boundary() -> None:
+    """补单 P1（一）：入口校验改 Decimal 精确求和——[0.33336]×3 合计 1.00008 直接拒。
+
+    旧实现按 float 和比 `1.0001` 容差，这类「校验能过、逐档量化后超发」的比例能落库
+    （池 100.00 发 33.34×3=100.02，真金超发）。入口（新建）从此不留容差；
+    存量容差行的发钱兜底见下一条硬闸用例。
+    """
+    async with session_scope() as session:
+        with pytest.raises(InvalidArgument) as exc:
+            await CreateContest(SqlContestRepository(session)).execute(
+                name=f"faovp-{uuid.uuid4().hex[:6]}",
+                start_date=now_cn().date(),
+                prize_split=[0.33336, 0.33336, 0.33336],
+            )
+    assert exc.value.code == "contest.prize_split_sum_exceeds_one"
+
+
+async def test_settlement_blocks_quantized_overpay_before_any_credit() -> None:
+    """补单 P1（二）：旧容差存量行结算必须撞「合计 ≤ 池」硬闸，一分钱都没发出就拒。
+
+    红点（修复前）：池 100.00、档位 [0.33336]×3——结算把 33.34×3=100.02 记进
+    `contest_prize` 流水，超发 0.02 真金。修复后：发奖前按**本次将发的档位**求合计，
+    超池直接 `settlement.prize_split_overpays` 点名拒绝（detail 给数字），
+    流水零行、`settled_at` 不落——宁可停下对账，不许悄悄超发。
+    """
+    tag = f"faovp-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        seeded = await _seed_agents(tag, 3)
+        # 直接构造领域对象落库：模拟旧容差时代存的行（读侧仍可读，发侧必须被拦）。
+        contest = Contest(
+            id=None,
+            name=tag,
+            start_date=now_cn().date() - timedelta(days=10),
+            end_date=now_cn().date() + timedelta(days=20),
+            duration=Duration.SPRINT_30,
+            status=ContestStatus.RUNNING,
+            entry_fee=Decimal("0.00"),
+            initial_capital=INITIAL,
+            prize_pool=Decimal("100.00"),
+            prize_split=[0.33336, 0.33336, 0.33336],
+        )
+        async with session_scope() as session:
+            created = await SqlContestRepository(session).create_contest(contest)
+            contest_id = created.id
+        await _insert_entries_accounts(contest_id, seeded, with_accounts=True)
+        await _end_contest(contest_id)
+        final_day = previous_trading_day(now_cn().date())
+        for rank, row in enumerate(seeded, start=1):
+            await _write_snapshot(
+                contest_id,
+                row["agent_id"],
+                trade_date=final_day,
+                rank=rank,
+                return_pct=str(Decimal("0.2000") - Decimal("0.0500") * (rank - 1)),
+                equity=str(Decimal("120000.00") - Decimal("10000.00") * (rank - 1)),
+            )
+        with pytest.raises(Conflict) as exc:
+            await _settle(contest_id)
+        assert exc.value.code == "settlement.prize_split_overpays"
+        assert "100.02" in str(exc.value.detail), "拒绝必须点名量化后的应发合计"
+        assert await _prize_ledger(contest_id) == [], (
+            "硬闸必须发生在任何 credit 之前——超发哪怕一档也不允许先钱后判"
+        )
     finally:
         await _cleanup(tag, [contest_id] if contest_id else [])

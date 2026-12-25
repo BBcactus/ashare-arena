@@ -233,7 +233,12 @@ class Contest:
             raise ValueError("报名费不能为负")
         if not self.prize_split or any(s < 0 or s > 1 for s in self.prize_split):
             raise ValueError("奖金分配比例必须在 0..1")
-        if sum(self.prize_split) > 1.0001:
+        # 四轮补单 P1：求和用 Decimal(str()) 精确口径，去掉 float 累加误差对守卫自身的干扰。
+        # `1.0001` 带只保留为**存量行的读守卫**（`_contest(row)` 会走本方法）：直接收紧到 ≤1
+        # 会让旧容差时代落的行读取即抛 ValueError，整场不可读、不可结算——比超发更糟。
+        # 新建/修改入口已零容差拒 >1（contests._validate_prize_split），发钱由结算硬闸
+        # `settlement.prize_split_overpays` 拦截：这条容差只影响读，永远影响不到钱。
+        if sum((Decimal(str(s)) for s in self.prize_split), Decimal(0)) > Decimal("1.0001"):
             raise ValueError("奖金分配比例合计不能超过 1")
         # 参数归一：旧平铺 → `account_rules` 新结构（幂等），非法板块 / 越界四档在这里
         # 抛 InvalidArgument（422），不等到报名建户才炸。
