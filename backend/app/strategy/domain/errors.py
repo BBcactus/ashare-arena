@@ -53,6 +53,12 @@ class RuleKeyConflict(Conflict):
     code = "strategy.rule_key_conflict"
 
 
+class SignalNotFound(NotFound):
+    """策略信号不存在，或不属于该规则版本（不泄露存在性，统一 404）。"""
+
+    code = "strategy.signal_not_found"
+
+
 class RuleAdminReadonly(Forbidden):
     """管理员对策略规则只读（可紧急 pause/retire、可改账户开关，但不可创建/编辑）。"""
 
@@ -129,6 +135,7 @@ __all__ = [
     "RuleNotFound",
     "RuleVersionLimitExceeded",
     "RuleVersionNotFound",
+    "SignalNotFound",
     "StateConflict",
     "SwitchBlocked",
     "TrialBudgetIdempotencyConflict",

@@ -84,9 +84,30 @@ EXPECTED_TABLES = {
     "fact_indicator_daily",
     # analysis（盘中选股命中事实，S1；读写仍走 live_screen_store 的 Core 投影）
     "screen_live_hit",
-    # strategy（Role 授权对象 + Playbook 打法模板）
+    # strategy（Role 授权对象 + Playbook 打法模板 + 版本快照）
     "playbook",
+    "playbook_version",
     "role",
+    # strategy（交易日志与复盘，item 631/632）
+    "trade_journal",
+    "trade_journal_review",
+    # strategy（试验预算 + 事件/成交归属，item 635）
+    "trial_budget",
+    "trial_budget_event",
+    "trial_budget_trade",
+    # strategy（声明式盘中策略执行层：规则/版本/开关/回放门槛/影子观察/信号/
+    # 代码与日级状态/跳过统计/成交/持仓，item 637–642）
+    "strategy_rule",
+    "strategy_rule_version",
+    "strategy_account_switch",
+    "strategy_replay_gate",
+    "strategy_shadow_observation",
+    "strategy_signal",
+    "strategy_code_state",
+    "strategy_daily_state",
+    "strategy_skip_stat",
+    "strategy_fill",
+    "strategy_position",
     # trading
     "capital_account",
     "oms_order",
@@ -108,6 +129,8 @@ EXPECTED_TABLES = {
     "principal",
     "agent",
     "agent_playbook_link",
+    # agent 平台能力升级台账（心跳观测/送达，无 ingested_at）
+    "agent_capability_upgrade",
     # agent 申请换配置的审批台账（D4）
     "agent_config_request",
     "apikey",
@@ -216,6 +239,8 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "principal",
     "agent",
     "agent_playbook_link",
+    # 能力升级台账由心跳 observed_at 记录观测时刻，无采集口径
+    "agent_capability_upgrade",
     "apikey",
     "pairing_code",
     "principal_session",
@@ -265,6 +290,24 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     # strategy 模板表用 created_at/updated_at（配置类数据，不是行情）
     "playbook",
     "role",
+    # strategy 版本/日志/预算/执行记录用各自的业务时间列，无 ingested_at
+    "playbook_version",
+    "trade_journal",
+    "trade_journal_review",
+    "trial_budget",
+    "trial_budget_event",
+    "trial_budget_trade",
+    "strategy_rule",
+    "strategy_rule_version",
+    "strategy_account_switch",
+    "strategy_replay_gate",
+    "strategy_shadow_observation",
+    "strategy_signal",
+    "strategy_code_state",
+    "strategy_daily_state",
+    "strategy_skip_stat",
+    "strategy_fill",
+    "strategy_position",
     # notification 是站内信，用 created_at（写入即发生），无 ingested_at
     "notification",
     # 通道账本是平台内部状态（created_at/updated_at 即写入时间），无采集口径

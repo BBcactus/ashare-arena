@@ -49,6 +49,9 @@ TradeDateParam = Annotated[date | None, Depends(resolve_trade_date)]
 |---|---|---|
 | market | `backend/app/marketdata/api/routes.py:22` `DateQuery = TradeDateParam` | `trade_date` + `date` |
 | analysis | `backend/app/analysis/api/routes.py:25` `_DateQuery = TradeDateParam` | `trade_date` + `date` |
+| strategy（仅信号列表） | `backend/app/strategy/api/rule_routes.py` `list_rule_signals` 显式声明两参 + `rule_shadow.resolve_signal_trade_date` | `trade_date` + `date` |
+
+> **策略信号列表的显式例外**（2026-12-25）：`GET /api/v1/strategy/rules/{rule_id}/versions/{version}/signals` 的 `trade_date` 就是交易日过滤，语义与行情/分析一致，所以纳入双名契约（`tests/test_query_param_contract.py` 以单条路径白名单放行，不放开整个策略域）。它**不复用** `TradeDateParam`：为保证既有非法日期错误码仍是 `422 strategy.signal.invalid_filter`（而非 FastAPI 校验错误），路由声明两个 `str` 参数并由 `resolve_signal_trade_date` 统一解析；冲突时仍报 `422 invalid_argument.conflicting_trade_date`。后续若策略域新增其它交易日端点，应逐条说明并加入该白名单，而不是扩大前缀。
 
 **为什么定 `trade_date` 而不是 `date`**：`trade_date` 与 `docs/glossary.md` 的交易日字段名一致，也与响应体字段名一致（响应里一直叫 `trade_date`）。定 `date` 会造成「请求叫 `date`、响应对应字段叫 `trade_date`」的二次割裂。
 
@@ -63,7 +66,7 @@ TradeDateParam = Annotated[date | None, Depends(resolve_trade_date)]
 3. 路径参数里的 `{code}`、`{agent_id}` 等不受影响。
 4. **响应体里仍然叫 `trade_date`**，不要改成 `date`——响应字段跟 DB 列名走，请求参数跟规范名走，这两件事本来就不同。
 
-**全部 16 个日期端点**（`?trade_date=YYYY-MM-DD`，`?date=` 同义）：
+**全部 17 个日期端点**（`?trade_date=YYYY-MM-DD`，`?date=` 同义；最后一条为上述显式例外）：
 
 | 端点 | 函数 | 定义 |
 |---|---|---|
@@ -83,6 +86,7 @@ TradeDateParam = Annotated[date | None, Depends(resolve_trade_date)]
 | `GET /api/v1/market/auction` | `get_auction` (`:429`) | 同上 |
 | `GET /api/v1/analysis/candidates` | `list_candidates` (`analysis/api/routes.py:36`) | 同上（缺省 = 最新交易日） |
 | `GET /api/v1/analysis/candidates/{code}` | `get_candidate` (`:47`) | 同上 |
+| `GET /api/v1/strategy/rules/{rule_id}/versions/{version}/signals` | `list_rule_signals` (`strategy/api/rule_routes.py`) | 显式双参 `trade_date` + `date`，由 `resolve_signal_trade_date` 解析（非法日期保留 `strategy.signal.invalid_filter`） |
 
 > **仍然存在的坑**：`/market/zt-reasons` 的形参名是 `date`，其余 13 个 market 形参名是 `trade_date`。**形参名与 wire 名无关**（wire 名由 `TradeDateParam` 里两个 `Query(alias=)` 决定），但读签名时容易被 `:169` 带偏。以本表为准。
 
