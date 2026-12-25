@@ -361,7 +361,7 @@ async def refresh(request: Request, response: Response):
             await audit_record(
                 session,
                 AuditRecord(
-                    actor_type="user",
+                    actor_type="owner",
                     actor_id=str(ev.user_id),
                     action="auth.session.reuse_detected",
                     subject_type="user_session",
@@ -443,7 +443,7 @@ async def logout(request: Request, response: Response, body: LogoutBody | None =
         await audit_record(
             session,
             AuditRecord(
-                actor_type="user",
+                actor_type="owner",
                 actor_id=str(user_id),
                 action="auth.session.logout",
                 subject_type="user_session",

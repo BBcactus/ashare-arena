@@ -142,7 +142,6 @@ class SqlUserSession:
             .where(UserSessionRow.expires_at < cutoff)
             .order_by(UserSessionRow.expires_at)
             .limit(batch_size)
-            .subquery()
         )
         result = await self._session.execute(
             delete(UserSessionRow).where(UserSessionRow.id.in_(candidate))
