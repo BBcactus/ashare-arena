@@ -293,6 +293,16 @@ async def test_dragon_tiger_truncation_is_visible_not_silent(caplog) -> None:
     assert gaps and gaps[0]["trade_date"] == TRADE_DATE, (
         "未取尽没写 `(lhb, partial)` 缺口行（跨进程完整性判据失守）"
     )
+    # 第 7 轮 P3a：读侧必须与采集侧同键落行——设计文档 §6.2 定 `source=''` 为
+    # 日级/全源失败口径，读侧带 source 会把同一缺口拆成两行、attempts 分裂。
+    assert gaps[0].get("source", "") == "", (
+        "读侧 record 携带 source，与采集侧 `source=''` 行不同键（同缺口开两行）"
+    )
+    assert gaps[0]["detail"]["served_from"] == "dragon_tiger_read", (
+        "写入方区分只应落在 detail.served_from"
+    )
+    # 第 7 轮 §3：读侧证据只说明上游可用性，不得重开收口后的缺口行。
+    assert gaps[0].get("reopen") is False, "读侧未声明 reopen=False，可重开已收口缺口"
 
 
 async def test_dragon_tiger_read_side_records_partial_gap_on_ceiling(
@@ -327,6 +337,58 @@ async def test_dragon_tiger_read_side_records_partial_gap_on_ceiling(
     ]
     assert gaps and gaps[0]["trade_date"] == TRADE_DATE, (
         "触顶路径没写 `(lhb, partial)` 缺口行"
+    )
+
+
+async def test_dragon_tiger_fallback_key_whitespace_aliases_do_not_collide() -> None:
+    """第 7 轮评审 P2：值只差首尾空白不得同指纹——段编码里 `.strip()` 曾让两别名同键。
+
+    长度前缀编码若对每段先 strip，name=`"A"` 与 `" A "`（其余列全同、都缺
+    TRADE_ID、净额同缺→等值）编成**同一个键**，tie 时 `next(cid == chosen)`
+    退回输入序；而 `parse_dragon_tiger` 取 name 用 `str(... or "")` **不 strip**，
+    选中行的原始值仍可分辨——「指纹相同=选中不可分辨」的前提被 strip 打破。
+    现编码段值原样入指纹（None/`""` 折叠保留，与解析侧 `or ""` 一致），两键可分：
+    `1:A` < `3: A ` → 恒选无空白行。注入回 strip 编码时本用例红（两序结果互反）。
+    """
+    row_a = {"SECURITY_CODE": "600000", "SECURITY_NAME_ABBR": "A", "EXPLANATION": "B"}
+    row_b = {"SECURITY_CODE": "600000", "SECURITY_NAME_ABBR": " A ", "EXPLANATION": "B"}
+    names: list[str] = []
+    for order in ([row_a, row_b], [row_b, row_a]):
+        stub = _Stub()
+        stub.serve(DETAIL_REPORT, 1, [dict(r) for r in order])
+        stub.total(DETAIL_REPORT, 2)
+        rows = await stub.adapter().get_dragon_tiger(TRADE_DATE)
+        assert len(rows) == 1
+        names.append(rows[0].name)
+    # 实测两行键："A"=`#dt:6:6000001:A1:B0:0:0:0:0:`、" A "=`#dt:6:6000003: A 1:B0:0:0:0:0:`；
+    # name 段 `1:A` < `3: A ` → 恒选 `"A"` 行（断言值即原始 name，证明非偶然同值）。
+    assert names == ["A", "A"], f"空白别名同指纹碰撞，折叠退回输入序依赖: {names}"
+
+
+async def test_dragon_tiger_cache_hit_does_not_relabel_or_rerecord() -> None:
+    """第 7 轮评审 P3d（钉住有意口径）：TTL 内缓存命中不重发 warning、不重写缺口行。
+
+    未取尽结果被 TTL 缓存接住后，重复读直接返回缓存（上游请求数不变），
+    缺口信号只由**首次 fetch** 写一次；当天不完整由那条保持 open 的行持续承载，
+    收口权仍只在 SyncLhb 完整批次。若实现改成每次命中都补写（或命中后让缺口
+    提前收口），第三条断言红——钉口径漂移，不是钉某次实现细节。
+    """
+    stub = _Stub()
+    stub.serve(DETAIL_REPORT, 1, [_dt_row("T-1", "600000", "500", "理由甲")])
+    stub.total(DETAIL_REPORT, 600)
+    stub.serve(DETAIL_REPORT, 2, None)  # 第 2 页异常 → 未取尽
+    adapter = stub.adapter()
+
+    first = await adapter.get_dragon_tiger(TRADE_DATE)
+    calls_after_first = len(stub.calls)
+    gaps_after_first = len(stub.recorder.records)
+    second = await adapter.get_dragon_tiger(TRADE_DATE)
+
+    assert len(first) == len(second) == 1
+    assert second[0].name == first[0].name and second[0].net_buy == first[0].net_buy
+    assert len(stub.calls) == calls_after_first, "TTL 内重复读又发了上游请求（缓存未生效）"
+    assert len(stub.recorder.records) == gaps_after_first == 1, (
+        "缓存命中重复写缺口行：可见性应由首次 fetch 恰好承载一次"
     )
 
 
@@ -413,7 +475,8 @@ async def test_dragon_tiger_requests_trade_id_and_folds_deterministically() -> N
     assert len(rows) == 1
     assert rows[0].net_buy == Decimal(-500)
 
-    # (b) TRADE_ID 整体缺失：兜底键 = code+reason+净额，等 |净额| 两输入序结果一致。
+    # (b) TRADE_ID 整体缺失：兜底键 = 本入口 8 业务列的指纹（长度前缀段编码，
+    #     第 6 轮 P2；第 7 轮 P2 起段值原样、不再 strip），等 |净额| 两输入序结果一致。
     row_a = _dt_row(None, "600000", "500", "理由甲")
     row_b = _dt_row(None, "600000", "-500", "理由乙")
     picks: list[Decimal] = []
@@ -423,8 +486,10 @@ async def test_dragon_tiger_requests_trade_id_and_folds_deterministically() -> N
         rows2 = await stub2.adapter().get_dragon_tiger(TRADE_DATE)
         assert len(rows2) == 1
         picks.append(rows2[0].net_buy)
-    # 兜底键 "#600000:理由甲:500" vs "#600000:理由乙:-500"：乙(U+4E59) < 甲(U+7532)，
-    # 恒选「理由乙」的 -500 行——关键是两输入序一致，不随上游返回序漂移。
+    # 实测两行键：`#dt:6:6000003:探针股3:理由甲3:5000:0:0:0:` vs
+    # `#dt:6:6000003:探针股3:理由乙4:-5000:0:0:0:`；首个差异在 reason 段，
+    # 乙(U+4E59) < 甲(U+7532)，恒选「理由乙」的 -500 行——关键在两输入序一致，
+    # 不随上游返回序漂移（旧三段键 `#code:reason:净额` 的写法已随第 6 轮编码废弃）。
     assert picks[0] == picks[1] == Decimal("-500.0"), (
         f"缺 TRADE_ID 时折叠随输入序漂移：{picks}"
     )

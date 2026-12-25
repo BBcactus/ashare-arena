@@ -39,6 +39,7 @@ class SqlGapRecorder:
         detail: dict[str, Any] | None = None,
         trace_id: str = "",
         now: datetime | None = None,
+        reopen: bool = True,
     ) -> bool:
         at = now or now_utc()
         kind = error_type if error_type in GAP_ERROR_TYPES else "all_sources_failed"
@@ -58,18 +59,51 @@ class SqlGapRecorder:
         try:
             async with self._scope() as session:
                 base = pg_insert(MarketDataGap).values(**values)
+                conflict_set: dict[str, Any] = {
+                    "attempts": MarketDataGap.attempts + 1,
+                    "error_type": base.excluded.error_type,
+                    "last_seen_at": base.excluded.last_seen_at,
+                    "resolved_at": None,
+                    "detail": base.excluded.detail,
+                }
                 stmt = base.on_conflict_do_update(
                     constraint="uq_market_data_gap",
-                    set_={
-                        "attempts": MarketDataGap.attempts + 1,
-                        "error_type": base.excluded.error_type,
-                        "last_seen_at": base.excluded.last_seen_at,
-                        "resolved_at": None,
-                        "detail": base.excluded.detail,
-                    },
-                ).returning(MarketDataGap.attempts, MarketDataGap.id)
-                result = await session.execute(stmt)
-                attempts = result.one()[0]
+                    set_=conflict_set,
+                    # 第 7 轮评审 §3：`reopen=False` 的写入方（如读侧未取尽）只
+                    # 在「无行 / 行未收口」时新建或累加；行已 resolve 则 DO NOTHING
+                    # （不重开、不 +attempts、不发事件），随后仅更新留痕字段。
+                    # DO UPDATE 的过滤必须走 `where=` 参数——on_conflict 返回的
+                    # Insert 对象没有 `.where()` 链式方法（SQLAlchemy 2.0 实测）。
+                    where=(
+                        None
+                        if reopen
+                        else MarketDataGap.resolved_at.is_(None)
+                    ),
+                )
+                result = await session.execute(
+                    stmt.returning(MarketDataGap.attempts, MarketDataGap.id)
+                )
+                row = result.one_or_none()
+                if row is None:
+                    # 走到这里 = reopen=False 且同键行已 resolve：只留痕不重开。
+                    await session.execute(
+                        update(MarketDataGap)
+                        .where(
+                            MarketDataGap.trade_date == trade_date,
+                            MarketDataGap.data_point == data_point,
+                            MarketDataGap.code == code,
+                            MarketDataGap.source == source,
+                            MarketDataGap.resolved_at.is_not(None),
+                        )
+                        .values(
+                            error_type=kind,
+                            last_seen_at=at,
+                            detail=detail or {},
+                        )
+                    )
+                    await session.commit()
+                    return False
+                attempts = row[0]
                 if attempts == 1:
                     await SqlEventStore(session).append(
                         NewEvent(

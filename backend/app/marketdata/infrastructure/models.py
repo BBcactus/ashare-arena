@@ -1213,9 +1213,15 @@ class MarketSourceHealth(Base):
 class MarketDataGap(Base):
     """采集缺口行（P3.3）：一次调度数据点失败/空结果的显式记录。
 
-    只记调度链路（sync_runner 的采集任务），实时读请求失败只更新源健康。
+    只记调度链路（sync_runner 的采集任务），实时读请求失败只更新源健康；
+    例外是 `(lhb, partial)` 这类**日级完整性标记**：列表读侧未取尽也可写
+    （第 6/7 轮评审），但它与采集侧同键（`source=''`）、且只记不 resolve、
+    `reopen=False`——已 `resolved` 的行只更新留痕不重开（读侧的偶发失败不
+    翻转已收口日期的已发布判据）。
     行按 `(trade_date, data_point, code, source)` 幂等累加 attempts，恢复后
     置 `resolved_at` 而不删除；保留任务只清已解决且超过保留天数的旧行。
+    采集侧 `record` 默认 `reopen=True`：已 resolve 的同键行遇新失败会重新
+    打开并 +attempts（窗口关后的手动重采失败必须重新可见）。
     """
 
     __tablename__ = "market_data_gap"

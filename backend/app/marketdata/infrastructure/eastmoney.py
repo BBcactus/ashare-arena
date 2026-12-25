@@ -436,8 +436,9 @@ class EastmoneyAdapter:
         self._raw = raw_store
         self._cache = cache if cache is not None else TTLCache()
         # 第 6 轮评审 P3：dragon-tiger 列表读侧未取尽时写 `(lhb, partial)` 缺口行
-        # 用的记录器（`GapRecorderPort`）。默认 None：探活/测试自建实例保持旧「仅
-        # 日志」形态，生产装配由 container 在适配器建好后注入（attach）。
+        # 用的记录器（`GapRecorderPort`）。默认 None：**不经 container 装配的直建
+        # 实例**（bootstrap/脚本/测试自建）保持旧「仅日志」形态；生产装配（含两条
+        # 探活路径——它们取的是 container 里已 attach 的实例）由 container 注入。
         self._lhb_gap_recorder = lhb_gap_recorder
         self._quote_ttl = quote_ttl
         self._kline_ttl = kline_ttl
@@ -1680,6 +1681,11 @@ class EastmoneyAdapter:
 
     # --------------------------------------------------------------- 龙虎榜
     async def get_dragon_tiger(self, trade_date: date) -> list[DragonTiger]:
+        # 第 7 轮评审 P3d（有意口径）：TTL 内命中缓存直接返回上次结果（含截断态），
+        # 不重发 warning、不重写缺口行——未取尽可见性由**首次 fetch 落下的 open
+        # 缺口行**持续承载（行保持未收口直到 SyncLhb 完整批次 resolve），命中路径
+        # 不存在让缺口「彻底不可见」的窗口。用例钉在
+        # test_lhb_pagination::test_dragon_tiger_cache_hit_does_not_relabel_or_rerecord。
         return await self._cache.get_or_set(
             f"lhb:{trade_date.isoformat()}",
             self._snapshot_ttl,
@@ -1693,9 +1699,18 @@ class EastmoneyAdapter:
     async def _record_dragon_tiger_partial_gap(self, trade_date: date, *, served_rows: int) -> None:
         """dragon-tiger 列表读侧未取尽 → 写 `(lhb, partial)` 缺口行。
 
-        与 `SyncLhb._settle_partial_gap` 同一形态（同键幂等累加 attempts），
-        记录失败不拦读主流程、只点名——缺口是可见性，不能反过来成为新失败源
-        （`app/marketdata/domain/gap.py` 口径）。
+        与 `SyncLhb._settle_partial_gap` 命中**同一行**（第 7 轮评审 P3a：不再传
+        `source`——设计口径里 `source=''` 表示日级/全源事实（docs/design/
+        marketdata-multisource-architecture.md §6.2），本条记录的是「当日 lhb
+        未取尽」而非某个源的独立缺口；写入方已由 `detail.served_from` 区分），
+        attempts 累加同一笔、`system.data_gap` 事件 subject_id 稳定。
+
+        `reopen=False`（第 7 轮评审 §3 判定）：读侧一次未取尽只说明**上游此刻**
+        没读全，不构成「已收口日期的本地数据又不完整」的证据——采集窗口已完整落库
+        并 resolve 后，手动探活/偶发读失败不得把缺口翻回未收口（否则 `lhb_landed`
+        与评分「已发布」被一条与本地数据无关的读失败永久翻转，且该日窗口已关、
+        无人再 resolve）。已收口行仅更新 `last_seen_at`/`detail` 留痕；无行或行仍
+        open 时照常新建/累加。记录失败不拦读主流程（`domain/gap.py` 口径）。
         """
         recorder = self._lhb_gap_recorder
         if recorder is None:
@@ -1706,13 +1721,13 @@ class EastmoneyAdapter:
                 data_point=LHB_DATA_POINT,
                 error_type="insufficient_rows",
                 code=PARTIAL_GAP_CODE,
-                source="eastmoney",
                 detail={
                     "partial_reports": ["RPT_DAILYBILLBOARD_DETAILSNEW"],
                     "served_from": "dragon_tiger_read",
                     "served_rows": served_rows,
                     "note": "列表读侧未取尽（后续页失败或触翻页上限）；采集侧收口仍由 SyncLhb 窗口负责",
                 },
+                reopen=False,
                 now=now_utc(),
             )
         except Exception:
@@ -1770,14 +1785,18 @@ class EastmoneyAdapter:
             # 第 6 轮评审 P2：段间**裸冒号拼接**并不满足「行内容不同键必不同」——
             # `("A:", "B")` 与 `("A", ":B")` 都拼成 `A::B`，值自带冒号就把段边界
             # 挪位了。改为长度前缀编码 `len:值`：逐段先读数字再按长度取串，段边界
-            # 由长度自描述，任何值内容都无法伪造边界（单射）。None 与空串折叠成
-            # 同一空段是**有意口径**：上游「列缺失」与「列给空串」对 DragonTiger
-            # 业务列语义等价（name/reason 均归 ""、金额归 0），区分它们不会让
-            # 选中哪条产生可观察差异，登记见 docs/roadmap.md 三·六 11⑤(b)。
+            # 由长度自描述，值内容无法伪造边界。
+            # 第 7 轮评审 P2：段内旧写法还做了 `.strip()`，把 `"A"` 与 `" A "` 折叠
+            # 成同段——而 `parse_dragon_tiger` 对 name/reason 用 `str(... or "")`、
+            # **不**去空白，两条输出行并不等价，「指纹相同=输出不可分辨」被打破，
+            # tie 又退回输入序。现段值原样参与指纹（仅 `str()` 化），任一业务列的
+            # 字符串形态不同（含首尾空白）→ 键不同；None 与空串的折叠**保留**，与
+            # parse 侧 `or ""` 的归一严格一致（两者输出同样不可分辨），有意口径见
+            # docs/roadmap.md 三·六 11⑤(b)。
             candidate_id = tid or "#dt:" + "".join(
                 f"{len(seg)}:{seg}"
                 for seg in (
-                    str(row.get(key) if row.get(key) is not None else "").strip()
+                    str(row.get(key) if row.get(key) is not None else "")
                     for key in (
                         "SECURITY_CODE",
                         "SECURITY_NAME_ABBR",

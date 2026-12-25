@@ -150,8 +150,16 @@ class GapRecorderPort(Protocol):
         detail: dict[str, Any] | None = None,
         trace_id: str = "",
         now: datetime | None = None,
+        reopen: bool = True,
     ) -> bool:
-        """写一行缺口；返回 True 表示这是本轮第一次出现（可发 data_gap 事件）。"""
+        """写一行缺口；返回 True 表示这是本轮第一次出现（可发 data_gap 事件）。
+
+        `reopen=True`（默认，采集侧语义）：同键行已 `resolved` 也重新打开并
+        +attempts——窗口关闭后的手动重采若又遇失败，必须让「未完整」重新可见。
+        `reopen=False`（读侧语义，第 7 轮评审 §3）：只在无行/行未收口时新建或
+        累加；已 `resolved` 的行只更新 `last_seen_at`/`detail` 留痕，不重新打开
+        ——读侧一次未取尽不构成「已收口日期的本地数据又不完整」的证据。
+        """
         ...
 
     async def resolve(
