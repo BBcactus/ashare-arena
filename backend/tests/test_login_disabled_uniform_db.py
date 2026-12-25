@@ -28,12 +28,15 @@ LOOP_SCOPE = "session"
 PASSWORD = "bf2-pass-1234"
 
 
-async def _register(username: str) -> uuid.UUID:
+async def _register(username: str) -> tuple[uuid.UUID, uuid.UUID]:
+    """注册并**当场取回 principal_id**：`user_account.principal_id` 是无外键的普通列
+    （`identity/infrastructure/models.py`），删完 user_account 再回查就是 NULL，
+    会在 `principal` 表留下孤儿行（复评 R2）。"""
     async with session_scope() as session:
         user = await RegisterUser(SqlIdentityRepository(session)).execute(
             username=username, password=PASSWORD
         )
-    return user.id
+    return user.id, user.principal_id
 
 
 async def _set_disabled(user_id: uuid.UUID) -> None:
@@ -44,20 +47,40 @@ async def _set_disabled(user_id: uuid.UUID) -> None:
         )
 
 
-async def _cleanup(user_id: uuid.UUID) -> None:
+async def _cleanup(user_id: uuid.UUID, principal_id: uuid.UUID) -> None:
+    """收尾顺序对齐仓内现成用例（先取 id 再删，如 `test_agent_disabled_auth_db.py`）：
+    清 principal 名下行 → 删 user_account → 删 principal。"""
     async with session_scope() as session:
+        await session.execute(
+            text("DELETE FROM principal_session WHERE principal_id = :pid"),
+            {"pid": principal_id},
+        )
         await session.execute(
             text("DELETE FROM user_account WHERE id = :uid"), {"uid": user_id}
         )
         await session.execute(
-            text("DELETE FROM principal WHERE id = :pid"),
-            {"pid": (
-                await session.execute(
-                    text("SELECT principal_id FROM user_account WHERE id = :uid"),
-                    {"uid": user_id},
-                )
-            ).scalar()},
+            text("DELETE FROM principal WHERE id = :pid"), {"pid": principal_id}
         )
+
+
+async def _assert_rows_gone(user_id: uuid.UUID, principal_id: uuid.UUID) -> None:
+    """泄漏守卫：本用例创建的 principal / user_account 收尾后必须为 0。"""
+    async with session_scope() as session:
+        users_left = (
+            await session.execute(
+                text("SELECT count(*) FROM user_account WHERE id = :uid"),
+                {"uid": user_id},
+            )
+        ).scalar_one()
+        principals_left = (
+            await session.execute(
+                text("SELECT count(*) FROM principal WHERE id = :pid"),
+                {"pid": principal_id},
+            )
+        ).scalar_one()
+    assert (users_left, principals_left) == (0, 0), (
+        f"收尾泄漏：user_account={users_left}, principal={principals_left}"
+    )
 
 
 async def _login(client: AsyncClient, username: str, password: str) -> dict[str, Any]:
@@ -72,7 +95,7 @@ async def test_disabled_account_login_indistinguishable_from_bad_credentials(
     api_client: AsyncClient,
 ) -> None:
     tag = "bf2" + uuid.uuid4().hex[:10]
-    user_id = await _register(tag)
+    user_id, principal_id = await _register(tag)
     try:
         await _set_disabled(user_id)
         unknown = await _login(api_client, f"ghost-{tag}", "whatever-1")
@@ -90,17 +113,19 @@ async def test_disabled_account_login_indistinguishable_from_bad_credentials(
         # 停用 + 正确口令也绝不发 token
         assert "access_token" not in str(disabled_right["body"])
     finally:
-        await _cleanup(user_id)
+        await _cleanup(user_id, principal_id)
+    await _assert_rows_gone(user_id, principal_id)
 
 
 @pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
 async def test_active_account_login_still_issues_token(api_client: AsyncClient) -> None:
     """对照：登录链路本身没坏——active 账号正确口令照常 200 发 token。"""
     tag = "bf2ok" + uuid.uuid4().hex[:10]
-    user_id = await _register(tag)
+    user_id, principal_id = await _register(tag)
     try:
         result = await _login(api_client, tag, PASSWORD)
         assert result["status"] == 200, result["body"]
         assert result["body"]["data"]["access_token"]
     finally:
-        await _cleanup(user_id)
+        await _cleanup(user_id, principal_id)
+    await _assert_rows_gone(user_id, principal_id)
