@@ -26,8 +26,9 @@
 索引列，以及 `fact_indicator_daily_*` 分区表差异（当时属本 item 之外的存量债，
 见 roadmap #20⑥ 与 item 85 changelog，本迁移不动它们）。这些漂移其后已由
 item 101（2026-12-11，见 `docs/changelog.md`）清零：模型对齐库/迁移事实、
-分区子表进豁免过滤，现门禁 `alembic check` 输出
-`No new upgrade operations detected.`。
+分区子表进豁免过滤，清零后门禁 `alembic check` 当时输出
+`No new upgrade operations detected.`。其后新增迁移另起的漂移与本迁移文件
+无关（门禁现行状态以 CI 实测输出为准）。
 
 Revision ID: 20261283_auction_settlement_id
 Revises: 20261282_sector_member_code_idx
