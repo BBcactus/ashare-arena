@@ -179,8 +179,10 @@ def auction_settled_event(
     `status="gap"` 表示开盘价没拿到、本轮跳过；`open_price=None`，量额为
     `None`。别把 gap 当 0 成交价。
 
-    `settle_revision`（R2）：结算回执的**内容版本摘要**——由本轮可观察回执字段
-    （status / 定盘价 / code 级累计计数 / 本账户本轮成交 / gap 集合）算出。
+    `settle_revision`（R2/P3-1）：结算回执的**内容版本摘要**——由回执全部可观察
+    内容字段（status / 定盘价 / 竞价量额 / 价格来源 / code 级累计计数 /
+    本账户本轮成交 / gap 集合）算出：`auction_daily` 被原地重采、开价串不变但
+    量额或来源变化时同样换版本，agent 不会停在旧量额载荷。
     dedupe key 带上它之后：`partial→partial` 但累计计数或 gap 集合真的变了会
     换 key 重新入队（不再被同 key 的第二轮 on_conflict_do_nothing 吞掉）；
     内容完全不变的重跑仍得同 key、仍去重，agent 不会被无变化的轮次刷屏。
@@ -191,6 +193,9 @@ def auction_settled_event(
         [
             status,
             str(open_price),
+            str(auction_volume),
+            str(auction_amount),
+            source,
             str(cum_orders),
             str(cum_qty),
             str(filled_orders),

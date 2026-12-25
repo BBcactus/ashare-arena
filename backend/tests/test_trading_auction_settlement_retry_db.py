@@ -578,3 +578,126 @@ async def test_auction_settled_event_revision_rewakes_on_change_and_dedupes_on_r
         await _cleanup_settlements((CODE,), trade_date=AUCTION_DAY)
         for acc, pid in ((account_a, principal_a), (account_b, principal_b)):
             await _cleanup(acc, pid, security_inserted=security_inserted)
+
+
+async def _seed_auction_daily(price: str, volume: int, amount: str) -> None:
+    async with session_scope() as session:
+        await session.execute(
+            text(
+                "insert into auction_daily"
+                " (code, trade_date, auction_price, auction_volume, auction_amount)"
+                " values (:c, :d, :p, :v, :a)"
+                " on conflict (code, trade_date) do update set"
+                " auction_price = excluded.auction_price,"
+                " auction_volume = excluded.auction_volume,"
+                " auction_amount = excluded.auction_amount"
+            ),
+            {
+                "c": CODE,
+                "d": AUCTION_DAY,
+                "p": price,
+                "v": volume,
+                "a": amount,
+            },
+        )
+    async with session_scope() as session:
+        await session.execute(
+            text("delete from oms_auction_settlement where trade_date=:d and code=:c"),
+            {"d": AUCTION_DAY, "c": CODE},
+        )
+
+
+async def test_auction_settled_event_revision_tracks_volume_amount_refresh() -> None:
+    """P3-1：定盘价串不变、auction_daily 量额原地重采变化 → revision 必须换、事件必须重落。
+
+    revision 摘要漏掉 source/auction_volume/auction_amount 时（返工前实现），
+    两轮回执除量额外完全相同（同 busy gap 集、同累计、同本轮零成交）→ 同 key
+    被 on_conflict_do_nothing 吞掉，agent 停在缺量额或旧量额的载荷。
+    编排：账户 A 两张单全程被 advisory 占锁（两轮都 account_busy、本轮成交 0/0、
+    cum 0/0、gap 集相同），轮间只 UPDATE auction_daily 的量额、价格不动。
+    红→绿：修复前第二轮计数断言红（1==2 失败）；修复后量额变化换 revision、
+    第二条事件落库，且第三轮零变化重跑仍幂等（计数不再增长）。
+    """
+    security_inserted = await _seed_security(CODE)
+    await _seed_auction_daily("10.000", 123_400, "1295700.00")
+    principal_a = uuid.uuid4()
+    account_a = await _seed_buyer(principal_a, frozen="2010.02")
+    await _seed_auction_buy(account_a, at=AUCTION_PLACE_NOW)
+    await _seed_auction_buy(account_a, at=AUCTION_PLACE_NOW.replace(minute=17))
+    held = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _hold_account_a() -> None:
+        async with session_scope() as session:
+            repo = SqlTradingRepository(session)
+            assert await repo.try_lock_account(account_a)
+            held.set()
+            await release.wait()
+            await session.rollback()
+
+    holder = asyncio.create_task(_hold_account_a())
+    try:
+        await asyncio.wait_for(held.wait(), timeout=10)
+        await _settle(_market())
+        assert await _settled_event_count([account_a]) == 1
+        async with session_scope() as session:
+            first = (
+                await session.execute(
+                    select(Event)
+                    .where(
+                        Event.type == "trading.auction_settled",
+                        Event.subject_id == CODE,
+                        Event.payload["account_id"].as_string() == str(account_a),
+                    )
+                )
+            ).scalar_one()
+        assert first.payload["auction_volume"] == 123_400
+        assert first.payload["open_price"] == "10.000"
+
+        # 量额原地重采：价格串不变，只动 volume/amount。
+        await _seed_auction_daily("10.000", 234_560, "2456700.00")
+        await _settle(_market())
+        assert await _settled_event_count([account_a]) == 2, (
+            "P3-1：开价不变但量额变化，revision 必须反映并重新入队"
+        )
+        async with session_scope() as session:
+            second = (
+                await session.execute(
+                    select(Event)
+                    .where(
+                        Event.type == "trading.auction_settled",
+                        Event.subject_id == CODE,
+                        Event.payload["account_id"].as_string() == str(account_a),
+                    )
+                    .order_by(Event.id.desc())
+                )
+            ).scalars().first()
+        assert second.payload["auction_volume"] == 234_560
+        assert second.payload["open_price"] == "10.000"
+        assert first.dedupe_key != second.dedupe_key
+        assert (
+            first.dedupe_key.rsplit(":", 1)[0] == second.dedupe_key.rsplit(":", 1)[0]
+        ), "仅 revision 段应不同（status 等骨架不变）"
+
+        # 零变化第三轮：仍幂等去重。
+        await _settle(_market())
+        assert await _settled_event_count([account_a]) == 2
+        row = await _settlement_row()
+        assert row is not None and row[0] == "partial", row
+    finally:
+        release.set()
+        if not holder.done():
+            holder.cancel()
+            await asyncio.gather(holder, return_exceptions=True)
+        async with session_scope() as session:
+            await session.execute(
+                text("delete from auction_daily where trade_date=:d and code=:c"),
+                {"d": AUCTION_DAY, "c": CODE},
+            )
+            await session.execute(
+                text("delete from event where type = 'trading.auction_settled'"
+                     " and subject_id = :c"),
+                {"c": CODE},
+            )
+        await _cleanup_settlements((CODE,), trade_date=AUCTION_DAY)
+        await _cleanup(account_a, principal_a, security_inserted=security_inserted)
