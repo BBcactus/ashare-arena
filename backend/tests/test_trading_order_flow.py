@@ -443,6 +443,11 @@ class FakeRepo:
     async def rollback(self) -> None:
         pass
 
+    async def flush(self) -> None:
+        # 假仓储的读写都直接落在内存字典上，flush 无需动作；
+        # 竞价结算等「批内 flush、批末 commit」的用例在假仓储里天然成立。
+        return None
+
 
 class FakeMarket:
     def __init__(self, quote: QuoteView, book: BookView | None = None) -> None:

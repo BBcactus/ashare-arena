@@ -196,7 +196,10 @@ def auction_settled_event(
             "source": source,
             "as_of": as_of.isoformat(),
         },
-        dedupe_key=f"auction_settled:{trade_date.isoformat()}:{code}:{account_id}",
+        # dedupe 带上 status：partial→settled 的收口轮必须再叫醒一次（同状态重跑才去重）。
+        dedupe_key=(
+            f"auction_settled:{trade_date.isoformat()}:{code}:{account_id}:{status}"
+        ),
         origin="trading",
         as_of=as_of,
     )

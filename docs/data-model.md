@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-12-24
+updated: 2026-12-25
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -2486,19 +2486,21 @@ id              bigint PK
 trade_date      date
 code            text
 auction_price   Decimal(12,3) NULL  -- 真实开盘价；gap 时为空，不拿平台委托自算
-status          text        -- settled 已结算 / gap 无开盘价跳过
+status          text        -- settled 已收口 / partial 本轮有未收口缺口（account_busy/settle_failed/settle_no_fill）/ gap 无开盘价跳过
 source          text        -- auction_daily / quote
-filled_orders   int         -- 本次结算成交的委托数
+filled_orders   int         -- 该 code 截至本轮累计成交委托数（跨重试轮累加）
 filled_qty      int
-gap             text        -- status=gap 时的原因（auction.price_missing 等）
+gap             text        -- status=gap/partial 时的原因码（auction.price_missing / account_busy / settle_failed / settle_no_fill）
 created_at      timestamptz
 updated_at      timestamptz
 UNIQUE(trade_date, code)
 INDEX (trade_date, status)
 ```
 
-> 09:25:10 由 `SettleOpenAuction` 写；`(trade_date, code)` 唯一键 + `oms_trade`
-> 的 `(order_id) WHERE match_type='open_auction'` 唯一索引共同保证重复跑不重复成交。
+> 09:25:10 由 `SettleOpenAuction` 写；一 code 一事务，成交与台账行原子。
+> `(trade_date, code)` 唯一键 + `oms_trade` 的 `(order_id) WHERE
+> match_type='open_auction'` 唯一索引共同保证重复跑不重复成交；只有 `status=settled`
+> 短路重跑，`partial/gap` 重跑会继续结剩余委托（见 `docs/trading-engine.md` §4.2）。
 
 ### oms_position（持仓）
 ```

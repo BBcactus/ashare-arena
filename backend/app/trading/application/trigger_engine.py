@@ -8,8 +8,13 @@
 3. **回写**（短事务）：`firing → child_live` + `child_order_id`。
 
 崩溃恢复：`firing` 超过 `FIRE_CLAIM_TIMEOUT_SECONDS` 视为孤儿，按
-`child_idempotency_key` 查回子单——查到就回写，查不到就退回 `armed`（`fire_seq`
-不变，下一轮用同一个幂等键，最坏情况也只会下一张）。
+`child_idempotency_key` 查回子单——查到就回写，查不到就退回 `armed` **并保留该
+幂等键**：下一轮认领复用同键、`fire_seq` 不再递增，慢提交的旧尝试即使随后落单，
+也会被 `oms_order.idempotency_key` 的唯一约束/幂等回放合并成同一张子单，最坏
+情况也只下一张。回 `armed` 且**必须换新键**的路径（子单已撤/废、业务拒单重试）
+由调用方显式清空 `child_idempotency_key`，`_claim` 只在键为空时递增 `fire_seq`。
+`_fire` 的回写带认领令牌（`fire_seq` + 幂等键）条件更新：令牌不匹配的旧尝试
+不能覆盖新一轮的状态。
 """
 
 from __future__ import annotations
@@ -411,11 +416,17 @@ class TriggerEngine:
             if (fresh.reserved_qty or fresh.qty) <= 0:
                 await repo.commit()
                 return None
-            fresh.fire_seq += 1
+            # 认领令牌 = (fire_seq, child_idempotency_key)。列上还留着键 = 上一轮
+            # 认领**确认没有子单落库**后退回 armed（`_recover_one` 超时分支 /
+            # `release_claim` 锁竞争分支），本轮复用同键：旧尝试若其实只是提交慢，
+            # 随后落的子单会被幂等回放/唯一约束合并，不会出第二张。需要「明确换新
+            # 尝试」的路径（子单已撤/废、业务拒单重试）都由调用方先清空键再回 armed。
+            if fresh.child_idempotency_key is None:
+                fresh.fire_seq += 1
+                fresh.child_idempotency_key = f"protect:{fresh.id}:{fresh.fire_seq}"
             fresh.status = TriggerStatus.FIRING
             fresh.triggered_at = now
             fresh.firing_since = now
-            fresh.child_idempotency_key = f"protect:{fresh.id}:{fresh.fire_seq}"
             # 认领与观察同一口径：触发单上留的是「这条子单是按哪条行情认领的」。
             record_quote_observation(fresh, QuoteObservation.of(quote))
             fresh.last_block_reason = None
@@ -479,13 +490,18 @@ class TriggerEngine:
                     summary.gaps.append(f"trigger:{trigger.id}:account.busy")
                     return
                 # advisory 内重读：并发清算可能已把这条腿改成 cancelled；用认领时的
-                # 旧对象回写 armed/rejected 会把它复活（子单随后被归档作废）。
+                # 旧对象回写 armed/rejected 会把它复活（子单随后被归档作废）。令牌
+                # （fire_seq + 幂等键）不匹配 = 这不是本轮认领的回写，同样不动状态。
                 fresh = (
                     await repo.get_trigger_for_update(trigger.id)
                     if trigger.id
                     else None
                 )
-                if fresh is None or fresh.status is not TriggerStatus.FIRING:
+                if (
+                    fresh is None
+                    or fresh.status is not TriggerStatus.FIRING
+                    or not self._same_claim(fresh, trigger)
+                ):
                     await repo.commit()
                     return
                 await protection.on_child_rejected(
@@ -520,15 +536,49 @@ class TriggerEngine:
                 summary.gaps.append(f"trigger:{trigger.id}:{exc.code}")
                 return
             order_id = (result.fact or {}).get("id")
+            fact_status = (result.fact or {}).get("status")
             fresh = await repo.get_trigger_for_update(trigger.id) if trigger.id else None
-            # 只推进仍处于 firing 的认领：并发清算可能已把这条腿改成 cancelled，
-            # 无条件回写 CHILD_LIVE 会把它复活（子单由清算的撤单/归档兜底）。
-            if fresh is not None and fresh.status is TriggerStatus.FIRING:
-                fresh.status = TriggerStatus.CHILD_LIVE
-                fresh.child_order_id = order_id
-                fresh.firing_since = None
-                fresh.updated_at = now
-                await repo.save_trigger(fresh)
+            # 只推进「仍处于本轮 firing 认领」的回写（状态 + 认领令牌双条件）：
+            # 并发清算可能已把这条腿改成 cancelled（无条件回写 CHILD_LIVE 会复活它，
+            # 子单由清算的撤单/归档兜底）；`_recover_one` 超时退 armed、新一轮已用
+            # 不同令牌重新认领时，旧尝试的回写也不能覆盖新一轮的状态。
+            if (
+                fresh is not None
+                and fresh.status is TriggerStatus.FIRING
+                and self._same_claim(fresh, trigger)
+            ):
+                if fact_status == "filled":
+                    # 幂等重放到已成交的旧子单（旧尝试迟到提交后已成交）：
+                    # 与 `_recover_one` 的崩溃补发同一口径直接落终态，不回写
+                    # child_live（那条腿已经没有可等的成交了）。
+                    fresh.status = TriggerStatus.FILLED
+                    fresh.reserved_qty = 0
+                    fresh.child_order_id = order_id
+                    fresh.firing_since = None
+                    fresh.updated_at = now
+                    await repo.save_trigger(fresh)
+                elif fact_status in ("cancelled", "expired"):
+                    # 幂等重放到已撤/废的子单：先落 child_live 再走既有
+                    # `on_child_terminal`（回 armed 重试 / 超次数 rejected，并
+                    # resume OCO 兄弟腿），不留「腿挂着死子单」的孤儿形态。
+                    fresh.status = TriggerStatus.CHILD_LIVE
+                    fresh.child_order_id = order_id
+                    fresh.firing_since = None
+                    fresh.updated_at = now
+                    await repo.save_trigger(fresh)
+                    child_order = (
+                        await repo.get_order(order_id) if order_id is not None else None
+                    )
+                    if child_order is not None:
+                        await protection.on_child_terminal(
+                            repo, fresh, child_order, now=now
+                        )
+                else:
+                    fresh.status = TriggerStatus.CHILD_LIVE
+                    fresh.child_order_id = order_id
+                    fresh.firing_since = None
+                    fresh.updated_at = now
+                    await repo.save_trigger(fresh)
             await repo.emit(
                 triggered_event(
                     trigger=trigger,
@@ -545,6 +595,19 @@ class TriggerEngine:
                 )
             )
             await repo.commit()
+
+    @staticmethod
+    def _same_claim(fresh: OrderTrigger, claimed: OrderTrigger) -> bool:
+        """重读行是否仍是 `claimed` 那一轮认领：认领令牌逐项对齐才算。
+
+        令牌 = `(fire_seq, child_idempotency_key)`。recover 保留键复用时两者同值、
+        视为同一轮尝试（幂等回放合并子单）；任何清了键/进了新 seq 的路径都会让
+        旧尝试的回写失效，防止迟到提交覆盖新一轮的状态。
+        """
+        return (
+            fresh.fire_seq == claimed.fire_seq
+            and fresh.child_idempotency_key == claimed.child_idempotency_key
+        )
 
     async def _release_claim(
         self,
@@ -565,7 +628,12 @@ class TriggerEngine:
             summary.gaps.append(f"trigger:{trigger.id}:account.busy")
             return
         fresh = await repo.get_trigger_for_update(trigger.id) if trigger.id else None
-        if fresh is None or fresh.status is not TriggerStatus.FIRING:
+        # 令牌守卫同 `_fire`：迟到的 release 不能退回「别人已重新认领」的腿。
+        if (
+            fresh is None
+            or fresh.status is not TriggerStatus.FIRING
+            or not self._same_claim(fresh, trigger)
+        ):
             await repo.commit()
             return
         await protection.release_claim(repo, fresh, now=now)
@@ -610,12 +678,15 @@ class TriggerEngine:
         if fresh.child_idempotency_key:
             child = await repo.find_order_by_idempotency(fresh.child_idempotency_key)
         if child is None:
-            # 子单没落库：退回 armed，`fire_seq` 不变 → 下一轮用同一个幂等键
+            # 子单没落库：退回 armed 并**保留 `child_idempotency_key`**——`fire_seq`
+            # 与键都不动，下一轮 `_claim` 复用同键：若旧尝试只是提交慢于超时、随后
+            # 落单，place_order 的幂等回放/`uq_oms_order_idempotency_key` 会把它与
+            # 新尝试合并成同一张子单，不会产生第二笔同腿子单（§3.4 租约口径）。
             fresh.status = TriggerStatus.ARMED
             fresh.firing_since = None
             fresh.updated_at = now
             await repo.save_trigger(fresh)
-            logger.warning("trigger %s firing 超时且无子单，退回 armed", fresh.id)
+            logger.warning("trigger %s firing 超时且无子单，退回 armed（保留幂等键）", fresh.id)
             return
         # 崩溃补发（§8.8 风险 1）：子单已确定但 `_fire` 没来得及提交事件。
         # 同一 `fire_seq` 的 dedupe_key 让「其实已经发过」的补发被事件中枢丢掉。
@@ -648,8 +719,11 @@ class TriggerEngine:
             fresh.firing_since = None
             await repo.save_trigger(fresh)
             return
-        # 子单已撤/废：回 armed 重试（次数上限与正常终态一致）
+        # 子单已撤/废：回 armed 重试（次数上限与正常终态一致）。该键对应的子单已
+        # 终结且**留在库里**——必须清键，让下一轮 `_claim` 换新 `fire_seq`/新键，
+        # 否则幂等回放会命中这张死子单、腿永远出不去新单。
         fresh.child_order_id = child.id
+        fresh.child_idempotency_key = None
         fresh.firing_since = None
         if fresh.retry_count < protection.MAX_PROTECTION_RETRY:
             fresh.retry_count += 1

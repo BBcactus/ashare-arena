@@ -2,7 +2,7 @@
 title: 事件类型目录
 aliases: [Event Catalog, 事件目录]
 status: stable
-updated: 2026-12-24
+updated: 2026-12-25
 tags: [doc/spec, domain/shared, domain/events]
 code_anchor: [backend/app/shared/events/domain/catalog.py, backend/app/shared/events/domain/authorization.py]
 ---
@@ -77,7 +77,7 @@ code_anchor: [backend/app/shared/events/domain/catalog.py, backend/app/shared/ev
 | `trading.order_expired` | 收盘废单 | P2 | 日终作业将未完成委托置为 expired | 订单快照 | 账户 | `order:{id}:expired:{filled_qty}` |
 | `trading.order_triggered` | 条件触发 | P0/P1 | 触发引擎认领触发单（`fire_seq` 递增）后，**子单结果确定时**发布：`child_status=submitted` 或 `rejected`。`oco_stop`/`stop_loss` 按 P0，其余按 P1；崩溃恢复用同一 `fire_seq` 补发，由 dedupe 保证只投一次 | `trigger_id, account_id, agent_id, target_agent_id?, code, side, kind, oco_group, oco_role, trigger_spec, trigger_snapshot{price, prev_close, change_pct, seal_volume, sealed, as_of}, quote{code, source, as_of, price, prev_close}, action{type, price, requested_price, clamped}, qty, child_order_id, child_status, rejection, sibling_trigger_id, position_qty, sellable_qty, gaps` | 账户，有 Agent ID 时再定向至该 Agent；默认订阅 | `trigger:{trigger_id}:{fire_seq}` |
 | `trading.capital_changed` | 资金变化 | P1 | 本金分配/撤回、账户归档、比赛入金/报名费/奖金/退款。`announce_capital_change` 在账户有 `owner_agent_id` 时发布 | `agent_id, target_agent_id, account_id, account_kind, contest_id, kind, amount, total, available, as_of, reason, by` | 定向至所属 Agent，仍须满足账户绑定 | `capital:{agent}:{account}:{kind}:{as_of}` |
-| `trading.auction_settled` | 竞价结算 | P1 | 09:25 开盘集合竞价结算完成后，按**挂了竞价单的账户**逐个发布（同一只票多账户各一条，避免按票广播唤醒全市场）；开盘价缺失时也发一条 `status=gap` | `account_id, trade_date, code, open_price, auction_volume, auction_amount, status(settled/gap), filled_orders, filled_qty, gaps, source(auction_daily/quote), as_of` | 账户（只投给仍绑定该账户且默认订阅的 Agent） | `auction_settled:{trade_date}:{code}:{account_id}` |
+| `trading.auction_settled` | 竞价结算 | P1 | 09:25 开盘集合竞价结算完成后，按**挂了竞价单的账户**逐个发布（同一只票多账户各一条，避免按票广播唤醒全市场）；开盘价缺失发 `status=gap`、本轮有未收口缺口（账户忙/结算失败/零成交）发 `status=partial`（见 `docs/trading-engine.md` §4.2）| `account_id, trade_date, code, open_price, auction_volume, auction_amount, status(settled/partial/gap), filled_orders, filled_qty, gaps, source(auction_daily/quote), as_of` | 账户（只投给仍绑定该账户且默认订阅的 Agent） | `auction_settled:{trade_date}:{code}:{account_id}:{status}` |
 
 归档先撤销绑定再发布 `kind=account_archived`；此时账户查询通常返回空集，事实仍保留。金额字符串以分为精度，`amount` 可为 null。[归档顺序](../backend/app/trading/application/binding.py) · [资金事件构造](../backend/app/shared/events/domain/capital_changed.py)
 

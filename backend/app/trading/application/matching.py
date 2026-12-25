@@ -23,6 +23,7 @@ from decimal import Decimal
 
 from app.core.config import Settings
 from app.marketdata.domain.ports import TradingCalendarPort
+from app.shared.audit.records import AuditRecord
 from app.shared.kernel.errors import Conflict, DataUnavailable, DomainError
 from app.shared.kernel.task_run import (
     MATCHER_TASK_NAME,
@@ -31,11 +32,14 @@ from app.shared.kernel.task_run import (
     TaskRunWriterPort,
 )
 from app.shared.kernel.time import combine_cn, now_cn, trade_date_of
+from app.shared.kernel.trace import ensure_trace_id
 from app.shared.kernel.trading_rules import Side
 from app.trading.application.events import order_event
 from app.trading.application.protection import (
     on_buy_fill,
     on_child_fill,
+    on_child_terminal,
+    on_parent_terminal,
     reconcile_position,
 )
 from app.trading.application.trigger_engine import TriggerEngine
@@ -707,7 +711,12 @@ class OrderMatcher:
                 # 委托若继续成交，钱和持仓会写进一个用户已经看不到的账户。
                 # 在账户行锁内解冻并转 cancelled，与 liquidation/撤单同一套账务。
                 await terminate_archived_order(
-                    repo, fresh, account, now=now, summary=summary
+                    repo,
+                    fresh,
+                    account,
+                    now=now,
+                    summary=summary,
+                    protection_enabled=self._settings.protection_enabled,
                 )
                 await repo.commit()
                 return
@@ -732,6 +741,7 @@ class OrderMatcher:
                         else "agent 已删除，委托作废"
                     ),
                     skip_code=agent_block,
+                    protection_enabled=self._settings.protection_enabled,
                 )
                 await repo.commit()
                 return
@@ -1073,12 +1083,20 @@ async def terminate_order_for_reason(
     summary: MatchSummary,
     reason: str,
     skip_code: str,
+    protection_enabled: bool = False,
 ) -> None:
     """「不该撮合的残留委托」统一收口：解冻 → `cancelled`，并回灌事件（不撮合）。
 
     两条内部成交路径共用同一套账务（与 `liquidation._cancel_open_orders` 一致：
     买解冻资金、卖解冻数量）：归档账户（`account.archived`）与停用/软删 agent
     （`agent.disabled` / `agent.deleted`）。调用方已持有账户行锁与咨询锁。
+
+    `protection_enabled=True` 时（与 `cancel_order_locked` 同一口径）在同一账户锁
+    事务内收口保护腿：被作废的是买单 → 取消其 `pending_fill` 保护腿（已 `armed`
+    的不动，停用/归档 agent 的腿引擎本就不再评估）；被作废的是保护子单 →
+    `on_child_terminal` 走既有的回 `armed`/终结流转并 resume OCO 兄弟腿，不留
+    「父单已 cancelled、腿永远挂着旧 parent」的孤儿形态。作废属系统行为，统一落
+    一条 append-only 审计（`actor_type=system`，`detail` 带作废来源）。
     """
     if order.side is Side.BUY:
         account.frozen_cash = money(
@@ -1088,9 +1106,9 @@ async def terminate_order_for_reason(
         await repo.save_account(account)
     else:
         # 锁内重读持仓（列读绕过身份映射）：与卖单废单/竞价结算同法。调用方要么在
-        # 每单一个新 `repo_scope` 的连续竞价里（无跨单复用），要么在每单 commit 的
-        # 竞价结算循环里；后者若会话里仍强引用旧 `OmsPosition`，按旧值整行回写会
-        # 冲掉并发持仓变化（roadmap #20②，PR #322 评审 C1）。
+        # 每单一个新 `repo_scope` 的连续竞价里（无跨单复用），要么在每单 flush 的
+        # 竞价结算批次里；后者若会话里仍强引用旧 `OmsPosition`，按旧值整行回写会
+        # 冲掉同批已 flush 的持仓变化（roadmap #20②，PR #322 评审 C1）。
         position = await repo.get_position_for_update(order.account_id, order.code)
         if position is not None:
             position.frozen_qty = max(0, position.frozen_qty - order.remaining_qty)
@@ -1101,6 +1119,39 @@ async def terminate_order_for_reason(
     event = order_event(order, as_of=now, reason=reason)
     if event is not None:
         await repo.emit(event)
+
+    # ---- 保护联动（§5.7，与作废同一事务；锁序沿用调用方的 advisory → 行锁） ----
+    if protection_enabled:
+        if order.side is Side.BUY:
+            await on_parent_terminal(repo, order, now=now, reason=skip_code)
+        else:
+            child = (
+                await repo.get_trigger_by_child_order(order.id)
+                if order.id is not None
+                else None
+            )
+            if child is not None:
+                await on_child_terminal(repo, child, order, now=now)
+
+    await repo.add_audit(
+        AuditRecord(
+            actor_type="system",
+            actor_id="order-auto-cancel",
+            action="cancel_order",
+            result="success",
+            subject_type="order",
+            subject_id=str(order.id),
+            trace_id=ensure_trace_id(),
+            detail={
+                "reason": reason,
+                "skip_code": skip_code,
+                "code": order.code,
+                "side": str(order.side),
+                "account_id": str(account.id),
+                "trigger": "auto_terminate",
+            },
+        )
+    )
     summary.skip(f"{order.code}:{skip_code}")
 
 
@@ -1111,6 +1162,7 @@ async def terminate_archived_order(
     *,
     now: datetime,
     summary: MatchSummary,
+    protection_enabled: bool = False,
 ) -> None:
     """归档账户的残留委托：解冻 → `cancelled`，并回灌事件（不撮合）。
 
@@ -1126,6 +1178,7 @@ async def terminate_archived_order(
         summary=summary,
         reason="账户已归档，委托作废",
         skip_code="account.archived",
+        protection_enabled=protection_enabled,
     )
 
 

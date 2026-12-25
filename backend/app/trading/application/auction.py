@@ -12,6 +12,11 @@
 - 幂等（R10）：`oms_auction_settlement` 的 `(trade_date, code)` 唯一键 + 每单成交前
   在行锁内复检 `auction_pending/status/submitted_at`；`oms_trade` 另有
   `(order_id) WHERE match_type='open_auction'` 唯一索引兜底。
+- 原子与可重试：同一 code 的成交与结算台账在**一个事务里一次提交**（每单只
+  flush），不会出现「trade 已落、台账行缺失」的半成品；本轮存在未收口缺口
+  （账户忙 / 结算失败 / 零成交）时台账写 `status="partial"` 而非 `"settled"`，
+  后续重跑（admin 触发或补跑本任务）会把该 code 的缺口委托继续按定盘价结掉，
+  台账计数跨轮累计。已成交委托重跑不会二次成交（`auction_pending` 已清 + 唯一索引）。
 
 账务全部复用 `OrderMatcher.settle_fills`：冻结解冻、费用、T+1、流水、事件与连续
 竞价同一条链路，避免两套账。
@@ -53,10 +58,18 @@ logger = logging.getLogger(__name__)
 GAP_PRICE_MISSING = "auction.price_missing"
 GAP_ACCOUNT_BUSY = "auction.account_busy"
 GAP_SETTLE_FAILED = "auction.settle_failed"
+#: `settle_fills` 被调用却没有产生成交（如账户现金并发异常不足）：委托必须留在
+#: 竞价池等重试，不能按「已结算」收口——按缺口计入，台账写 `partial`。
+GAP_SETTLE_NO_FILL = "auction.settle_no_fill"
 GAP_TOO_EARLY = "auction.too_early"
 GAP_OUTSIDE_WINDOW = "auction.outside_window"
 GAP_DISABLED = "auction.settle_disabled"
 GAP_NOT_TRADING_DAY = "auction.not_trading_day"
+
+#: `_settle_order` 的三态结果：成交 / 正常跳过（非缺口）/ 未收口缺口（阻断 settled）。
+_OUTCOME_FILLED = "filled"
+_OUTCOME_SKIP = "skip"
+_OUTCOME_BLOCK = "block"
 
 
 @dataclass(slots=True)
@@ -132,14 +145,22 @@ class SettleOpenAuction:
             by_code.setdefault(order.code, []).append(order)
 
         for code in sorted(by_code):
-            await self._settle_code(
-                code=code,
-                orders=by_code[code],
-                today=today,
-                auction_end=auction_end,
-                now=now,
-                summary=summary,
-            )
+            try:
+                await self._settle_code(
+                    code=code,
+                    orders=by_code[code],
+                    today=today,
+                    auction_end=auction_end,
+                    now=now,
+                    summary=summary,
+                )
+            except Exception:  # 按 code 隔离：整批回滚不等于整轮失败
+                # 该 code 的成交与台账同事务，异常 = 整批零落库（不留「trade 已落、
+                # 台账缺失」的半成品），回滚释放账户 advisory，台账保持上一轮状态
+                # （partial/gap 或不存在），重跑可继续结这个 code。
+                await self._repo.rollback()
+                summary.gaps.append(f"{code}:{GAP_SETTLE_FAILED}:batch")
+                logger.exception("open auction settle rolled back code=%s", code)
         if summary.filled_orders or summary.gaps:
             logger.info(
                 "open auction settled: date=%s filled_orders=%s filled_qty=%s gaps=%s",
@@ -161,10 +182,14 @@ class SettleOpenAuction:
         now: datetime,
         summary: AuctionSettleSummary,
     ) -> None:
-        settled = await self._repo.get_auction_settlement(today, code)
-        if settled is not None and settled.status == "settled":
-            # 已结算过：不重复成交（R10）。余额由订单复检与唯一索引兜底。
+        existing = await self._repo.get_auction_settlement(today, code)
+        if existing is not None and existing.status == "settled":
+            # 已无缺口收口：不重复成交（R10）。余额由订单复检与唯一索引兜底。
             return
+        # 重试轮（上一轮 status=partial/gap）：台账按 code 累计上一轮的成交计数。
+        # 已成交的委托 `auction_pending` 已清、不在本轮 pending 列表里，不会重复计数。
+        prev_orders = existing.filled_orders if existing is not None else 0
+        prev_qty = existing.filled_qty if existing is not None else 0
 
         price, source, auction_volume, auction_amount = await self._resolve_open_price(
             code, today, now
@@ -179,6 +204,9 @@ class SettleOpenAuction:
                     auction_price=None,
                     status="gap",
                     source="",
+                    # 上一轮已真实成交的部分不能被本轮的 gap 行清零（台账与 trade 对齐）。
+                    filled_orders=prev_orders,
+                    filled_qty=prev_qty,
                     gap=GAP_PRICE_MISSING,
                 )
             )
@@ -210,6 +238,7 @@ class SettleOpenAuction:
         filled_orders = 0
         filled_qty = 0
         filled_by_account: dict[UUID, tuple[int, int]] = {}
+        blocker_reasons: set[str] = set()
         for order in eligible:
             if not _crosses(order.side, order.price, price):
                 # 未过开盘价：保持 open，09:30 由 matcher 清 pending 后转连续竞价。
@@ -219,7 +248,7 @@ class SettleOpenAuction:
             if qty <= 0:
                 summary.skipped += 1
                 continue
-            result = await self._settle_order(
+            outcome, reason = await self._settle_order(
                 order=order,
                 price=price,
                 qty=qty,
@@ -227,7 +256,7 @@ class SettleOpenAuction:
                 now=now,
                 summary=summary,
             )
-            if result:
+            if outcome == _OUTCOME_FILLED:
                 filled_orders += 1
                 filled_qty += qty
                 done_orders, done_qty = filled_by_account.get(order.account_id, (0, 0))
@@ -235,7 +264,15 @@ class SettleOpenAuction:
                     done_orders + 1,
                     done_qty + qty,
                 )
+            elif outcome == _OUTCOME_BLOCK:
+                blocker_reasons.add(reason or GAP_SETTLE_FAILED)
+            # 成交与台账同事务：每单只 flush（让后续订单的列读看到本单写入），
+            # 批次末尾一次 commit。
 
+        # settled 只授予「本轮没有未收口缺口」的批次：账户忙/结算失败/零成交会把
+        # 该 code 留在 partial，重跑（同一任务补跑或后台触发）继续结剩余委托；
+        # 已成交部分因 pending 标记已清 + `oms_trade` 唯一索引不会二次成交。
+        status = "settled" if not blocker_reasons else "partial"
         summary.filled_orders += filled_orders
         summary.filled_qty += filled_qty
         await self._record(
@@ -243,10 +280,11 @@ class SettleOpenAuction:
                 trade_date=today,
                 code=code,
                 auction_price=price,
-                status="settled",
+                status=status,
                 source=source,
-                filled_orders=filled_orders,
-                filled_qty=filled_qty,
+                filled_orders=prev_orders + filled_orders,
+                filled_qty=prev_qty + filled_qty,
+                gap=";".join(sorted(blocker_reasons)),
             )
         )
         await self._emit_settled(
@@ -256,7 +294,7 @@ class SettleOpenAuction:
             open_price=price,
             auction_volume=auction_volume,
             auction_amount=auction_amount,
-            status="settled",
+            status=status,
             filled_by_account=filled_by_account,
             gaps=[
                 gap.split(":", 1)[1]
@@ -283,7 +321,12 @@ class SettleOpenAuction:
         source: str,
         as_of: datetime,
     ) -> None:
-        """按账户发 `trading.auction_settled`：只叫醒在这只票上挂了竞价单的人。"""
+        """按账户发 `trading.auction_settled`：只叫醒在这只票上挂了竞价单的人。
+
+        `status` 三态：`settled` 已无缺口收口 / `partial` 本轮有未收口缺口、重跑
+        会继续结 / `gap` 开盘价缺失。事件按 `(date, code, account, status)` 去重，
+        同状态的重跑不会重复叫醒；从 partial 转 settled 会再发一条。
+        """
         for account_id in account_ids:
             filled_orders, filled_qty = filled_by_account.get(account_id, (0, 0))
             await self._repo.emit(
@@ -312,132 +355,146 @@ class SettleOpenAuction:
         auction_end: datetime,
         now: datetime,
         summary: AuctionSettleSummary,
-    ) -> bool:
+    ) -> tuple[str, str]:
+        """结算一张竞价委托，返回 `(_OUTCOME_*, gap 原因码)`。
+
+        **不 commit**：本单的一切写入（成交/解冻/作废）留在所属 code 的批次事务里，
+        只 `flush()` 让后续订单的列读（`get_account_for_update` /
+        `get_position_for_update`）看到本单已写的值；批次末尾由 `_settle_code`
+        连同台账一次提交——成交与 code 级结算行原子，异常整批回滚。
+        领域异常同样冒到批次边界（不在这里吞半截状态）。
+        """
         # 09:25:10 与本轮 matcher / 用户撤单可能并发；锁账户后逐单复检。
         for attempt in range(3):
             if await self._repo.try_lock_account(order.account_id):
                 break
             if attempt == 2:
                 summary.gaps.append(f"{order.code}:{GAP_ACCOUNT_BUSY}:{order.id}")
-                return False
+                return _OUTCOME_BLOCK, GAP_ACCOUNT_BUSY
             await asyncio.sleep(0.2)
 
         assert order.id is not None
-        try:
-            fresh = await self._repo.get_order_for_update(order.id)
-            if (
-                fresh is None
-                or not fresh.auction_pending
-                or fresh.status is not OrderStatus.SUBMITTED
-                and fresh.status is not OrderStatus.PARTIAL
-                or fresh.submitted_at is None
-                or fresh.submitted_at >= auction_end
-                or fresh.remaining_qty <= 0
-            ):
-                summary.skipped += 1
-                await self._repo.rollback()
-                return False
-            # 锁内重读账户（评审二轮 P2）：`SettleOpenAuction` 全程一个会话、每单
-            # commit（`expire_on_commit=False`），`get_account(for_update=True)` 会命中
-            # 身份映射里上一单留下的旧对象，第二单按旧 cash 整行回写会抹掉期间提交的
-            # 入金/撤单解冻。此处无挂起改动，用列读绕过身份映射。
-            account = await self._repo.get_account_for_update(fresh.account_id)
-            if account is None:
-                summary.gaps.append(f"{fresh.code}:account.not_found:{fresh.id}")
-                await self._repo.rollback()
-                return False
-            if account.archived:
-                # 归档账户不参与任何撮合（PR #292 对抗评审 P2-1）：归档闸门正常会
-                # 挡住「有在途委托的账户」，这里兜底两类可达路径——闸门上线前的
-                # 历史残留，以及「闸门通过 → 并发落竞价单 → 归档提交」的竞态。
-                # 与 matcher 同一套账务：解冻 → cancelled → 事件，不产生成交；
-                # 终态转换（含退出竞价池）统一由 `terminate_archived_order` →
-                # `Order.enter_terminal` 收口，这里不再单独清 `auction_pending`。
-                await terminate_archived_order(
-                    self._repo,
-                    fresh,
-                    account,
-                    now=now,
-                    summary=MatchSummary(),
-                )
-                await self._repo.commit()
-                summary.skipped += 1
-                return False
-            # 停用/软删 agent 的竞价单也不能成交（PR #344 评审 F4 的同一道闸）：
-            # 09:25 结算是独立成交路径，不经过 matcher，只在 `_apply` 加过滤会漏掉
-            # 竞价单。与归档账户同一套账务：解冻 → cancelled → 事件。
-            agent_block = (
-                await self._repo.agent_access_block_reason(fresh.agent_id)
-                if fresh.agent_id is not None
-                else None
-            )
-            if agent_block is not None:
-                await terminate_order_for_reason(
-                    self._repo,
-                    fresh,
-                    account,
-                    now=now,
-                    summary=MatchSummary(),
-                    reason=(
-                        "agent 已停用，委托作废"
-                        if agent_block == "agent.disabled"
-                        else "agent 已删除，委托作废"
-                    ),
-                    skip_code=agent_block,
-                )
-                await self._repo.commit()
-                summary.skipped += 1
-                return False
-            # 锁内重读持仓（列读绕过身份映射）：`SettleOpenAuction` 全程一个会话、
-            # 每单 commit，同一票的第二张卖单若命中上一单留下的旧 `Position` 对象，
-            # 会按旧 `frozen_qty/qty_total` 整行回写，冲掉两单之间并发提交的持仓变化
-            # （roadmap #20②，PR #322 评审 C1）。
-            position = await self._repo.get_position_for_update(
-                fresh.account_id, fresh.code
-            )
-            amount = money(price * qty)
-            plan = MatchPlan(
-                fills=(
-                    FillPlan(
-                        price=price,
-                        qty=qty,
-                        amount=amount,
-                        # settle_fills 会按累计成交额重算增量费用，这里只是占位。
-                        fee=Fee(
-                            commission=Decimal("0.00"),
-                            stamp_tax=Decimal("0.00"),
-                            transfer_fee=Decimal("0.00"),
-                            total=Decimal("0.00"),
-                        ),
-                        level=0,
-                    ),
-                ),
-                benchmark=price,
-                avg_price=price,
-            )
-            match_summary = MatchSummary()
-            # 先清 pending 再落账：settle_fills 内部 save_order 会把标记一并写回，
-            # 避免「已成交但仍是 auction_pending」导致 matcher 再跳过它。
-            fresh.auction_pending = False
-            await settle_fills(
-                repo=self._repo,
-                order=fresh,
-                account=account,
-                position=position,
-                plan=plan,
-                quote=None,
+        fresh = await self._repo.get_order_for_update(order.id)
+        if (
+            fresh is None
+            or not fresh.auction_pending
+            or fresh.status is not OrderStatus.SUBMITTED
+            and fresh.status is not OrderStatus.PARTIAL
+            or fresh.submitted_at is None
+            or fresh.submitted_at >= auction_end
+            or fresh.remaining_qty <= 0
+        ):
+            # 并发撤/成已改变订单状态：正常退场，不算未收口缺口。本分支零写入，
+            # 批次事务里不能 rollback（会连带回滚本 code 已结算的委托）。
+            summary.skipped += 1
+            return _OUTCOME_SKIP, ""
+        # 锁内重读账户（评审二轮 P2）：`SettleOpenAuction` 一码一事务、单与单之间
+        # 只 flush，`get_account(for_update=True)` 会命中身份映射里上一单留下的旧
+        # 对象，第二单按旧 cash 整行回写会抹掉 flush 前会话内的累计口径差。此处
+        # 无挂起改动，用列读绕过身份映射。
+        account = await self._repo.get_account_for_update(fresh.account_id)
+        if account is None:
+            summary.gaps.append(f"{fresh.code}:account.not_found:{fresh.id}")
+            return _OUTCOME_BLOCK, "account.not_found"
+        if account.archived:
+            # 归档账户不参与任何撮合（PR #292 对抗评审 P2-1）：归档闸门正常会
+            # 挡住「有在途委托的账户」，这里兜底两类可达路径——闸门上线前的
+            # 历史残留，以及「闸门通过 → 并发落竞价单 → 归档提交」的竞态。
+            # 与 matcher 同一套账务：解冻 → cancelled → 事件，不产生成交；
+            # 终态转换（含退出竞价池）统一由 `terminate_archived_order` →
+            # `Order.enter_terminal` 收口，这里不再单独清 `auction_pending`。
+            await terminate_archived_order(
+                self._repo,
+                fresh,
+                account,
                 now=now,
-                summary=match_summary,
+                summary=MatchSummary(),
                 protection_enabled=self._settings.protection_enabled,
-                match_type="open_auction",
             )
-            await self._repo.commit()
-            return True
-        except (DomainError, DataUnavailable) as exc:
-            await self._repo.rollback()
-            summary.gaps.append(f"{order.code}:{GAP_SETTLE_FAILED}:{order.id}:{exc}")
-            logger.warning("auction settle failed order_id=%s: %s", order.id, exc)
-            return False
+            await self._repo.flush()
+            summary.skipped += 1
+            return _OUTCOME_SKIP, ""
+        # 停用/软删 agent 的竞价单也不能成交（PR #344 评审 F4 的同一道闸）：
+        # 09:25 结算是独立成交路径，不经过 matcher，只在 `_apply` 加过滤会漏掉
+        # 竞价单。与归档账户同一套账务：解冻 → cancelled → 事件。
+        agent_block = (
+            await self._repo.agent_access_block_reason(fresh.agent_id)
+            if fresh.agent_id is not None
+            else None
+        )
+        if agent_block is not None:
+            await terminate_order_for_reason(
+                self._repo,
+                fresh,
+                account,
+                now=now,
+                summary=MatchSummary(),
+                reason=(
+                    "agent 已停用，委托作废"
+                    if agent_block == "agent.disabled"
+                    else "agent 已删除，委托作废"
+                ),
+                skip_code=agent_block,
+                protection_enabled=self._settings.protection_enabled,
+            )
+            await self._repo.flush()
+            summary.skipped += 1
+            return _OUTCOME_SKIP, ""
+        # 锁内重读持仓（列读绕过身份映射）：`SettleOpenAuction` 一码一事务、单与
+        # 单之间 flush，同一票的第二张卖单若命中上一单留下的旧 `Position` 对象，
+        # 会按旧 `frozen_qty/qty_total` 整行回写，冲掉并发变化（roadmap #20②，
+        # PR #322 评审 C1）。
+        position = await self._repo.get_position_for_update(
+            fresh.account_id, fresh.code
+        )
+        amount = money(price * qty)
+        plan = MatchPlan(
+            fills=(
+                FillPlan(
+                    price=price,
+                    qty=qty,
+                    amount=amount,
+                    # settle_fills 会按累计成交额重算增量费用，这里只是占位。
+                    fee=Fee(
+                        commission=Decimal("0.00"),
+                        stamp_tax=Decimal("0.00"),
+                        transfer_fee=Decimal("0.00"),
+                        total=Decimal("0.00"),
+                    ),
+                    level=0,
+                ),
+            ),
+            benchmark=price,
+            avg_price=price,
+        )
+        match_summary = MatchSummary()
+        # 先清 pending 再落账：settle_fills 内部 save_order 会把标记一并写回，
+        # 避免「已成交但仍是 auction_pending」导致 matcher 再跳过它。
+        before_filled = fresh.filled_qty
+        fresh.auction_pending = False
+        await settle_fills(
+            repo=self._repo,
+            order=fresh,
+            account=account,
+            position=position,
+            plan=plan,
+            quote=None,
+            now=now,
+            summary=match_summary,
+            protection_enabled=self._settings.protection_enabled,
+            match_type="open_auction",
+        )
+        if fresh.filled_qty == before_filled:
+            # `settle_fills` 一单未结（如账户现金并发异常不足按 `risk.cash` 跳过）：
+            # 清 pending 标记必须撤回——订单留在竞价池、本 code 记缺口写 `partial`，
+            # 重跑还能按定盘价补结；成交与清标记只在「真产生 fill」时同时成立。
+            fresh.auction_pending = True
+            await self._repo.save_order(fresh)
+            summary.gaps.append(f"{order.code}:{GAP_SETTLE_NO_FILL}:{order.id}")
+            await self._repo.flush()
+            return _OUTCOME_BLOCK, GAP_SETTLE_NO_FILL
+        await self._repo.flush()
+        return _OUTCOME_FILLED, ""
 
     # ------------------------------------------------------------------ 开盘价
     async def _resolve_open_price(
@@ -500,6 +557,7 @@ __all__ = [
     "GAP_OUTSIDE_WINDOW",
     "GAP_PRICE_MISSING",
     "GAP_SETTLE_FAILED",
+    "GAP_SETTLE_NO_FILL",
     "GAP_TOO_EARLY",
     "AuctionSettleSummary",
     "SettleOpenAuction",

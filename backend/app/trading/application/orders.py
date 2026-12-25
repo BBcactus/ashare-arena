@@ -1685,7 +1685,11 @@ async def replace_order(
         # 自设规则 / 笔数。放在锁内、持久化之前，拒单时旧单与账务零副作用。
         # 买单不再区分「加仓还是减仓」：减量/降价同样过闸，口径与 place_order
         # 一致（design §7.8 已显式记录这一取舍）。
-        if side is Side.BUY:
+        # 例外——`new_remaining == 0`（改量到已成交量）不进买入闸门：这等于
+        # 「只取消剩余敞口」，是收口动作而非新增敞口，不存在可被 min_order_amount /
+        # buy_time_window 约束的「新买的部分」；下方状态机已备好按 FILLED 收口，
+        # 拦它只会逼用户改走撤单（语义自相矛盾）。剩余 >0 仍全量过闸。
+        if side is Side.BUY and new_remaining > 0:
             preparation = await _buy_risk_gates(
                 repo,
                 account=account,

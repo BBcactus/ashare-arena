@@ -322,7 +322,7 @@ async def test_settlement_emits_event_with_open_price_and_auction_volume() -> No
     assert event.payload["filled_orders"] == 1
     assert event.payload["filled_qty"] == 100
     assert event.payload["source"] == "auction_daily"
-    assert event.dedupe_key == f"auction_settled:{TODAY}:600000:{account.id}"
+    assert event.dedupe_key == f"auction_settled:{TODAY}:600000:{account.id}:settled"
 
 
 @pytest.mark.asyncio
@@ -530,6 +530,76 @@ async def test_account_busy_leaves_order_pending_and_reports_gap(monkeypatch) ->
     assert repo.trades == []
     assert order.auction_pending is True
     assert any("auction.account_busy" in gap for gap in summary.gaps)
+    # A1 评审 F1：本轮有未收口缺口时台账不得写 settled——否则重跑被整体短路，
+    # 漏结的委托只能等 09:30 转连续竞价（成交价不再是定盘价）。
+    settlement = repo.settlements[(TODAY, "600000")]
+    assert settlement.status == "partial"
+    assert "auction.account_busy" in settlement.gap
+
+
+@pytest.mark.asyncio
+async def test_account_busy_retry_settles_at_open_price_without_refill(
+    monkeypatch,
+) -> None:
+    """F1 重试路径：busy 轮写 partial，解锁后重跑把委托按定盘价结掉、不重复成交。"""
+    repo = AuctionRepo()
+    account = _account(repo)
+    repo.auction_prices[(TODAY, "600000")] = Decimal("10.50")
+    order = await _pending_order(repo, account, price="10.60", qty=100)
+
+    async def _never(_account_id):
+        return False
+
+    monkeypatch.setattr(repo, "try_lock_account", _never)
+    first = await _settle(repo, AuctionMarket(_quote()), _settings())
+    assert any("auction.account_busy" in gap for gap in first.gaps)
+    assert repo.settlements[(TODAY, "600000")].status == "partial"
+
+    async def _ok(_account_id):
+        return True
+
+    monkeypatch.setattr(repo, "try_lock_account", _ok)
+
+    second = await _settle(repo, AuctionMarket(_quote()), _settings())
+
+    assert second.filled_orders == 1
+    assert order.auction_pending is False
+    assert order.status.value == "filled"
+    assert len(repo.trades) == 1, "重试轮不得二次成交"
+    assert repo.trades[0].price == Decimal("10.50"), "重试补结仍按定盘价"
+    settlement = repo.settlements[(TODAY, "600000")]
+    assert settlement.status == "settled"
+    assert (settlement.filled_orders, settlement.filled_qty) == (1, 100)
+
+
+@pytest.mark.asyncio
+async def test_zero_fill_settle_keeps_pending_and_marks_partial() -> None:
+    """F1 要求④：`settle_fills` 没产生成交（现金并发异常不足）不得清 pending。
+
+    订单留在竞价池、台账 partial 等重跑；若照旧清标记，该单既不成交也不在池，
+    台账计数与真实 trade 不一致且重跑无法修复。
+    """
+    repo = AuctionRepo()
+    account = _account(repo, cash="100000.00")
+    repo.auction_prices[(TODAY, "600000")] = Decimal("10.50")
+    order = await _pending_order(repo, account, price="10.60", qty=100)
+    # 模拟「冻结之后、结算之前」账户现金被并发扣减到不足额（列读会看到新值）。
+    account.cash = Decimal("500.00")
+
+    summary = await _settle(repo, AuctionMarket(_quote()), _settings())
+
+    assert repo.trades == []
+    assert order.auction_pending is True, "零成交不得清竞价池标记"
+    assert summary.filled_orders == 0
+    assert any("auction.settle_no_fill" in gap for gap in summary.gaps), summary.gaps
+    settlement = repo.settlements[(TODAY, "600000")]
+    assert settlement.status == "partial"
+
+    account.cash = Decimal("100000.00")
+    second = await _settle(repo, AuctionMarket(_quote()), _settings())
+    assert second.filled_orders == 1
+    assert len(repo.trades) == 1
+    assert repo.settlements[(TODAY, "600000")].status == "settled"
 
 
 def _setup_flow_repo() -> tuple[FakeRepo, FakeMarket]:

@@ -452,3 +452,118 @@ async def test_trigger_busy_release_blocked_stays_firing_until_recover() -> None
         ) == 0
     finally:
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_recover_keeps_key_late_fire_and_reclaim_place_single_child() -> None:
+    """A1 评审 F2：认领超时 recover 后慢尝试迟到落单 → 同腿只有一笔子单、指向一致。
+
+    基线缺陷：`_recover_one` 退回 armed 后，下一轮 `_claim` 递增 `fire_seq` 换成
+    新幂等键（与当时注释「fire_seq 不变 → 下一轮用同一个幂等键」直接矛盾）。
+    place_order 提交慢于超时窗口时：旧尝试随后落单 #1，新一轮用新键再落下
+    单 #2 —— 同一保护腿两笔子单尝试，旧子单与 trigger 键脱节。
+
+    修复（租约复用，无需新列/迁移）：recover 保留键；`_claim` 见列上仍有键则
+    复用同键同 `fire_seq`，`_fire` 回写带 (fire_seq, key) 认领令牌条件更新。
+    时序全部由直接调用编排，不用 sleep 碰运气：
+    ① 认领（seq=1, K1）→ firing；
+    ② now 推过 `FIRE_CLAIM_TIMEOUT_SECONDS` 跑 `_recover`：查无子单 → armed，
+       断言列上仍保留 K1；
+    ③ 「慢尝试」此时才完成：用①的 claimed 对象跑 `_fire` → 子单 #1（K1）落库；
+       回写被 firing/令牌守卫跳过（腿已 armed，不能被迟到回写劫持）；
+    ④ 新一轮 `_claim` + `_fire`：修复版复用 K1 → place_order 幂等回放命中 #1，
+       腿 child_live 且 `child_order_id` 指向 #1；
+       基线在此处 fire_seq=2/K2 → 落下第二笔卖单（本用例先在
+       `claimed2.fire_seq == 1` 断言处红，注入移除后仍会在订单计数处红）。
+    """
+    principal_id = OWNER_PRINCIPAL_ID
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    # 200 股可卖：基线的第二笔尝试也不会因「可卖不足」被拒，红得干净。
+    await _seed_position(account_id, qty=200)
+    async with session_scope() as session:
+        leg = await SqlTradingRepository(session).add_trigger(_lonely_leg(account_id))
+    assert leg.id is not None
+    trigger_id = leg.id
+
+    try:
+        engine = _plain_engine()
+        async with session_scope() as session:
+            trigger = await SqlTradingRepository(session).get_trigger(trigger_id)
+        claimed = await engine._claim(trigger, _quote(), NOW)
+        assert claimed is not None
+        expected_key = f"protect:{trigger_id}:1"
+        assert (claimed.fire_seq, claimed.child_idempotency_key) == (1, expected_key)
+
+        later = NOW + timedelta(seconds=FIRE_CLAIM_TIMEOUT_SECONDS + 1)
+        async with session_scope() as session:
+            repo = SqlTradingRepository(session)
+            recover_summary = TriggerRunSummary()
+            await engine._recover(repo, later, recover_summary)
+            await repo.commit()
+        assert recover_summary.recovered == 1
+        status, _retry, child_id, seq = await _trigger_state(trigger_id)
+        assert status == "armed", status
+        assert seq == 1, "recover 本身不得推进 fire_seq"
+        async with session_scope() as session:
+            kept_key = (
+                await session.execute(
+                    text(
+                        "select child_idempotency_key from oms_order_trigger"
+                        " where id = :tid"
+                    ),
+                    {"tid": trigger_id},
+                )
+            ).scalar_one()
+        assert kept_key == expected_key, "recover 退回 armed 必须保留幂等键（租约）"
+
+        # ③ 慢尝试迟到落单：子单 #1 落库；迟到回写不得劫持已退回 armed 的腿。
+        late_summary = TriggerRunSummary()
+        await engine._fire(claimed, Decimal("9.00"), later, late_summary)
+        status, _retry, child_id, _seq = await _trigger_state(trigger_id)
+        assert status == "armed", f"迟到回写劫持了已退回 armed 的腿：{status}"
+        assert child_id is None
+        async with session_scope() as session:
+            late_child = (
+                await session.execute(
+                    text(
+                        "select id from oms_order"
+                        " where parent_trigger_id = :tid"
+                    ),
+                    {"tid": trigger_id},
+                )
+            ).scalar_one()
+        assert late_child is not None, "慢尝试的子单应已落库"
+
+        # ④ 新一轮认领：复用同键同 seq；下单幂等回放合并旧子单。
+        async with session_scope() as session:
+            trigger = await SqlTradingRepository(session).get_trigger(trigger_id)
+        claimed2 = await engine._claim(trigger, _quote(), later)
+        assert claimed2 is not None
+        assert claimed2.fire_seq == 1, (
+            f"recover 后重认领应复用旧尝试令牌，实际 fire_seq={claimed2.fire_seq}"
+            "（基线在此红：换新键）"
+        )
+        assert claimed2.child_idempotency_key == expected_key
+        fire_summary = TriggerRunSummary()
+        await engine._fire(claimed2, Decimal("9.00"), later, fire_summary)
+
+        async with session_scope() as session:
+            children = (
+                await session.execute(
+                    text(
+                        "select id from oms_order"
+                        " where parent_trigger_id = :tid"
+                    ),
+                    {"tid": trigger_id},
+                )
+            ).all()
+        assert len(children) == 1, (
+            f"同一保护腿出现 {len(children)} 笔子单尝试（应幂等合并为一笔）"
+        )
+        status, _retry, child_id, _seq = await _trigger_state(trigger_id)
+        assert status == "child_live", status
+        assert child_id == children[0][0], (
+            "trigger 记录的 child_order_id 必须与实际落库子单一致"
+        )
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
