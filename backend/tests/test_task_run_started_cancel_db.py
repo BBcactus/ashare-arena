@@ -93,6 +93,10 @@ async def _scope_like_session_scope():
 
     那个收尾 commit/close await 就是 A10-P2 取消的真实落点；全局 `session_scope`
     走进程级 engine，真库用例按本模块 engine 复制同形。
+
+    本替身自己的收尾 commit 只是同形装饰，没有断言钉它——十六轮 A16-3 实测：
+    注释掉它定向套件仍全绿。被断言钉住的承重落库路径是 recorder
+    `_close_started_orphan` 的显式 commit（用例⑥ + 红注入①），与此 scope 无关。
     """
     async with _maker()() as session:
         try:
