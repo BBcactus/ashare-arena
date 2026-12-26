@@ -62,6 +62,10 @@ FIRE_CLAIM_TIMEOUT_SECONDS = 30.0
 #: 保护子单的排队优先级（§4.2：保护 10 < 条件单 50 < 普通 100）。
 TRIGGER_ORDER_PRIORITY = 10
 
+#: `child_live` 对账扫描的单轮候选上限（A1 第 11 轮 G11-1）。取满即按 id 游标轮转并
+#: 留可观测记号，不让 `ORDER BY id ASC` 的定长前缀把尾部的待收口腿饿死。
+CHILD_LIVE_RECONCILE_LIMIT = 50
+
 #: 连续多少轮没有成功跑完算「引擎失效」（§5.12 风险第 1 行）。
 #: 阈值 = 撮合周期 × 该倍数，默认 3s × 2 = 6s；不把 6 写死，改周期时自动跟着变。
 PROTECTION_STALE_CYCLES = 2.0
@@ -115,6 +119,24 @@ async def _try_lock_with_retry(
     return False
 
 
+def _merge_committed(target: TriggerRunSummary, batch: TriggerRunSummary) -> None:
+    """批次提交成功后才把计数并进整轮汇总（A1 第 11 轮 G11-3）。
+
+    `_recover` 在批次 commit 之前逐腿累加 `recovered`；该 commit 抛错时整个事务回滚、
+    库里一条没改，外层 `except` 却只 `errors += 1`、不回退已累加的计数——health、日志
+    与事件负载就会向 ops 报「已恢复 N 条」而实况为 0（与第 4 轮 P2-C「commit 失败不
+    合并结算汇总」同形）。因此恢复批次写进独立的暂存 `batch`，只有 `repo.commit()`
+    正常返回才合并；批次中途抛错则暂存整体丢弃，整轮只记 `errors`。
+    """
+    target.recovered += batch.recovered
+    target.blocked += batch.blocked
+    target.no_data += batch.no_data
+    target.errors += batch.errors
+    for gap in batch.gaps:
+        if gap not in target.gaps:
+            target.gaps.append(gap)
+
+
 class TriggerEngine:
     """S1 触发引擎；只处理 `armed` 的保护腿，不评估条件单。"""
 
@@ -133,6 +155,13 @@ class TriggerEngine:
         #: 最近一次「整轮成功跑完」的时刻；engine 连续抛异常时它不再前进，
         #: `health()` 据此给出 stale，`place_order` 据此拒带 protect 的新 BUY。
         self._last_successful_cycle_at: datetime | None = None
+        #: `child_live` 对账扫描的 id 游标（A1 第 11 轮 G11-1 乙）。上一轮取满单轮上限
+        #: 就推到批尾、下一轮从其后接着扫，取不满则复位从头再来——纯公平轮转，进程内
+        #: 状态即可（丢了最多少轮转一次，不影响收口正确性）。
+        self._child_live_after_id: int | None = None
+        #: 最近一次**完成的**对账扫描是否取满上限（1=那轮没扫完，被截断不静默；进
+        #: `health()`）。本轮在扫描前就抛错时保留上轮值——它仍是「最近一次扫描」的事实。
+        self._child_live_capped = 0
         self._health: dict[str, object] = {
             "state": "never",
             "armed": 0,
@@ -180,6 +209,9 @@ class TriggerEngine:
                 "last_ok_age_seconds": round(age, 1) if age is not None else None,
                 "stale": stale,
                 "stale_threshold_seconds": round(threshold, 1),
+                # 最近一次完成的 child_live 对账是否被单轮上限截断（A1 第 11 轮 G11-1）：
+                # 恒有该键，从未扫过时为 0，便于 selfcheck 直接读。
+                "reconcile_capped": self._child_live_capped,
             }
         )
         return payload
@@ -230,8 +262,12 @@ class TriggerEngine:
         error: str | None = None
         try:
             async with self._repo_scope() as repo:
-                await self._recover(repo, now, summary)
+                # 恢复批次先进暂存汇总，`commit()` 成功后才并回整轮（第 11 轮 G11-3）：
+                # 提交抛错时事务回滚、库里一条没改，此时 `recovered` 不该已经计数。
+                staged = TriggerRunSummary()
+                await self._recover(repo, now, staged)
                 await repo.commit()
+                _merge_committed(summary, staged)
             if not await self._session_open(now):
                 # 非连续竞价不评估：集合竞价/午休的价格不是可执行价（§5.4.8）
                 self._record(summary, started=started, error=None, now=now)
@@ -599,8 +635,10 @@ class TriggerEngine:
             #   子单推进到终态，其 `get_trigger_by_child_order` 反查拿不到腿、保护
             #   联动整条跳过；状态+令牌守卫挡不住这一方向——本轮认领仍处 firing、
             #   令牌相符，腿照旧被写成 child_live 挂在已终结的子单上。该错配由
-            #   `_recover` 末尾的 child_live 对账扫描收口（第 9 轮 G9-1），最迟下
-            #   一个恢复周期收敛到与正常联动同一稳态；事件 dedupe 键含 fire_seq，
+            #   `_recover` 末尾的 child_live 对账扫描收口（第 9 轮 G9-1）：待收口数在
+            #   单轮候选上限内时下一轮即收敛到与正常联动同一稳态；取满上限时尾部腿要
+            #   按 id 游标轮转再等若干轮，并留 `child_live.capped` 记号（第 11 轮
+            #   G11-1），所以不写「最迟一个恢复周期」。事件 dedupe 键含 fire_seq，
             #   不重复唤醒。
             if (result.extra or {}).get("duplicate") and not await _try_lock_with_retry(
                 repo, trigger.account_id
@@ -743,26 +781,46 @@ class TriggerEngine:
     async def _reconcile_live_legs(
         self, repo: TradingRepository, now: datetime, summary: TriggerRunSummary
     ) -> None:
-        """`[child_live]` 挂着已终态子单的对账扫描（A1 第 9 轮 G9-1）。
+        """`child_live` 腿的对账扫描（A1 第 9 轮 G9-1 / 第 11 轮 G11-1、G11-2）。
 
-        `_fire` 正常回写按 `place_order` 的入队快照落库、不重读子单实况；另一会话
-        若在 `child_order_id` 未回写的窗口内终结子单（成交/撤/废），其反查拿不到腿、
-        保护联动整条跳过，留下「腿 child_live、子单已终态」的稳态错配。这里每恢复
-        周期兜底收口：子单仍在途（open）直接跳过、零写入；已终态按
-        `on_child_terminal` 既有口径流转，与无竞争路径收敛到同一稳态——已成交 →
-        `filled` 且预留清零（保留子单引用）；撤/废且仍有余仓 → 回 `armed` 重试并
-        resume 兄弟腿；无仓或超出重试预算 → `rejected` 并 resume 兄弟腿。
-        对方会话在我们回写前已完整提交的变体（第 8 轮 O-1）同被本扫描覆盖：
-        判定只看扫描时刻的库内状态，与对方提交相对回写的先后无关。
+        两类待收口形态，都在 SQL 侧一次筛出（第 11 轮 G11-1 甲：谓词下推，见
+        `list_child_live_legs_to_reconcile`），不再「先取 50 条再在 Python 侧丢掉在途的」：
+
+        1. **终态错配**——腿挂着的子单已到 `filled/cancelled/expired`，腿却还停在
+           `child_live`。`_fire` 正常回写按 `place_order` 的入队快照落库、不重读子单
+           实况；另一会话若在 `child_order_id` 未回写的窗口内终结子单，其
+           `get_trigger_by_child_order` 反查拿不到腿、保护联动整条跳过，留下这种稳态
+           错配。按 `on_child_terminal` 既有口径流转：已成交 → `filled` 且预留清零
+           （保留子单引用）；撤/废且仍有余仓 → 回 `armed` 重试（预留按余仓校正，
+           G11-2）并 resume 兄弟腿；无仓或超出重试预算 → `rejected` 并 resume 兄弟腿。
+           对方会话在我们回写前已完整提交的变体（第 8 轮 O-1）同被本扫描覆盖：判定只
+           看扫描时刻的库内状态，与对方提交相对回写的先后无关。
+        2. **预留超发**——子单仍在途，腿的 `reserved_qty` 却已超过 `position.qty_total`
+           （部分成交落在腿仍 `firing` 的窗口时，`reconcile_position` 只看
+           `[armed, paused, child_live]`、看不见本腿，预留因此从没被缩）。锁内按余仓
+           重算整组预留，只改 `reserved_qty`，不动状态、不提前终结活腿（G11-2）。
+           持仓行不存在的腿不进这一判据——那种形态由评估侧 `t1.unsellable` 与 matcher
+           的 `reconcile_position` 负责，扫描不在此替它们终结活腿。
+
+        候选带 id 游标轮转（第 11 轮 G11-1 乙）：上一轮取满 `CHILD_LIVE_RECONCILE_LIMIT`
+        就把游标推到批尾、下一轮从其后接着扫，取不满则复位从头再来。否则「前一批账户
+        advisory 被占 → 本轮整体跳过」的腿会靠 `ORDER BY id ASC` 反复占满同一个窗口，
+        尾部的待收口腿永远进不来。取满上限意味着本轮没扫完，因此记
+        `trigger:child_live.capped` gap 并把 `health()["reconcile_capped"]` 置 1——
+        被截断不静默，也据此说明收敛时间没有「最迟一个恢复周期」那种绝对保证。
         """
-        for trigger in await repo.list_triggers_by_status(
-            [TriggerStatus.CHILD_LIVE], limit=50
-        ):
-            if trigger.child_order_id is None:
-                continue
-            child = await repo.get_order(trigger.child_order_id)
-            if child is None or child.status.is_open:
-                continue
+        candidates = await repo.list_child_live_legs_to_reconcile(
+            after_id=self._child_live_after_id, limit=CHILD_LIVE_RECONCILE_LIMIT
+        )
+        tail_id = candidates[-1].id if candidates else None
+        if len(candidates) >= CHILD_LIVE_RECONCILE_LIMIT and tail_id is not None:
+            self._child_live_after_id = tail_id
+            self._child_live_capped = 1
+            summary.gaps.append("trigger:child_live.capped")
+        else:
+            self._child_live_after_id = None
+            self._child_live_capped = 0
+        for trigger in candidates:
             if await self._reconcile_live_leg(repo, trigger, now, summary):
                 summary.recovered += 1
 
@@ -777,6 +835,9 @@ class TriggerEngine:
         不引入反向边；advisory 拿不到本轮整体跳过（腿保持 child_live，下一轮恢复
         再来，自愈），不写任何状态。收口不补发事件：触发事件已随 `_fire` 回写投出，
         订单级事件（成交/撤单）属于对方事务，重发只会靠 dedupe 键丢弃、徒增噪声。
+
+        候选是「快照时刻」的判断，锁内一律重读复核（第 9 轮同口径）：子单可能刚被别的
+        会话推进、持仓可能刚被买回补齐，复核不过就本轮对这条腿零写入。
         """
         if not await repo.try_lock_account(trigger.account_id):
             summary.blocked += 1
@@ -790,11 +851,25 @@ class TriggerEngine:
             if fresh.child_order_id is not None
             else None
         )
-        if child is None or child.status.is_open:
-            # 快照后子单被重新打开/替换（理论分支）：锁内复核不放行，本轮零写入。
+        if child is not None and not child.status.is_open:
+            # 形态 1：终态错配 → 既有 `on_child_terminal` 口径收口。
+            await protection.on_child_terminal(repo, fresh, child, now=now)
+            return True
+        if child is None:
+            # 子单行不见了（快照后被物理清理，理论分支）：不猜，留给恢复主路径。
             return False
-        await protection.on_child_terminal(repo, fresh, child, now=now)
-        return True
+        position = await repo.get_position(fresh.account_id, fresh.code)
+        if position is None:
+            return False
+        if (fresh.reserved_qty or 0) > position.qty_total:
+            # 形态 2：预留超发 → 按余仓重算整组预留（`reconcile_position` 对 child_live
+            # 腿正是「只同步预留、终态交 on_child_*」的口径，同账户同代码的其它组也
+            # 一并按从旧到新的余量分配，避免本组挤占）。
+            await protection.reconcile_position(
+                repo, fresh.account_id, fresh.code, position, now=now
+            )
+            return True
+        return False
 
     async def _recover_one(
         self,

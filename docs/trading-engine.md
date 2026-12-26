@@ -172,7 +172,7 @@ sequenceDiagram
 
 ### 锁顺序（防并发写穿，必须照抄）
 
-账户级写入的串行化点是 `pg_try_advisory_xact_lock(hashtextextended(account_id))`（事务级、非阻塞；拿不到就跳过本轮，不排队）。**先 advisory，再行锁；禁止先拿行锁再回头取 advisory。**
+账户级写入的串行化点是 `pg_try_advisory_xact_lock(hashtextextended(account_id))`（事务级、非阻塞；拿不到就跳过本轮，不排队）。**同一账户内**先 advisory，再行锁；禁止先拿行锁再回头取 advisory。这条顺序约束的作用域就是 advisory 的分桶键——`account_id`：advisory 按账户哈希取，跨账户路径拿的不是同一把锁，彼此不构成 ABBA，因此批量扫描（如 `_reconcile_live_legs` 一轮里经过多个账户的腿）按「每条腿各自先 advisory 再行锁」处理即可，不存在需要全局排序的账户间顺序（A1 第 11 轮 G11-1 口径订正：旧表述未写作用域，读起来像全仓单一顺序）。
 
 | 路径（函数） | 获取顺序 |
 |---|---|
@@ -190,6 +190,7 @@ sequenceDiagram
 | 触发拒单回写 `_fire` → `on_child_rejected` | advisory（短重试）→ 触发单行（本腿 + 兄弟腿） |
 | 锁竞争退回认领 `_fire` → `release_claim` | advisory（短重试）→ 触发单行（本腿 + 兄弟腿）；拿不到则保持 `firing` 交恢复 |
 | 超时恢复 `TriggerEngine._recover_one` | advisory → 触发单行（本腿；死子单分支含兄弟腿 `resume_siblings`）；拿不到本轮跳过、下一轮重来（A1 第 3 轮 P2） |
+| child_live 对账 `TriggerEngine._reconcile_live_leg` | advisory → 触发单行（终态分支走 `on_child_terminal`，含兄弟腿 `resume_siblings`；预留超发分支走 `reconcile_position`，写同账户同代码的多条腿）；拿不到本轮跳过、下一轮重来（A1 第 9 轮 G9-1 / 第 11 轮 G11-1） |
 | T+1 解锁 `roll_t1` | advisory → 持仓行（UPDATE） |
 | 归档作废 `terminate_archived_order` | 调用方已持 advisory/订单行/账户行 → 持仓行（仅卖单） |
 | 账户收口 `LiquidateAccountAtMarket.execute` | advisory → 账户行 → 触发单行 → 订单行 → 持仓行 |
@@ -339,7 +340,8 @@ T+1 解锁是日初作业，不再与连续竞价共用同一道时段闸：09:1
 - **认领**（短事务）：先 `try_lock_account`（拿不到 → 本轮跳过，不写状态）→ `SELECT ... FOR UPDATE` 锁触发单 → 复检 `armed` → **认领令牌**：`child_idempotency_key` 为空才 `fire_seq += 1` 并生成 `child_idempotency_key="protect:{id}:{fire_seq}"`；列上仍留有键 = 上一轮「确认无子单落库」的认领（超时恢复/锁竞争退回）→ **复用同键同 `fire_seq`**（A1 评审 F2 的租约口径，慢尝试迟到落单由幂等回放合并）→ `status=firing` → OCO 兄弟腿置 `paused` → commit。
 - **下单**（另一事务）：调 `place_order(origin="risk_trigger", priority=10, idempotency_key=child_idempotency_key)`；子单在锁持仓行之前先拿同一把账户 advisory（拿不到 → `account.busy`）。`account.busy` 是内部锁竞争，**不计入重试预算、不投拒单事件**：`_fire` 退回 `armed`（`release_claim`，保留键、兄弟腿 `resume`），下一轮重新认领；拿不到 advisory 时保持 `firing` 交给恢复逻辑。成功 → 回写 `child_live + child_order_id`（仅当仍是 `firing` **且认领令牌 `(fire_seq, key)` 一致**——迟到的旧尝试不能覆盖新一轮，也不复活已被清算取消的腿；重放到已终结子单时按恢复口径收口：filled 直接终态、撤/废走 `on_child_terminal`）；抛其它 `DomainError` → 该腿 `rejected`（持仓不足一类不可自愈拒因）或回到 `armed` 等下一轮（回 armed 时**清键**换新 `fire_seq`，`retry_count ≤ MAX_PROTECTION_RETRY=3`）；拒单回写前重新取 advisory，拿不到则保持 `firing`。
 - **崩溃恢复**：`firing` 停留超过 `FIRE_CLAIM_TIMEOUT=30s` 视为上一轮死在半路；恢复先取账户 advisory（拿不到本轮跳过、下一轮重来，A1 第 3 轮 P2），再按 `child_idempotency_key` 查 `oms_order.idempotency_key`——已存在就按子单实况三态接上：**已成交** → 本腿落 `filled` 且 `reserved_qty` 清零；**未成交/部分成交（在途 open）** → `child_live`；**撤/废** → 回 `armed`（回 armed 清键，与 `on_child_terminal` 同口径 `resume_siblings` 收 OCO 兄弟腿，否则认领时 paused 的兄弟腿永远出不去——A1 第 3 轮 P2），重试预算用尽 → `rejected`（同样 resume 兄弟腿）；**查不到也退回 `armed` 但保留键**：旧尝试若只是提交慢，随后落单会被幂等回放/唯一约束与新尝试合并成一张，同腿不会出第二笔子单（A1 评审 F2）。
-- **child_live 对账**（A1 第 9 轮 G9-1）：`_fire` 正常回写按 `place_order` 的入队快照落库、不重读子单实况，另一会话若赶在 `child_order_id` 回写落库前终结子单（成交/撤/废），其保护联动反查拿不到腿、整条跳过，会留下「腿 `child_live`、子单已终态」的稳态错配。`_recover` 每轮末尾扫一遍 `[child_live]` 腿对应子单（先账户 advisory 再行锁，与恢复同序）：子单在途 → 跳过、零写入；已成交 → `filled` 且预留清零（保留子单引用）；撤/废 → 按 `on_child_terminal` 口径回 `armed`（清键、清子单引用、resume 兄弟腿）或 `rejected`——最迟一个恢复周期收敛到与无竞争路径同一稳态。
+- **child_live 对账**（A1 第 9 轮 G9-1 / 第 11 轮 G11-1、G11-2、G11-3）：`_fire` 正常回写按 `place_order` 的入队快照落库、不重读子单实况，另一会话若赶在 `child_order_id` 回写落库前终结子单（成交/撤/废），其保护联动反查拿不到腿、整条跳过，会留下「腿 `child_live`、子单已终态」的稳态错配。`_recover` 每轮末尾兜底收口（先账户 advisory 再行锁，与恢复同序）：已成交 → `filled` 且预留清零（保留子单引用）；撤/废 → 按 `on_child_terminal` 口径回 `armed`（清键、清子单引用、**预留按余仓校正**，G11-2）或 `rejected`，并 resume 兄弟腿。第二类待收口形态是**预留超发**：部分成交若落在腿仍 `firing` 的窗口里，`reconcile_position` 的状态集合是 `[armed, paused, child_live]`、看不见本腿，预留因此从没被缩；扫描在账户锁内对「子单仍在途但 `reserved_qty > position.qty_total`」的腿调 `reconcile_position` 按余仓重算**整组**预留，只改 `reserved_qty`、不动状态、不提前终结活腿。
+  候选集由仓储一条 SQL 下推筛出（`list_child_live_legs_to_reconcile`：子单已终态 **或**（持仓行存在且预留 > 余仓），`ORDER BY id ASC` + `LIMIT CHILD_LIVE_RECONCILE_LIMIT=50`），正常稳态腿根本不进结果集——第 9 轮那种「先取 50 条再在 Python 侧丢掉在途的」写法会让 id 小的在途前缀每轮占满窗口，把后面的待收口腿饿死。单轮取满上限即把 id 游标推到批尾、下一轮从其后接着扫，扫到尾（不足上限）复位回绕；同时记 `trigger:child_live.capped` gap 与 `health()["reconcile_capped"]=1`，被截断不静默。**收敛时间因此没有绝对保证**：待收口数在单轮上限内时下一轮即收敛，取满上限时尾部腿要再等若干轮——旧文档与第 9 轮 changelog 段写的「最迟一个恢复周期」不成立，第 11 轮订正（勘误见 `docs/changelog.md` 第 11 轮段）。恢复批次的计数口径同轮订正（G11-3）：`recovered` 先写暂存汇总，`repo.commit()` 成功后才并入整轮，提交失败整批丢弃、只记 `errors`。用例 `tests/test_trading_trigger_claim_release_db.py`（第 51 条腿被扫到 / 锁忙头部不饿死尾部 / 部分成交→撤余量→再评估 / 超发预留被扫描重算 / commit 失败不记 recovered）。
 - **与成交同事务**：买单成交在 `_settle` 里直接把 `pending_fill` 改 `armed`（`reserved_qty = min(qty, filled_qty)`，按成本价解析 pct），卖单成交在同一事务里回写子单终态并按剩余持仓重算组预留。这里只改 `oms_order_trigger`，**不调 `place_order`**，所以不会出现「有成交没保护」或跨事务半更新。
 
 保护预留 `reserved_qty` 是**逻辑预留**：不写 `position.frozen_qty`，不走资金/持仓冻结账；人工卖出可以抢占，事后由 `reconcile_position` 把组预留缩到剩余持仓（降到 0 整组 `cancelled`）。动作定价与涨跌停/笼子共用 `price_band.effective_band()`：`far_limit` 取有效下沿（创业板笼子下沿 8.82 ≠ 跌停价 8.00），算不出区间就 `block("price_band.unavailable")`，不报 0 价。

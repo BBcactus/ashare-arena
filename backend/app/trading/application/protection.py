@@ -714,7 +714,13 @@ async def on_child_fill(
     *,
     now: datetime,
 ) -> None:
-    """保护子单成交：全成 → `filled`；部分成交保持 `child_live`（预留由 reconcile 缩）。"""
+    """保护子单成交：全成 → `filled`；部分成交保持 `child_live`。
+
+    部分成交的预留靠 `settle_fills` 同事务随后调的 `reconcile_position` 按余仓缩——
+    该重算只看 `[armed, paused, child_live]`，腿仍停在 `firing` 的窗口里取不到它。
+    这类残留的「预留 > 余仓」由 `_recover` 末尾的 child_live 对账扫描兜底收口
+    （A1 第 11 轮 G11-2），否则下一轮评估恒被 `t1.unsellable` 拦住。
+    """
     if trigger.status is not TriggerStatus.CHILD_LIVE:
         return
     if order.status is OrderStatus.FILLED:
@@ -755,10 +761,18 @@ async def on_child_terminal(
     position = await repo.get_position(trigger.account_id, trigger.code)
     has_position = position is not None and position.qty_total > 0
     if has_position and trigger.retry_count < MAX_PROTECTION_RETRY:
+        # 回 armed 前按余仓校正预留（A1 第 11 轮 G11-2）：部分成交落在腿仍 `firing`
+        # 的窗口时，`reconcile_position` 的状态集合取不到本腿，预留从没被缩过；
+        # 带着「预留 > 余仓」回 armed，下一轮 `_evaluate_one` 取 `qty = reserved_qty
+        # or qty` 与 `position.sellable_qty` 比，恒被 `t1.unsellable`
+        # （`domain/trigger.py:269-271`）拦住——腿永久不出单，保护静默失效且无状态
+        # 变化可查。本路径不经 `reconcile_position`，故在此就地校正整条腿的预留。
+        reserved = trigger.reserved_qty or trigger.qty
         await repo.save_trigger(
             replace(
                 trigger,
                 status=TriggerStatus.ARMED,
+                reserved_qty=min(reserved, position.qty_total),
                 child_order_id=None,
                 # 该键对应的子单已撤/废且留在 `oms_order`：不清键的话下一轮
                 # place_order 幂等回放会命中这张死子单，腿永远出不去新单。

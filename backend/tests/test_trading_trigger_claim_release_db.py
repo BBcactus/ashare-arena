@@ -37,7 +37,13 @@ from app.trading.application.trigger_engine import (
     TriggerRunSummary,
 )
 from app.trading.domain.matching import plan_fills
-from app.trading.domain.models import MatchSummary, Order, OrderStatus
+from app.trading.domain.models import (
+    BookLevel,
+    BookView,
+    MatchSummary,
+    Order,
+    OrderStatus,
+)
 from app.trading.domain.trigger import (
     OcoRole,
     OrderTrigger,
@@ -48,6 +54,7 @@ from app.trading.infrastructure.sql_repository import SqlTradingRepository
 from tests.test_trading_order_atomicity_db import (
     CODE,
     NOW,
+    TODAY,
     _cleanup,
     _seed_account,
     _seed_position,
@@ -1337,4 +1344,530 @@ async def test_child_cancel_in_writeback_window_is_reconciled_by_recover() -> No
         for repo in repos:
             if repo.task is not None:
                 await asyncio.gather(repo.task, return_exceptions=True)
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+# ---------------------------------------------------------------------------
+# 第 11 轮 G11-1 / G11-2 / G11-3：child_live 对账扫描的候选集、预留校正与计数口径
+# ---------------------------------------------------------------------------
+
+#: `_reconcile_live_legs` 的单轮候选上限。这里本地写死而不 import 引擎常量：红跑
+#: 阶段被评头（`b58fcd78`）还没有该常量，import 会让整文件在收集期报错，
+#: 拿不到「断言级」的红。数值与 `trigger_engine.CHILD_LIVE_RECONCILE_LIMIT` 同值。
+_SCAN_WINDOW = 50
+
+
+def _shallow_book(depth: int) -> BookView:
+    """买盘只有 `depth` 股的盘口：卖单吃不完委托量 → 部分成交（`partial`）。"""
+    return BookView(
+        code="600000",
+        bids=(BookLevel(Decimal("9.99"), depth),),
+        asks=(BookLevel(Decimal("10.00"), 1000),),
+        ts=NOW,
+        ingested_at=NOW,
+        trade_date=TODAY,
+        source="test",
+    )
+
+
+async def _seed_child_live_legs(
+    account_id: uuid.UUID,
+    count: int,
+    *,
+    child_status: OrderStatus,
+    reserved: int = 100,
+    filled_qty: int = 0,
+) -> list[int]:
+    """批量种 `count` 条 `child_live` 腿（各自带一张子单），不经引擎认领/下单。
+
+    用于构造「扫描窗口被占满」的前缀：`child_status` 在途 = 无须收口的正常稳态腿，
+    `child_status` 终态 = 真正需要被扫描收口的错配腿。按调用顺序自增 id。
+    """
+    ids: list[int] = []
+    async with session_scope() as session:
+        repo = SqlTradingRepository(session)
+        for _ in range(count):
+            child = await repo.add_order(
+                Order(
+                    account_id=account_id,
+                    code=CODE,
+                    side=Side.SELL,
+                    price=Decimal("9.00"),
+                    qty=100,
+                    status=child_status,
+                    filled_qty=filled_qty,
+                    filled_amount=Decimal("9.99") * filled_qty,
+                    reason="A1 第 11 轮 G11-1 探针子单",
+                    idempotency_key=f"probe:{uuid.uuid4()}",
+                    submitted_at=NOW,
+                    filled_at=NOW if child_status is OrderStatus.FILLED else None,
+                    cancelled_at=NOW if child_status is OrderStatus.CANCELLED else None,
+                    origin="risk_trigger",
+                    priority=10,
+                )
+            )
+            leg = await repo.add_trigger(
+                OrderTrigger(
+                    account_id=account_id,
+                    code=CODE,
+                    side=Side.SELL,
+                    kind=TriggerKind.STOP_LOSS,
+                    status=TriggerStatus.CHILD_LIVE,
+                    qty=100,
+                    reserved_qty=reserved,
+                    trigger_spec={"field": "price", "op": "lte", "value": "9.00"},
+                    action_spec={"type": "order", "price": "market", "qty": 100},
+                    child_order_id=child.id,
+                    child_idempotency_key=f"protect:probe:{uuid.uuid4()}",
+                    fire_seq=1,
+                    armed_at=NOW,
+                    triggered_at=NOW,
+                )
+            )
+            assert child.id is not None and leg.id is not None
+            ids.append(leg.id)
+    return ids
+
+
+async def _leg_reserved(trigger_id: int) -> int:
+    async with session_scope() as session:
+        return (
+            await session.execute(
+                text("select reserved_qty from oms_order_trigger where id = :tid"),
+                {"tid": trigger_id},
+            )
+        ).scalar_one()
+
+
+async def _leg_block_reason(trigger_id: int) -> str | None:
+    async with session_scope() as session:
+        return (
+            await session.execute(
+                text("select last_block_reason from oms_order_trigger where id = :tid"),
+                {"tid": trigger_id},
+            )
+        ).scalar_one()
+
+
+async def _position_qty_total(account_id: uuid.UUID) -> int:
+    async with session_scope() as session:
+        return (
+            await session.execute(
+                text(
+                    "select qty_total from oms_position"
+                    " where account_id = :aid and code = :code"
+                ),
+                {"aid": account_id, "code": CODE},
+            )
+        ).scalar_one_or_none() or 0
+
+
+class _FailOnCommitRepo(SqlTradingRepository):
+    """`commit()` 直接抛错：模拟恢复批次落库失败（第 11 轮 G11-3 注入点）。
+
+    注入位置在「终态回写已 flush、事务未提交」之后——回滚会把写全部撤销，
+    汇总计数却已经在 `summary.recovered` 里留着，与第 4 轮 P2-C 同形。
+    """
+
+    def __init__(self, session: AsyncSession) -> None:
+        super().__init__(session)
+        self.commit_attempts = 0
+
+    async def commit(self):
+        self.commit_attempts += 1
+        raise RuntimeError("injected commit failure (A1 第 11 轮 G11-3)")
+
+
+def _repo_class_engine(repo_cls) -> TriggerEngine:
+    @asynccontextmanager
+    async def scope():
+        async with session_scope() as session:
+            yield repo_cls(session)
+
+    return TriggerEngine(scope, FakeMarket(_quote(), _book()), _settings())
+
+
+async def test_child_live_scan_reaches_leg_beyond_the_healthy_prefix() -> None:
+    """第 11 轮 G11-1（甲）：50 条「child_live + 子单在途」的正常稳态腿不得饿死第 51 条已终态腿。
+
+    基线缺陷：`_reconcile_live_legs` 的候选来自
+    `list_triggers_by_status([CHILD_LIVE], limit=50)`——`ORDER BY id ASC + LIMIT 50`
+    之后才在 Python 侧逐条过滤掉「子单仍在途」的腿。而 child_live + 子单在途正是
+    保护腿的**正常稳态**（子单挂在盘口等成交），这批行的 id 恒排在前面，每轮窗口
+    都被它们占满 → id 更晚的「子单已终态、真正需要收口」的腿永远进不了候选集，
+    第 9 轮承诺的「最迟一个恢复周期收敛」不成立，错配成为永久稳态。
+
+    变异守卫（改回旧查询应变红）：候选查询退回
+    `list_triggers_by_status([CHILD_LIVE], limit=50)` → 第 51 条腿停在 child_live，
+    断言 `'child_live' == 'filled'` 红。
+    """
+    principal_id = OWNER_PRINCIPAL_ID
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    await _seed_position(account_id, qty=100)
+    try:
+        healthy = await _seed_child_live_legs(
+            account_id, _SCAN_WINDOW, child_status=OrderStatus.SUBMITTED
+        )
+        (needy,) = await _seed_child_live_legs(
+            account_id, 1, child_status=OrderStatus.FILLED, filled_qty=100
+        )
+        assert needy > max(healthy), "探针腿必须排在窗口之后（id 更大）"
+
+        engine = _plain_engine()
+        summary = TriggerRunSummary()
+        async with session_scope() as session:
+            await engine._recover(SqlTradingRepository(session), NOW, summary)
+
+        status, _retry, _child, _seq = await _trigger_state(needy)
+        assert status == "filled", (
+            f"id 排在 50 条在途腿之后的终态腿没被扫到（停在 {status}）："
+            "候选集被定长前缀饿死（基线在此红）"
+        )
+        assert summary.recovered == 1, summary.as_dict()
+        # 在途腿不受牵连：本次扫描只收终态错配，不改正常稳态腿。
+        for leg_id in healthy:
+            assert (await _trigger_state(leg_id))[0] == "child_live", leg_id
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_child_live_scan_rotates_past_blocked_head() -> None:
+    """第 11 轮 G11-1（乙）：首批账户锁忙（整窗被占）时，后面的腿必须被轮转扫到，且截断要留痕。
+
+    基线缺陷同甲，且更进一步：即使把过滤下推、窗口里只剩「待收口」的腿，只要单轮
+    取满上限，`ORDER BY id ASC` 的定长前缀仍会把排在前面的「账户 advisory 被占 →
+    本轮跳过」的腿反复算进窗口，尾部永远进不来。修法要同时给轮转（游标推到批尾、
+    下一轮从之后接着扫，扫到尾再回绕）和可观测信号（取满上限记 gap + health 计数）。
+
+    变异守卫应变红：① 候选查询退回定长前缀 → 第 51 条腿永不被扫；
+    ② 只下推过滤不轮转 → 第二轮窗口仍被 50 条 locked 腿占满，第 51 条腿仍停在
+    child_live；断言 `still child_live != filled` 红。
+    """
+    principal_id = OWNER_PRINCIPAL_ID
+    security_inserted = await _seed_security()
+    blocked_account = await _seed_account(principal_id)
+    tail_account = await _seed_account(principal_id)
+    try:
+        blocked_legs = await _seed_child_live_legs(
+            blocked_account,
+            _SCAN_WINDOW,
+            child_status=OrderStatus.FILLED,
+            filled_qty=100,
+        )
+        (tail_leg,) = await _seed_child_live_legs(
+            tail_account, 1, child_status=OrderStatus.FILLED, filled_qty=100
+        )
+        assert tail_leg > max(blocked_legs)
+
+        engine = _plain_engine()
+        held = asyncio.Event()
+        release = asyncio.Event()
+        holder = asyncio.create_task(
+            _hold_advisory(blocked_account, held=held, release=release)
+        )
+        round1 = TriggerRunSummary()
+        try:
+            await asyncio.wait_for(held.wait(), timeout=10)
+            async with session_scope() as session:
+                await engine._recover(SqlTradingRepository(session), NOW, round1)
+            # 首批整窗被占：本轮只累加 blocked，尾腿仍未收口（基线与修复后同形）。
+            assert round1.blocked == _SCAN_WINDOW, round1.as_dict()
+            assert (await _trigger_state(tail_leg))[0] == "child_live"
+            # 截断必须留痕（基线在此红：定长前缀被静默吃掉）。
+            assert any("child_live.capped" in gap for gap in round1.gaps), round1.gaps
+            health = engine.health(NOW)
+            assert health.get("reconcile_capped") == 1, health
+
+            release.set()
+            await asyncio.wait_for(holder, timeout=10)
+            holder = None
+
+            # 第二轮：游标已推到批尾，尾腿必须被扫到并收口。
+            round2 = TriggerRunSummary()
+            async with session_scope() as session:
+                await engine._recover(SqlTradingRepository(session), NOW, round2)
+            assert (await _trigger_state(tail_leg))[0] == "filled", (
+                "前 50 条账户锁忙的腿把窗口占满后，尾腿仍进不了候选集"
+                "（基线在此红：无下推、无轮转）"
+            )
+            assert round2.recovered == 1, round2.as_dict()
+            # 本轮没取满上限 → 游标复位，截断记号随之清掉（不留「上上轮还忙」的假信号）。
+            assert engine.health(NOW).get("reconcile_capped") == 0
+        finally:
+            release.set()
+            if holder is not None:
+                await asyncio.gather(holder, return_exceptions=True)
+
+        # 回绕：游标扫到尾后回到头部，被跳过的那批终态错配腿随后也要收干净。
+        round3 = TriggerRunSummary()
+        async with session_scope() as session:
+            await engine._recover(SqlTradingRepository(session), NOW, round3)
+        assert round3.recovered >= _SCAN_WINDOW, round3.as_dict()
+        assert (await _trigger_state(blocked_legs[0]))[0] == "filled"
+        assert (await _trigger_state(blocked_legs[-1]))[0] == "filled"
+    finally:
+        await _cleanup(blocked_account, principal_id, security_inserted=security_inserted)
+        await _cleanup(tail_account, principal_id, security_inserted=False)
+
+
+class _MissedReconcileRepo(SqlTradingRepository):
+    """第 11 轮 G11-2 探针：子单提交后先让「别会话部分成交」整笔跑完，再继续我们的回写。
+
+    与第 9 轮的 `_ChildTerminalRaceRepo` 方向相反：那边把对方冻在「反查完毕、提交
+    之前」，让**我们**先落 `child_live`——于是对方的 `reconcile_position` 反而看得见
+    腿、把预留缩掉。这里要复现的是「腿还停在 `firing` 时部分成交已整笔提交」：
+    `reconcile_position` 的状态集合是 `[armed, paused, child_live]`
+    （`protection.py:584-587`），firing 的本腿不在里面，预留因此从没被缩。钩子只挂
+    第一次 `commit()`（`place_order` 的子单提交；此后事务级 advisory 已随提交释放，
+    对方拿得到锁），等对方整笔结束才返回，回写随后按入队快照把腿落成
+    「child_live + 预留 100 + 持仓只剩 60」的超发形态。
+    """
+
+    def __init__(self, session: AsyncSession, *, trigger_id: int, other) -> None:
+        super().__init__(session)
+        self._trigger_id = trigger_id
+        self._other = other
+        self._armed = True
+        self.other_error: Exception | None = None
+
+    async def commit(self):
+        await super().commit()
+        if not self._armed:
+            return
+        self._armed = False
+        child_order_id = (
+            await self.session.execute(
+                text("select id from oms_order where parent_trigger_id = :tid"),
+                {"tid": self._trigger_id},
+            )
+        ).scalar_one()
+        try:
+            await asyncio.wait_for(self._other(child_order_id), timeout=20)
+        except Exception as exc:  # noqa: BLE001 - 记下来交用例断言，不在钩子里静默
+            self.other_error = exc
+
+
+def _missed_reconcile_engine(
+    trigger_id: int, *, other
+) -> tuple[TriggerEngine, list[_MissedReconcileRepo]]:
+    created: list[_MissedReconcileRepo] = []
+
+    @asynccontextmanager
+    async def scope():
+        async with session_scope() as session:
+            repo = _MissedReconcileRepo(session, trigger_id=trigger_id, other=other)
+            created.append(repo)
+            yield repo
+
+    return (
+        TriggerEngine(scope, FakeMarket(_quote(), _book()), _settings()),
+        created,
+    )
+
+
+async def _race_partial_fill(account_id: uuid.UUID, stop_id: int) -> int:
+    """跑一次「腿仍 firing 时别会话部分成交子单」的交错，返回子单 id。
+
+    交错成立的前提在用例里逐条钉住：子单落 `partial`（已成交 40）、本腿仍带着
+    下单时的预留 100 被回写成 `child_live`、持仓只剩 60——即「预留 > 余仓」的
+    不变式违反已经真实落库，后面所有断言都发生在这个事实上。
+    """
+    async def other_partial_fill(child_order_id: int) -> None:
+        async with session_scope() as session:
+            repo = SqlTradingRepository(session)
+            assert await repo.try_lock_account(account_id)
+            order = await repo.get_order_for_update(child_order_id)
+            assert order is not None
+            account = await repo.get_account(account_id, for_update=True)
+            assert account is not None
+            position = await repo.get_position(account_id, CODE, for_update=True)
+            assert position is not None
+            plan = plan_fills(
+                side=Side.SELL,
+                limit_price=order.price,
+                remaining_qty=order.remaining_qty,
+                book=_shallow_book(40),
+            )
+            assert plan.fills
+            await OrderMatcher.settle_fills(
+                repo=repo,
+                order=order,
+                account=account,
+                position=position,
+                plan=plan,
+                quote=_quote(),
+                now=NOW,
+                summary=MatchSummary(),
+                protection_enabled=True,
+                match_type="continuous",
+            )
+            await repo.commit()
+
+    async with session_scope() as session:
+        stop = await SqlTradingRepository(session).get_trigger(stop_id)
+    claimed = await _plain_engine()._claim(stop, _quote(), NOW)
+    assert claimed is not None
+
+    race_engine, repos = _missed_reconcile_engine(stop_id, other=other_partial_fill)
+    await race_engine._fire(claimed, Decimal("9.00"), NOW, TriggerRunSummary())
+    assert repos and repos[0].other_error is None, repos[0].other_error
+
+    status, _retry, child_ref, _seq = await _trigger_state(stop_id)
+    assert status == "child_live", f"交错前提未成立：腿停在 {status}"
+    assert child_ref is not None
+    async with session_scope() as session:
+        child = await SqlTradingRepository(session).get_order(child_ref)
+    assert child is not None and child.status is OrderStatus.PARTIAL, (
+        "注入前提未成立：子单未落 partial"
+    )
+    assert child.filled_qty == 40, f"注入前提未成立：已成交量 {child.filled_qty}"
+    assert await _leg_reserved(stop_id) == 100, (
+        "注入前提未成立：firing 窗口里的部分成交应当没缩本腿预留"
+    )
+    assert await _position_qty_total(account_id) == 60, "交错后持仓应剩 60"
+    return child_ref
+
+async def test_partial_fill_then_cancel_rearms_leg_with_reserved_capped_to_remaining() -> None:
+    """第 11 轮 G11-2（全链路）：部分成交 → 撤余量 → 再次评估，回 armed 必须按余仓校正预留。
+
+    基线缺陷：`on_child_terminal` 撤/废分支回 `armed` 时原样保留 `reserved_qty`
+    （`protection.py:757-775`），且该路径不经 `reconcile_position`。当部分成交落在
+    腿仍 `firing` 的窗口里（G9-1 那个反查失败窗口），预留从没被缩过 → 撤掉余量后
+    腿带着「预留 100 / 余仓 60」回 armed。下一轮评估取 `qty = reserved_qty or qty`
+    （`trigger_engine.py:320`）与 `position.sellable_qty` 比，恒被
+    `t1.unsellable`（`domain/trigger.py:269-271`）拦住——腿永久出不去单，止损/止盈
+    保护静默失效，且没有任何状态变化提示。
+
+    变异守卫（还原撤/废分支应变红）：把 `reserved_qty=keep` 去掉 → 预留停在 100，
+    断言 `100 == 60` 红，且评估轮 `blocked == 1`、`last_block_reason == t1.unsellable`。
+    """
+    principal_id = OWNER_PRINCIPAL_ID
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    await _seed_position(account_id, qty=100)
+    stop_id, profit_id = await _seed_oco(account_id)
+    try:
+        child_ref = await _race_partial_fill(account_id, stop_id)
+
+        # 撤掉剩余 60（此时 child_order_id 已回写，反查得到腿 → 走 on_child_terminal）。
+        async with session_scope() as session:
+            repo = SqlTradingRepository(session)
+            assert await repo.try_lock_account(account_id)
+            order = await repo.get_order_for_update(child_ref)
+            assert order is not None
+            account = await repo.get_account(account_id, for_update=True)
+            assert account is not None
+            await cancel_order_locked(
+                repo, order, account, now=NOW, protection_enabled=True
+            )
+            await repo.commit()
+
+        status, retry, child_ref2, _seq = await _trigger_state(stop_id)
+        assert status == "armed", f"撤余量后腿应回 armed（实得 {status}）"
+        assert retry == 1 and child_ref2 is None
+        reserved = await _leg_reserved(stop_id)
+        assert reserved == 60, (
+            f"撤/废回 armed 未按余仓校正预留：{reserved} > 余仓 60（基线在此红）"
+        )
+
+        # 再次评估：预留已等于余仓，腿必须重新可评估（不再被 t1.unsellable 永拦）。
+        async with session_scope() as session:
+            inner = SqlTradingRepository(session)
+            leg = await inner.get_trigger(stop_id)
+            position = await inner.get_position(account_id, CODE)
+        assert leg is not None and position is not None
+        eval_summary = TriggerRunSummary()
+        await _plain_engine()._evaluate_one(leg, position, NOW, eval_summary)
+        assert eval_summary.blocked == 0, (
+            f"评估轮被拦（基线在此红：超发预留 → t1.unsellable）："
+            f"{eval_summary.as_dict()} / last_block_reason="
+            f"{await _leg_block_reason(stop_id)}"
+        )
+        assert await _leg_block_reason(stop_id) != "t1.unsellable"
+        assert (await _trigger_state(profit_id))[0] == "armed", "兄弟腿随收口 resume"
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_child_live_leg_with_stale_reserved_is_rebalanced_by_scan() -> None:
+    """第 11 轮 G11-2（扫描侧）：错过部分成交的 child_live 腿，对账扫描须在账户锁内按余仓重算整组预留。
+
+    基线缺陷：`_reconcile_live_legs` 对「子单仍在途」的腿整体 `continue`、零写入，
+    于是「腿 child_live、预留 100、余仓 60」的超发预留会一直挂着——组预留总量超过
+    `position.qty_total` 违反 `reconcile_position` docstring 自述的不变式，还会挤掉
+    同账户同代码其它组的可用余量（`_ordered_group` 从旧到新分配 remaining）。
+
+    变异守卫应变红：删掉扫描里的 `reconcile_position` 调用 → 预留停在 100，
+    断言 `100 == 60` 红；同时兄弟腿（paused，已被 matcher 缩到 60）不受影响。
+    """
+    principal_id = OWNER_PRINCIPAL_ID
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    await _seed_position(account_id, qty=100)
+    stop_id, profit_id = await _seed_oco(account_id)
+    try:
+        child_ref = await _race_partial_fill(account_id, stop_id)
+
+        engine = _plain_engine()
+        summary = TriggerRunSummary()
+        async with session_scope() as session:
+            await engine._recover(SqlTradingRepository(session), NOW, summary)
+
+        # 子单仍在途 → 状态与子单引用都不动（只补预留，绝不提前终结活腿）。
+        status, _retry, child_ref2, _seq = await _trigger_state(stop_id)
+        assert status == "child_live", f"在途子单不得被扫描终结（实得 {status}）"
+        assert child_ref2 == child_ref
+        reserved = await _leg_reserved(stop_id)
+        assert reserved == 60, (
+            f"错过部分成交的腿没被按余仓重算预留：{reserved} > 余仓 60（基线在此红）"
+        )
+        assert summary.recovered == 1, summary.as_dict()
+        # 整组口径：同组兄弟腿（paused）一并对齐到余仓。
+        assert await _leg_reserved(profit_id) == 60, "整组预留必须一起重算"
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_recover_commit_failure_reports_no_uncommitted_recovered() -> None:
+    """第 11 轮 G11-3：恢复批次 commit 失败时 `recovered` 不得计数（与第 4 轮 P2-C 同形）。
+
+    基线缺陷：`_recover` 里 `summary.recovered += 1` 发生在 `run_once` 的
+    `await repo.commit()` 之前，外层 `except` 只 `summary.errors += 1`、不回退计数
+    → 整批回滚（库里什么都没改）之后，health / 日志 / 事件负载向 ops 报「已恢复 N 条」，
+    与 `oms_order_trigger` 实况对不上。
+
+    变异守卫（把计数挪回 commit 前应红）：注入点在 `commit()` 本身——断言
+    `1 == 0` 红，且腿仍停在 child_live（回滚确实发生）。
+    """
+    principal_id = OWNER_PRINCIPAL_ID
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    await _seed_position(account_id, qty=100)
+    try:
+        (needy,) = await _seed_child_live_legs(
+            account_id, 1, child_status=OrderStatus.FILLED, filled_qty=100
+        )
+        repos: list[_FailOnCommitRepo] = []
+
+        @asynccontextmanager
+        async def scope():
+            async with session_scope() as session:
+                repo = _FailOnCommitRepo(session)
+                repos.append(repo)
+                yield repo
+
+        engine = TriggerEngine(scope, FakeMarket(_quote(), _book()), _settings())
+        summary = await engine.run_once(NOW)
+
+        assert repos and repos[0].commit_attempts >= 1, "注入点未命中 commit()"
+        assert summary.recovered == 0, (
+            f"批次回滚后汇总仍报 recovered={summary.recovered}："
+            f"计数早于 commit（基线在此红）/{summary.as_dict()}"
+        )
+        assert summary.errors == 1, summary.as_dict()
+        assert (await _trigger_state(needy))[0] == "child_live", "回滚后库内状态不变"
+        health = engine.health(NOW)
+        assert health["recovered"] == 0, health
+    finally:
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)
