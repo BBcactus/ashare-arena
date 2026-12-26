@@ -525,7 +525,12 @@ async def test_dragon_tiger_fallback_key_type_aliases_do_not_collide() -> None:
 
 
 def test_dragon_tiger_fallback_key_falsy_alias_matrix() -> None:
-    """第 11 轮评审 P2：非 bool falsy 值与同形字符串不得同键——不变量按实际达成的域断言。
+    """第 11 轮评审 P2：非 bool falsy 值与同形字符串不得同键——不变量按有限值域断言。
+
+    成立域不含非有限值（第 13 轮评审 P3，C-13b）：`nan` 与 `"nan"` 编码成同一个键，而
+    `Decimal('NaN') == Decimal('NaN')` 为 False，故「同键 ⇒ 四项出值按 `==` 全等」只在有限
+    数值上成立；本用例的矩阵值全是有限值，非有限值的可达性与不改动理由见
+    `_lhb_fingerprint` docstring 第 13 轮条。
 
     第 9 轮类型标签只给 bool 加 `b`、None 归 `s` 空段，其余一律 `s`+`str()`；于是
     `0`/`"0"`、`0.0`/`"0.0"`、`[]`/`"[]"`、`{}`/`"{}"` 在 name 列同键，而解析侧
