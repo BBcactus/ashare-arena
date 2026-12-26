@@ -49,8 +49,10 @@ def _cookie_attrs(raw: str) -> dict[str, str]:
     G9-1（第 9 轮评审）：浏览器删 Cookie 按「名字 + Domain + Path」**全等**匹配——
     `path=/api/v1/admin` 这类子串断言对 `Path=/api/v1/admin-v2` 也放行，签发/清除
     属性一旦分叉就删不掉废票。属性断言一律解析后比全等（与
-    `test_user_session_db._cookie_attrs` 同口径；上面 `max-age=0` 的两处过滤是
-    「哪条是清除头」的分类谓词，不是属性断言，保持不变）。
+    `test_user_session_db._cookie_attrs` 同口径；
+    `test_set_session_cookie_path_and_legacy_cleanup` 里按 `max-age=0` 过滤
+    `issued`/`cleared` 的两处是「哪条是清除头」的分类谓词，不是属性断言，
+    保持不变）。
     """
     attrs: dict[str, str] = {}
     for piece in raw.split(";")[1:]:
@@ -88,10 +90,12 @@ def test_set_session_cookie_path_and_legacy_cleanup(
     issued = [cookie for cookie in cookies if "max-age=0" not in cookie.lower()]
     cleared = [cookie for cookie in cookies if "max-age=0" in cookie.lower()]
     assert len(issued) == 1
-    lowered = issued[0].lower()
-    assert f"path={COOKIE_PATH};".lower() in lowered
-    assert "httponly" in lowered
-    assert "samesite=strict" in lowered
+    # G11-1（第 11 轮评审）：签发侧同样解析后判全等——原子串断言依赖
+    # Starlette 的属性输出顺序与 `;` 终止符，不是属性值的精确比较。
+    issued_attrs = _cookie_attrs(issued[0])
+    assert issued_attrs.get("path") == COOKIE_PATH, issued_attrs
+    assert "httponly" in issued_attrs and issued_attrs["httponly"] == "", issued_attrs
+    assert issued_attrs.get("samesite") == "strict", issued_attrs
     assert f"{settings.admin_cookie_name}=session-token" in issued[0]
 
     assert len(cleared) == len(LEGACY_COOKIE_PATHS)

@@ -342,11 +342,15 @@ async def test_login_token_lifetimes_and_cookie_flags(api_client: AsyncClient) -
     days = (row_exp - now_utc()).total_seconds() / 86400
     assert abs(days - settings.user_refresh_ttl_days) < 1.0
 
-    # Cookie 属性（G9-1，第 9 轮评审）：解析后对**全等**判，不用子串匹配。
-    # 子串断言的漏洞与第 6 轮 C6-2 同源——`"Path=/api/v1/auth" in cookie` 对
-    # `Path=/api/v1/auth/refresh` 也放行，`"samesite=lax" in cookie.lower()` 对
-    # `SameSite=laxx` 之类畸形值同样放行。Path 锚定 `REFRESH_COOKIE_PATH` 常量
-    # （签发侧的权威口径，不在测试里重打字面量）；httponly 是布尔属性，
+    # Cookie 属性（G9-1，第 9 轮评审；G11-4，第 11 轮归因订正）：解析后对**全等**
+    # 判，不用子串匹配。子串断言的漏洞与第 6 轮 C6-2 同源——
+    # `"Path=/api/v1/auth" in cookie` 对 `Path=/api/v1/auth/refresh` 这类**分叉值**
+    # 放行，这才是收紧针对的形态；`SameSite=laxx` 之类畸形值在常规运行形态下先被 Starlette
+    # `set_cookie` 自身的断言拦下（starlette 1.10.0 实测抛 `AssertionError:
+    # samesite must be either 'strict', 'lax' or 'none'`），到不了断言这一步——但
+    # 那道校验是裸 `assert`，`python -O` 下会被剥掉、畸形值原样进头（同探针实测
+    # `SameSite=laxx`），全等判仍是必要的兜底。Path 锚定 `REFRESH_COOKIE_PATH`
+    # 常量（签发侧的权威口径，不在测试里重打字面量）；httponly 是布尔属性，
     # `_cookie_attrs` 对裸属性存空串（见其实现）。Secure 由 dev 推导为 False。
     issued_attrs = _cookie_attrs(resp.headers)
     assert "httponly" in issued_attrs and issued_attrs["httponly"] == "", (
@@ -354,6 +358,12 @@ async def test_login_token_lifetimes_and_cookie_flags(api_client: AsyncClient) -
     )
     assert issued_attrs.get("samesite") == "lax", issued_attrs
     assert issued_attrs.get("path") == REFRESH_COOKIE_PATH, issued_attrs
+    # G11-3（第 11 轮评审）：常量本身再钉一次字面量。上一条只锁「下发值 == 常量」，
+    # 常量被改时签发与断言一起漂、测试仍全绿，与 `docs/security.md` §一 和
+    # `docs/deployment.md` §五 写死的 `Path=/api/v1/auth` 脱钩；这条守的是
+    # 「下发值 == 文档口径」（同 `test_admin_cookie_path.py` 钉
+    # `COOKIE_PATH == "/api/v1"` 的写法）。
+    assert REFRESH_COOKIE_PATH == "/api/v1/auth"
     # refresh 明文绝不进响应体（前端脚本读不到）。
     assert "refresh" not in resp.json()["data"]
 
