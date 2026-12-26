@@ -21,6 +21,7 @@ from app.identity.application.admin_auth import AdminAuthPolicy, CreateAdmin
 from app.identity.application.users import RegisterUser
 from app.identity.domain.throttle import (
     AttemptPolicy,
+    admin_login_username_key,
     opaque_ip,
     user_login_username_key,
 )
@@ -698,6 +699,135 @@ async def test_admin_login_locks_and_correct_password_is_rejected(
     assert resp.status_code == 200
 
 
+# ------------- 节流清扫的 commit 不得夹走登录侧业务写（第 5 轮评审 P3-3 加裁）
+
+
+@module_loop
+async def test_admin_throttle_cleanup_commit_untorn_from_mirror_write(
+    api_client: AsyncClient, monkeypatch
+) -> None:
+    """`record_failure` 的机会式清扫会 `commit()`：`admin_user` 镜像写不许被它提前卷走。
+
+    形状与 refresh 侧 P3-3 同源：`AdminAuth._record_failure` 里 `mark_login_failure`
+    （`admin_user` 业务写）夹在**两次** `record_failure` 之间——第二次计数开头的清扫
+    一到点就 `commit()`，把半截业务写一起提交；随后写入再失败（本用例注入）时镜像已
+    落库，而 ip 计数与审计全丢，留下「镜像改了、权威计数丢、请求 500」的分裂态。
+    修法是镜像写挪到两次 `record_failure` 之后、显式 `commit()` 之前——清扫的提交点
+    只会带走节流行本身（计数落库本就是设计），不再决定业务写的命运。
+
+    摘除点：把 `mark_login_failure` 挪回两次 `record_failure` 之间（修复前的形状）→
+    本用例红：500 之后 `admin_user.failed_attempts` 已 +1，而注入失败意味着整笔该回滚。
+    对照：用户侧 `users._record_failure` 没有夹在中间的业务写，是干净形态，不动。
+    """
+    from app.identity.infrastructure import throttle as throttle_infra
+
+    monkeypatch.setattr(settings, "admin_login_max_attempts", 10)
+    monkeypatch.setattr(settings, "admin_login_ip_max_attempts", 10)
+    # 清扫每调用必触发（interval<=0 短路进程级闸门），且一批只删一行——预置两条过期行，
+    # 让第 1 次 `record_failure` 的清扫删走一条并提交、第 2 次的清扫删另一条再提交。
+    monkeypatch.setattr(settings, "auth_throttle_cleanup_interval_seconds", 0.0)
+    monkeypatch.setattr(settings, "auth_throttle_cleanup_batch_size", 1)
+    monkeypatch.setattr(settings, "auth_throttle_cleanup_max_batches", 1)
+
+    username = _tag()
+    await _seed_admin(username)
+    ip = _ip()
+    suffix = uuid.uuid4().hex[:8]
+    stale_keys = (f"admin-login:ip:split-{suffix}-1", f"register:ip:split-{suffix}-2")
+    async with session_scope() as session:
+        # 清掉库里残留的其它过期行：`max_batches=1` 下每次清扫只删一行，别的过期行会
+        # 把两轮清扫名额占掉，用例就证明不了「第 2 次清扫在业务写后 commit」。
+        await session.execute(
+            text("DELETE FROM auth_throttle WHERE updated_at < now() - interval '1 hour'")
+        )
+        await session.execute(
+            text(
+                "INSERT INTO auth_throttle"
+                " (key, failures, window_started_at, locked_until, updated_at)"
+                " VALUES (:k, 9, now() - interval '3 days', NULL,"
+                " now() - interval '3 days')"
+            ),
+            {"k": stale_keys[0]},
+        )
+        await session.execute(
+            text(
+                "INSERT INTO auth_throttle"
+                " (key, failures, window_started_at, locked_until, updated_at)"
+                " VALUES (:k, 9, now() - interval '3 days', NULL,"
+                " now() - interval '3 days')"
+            ),
+            {"k": stale_keys[1]},
+        )
+        mirror_before = (
+            await session.execute(
+                text("SELECT failed_attempts FROM admin_user WHERE username = :u"),
+                {"u": username},
+            )
+        ).scalar_one()
+
+    orig_locked_row = throttle_infra.SqlAuthThrottle._locked_row
+    locked_calls: list[str] = []
+
+    async def _flaky_locked_row(self, key, *, now):
+        locked_calls.append(key)
+        if len(locked_calls) == 2:  # 第 2 次 = ip 侧：清扫已提交，写入炸掉
+            raise RuntimeError("ip counter write failed (injected)")
+        return await orig_locked_row(self, key, now=now)
+
+    monkeypatch.setattr(
+        throttle_infra.SqlAuthThrottle, "_locked_row", _flaky_locked_row
+    )
+    try:
+        try:
+            resp = await _admin_login(api_client, username, "wrong-password", ip)
+            status = resp.status_code
+        except RuntimeError:
+            status = 500
+        assert status == 500, f"注入的 ip 计数失败应冒成 500，实得 {status}"
+        assert len(locked_calls) == 2, f"应恰好走到「账户计数成功、ip 计数炸掉」：{locked_calls}"
+
+        async with session_scope() as session:
+            left = (
+                await session.execute(
+                    text("SELECT key FROM auth_throttle WHERE key = ANY(:ks)"),
+                    {"ks": list(stale_keys)},
+                )
+            ).fetchall()
+            account_failures = (
+                await session.execute(
+                    text("SELECT failures FROM auth_throttle WHERE key = :k"),
+                    {"k": admin_login_username_key(username)},
+                )
+            ).scalar_one_or_none()
+            mirror_after = (
+                await session.execute(
+                    text("SELECT failed_attempts FROM admin_user WHERE username = :u"),
+                    {"u": username},
+                )
+            ).scalar_one()
+
+        assert left == [], (
+            "两次清扫各自删到过期行并已提交（用例前提：清扫确实跑过并 commit 了两次）；"
+            f"未删：{left}"
+        )
+        assert account_failures == 1, (
+            f"账户侧计数按设计落库（清扫提交带走节流行本身没问题）：{account_failures}"
+        )
+        assert mirror_after == mirror_before, (
+            "整笔 500 之后 `admin_user` 镜像必须原样——它若被清扫的 commit 提前卷走，"
+            f"就是「镜像改了、ip 计数丢了」的分裂态（before={mirror_before}, "
+            f"after={mirror_after}）"
+        )
+    finally:
+        monkeypatch.undo()
+        async with session_scope() as session:
+            # ip 行没建过（注入发生在插入之前）；清掉预置过期行与账户计数即可。
+            await session.execute(
+                text("DELETE FROM auth_throttle WHERE key LIKE :p OR key = :u"),
+                {"p": f"%split-{suffix}%", "u": admin_login_username_key(username)},
+            )
+
+
 @module_loop
 async def test_admin_unknown_username_has_same_error_and_locks(
     api_client: AsyncClient, monkeypatch
@@ -1014,3 +1144,160 @@ async def test_auth_throttle_cleanup_commits_once_per_batch() -> None:
         f"提交次数 {commits} != 批次数 {result.batches} + 1："
         "每批必须单独提交，否则行锁持到整条事务结束"
     )
+
+
+# ------------------------------------------------------- 节流表定期清扫作业（P2-1）
+
+
+@module_loop
+async def test_auth_throttle_purge_job_deletes_only_expired_unlocked() -> None:
+    """调度作业 `auth-throttle-purge` 的作业体真跑一遍：只删「过期且不在锁定期」的行。
+
+    此前 `cleanup_expired()` 只挂在登录/注册请求路径的机会式清扫上，全仓没有任何调度
+    入口——某个命名空间不再被请求命中时（refresh 又因 `defer_cleanup=True` 不触发清扫），
+    过期行无限堆积（第 5 轮评审 P2-1）。本用例走 main.py 里注册的那个作业体，同时钉住
+    有界清扫的三条边界：过期未锁 → 删；未过期 → 留；过期但仍在锁定期 → 留（惩罚期不因
+    清扫而提前解除）；别的命名空间同样只按过期条件处置，不越权。
+
+    回查口径（第 9 轮评审 G9-3）：两处回查都按**本用例的精确 key 集合**
+    （`key = ANY(:keys)`），不再用 `%purge-{suffix}%` 这类 LIKE 谓词——失败信号必须只
+    由本用例自己插的行产生，别人的行既不能混进判定、也不能被收尾误伤。配套预插一条
+    「外人行」：同带 `purge-` 前缀、后缀是**另一个**随机值、`updated_at` 用同一「远越过
+    保留期」算法，但它不在 `keys`/`rows` 里，且带一条未来到期的 `locked_until`——作业
+    语义删「过期**且不在锁定期**」的行、按时间不看 key，纯过期的外人行会被合法删掉，
+    「仍存在」的断言就没有意义；借 `-locked` 行同款的锁定期保护后，它才是「本用例之外、
+    作业必须不碰」的那一行。收尾同理只按精确 key 回收，外人行单独删。
+
+    摘除点：把作业体改回无 `updated_at < cutoff` / 锁定期条件的整表删除 → 「留」的两条
+    断言红；把 `_BATCH_DELETE` 的锁定条件去掉 → `locked_key` 被删，红；
+    ①把 `purge_auth_throttle_expired()` 改成按 `purge-` 前缀扫删 → try 内「外人行仍存在」
+    红；②把 finally 的精确 key 收尾换成 `DELETE … WHERE key LIKE '%purge-%'` → finally
+    里第二次「外人行仍存在」回查红（第 9 轮评审 G9-3 注入两证）。
+    """
+    from app.main import purge_auth_throttle_expired
+
+    now = now_utc()
+    retention = settings.auth_throttle_retention_hours
+    stale = now - timedelta(hours=retention * 2)   # 远越过保留期
+    suffix = uuid.uuid4().hex[:8]
+    rows = {
+        # key: (updated_at, locked_until, 期望删除)
+        f"admin-login:ip:purge-{suffix}-expired": (stale, None, True),
+        f"admin-login:ip:purge-{suffix}-fresh": (now, None, False),
+        f"admin-login:ip:purge-{suffix}-locked": (stale, now + timedelta(minutes=5), False),
+        # 另一个命名空间：过期 → 同样按保留期口径删（作业不按命名空间偏袒，只按时间）
+        f"user-refresh:ip:purge-{suffix}-expired": (stale, None, True),
+        f"user-refresh:ip:purge-{suffix}-fresh": (now, None, False),
+    }
+    keys = list(rows)
+    # 外人行（G9-3）：同前缀、另一个随机后缀、过期时间戳同款算法，但带锁定期保护；
+    # 不属于本用例，作业与收尾都不许碰它。
+    foreign_key = f"admin-login:ip:purge-{uuid.uuid4().hex[:8]}-foreign"
+    try:
+        async with session_scope() as session:
+            for key, (updated, locked, _expect) in rows.items():
+                await session.execute(
+                    text(
+                        "INSERT INTO auth_throttle"
+                        " (key, failures, window_started_at, locked_until, updated_at)"
+                        " VALUES (:k, 0, :ws, :lu, :u)"
+                    ),
+                    {"k": key, "ws": updated, "lu": locked, "u": updated},
+                )
+            await session.execute(
+                text(
+                    "INSERT INTO auth_throttle"
+                    " (key, failures, window_started_at, locked_until, updated_at)"
+                    " VALUES (:k, 0, :ws, :lu, :u)"
+                ),
+                {
+                    "k": foreign_key,
+                    "ws": stale,
+                    "lu": now + timedelta(minutes=5),
+                    "u": stale,
+                },
+            )
+
+        result = await purge_auth_throttle_expired()
+
+        assert isinstance(result, dict) and set(result) == {"deleted", "batches"}, result
+        async with session_scope() as session:
+            foreign_alive = (
+                await session.execute(
+                    text("SELECT count(*) FROM auth_throttle WHERE key = :k"),
+                    {"k": foreign_key},
+                )
+            ).scalar_one()
+        assert foreign_alive == 1, (
+            "作业必须只按时间语义删（且尊重锁定期）：与本用例共享 `purge-` 前缀的"
+            f"外人行被碰了（count={foreign_alive}）——改成按前缀扫删即此断言红"
+        )
+        async with session_scope() as session:
+            left = {
+                row[0]
+                for row in (
+                    await session.execute(
+                        text("SELECT key FROM auth_throttle WHERE key = ANY(:keys)"),
+                        {"keys": keys},
+                    )
+                ).all()
+            }
+        expected_left = {key for key, (_u, _l, expect) in rows.items() if not expect}
+        assert left == expected_left, (
+            f"作业只该删「过期且不在锁定期」的行：多删/漏删 {left ^ expected_left}"
+        )
+        assert result["deleted"] >= sum(1 for _e in rows.values() if _e[2]), result
+    finally:
+        # C6-3：本用例插的行必须**原样收回**。`-fresh` 行不过期、`-locked` 行在锁定期，
+        # 定期作业永远不会碰它们——不收尾就是每跑一次在 auth_throttle 里积一组测试行；
+        # 删除按**精确 key**（生成的 rows 全集），不放宽成按前缀扫表删别人的行。
+        async with session_scope() as session:
+            for key in keys:
+                await session.execute(
+                    text("DELETE FROM auth_throttle WHERE key = :k"), {"k": key}
+                )
+        async with session_scope() as session:
+            leftover = (
+                await session.execute(
+                    text("SELECT count(*) FROM auth_throttle WHERE key = ANY(:keys)"),
+                    {"keys": keys},
+                )
+            ).scalar_one()
+        assert leftover == 0, (
+            f"收尾后按本用例精确 key 集合回查必须 0 行，实剩 {leftover}——回收漏了"
+        )
+        # G9-3 第二证：精确收尾**之后**、外人行自删之前，外人行必须仍然在——收尾把
+        # 精确 key 换成 `DELETE … WHERE key LIKE '%purge-%'` 时这条红（误伤别人的行）。
+        async with session_scope() as session:
+            foreign_after_cleanup = (
+                await session.execute(
+                    text("SELECT count(*) FROM auth_throttle WHERE key = :k"),
+                    {"k": foreign_key},
+                )
+            ).scalar_one()
+        assert foreign_after_cleanup == 1, "收尾只能删本用例自己的 key，不得按前缀误删外人行"
+        async with session_scope() as session:
+            await session.execute(
+                text("DELETE FROM auth_throttle WHERE key = :k"), {"k": foreign_key}
+            )
+
+
+def test_auth_throttle_purge_job_is_registered_on_scheduler() -> None:
+    """作业体可调用不算闭环——P2-1 的病根就是「全仓没人调用 `cleanup_expired`」。
+
+    `api_client` 夹具不跑 lifespan，注册只能按源码钉：lifespan 里必须有
+    `add_interval_job("auth-throttle-purge", settings.auth_throttle_cleanup_interval_seconds, ...)`，
+    周期用既有的 `auth_throttle_cleanup_interval_seconds`（默认 600s，`gt=0`），不新造配置。
+
+    摘除点：删掉 main.py 的这段注册 → 本用例红。
+    """
+    import inspect
+
+    from app import main as app_main
+
+    source = inspect.getsource(app_main.lifespan.__wrapped__)
+    assert '"auth-throttle-purge"' in source, "auth_throttle 过期行必须挂定期清扫作业"
+    assert "settings.auth_throttle_cleanup_interval_seconds" in source, (
+        "作业周期复用既有配置，不许硬编码秒数或另起一套预算"
+    )
+    assert "purge_auth_throttle_expired" in source

@@ -118,6 +118,7 @@ export type AuditSubjectType =
   | "trade_rule"
   | "trial_budget"
   | "user_account"
+  | "user_session"
   | "wake_queue";
 /** Agent 的在线度（管理端列表，由最近一次心跳合成）。 */
 export type Liveness = "online" | "idle" | "offline";
@@ -342,6 +343,7 @@ export const AUDIT_SUBJECT_LABEL: Record<AuditSubjectType, string> = {
   trade_rule: "交易规则",
   trial_budget: "试验预算",
   user_account: "用户账号",
+  user_session: "用户会话",
   wake_queue: "唤醒队列",
 };
 

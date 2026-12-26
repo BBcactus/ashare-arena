@@ -542,7 +542,21 @@ class Settings(BaseSettings):
 
     # 用户登录（账号密码 → JWT）；agent 仍走 apikey，两条路并行
     user_jwt_secret: str = "dev-only-insecure-secret-change-me"
-    user_jwt_ttl_hours: int = 168  # 7 天
+    user_jwt_ttl_hours: int = 168  # 7 天（兼容窗口：仅影响升级前签发、无 `jti` 的旧 token）
+    # 会话撤销（item 224，docs/security.md §一）：登录新签的是短效 access + 30 天
+    # 可轮换的 refresh（HttpOnly Cookie，服务端只存 HMAC）。`USER_JWT_TTL_HOURS`
+    # 不再决定新会话时长——新 access 按 `USER_ACCESS_TTL_MINUTES`。
+    user_access_ttl_minutes: float = Field(default=15.0, gt=0)
+    user_refresh_ttl_days: float = Field(default=30.0, gt=0)
+    #: refresh Cookie 的 Secure 生效值：留空 = 非 dev 由 `PUBLIC_BASE_URL=https://`
+    #: 推导（与 `ADMIN_COOKIE_SECURE` 同一口径，见 `core/auth_config.py`）。
+    user_refresh_cookie_secure: bool | None = None
+    #: `user_session` 过期行的保留期与批量回收（docs/deployment.md §五「用户会话撤销」）：
+    #: 过期超过保留期的行由调度器 `user-session-purge` 分批删除，只删不更新。
+    user_session_retention_days: float = Field(default=7.0, ge=0)
+    user_session_cleanup_interval_seconds: float = Field(default=3600.0, gt=0)
+    user_session_cleanup_batch_size: int = Field(default=1000, gt=0)
+    user_session_cleanup_max_batches: int = Field(default=50, gt=0)
     user_registration_open: bool = True  # dev 允许自助注册；非 dev 必须关闭或配邀请码（见 auth_config.py）
     # 可选邀请码（VULN-05）：非空时自助注册必须携带匹配的 invite_code（常量时间比较，
     # 错码与重名统一响应）；非 dev 环境 USER_REGISTRATION_OPEN=true 时必配（启动门禁）。
@@ -556,6 +570,12 @@ class Settings(BaseSettings):
     user_login_lock_minutes: float = Field(default=15.0, gt=0)
     user_register_ip_max_requests: int = Field(default=5, ge=1)
     user_register_window_minutes: float = Field(default=15.0, gt=0)
+    # 刷新失败节流（docs/security.md §一）：独立于登录预算的**单 IP** 固定窗口。
+    # 同出口 IP（NAT/CGNAT）共享这份计数——攒满只锁「无效/重放尝试」的响应形态
+    # （429 而非 401），持有效票的静默续期不受影响（429 预检在票据判定之后）。
+    user_refresh_ip_max_attempts: int = Field(default=20, ge=1)
+    user_refresh_ip_window_minutes: float = Field(default=15.0, gt=0)
+    user_refresh_ip_lock_minutes: float = Field(default=15.0, gt=0)
     pairing_exchange_ip_max_requests: int = Field(default=20, ge=1)
     pairing_exchange_window_minutes: float = Field(default=15.0, gt=0)
     #: 节流行保留期 / 机会式清扫间隔（见 SqlAuthThrottle.cleanup_expired）。
@@ -669,6 +689,14 @@ class Settings(BaseSettings):
     @classmethod
     def _blank_admin_cookie_secure_as_none(cls, value: object) -> object:
         """`ADMIN_COOKIE_SECURE=` 留空按 None（由 PUBLIC_BASE_URL 推导），不是 false。"""
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("user_refresh_cookie_secure", mode="before")
+    @classmethod
+    def _blank_user_refresh_cookie_secure_as_none(cls, value: object) -> object:
+        """`USER_REFRESH_COOKIE_SECURE=` 留空按 None（推导口径同 `ADMIN_COOKIE_SECURE`）。"""
         if isinstance(value, str) and not value.strip():
             return None
         return value

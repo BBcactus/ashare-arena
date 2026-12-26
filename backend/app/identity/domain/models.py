@@ -247,6 +247,9 @@ class AgentIdentity:
     #: None = 无版本绑定的凭证（dev 兜底 / 平台 agent 的 owner 通道 key），不复查。
     auth_user_id: UUID | None = None
     auth_version: int | None = None
+    #: 用户 access JWT 的 `jti`（item 224 会话撤销锚点）：SSE 复查据此回 `user_session`
+    #: 确认未撤销。None = 旧形态 token（无 `jti`，兼容窗口内仅按水位复查）或非用户 JWT。
+    auth_jti: str | None = None
 
     @property
     def is_owner(self) -> bool:

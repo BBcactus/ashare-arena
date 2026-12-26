@@ -106,6 +106,15 @@ def user_login_ip_key(ip_token: str) -> str:
     return f"user-login:ip:{ip_token}"
 
 
+def user_refresh_ip_key(ip_token: str) -> str:
+    """refresh 失败计数的 key（与登录同表同策略、不同命名空间）。
+
+    不共用 `user-login:ip:*`：登录失败不该把刷新一起锁掉（反之亦然），两个动作的
+    触发面不同——刷新是浏览器自动发起的，误锁会直接表现为「用户被踢下线」。
+    """
+    return f"user-refresh:ip:{ip_token}"
+
+
 def admin_login_username_key(username: str) -> str:
     return f"admin-login:username:{username}"
 

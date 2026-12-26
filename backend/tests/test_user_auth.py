@@ -332,9 +332,8 @@ async def test_register_failure_does_not_echo_username_for_duplicate_with_invite
 async def test_login_issues_token_and_touches_last_login():
     repo = FakeRepo()
     await RegisterUser(repo).execute(username="awu", password="12345678")
-    token, expires_at, user = await _login(repo).execute(
-        username="AWU", password="12345678"
-    )
+    outcome = await _login(repo).execute(username="AWU", password="12345678")
+    token, expires_at, user = outcome.token, outcome.expires_at, outcome.user
     payload = decode_token(token, secret=SECRET)
     assert payload["subject"] == user.principal_id
     assert payload["uid"] == user.id
@@ -346,7 +345,8 @@ async def test_login_issues_token_and_touches_last_login():
 async def test_login_token_carries_current_token_version():
     repo = FakeRepo()
     await RegisterUser(repo).execute(username="awu", password="12345678")
-    token, _, user = await _login(repo).execute(username="awu", password="12345678")
+    outcome = await _login(repo).execute(username="awu", password="12345678")
+    token, user = outcome.token, outcome.user
     payload = decode_token(token, secret=SECRET)
     assert payload["ver"] == 0 == user.token_version
 
@@ -469,9 +469,10 @@ async def test_login_lockout_then_auto_recovery_with_retry_after():
     assert locked.value.response_headers()["Retry-After"] == "900"
     # 到期自动恢复
     later = NOW + timedelta(minutes=15, seconds=1)
-    token, _, _ = await uc.execute(
+    outcome = await uc.execute(
         username="awu", password="12345678", ip="10.0.0.1", now=later
     )
+    token = outcome.token
     assert token
 
 
@@ -492,7 +493,7 @@ async def test_admin_unlock_clears_username_lockout():
 
     unlocked = await UnlockUser(repo, throttle).execute(user.id)
     assert unlocked.id == user.id
-    token, _, _ = await uc.execute(username="awu", password="12345678", now=NOW)
+    token = (await uc.execute(username="awu", password="12345678", now=NOW)).token
     assert token
 
 
@@ -792,9 +793,9 @@ async def test_admin_reset_bumps_token_version_once_per_reset():
     # 旧 token（ver=0）与新账号（ver=1）不匹配 → 视为失效。
     assert token_version_matches({"ver": 0}, repo.users[user.id]) is False
 
-    token, _, _ = await _login(repo).execute(
-        username="awu", password="brand-new-pass"
-    )
+    token = (
+        await _login(repo).execute(username="awu", password="brand-new-pass")
+    ).token
     assert decode_token(token, secret=SECRET)["ver"] == 1
 
     # 再重置一次只再 +1，不会一次调用加两级。

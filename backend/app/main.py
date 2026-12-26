@@ -134,8 +134,11 @@ from app.identity.api.user_routes import router as user_router
 from app.identity.application.admin_auth import AdminAuthPolicy, ensure_bootstrap_admin
 from app.identity.application.listener_watch import WatchListeners
 from app.identity.application.proactive_glance import ProactiveGlance
+from app.identity.application.user_sessions import PurgeExpiredUserSessions
 from app.identity.infrastructure.admin_repository import SqlAdminRepository
+from app.identity.infrastructure.session_repository import SqlUserSession
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
+from app.identity.infrastructure.throttle import SqlAuthThrottle
 from app.marketdata.api.routes import router as market_router
 from app.marketdata.application.collect_auction import CollectAuction
 from app.marketdata.application.collect_auction_process import CollectAuctionProcess
@@ -233,7 +236,7 @@ from app.shared.infra.logging import install_cooldown_summary
 from app.shared.kernel.envelope import api_error
 from app.shared.kernel.errors import DomainError
 from app.shared.kernel.proxy_trust import trusts_forwarded_headers
-from app.shared.kernel.time import is_continuous_trading, is_open_auction, now_cn
+from app.shared.kernel.time import is_continuous_trading, is_open_auction, now_cn, now_utc
 from app.shared.net.loop_errors import install_loop_exception_handler
 from app.strategy.api.routes import router as strategy_router
 from app.strategy.api.rule_routes import router as strategy_rule_router
@@ -369,6 +372,28 @@ def register_auction_process_job(scheduler: DataScheduler, marketdata, settings)
         _collect_auction_process,
         due=lambda moment: is_open_auction(moment) and is_trading_day(moment.date()),
     )
+
+
+async def purge_auth_throttle_expired() -> dict:
+    """定期清扫 `auth_throttle` 过期行（第 5 轮评审 P2-1）。
+
+    此前 `auth_throttle` 行的清扫**只挂在请求路径**（login/register 进路由时 `_maybe_cleanup` 顺带清），
+    全仓没有任何调度作业调用 `cleanup_expired()`。一旦某个命名空间（如 refresh 走
+    `defer_cleanup=True` 不触发清扫、或某类登录长期无人访问）不再被请求命中，过期行就
+    无限堆积，而 `docs/deployment.md` 写的是「随 AUTH_THROTTLE_RETENTION_HOURS 清扫」——
+    口径落空。注册成独立 interval job 补上这条兜底：`cleanup_expired()` 本就按
+    `updated_at < cutoff 且不在锁定期` 删、每批独立 commit、批次封顶，有界性沿用其预算，
+    不新增表、不改任何阈值默认值。模块级可见，便于真作业回归直接调用。
+    """
+    async with session_scope() as session:
+        result = await SqlAuthThrottle(
+            session,
+            retention_hours=settings.auth_throttle_retention_hours,
+            cleanup_interval_seconds=settings.auth_throttle_cleanup_interval_seconds,
+            cleanup_batch_size=settings.auth_throttle_cleanup_batch_size,
+            cleanup_max_batches=settings.auth_throttle_cleanup_max_batches,
+        ).cleanup_expired(now=now_utc())
+        return {"deleted": result.deleted, "batches": result.batches}
 
 
 @asynccontextmanager
@@ -664,6 +689,35 @@ async def lifespan(app: FastAPI):
             "watch-evaluate", settings.watch_eval_interval_seconds, _evaluate_watches
         )
     scheduler.add_interval_job("watch-purge-expired", 3600.0, _purge_expired_watches)
+
+    # 用户会话回收（item 224）：过期超过保留期（默认 7 天）的 `user_session` 行分批删除。
+    # 注册成普通 interval job（复用 DataScheduler 的冷却/防重入/task_run 留痕），
+    # 不新造常驻协程；保留期与批量口径见 `PurgeExpiredUserSessions` 与 deployment.md。
+    async def _purge_user_sessions() -> int:
+        async with session_scope() as session:
+            return await PurgeExpiredUserSessions(
+                SqlUserSession(session),
+                retention_days=settings.user_session_retention_days,
+                batch_size=settings.user_session_cleanup_batch_size,
+                max_batches=settings.user_session_cleanup_max_batches,
+            ).execute()
+
+    scheduler.add_interval_job(
+        "user-session-purge",
+        settings.user_session_cleanup_interval_seconds,
+        _purge_user_sessions,
+    )
+
+    # 节流表过期行独立清扫（第 5 轮评审 P2-1）：请求路径的清扫是机会式的，refresh 分支
+    # 又 `defer_cleanup=True`，缺一个兜底作业就会让「随保留期清扫」的文档口径落空。
+    # 与 `user-session-purge` 同形：普通 interval job，周期 `auth_throttle_cleanup_interval_seconds`
+    # （默认 600s，`gt=0` 无「间隔为 0 每请求扫表」坑），有界性由 `cleanup_expired` 的
+    # 批次×每批上限保证，不改任何阈值默认值。
+    scheduler.add_interval_job(
+        "auth-throttle-purge",
+        settings.auth_throttle_cleanup_interval_seconds,
+        purge_auth_throttle_expired,
+    )
 
     # 随机主动唤醒（item 265）：非静默时段对每个在册 agent 抽签，抽中就投
     # `agent.proactive_glance`（P2）叫它「主动看盘」。与 watch-evaluate 同一套

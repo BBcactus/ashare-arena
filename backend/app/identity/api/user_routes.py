@@ -12,7 +12,7 @@ from datetime import date, datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -62,12 +62,15 @@ from app.analysis.infrastructure.limit_up_history_repository import SqlLimitUpHi
 from app.competition.application.agent_exit import ReleaseContestAccountsOnAgentExit
 from app.competition.infrastructure.adapters import TradingAccountAdapter
 from app.competition.infrastructure.sql_repository import SqlContestRepository
+from app.core.auth_config import user_refresh_cookie_secure_effective
 from app.core.config import settings
 from app.identity.api.deps import (
     AgentIdentityDep,
     UserDep,
+    extract_key,
     owner_key_matches,
     require_owner_when_registration_closed,
+    user_from_token,
 )
 from app.identity.application.agents import (
     APIKEY_TTL_DAYS,
@@ -103,6 +106,12 @@ from app.identity.application.presence import (
     presence_map,
 )
 from app.identity.application.preset_subscriptions import ApplyRolePresetSubscriptions
+from app.identity.application.user_sessions import (
+    REFRESH_FAILED_MESSAGE,
+    LogoutUserSession,
+    RefreshReuseDetected,
+    RefreshUserSession,
+)
 from app.identity.application.users import (
     GetMyAgent,
     ListMyAgents,
@@ -119,6 +128,8 @@ from app.identity.domain.throttle import (
     RateLimitPolicy,
     opaque_ip,
     register_ip_key,
+    seconds_until,
+    user_refresh_ip_key,
 )
 from app.identity.infrastructure.account_rules import SqlAgentAccountRules
 from app.identity.infrastructure.capability_upgrade_repository import (
@@ -128,6 +139,7 @@ from app.identity.infrastructure.config_request_repository import (
     SqlAgentConfigRequestRepository,
 )
 from app.identity.infrastructure.role_catalog import SqlRoleCatalog
+from app.identity.infrastructure.session_repository import SqlUserSession
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.identity.infrastructure.throttle import SqlAuthThrottle
 from app.shared.agent_purge.sql_store import SqlAgentPurge
@@ -145,7 +157,13 @@ from app.shared.kernel.capabilities import (
     effective_capabilities,
 )
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.errors import InvalidArgument, NotFound
+from app.shared.kernel.errors import (
+    InvalidArgument,
+    NotFound,
+    RateLimited,
+    Unauthorized,
+)
+from app.shared.kernel.jwt import TokenError, decode_token
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
 from app.shared.kernel.proxy_trust import trusts_forwarded_headers
 from app.shared.kernel.query import reject_unknown_query_params
@@ -173,13 +191,16 @@ class RegisterBody(BaseModel):
     invite_code: str | None = Field(None, max_length=128)
 
 
-def _auth_throttle(session: AsyncSession) -> SqlAuthThrottle:
+def _auth_throttle(
+    session: AsyncSession, *, defer_cleanup: bool = False
+) -> SqlAuthThrottle:
     return SqlAuthThrottle(
         session,
         retention_hours=settings.auth_throttle_retention_hours,
         cleanup_interval_seconds=settings.auth_throttle_cleanup_interval_seconds,
         cleanup_batch_size=settings.auth_throttle_cleanup_batch_size,
         cleanup_max_batches=settings.auth_throttle_cleanup_max_batches,
+        defer_cleanup=defer_cleanup,
     )
 
 
@@ -198,9 +219,128 @@ def _user_login_policy() -> LoginThrottlePolicy:
     )
 
 
+def _user_refresh_policy() -> AttemptPolicy:
+    """刷新失败的锁定预算：独立配置项（`USER_REFRESH_IP_*`），不再蹭登录的单 IP 数值。
+
+    计数 key 用 `user-refresh:ip:*` 独立命名空间，刷失败不会锁掉登录、登录失败也不会
+    把刷新一起锁掉（反之亦然，见 `domain/throttle.user_refresh_ip_key`）。默认值与登录
+    相同（20 次 / 15 分钟窗口 / 锁 15 分钟），但运维可单独收紧刷新而不动登录。
+    同出口 IP（NAT / CGNAT）共享这份计数；锁定期内**有效票照常轮换**——429 预检排在
+    票据判定之后，只拦无效 / 重放尝试（`docs/security.md` §一）。
+    """
+    return AttemptPolicy(
+        max_attempts=settings.user_refresh_ip_max_attempts,
+        window_minutes=settings.user_refresh_ip_window_minutes,
+        lock_minutes=settings.user_refresh_ip_lock_minutes,
+    )
+
+
 class LoginBody(BaseModel):
     username: str = Field(..., min_length=1, max_length=32)
     password: str = Field(..., min_length=1, max_length=128)
+
+
+class LogoutBody(BaseModel):
+    """登出范围：默认只撤当前会话（当前刷新族）；`all=true` 撤该用户全部会话。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    all: StrictBool = False
+
+
+#: 用户 refresh Cookie（item 224）：HttpOnly + `Path=/api/v1/auth`，
+#: 只随登录/刷新/登出三个端点上行，普通 API 请求带不到它（泄面收窄）。
+REFRESH_COOKIE_NAME = "arena_refresh"
+REFRESH_COOKIE_PATH = "/api/v1/auth"
+
+
+def _refresh_cookie_kwargs() -> dict:
+    """refresh Cookie 属性统一在这里定：轮换与登录共用，避免两处漂移。"""
+    return {
+        "key": REFRESH_COOKIE_NAME,
+        "max_age": int(settings.user_refresh_ttl_days * 86400),
+        "httponly": True,
+        "secure": user_refresh_cookie_secure_effective(settings),
+        "samesite": "lax",
+        "path": REFRESH_COOKIE_PATH,
+    }
+
+
+def _refresh_clear_cookie_kwargs() -> dict:
+    """清除该 Cookie 时必须带的属性：与签发时同名、同 `Path`、同 `Secure`/`HttpOnly`。
+
+    浏览器按「名字 + Domain + Path」匹配要删的那条，`Secure` 不匹配时安全上下文里的
+    删除可能被丢弃；所以这里镜像签发口径，而不是写一条更弱的清除头。
+    """
+    issued = _refresh_cookie_kwargs()
+    return {
+        "key": issued["key"],
+        "path": issued["path"],
+        "httponly": issued["httponly"],
+        "secure": issued["secure"],
+        "samesite": issued["samesite"],
+    }
+
+
+def _clear_refresh_cookie(response: Response) -> None:
+    response.delete_cookie(**_refresh_clear_cookie_kwargs())
+
+
+def _refresh_clear_cookie_header() -> str:
+    """要挂到错误响应上的那条 `Set-Cookie` 原文。
+
+    交给 Starlette 自己拼，而不是手写字符串：属性一旦在 `_refresh_cookie_kwargs()`
+    改了，清除头跟着变，不会留下「签发带 Secure、清除不带」这类漂移。
+    """
+    probe = Response()
+    _clear_refresh_cookie(probe)
+    return probe.headers["set-cookie"]
+
+
+class RefreshRejected(TokenError):
+    """`/auth/refresh` 被拒（401）：除标准错误外壳，还必须清掉浏览器里那张废票。
+
+    为什么不沿用 `response.delete_cookie()` 再 `raise`：路径操作里注入的 `Response`
+    头只在**正常返回**时被 FastAPI 合并进最终响应；一旦抛异常，响应由
+    `main.py:domain_error_handler` 重新构造，注入对象上的 Cookie 头整个丢掉。于是
+    失败响应留着旧 Cookie，客户端下一轮又重放同一张废票——这正是重用检测误报的放大器
+    （见 `docs/security.md` §一）。改成「响应头由错误自己带」，与 `RateLimited` 带
+    `Retry-After` 是同一先例。
+    """
+
+    def response_headers(self) -> dict[str, str]:
+        return {"Set-Cookie": _refresh_clear_cookie_header()}
+
+
+class RefreshRateLimited(RateLimited):
+    """`/auth/refresh` 锁定期内被节流（429）：除 `Retry-After` 外同样清掉浏览器里那张 refresh Cookie。
+
+    此前两个锁定分支直接回 `rate_limited_error(...)` 的裸 `RateLimited`，而它的
+    `response_headers()` 只有 `Retry-After`——「每个失败响应都清 Cookie」在 429 分支
+    漏了：旧票留在浏览器里，锁定期过后又被自动重放，继续喂重用检测的误报放大器。
+    子类只加清除头，不改 429 状态码、`auth.rate_limited` 错误码与 `Retry-After`，
+    前端契约不动（`auth.rate_limited` 不在 `SESSION_INVALID_CODES`，429 不触发登出跳转）。
+    """
+
+    def response_headers(self) -> dict[str, str]:
+        headers = super().response_headers()
+        headers["Set-Cookie"] = _refresh_clear_cookie_header()
+        return headers
+
+
+def refresh_rate_limited_error(message: str, retry_after_seconds: int) -> RefreshRateLimited:
+    """与 `auth_guard.rate_limited_error` 同字段（code/detail/retry_after），只换返回类型。
+
+    不复用那个工厂再「给 RateLimited 挂头」：那会把 refresh 专属的 Cookie 口径
+    泄进共享内核的错误类，其它 429（注册 / MCP 配对）没有这张 Cookie，头就成了空头承诺。
+    """
+    seconds = max(1, int(retry_after_seconds))
+    return RefreshRateLimited(
+        message,
+        code="auth.rate_limited",
+        detail={"retry_after_seconds": seconds},
+        retry_after=seconds,
+    )
 
 
 class MyAgentBody(BaseModel):
@@ -259,27 +399,240 @@ async def register(request: Request, body: RegisterBody):
 
 
 @router.post("/auth/login")
-async def login(request: Request, body: LoginBody):
+async def login(request: Request, response: Response, body: LoginBody):
+    """账号密码 → 短效 access（响应体）+ refresh（HttpOnly Cookie，item 224）。
+
+    新登录同时登记一个刷新族（`user_session` 行）：access 默认 15 分钟
+    （`USER_ACCESS_TTL_MINUTES`），refresh 默认 30 天（`USER_REFRESH_TTL_DAYS`）。
+    升级前签发的无 `jti` 旧 token 不受影响（兼容窗口见 `docs/security.md` §一）。
+    """
     ip = rate_limit_client_ip(
         request, trust_proxy_headers=trusts_forwarded_headers(request)
     )
     async with session_scope() as session:
-        token, expires_at, user = await LoginUser(
+        outcome = await LoginUser(
             SqlIdentityRepository(session),
             jwt_secret=settings.user_jwt_secret,
             ttl_hours=settings.user_jwt_ttl_hours,
             throttle=_auth_throttle(session),
             policy=_user_login_policy(),
             ip_hash_secret=settings.auth_throttle_ip_secret,
+            sessions=SqlUserSession(session),
+            access_ttl_minutes=settings.user_access_ttl_minutes,
+            refresh_ttl_days=settings.user_refresh_ttl_days,
+            device_label=(request.headers.get("user-agent") or "")[:200],
         ).execute(username=body.username, password=body.password, ip=ip)
+        session_outcome = outcome.session
+    if session_outcome is None:
+        # 装配错误（本路由必定传入会话仓储），不是客户端能修的凭证问题：
+        # 不用 `assert`——`python -O` 会把它剥掉，接着在下一行变成
+        # `AttributeError: 'NoneType'` 的无上下文 500；显式抛错留得住原因。
+        raise RuntimeError("登录未返回会话行：本路由必须传入 sessions 仓储")
+    response.set_cookie(
+        value=session_outcome.refresh_token, **_refresh_cookie_kwargs()
+    )
     return api_ok(
         {
-            "access_token": token,
+            "access_token": outcome.token,
             "token_type": "Bearer",
-            "expires_at": to_beijing_iso(expires_at),
-            "user": user.to_payload(),
+            "expires_at": to_beijing_iso(outcome.expires_at),
+            "user": outcome.user.to_payload(),
         }
     )
+
+
+@router.post("/auth/refresh")
+async def refresh(request: Request, response: Response):
+    """refresh 轮换（同族继承）；已换发票被再次出示 → 整族撤销 + 审计（盗用信号）。
+
+    五条口径写在一起，改一条要一起看：
+
+    - **审计与撤销同一事务**：`RefreshReuseDetected` 抛出时撤销已 flush 未提交，这里补
+      审计（和失败计数）后随本事务一起 commit；审计写失败则撤销一起回滚——宁可没撤成，
+      不能撤了没账。
+    - **只有 `rotated` 再出示算盗用**（分流在 `user_sessions._is_rotated_reuse`）：登出 /
+      退出所有设备 / 改口令 / 停用之后的旧票只是凭证过期，回普通 401，不写疑似盗用审计。
+      族已被撤干净后的重复重放同样回普通 401——但「撤干净」由 `_revoke_family_confirmed`
+      的确认轮判定（`revoke_family` 单次撤到 0 行且新快照下族内确无活链），一次盗用只告警
+      一次，按条数起阈值的告警才不被重复项污染；若确认轮发现并发插入的活后代，则视为首次
+      重用、补撤并告警（评审 P1）。
+    - **每个失败响应都清 Cookie**：靠 `RefreshRejected` / `RefreshRateLimited` 的
+      `response_headers()` 带上清除头。在 `raise` 路径上，注入的 `response` 对象不会进
+      最终响应（FastAPI 只在正常返回时合并它的头），所以必须挂在异常上，否则废票留在
+      浏览器里被反复重放。
+    - **失败按来源 IP 节流**：`auth_throttle` 独立预算（`_user_refresh_policy()`，
+      `USER_REFRESH_IP_*`），超限回 429 + `Retry-After`（`RefreshRateLimited` 同样带清除头）。
+      预检排在**票据判定之后**：锁定只拦无效 / 重放尝试，同出口 IP（NAT / CGNAT）上别人
+      乱试不会让持有效票的用户静默续期失败（那会让前端把所有人踢回登录页）。没带 Cookie
+      的空手请求不计数。重用分支的撤销与审计不管是否锁定都照常落库——锁定期内 attacker
+      的族照撤。
+    - **计数用 `defer_cleanup=True`**：走到 `record_failure` 时本 session 已有业务写入
+      （撤销 / 审计），此时触发节流清扫会把半截事务 `commit()` 掉；清扫让给 login /
+      register 那些「进路由尚无业务写入」的调用点（见 `SqlAuthThrottle`）。
+    """
+    plain = request.cookies.get(REFRESH_COOKIE_NAME, "").strip()
+    if not plain:
+        raise RefreshRejected(REFRESH_FAILED_MESSAGE)
+    ip = (
+        rate_limit_client_ip(
+            request, trust_proxy_headers=trusts_forwarded_headers(request)
+        )
+        or "unknown"
+    )
+    ip_token = opaque_ip(ip, secret=settings.auth_throttle_ip_secret)
+    throttle_key = user_refresh_ip_key(ip_token)
+    now = now_utc()
+    rejected: Exception | None = None
+    cause: BaseException | None = None
+    async with session_scope() as session:
+        throttle = _auth_throttle(session, defer_cleanup=True)
+        uc = RefreshUserSession(
+            SqlUserSession(session),
+            SqlIdentityRepository(session),
+            jwt_secret=settings.user_jwt_secret,
+            access_ttl_minutes=settings.user_access_ttl_minutes,
+            refresh_ttl_days=settings.user_refresh_ttl_days,
+        )
+        try:
+            issued = await uc.execute(refresh_token=plain)
+        except RefreshReuseDetected as ev:
+            await audit_record(
+                session,
+                AuditRecord(
+                    actor_type="owner",
+                    actor_id=str(ev.user_id),
+                    action="auth.session.reuse_detected",
+                    subject_type="user_session",
+                    subject_id=str(ev.family_id),
+                    result="rejected",
+                    detail={
+                        "family_id": str(ev.family_id),
+                        "revoked_rows": ev.revoked_rows,
+                        "live_rows": ev.live_rows,
+                        "ip_token": ip_token,
+                    },
+                ),
+            )
+            locked = await throttle.locked_until(throttle_key, now=now)
+            if locked is not None:
+                rejected, cause = refresh_rate_limited_error(
+                    "刷新过于频繁，请稍后再试", seconds_until(locked, now)
+                ), ev
+            else:
+                await throttle.record_failure(
+                    throttle_key, policy=_user_refresh_policy(), now=now
+                )
+                rejected, cause = RefreshRejected(REFRESH_FAILED_MESSAGE), ev
+        except TokenError as exc:
+            locked = await throttle.locked_until(throttle_key, now=now)
+            if locked is not None:
+                rejected, cause = refresh_rate_limited_error(
+                    "刷新过于频繁，请稍后再试", seconds_until(locked, now)
+                ), exc
+            else:
+                await throttle.record_failure(
+                    throttle_key, policy=_user_refresh_policy(), now=now
+                )
+                rejected, cause = RefreshRejected(exc.message, detail=exc.detail), exc
+    # 故意不在成功时 `clear(throttle_key)`：登录会清（成功证明这是本人），刷新不清——
+    # 浏览器每 15 分钟自动刷一次，若刷成功就清零，同一 IP 上的攻击计数几乎永远攒不到
+    # 上限，节流形同虚设。窗口自然过期即可（`auth_throttle_retention_hours` 负责清扫）。
+    # 让 `session_scope()` 正常退出提交「撤销 + 审计 + 计数」，再抛错：在 `with` 里抛会
+    # 回滚整个事务，重用检测的撤销与审计就一起丢了（正是上面那条承诺要防的）。
+    if rejected is not None:
+        raise rejected from cause
+    response.set_cookie(value=issued.refresh_token, **_refresh_cookie_kwargs())
+    return api_ok(
+        {
+            "access_token": issued.access_token,
+            "token_type": "Bearer",
+            "expires_at": to_beijing_iso(issued.access_expires_at),
+        }
+    )
+
+
+def _session_id_of(payload: dict) -> UUID | None:
+    """access JWT 的 `jti` → 会话行 id；口径与 `deps._ensure_access_session_live` 一致。
+
+    非法 `jti` 必须转成 `TokenError`（`Unauthorized` 子类）而不是让 `UUID()` 的
+    `ValueError` 往上冒：调用处的 `try` 只捕 `Unauthorized`，ValueError 会让登出变成
+    500，而这里的正确行为是「access 不可用 → 幂等退到 refresh Cookie 支路」。
+    不依赖 `user_from_token` 先把这一行拦下来——那条闸的顺序不属于本函数的契约。
+    """
+    raw = payload.get("jti")
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        return UUID(raw)
+    except ValueError as exc:
+        raise TokenError("登录已失效，请重新登录") from exc
+
+
+@router.post("/auth/logout")
+async def logout(request: Request, response: Response, body: LogoutBody | None = None):
+    """登出：撤销当前刷新族（`all=true` 撤销该用户全部会话），并清 Cookie。
+
+    两条凭证支路，判据都复用既有闸：
+
+    - 带有效 access JWT：`user_from_token` 全量校验后撤其 `jti` 所在族；
+    - JWT 已过期/已撤销（幂等重登出、或「登出前 access 恰好过期」）：退到
+      refresh Cookie 支路——Cookie 本身就是族属证明，出示已撤销的票同样幂等成功。
+
+    两条支路都没有 → 401（没有任何可撤的对象，也不接受匿名清场）。
+    审计与撤销同一事务；原因只进审计 detail，不进日志明文。
+    """
+    all_sessions = bool(body.all) if body is not None else False
+    plain = request.cookies.get(REFRESH_COOKIE_NAME, "").strip()
+    token = extract_key(request)
+    user_id: UUID | None = None
+    session_id: UUID | None = None
+    if token and token.count(".") == 2:
+        try:
+            user_ctx = await user_from_token(token)
+            payload = decode_token(token, secret=settings.user_jwt_secret)
+            user_id = user_ctx.user.id
+            session_id = _session_id_of(payload)
+        except Unauthorized:
+            # access 已失效不是错误：继续试 Cookie 支路（登出要能幂等完成）。
+            user_id = session_id = None
+    channel = "access_token"
+    async with session_scope() as session:
+        uc = LogoutUserSession(SqlUserSession(session))
+        if user_id is None and plain:
+            issued_user = await uc.execute_from_cookie(
+                refresh_plain=plain, all_sessions=all_sessions,
+                jwt_secret=settings.user_jwt_secret,
+            )
+            if issued_user is None:
+                raise TokenError("缺少有效登录凭证或刷新凭证", code="auth.missing_token")
+            reason, rows, user_id = issued_user
+            channel = "refresh_cookie"
+        else:
+            if user_id is None:
+                raise TokenError("缺少有效登录凭证", code="auth.missing_token")
+            reason, rows = await uc.execute(
+                user_id=user_id, session_id=session_id, all_sessions=all_sessions
+            )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=str(user_id),
+                action="auth.session.logout",
+                subject_type="user_session",
+                subject_id=str(session_id or user_id),
+                result="success",
+                detail={
+                    "channel": channel,
+                    "reason": reason,
+                    "all_sessions": all_sessions,
+                    "revoked_rows": rows,
+                },
+            ),
+        )
+        await session.commit()
+    _clear_refresh_cookie(response)
+    return api_ok({"revoked": rows})
 
 
 @router.get("/auth/me")
