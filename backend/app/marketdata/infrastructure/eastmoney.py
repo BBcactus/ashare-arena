@@ -398,6 +398,66 @@ def _host_of(url: str) -> str:
         return ""
 
 
+def _lhb_fingerprint(row: dict[str, Any]) -> str:
+    """`get_dragon_tiger` 缺 TRADE_ID 时的兜底候选键：8 业务列的行内容指纹（进程内折叠用，不落库）。
+
+    历史（逐轮修出来的单射性，原注释随第 11 轮抽函数搬来并订正）：
+    - 第 4 轮评审 P2：兜底键必须是**行内容指纹**。第 3 轮版只用 `code:reason:net_buy`，
+      但 reason 缺→空串、净额缺→Decimal(0)，两条同票行都缺 TRADE_ID 且 reason/净额同缺
+      时键完全相同，tie 又退回输入序。指纹纳入本入口 columns 的全部业务列（缺失统一空串
+      占位、全 str 无 None 混排）：当时宣称「指纹相同 = 这些列全部字段等价、选中哪条在
+      DragonTiger 上不可分辨」——该断言当时对空白别名行已不严谨（当时段内 strip），
+      对跨类型同 `str()` 别名不成立（第 9/11 轮修）。
+    - 第 6 轮评审 P2：段间**裸冒号拼接**不满足「行内容不同键必不同」——`("A:", "B")` 与
+      `("A", ":B")` 都拼成 `A::B`，值自带冒号即挪段边界。改长度前缀编码 `len:值`：逐段先读
+      数字再按长度取串，段边界由长度自描述，值内容无法伪造边界。
+    - 第 7 轮评审 P2：段内旧写法还 `.strip()`，把 `"A"` 与 `" A "` 折叠成同段——而
+      `parse_dragon_tiger` 对 name/reason 用 `str(... or "")`、**不**去空白，两条输出行并
+      不等价，「指纹相同=输出不可分辨」被打破。段值自此原样参与指纹（仅 `str()` 化），任一
+      业务列的字符串形态不同（含首尾空白）→ 键不同。
+    - 第 9 轮评审 P2：仅 `str()` 化仍不满足该不变量——bool 与其字符串形态 `str()` 相同而
+      解析不同：`_num` 视 bool 为 int（`True`→净额 1.0），字符串 `"True"` 解析失败归 0；
+      `str(False or "")==""` 而 `"False"` 保留原形。同键下 `next(cid == chosen)` 取组内首
+      行，选择随输入序翻转。每段加类型标签：`b`=bool、`s`=其余；当时宣称「恢复单向不变量：
+      上游 JSON 值域内指纹相同 ⇒ 这 8 列解析输出全等」——该断言当时仍假：非 bool 的 falsy
+      值（`0`/`0.0`/`[]`/`{}`）与同形字符串同键，而解析侧 `str(v or "")` 把 falsy 折成
+      空串、字符串保留原形（第 11 轮补）。
+    - 第 11 轮评审 P2：对非 bool 的 falsy 值先按解析端折叠规则归一再编码——None 与 falsy
+      值（`""`/`0`/`0.0`/`[]`/`{}`）统一落 `s` 空段（解析侧 `str(v or "")` 恰得 `""`；
+      `net_buy` 经 `or Decimal(0)` 归一，出值同为 `Decimal(0)`）；bool 仍走 `b` 标签；
+      其余真值原样 `s`+`str()`。由此不变量在**实际达成的域**成立：指纹相同 ⇒ 每列同 kind
+      同段值 ⇒ `parse_dragon_tiger` 出值全等（该入口由行内容决定的出值只有 code/name/
+      net_buy/reason 四项，BUY/SELL/CLOSE/CHANGE 纳入指纹只为行内容稳定、不参与出值），
+      选中在折叠与择一侧不可分辨；反向「解析可分辨 ⇒ 键必不同」同时成立。一致折叠保留：
+      `1` vs `"1"`（同段同值）、`None` vs `""`（有意口径，见 docs/roadmap.md 三·六 11⑤(b)）；
+      falsy 与同形字符串（`0` vs `"0"`、`[]` vs `"[]"` 等）同标签 `s` 而段值不同，故键不同。
+      实测（29 值 × 8 列，值域含 null/str/num/bool/空容器、同形字符串与 `-`/`--`/`"null"`
+      占位）：本编码 0 组「同键不同出值」；第 9 轮编码在 name、reason 各 4 组、code 1 组。
+    """
+    parts: list[str] = []
+    for key in (
+        "SECURITY_CODE",
+        "SECURITY_NAME_ABBR",
+        "EXPLANATION",
+        "BILLBOARD_NET_AMT",
+        "BILLBOARD_BUY_AMT",
+        "BILLBOARD_SELL_AMT",
+        "CLOSE_PRICE",
+        "CHANGE_RATE",
+    ):
+        val = row.get(key)
+        if isinstance(val, bool):
+            # 必须先判 bool：它是 int 子类，`True` 与 `1`/`"True"` 的解析出值各不相同
+            kind, seg = "b", str(val)
+        elif not val:
+            # None / "" / 0 / 0.0 / [] / {}：解析侧 `str(v or "")` 恰得空串，_dec 出值同为 0
+            kind, seg = "s", ""
+        else:
+            kind, seg = "s", str(val)
+        parts.append(f"{kind}{len(seg)}:{seg}")
+    return "#dt:" + "".join(parts)
+
+
 class EastmoneyAdapter:
     """行情 / 日线 / 涨停池 / 龙虎榜 / 板块资金流 的东财实现。
 
@@ -1774,53 +1834,9 @@ class EastmoneyAdapter:
         for row in rows:
             item = self.parse_dragon_tiger(row, trade_date=trade_date, as_of=as_of, ingested_at=ingested)
             tid = str(row.get("TRADE_ID") or "").strip()
-            # 第 4 轮评审 P2：兜底键必须是**行内容指纹**。第 3 轮版只用
-            # `code:reason:net_buy`，但 reason 缺→空串、净额缺→Decimal(0)，
-            # 两条同票行都缺 TRADE_ID 且 reason/净额同缺时键完全相同，tie 又退回
-            # 输入序——「行内容不同键必不同」当时并不成立。现指纹纳入
-            # `name / reason / net_buy / buy / sell / close / change`（取本入口
-            # columns 的全部业务列，缺失值统一成空串占位、全 str 无 None 混排）：
-            # 指纹相同 = 这些列全部字段等价，选中哪条在 DragonTiger 上不可分辨，
-            # 结果仍确定；指纹不同 = 键不同，按 trade_id 位升序择一，与输入序无关。
-            # 第 6 轮评审 P2：段间**裸冒号拼接**并不满足「行内容不同键必不同」——
-            # `("A:", "B")` 与 `("A", ":B")` 都拼成 `A::B`，值自带冒号就把段边界
-            # 挪位了。改为长度前缀编码 `len:值`：逐段先读数字再按长度取串，段边界
-            # 由长度自描述，值内容无法伪造边界。
-            # 第 7 轮评审 P2：段内旧写法还做了 `.strip()`，把 `"A"` 与 `" A "` 折叠
-            # 成同段——而 `parse_dragon_tiger` 对 name/reason 用 `str(... or "")`、
-            # **不**去空白，两条输出行并不等价，「指纹相同=输出不可分辨」被打破，
-            # tie 又退回输入序。段值自此原样参与指纹（仅 `str()` 化），任一业务列的
-            # 字符串形态不同（含首尾空白）→ 键不同；None 与空串的折叠**保留**，与
-            # parse 侧 `or ""` 的归一严格一致（两者输出同样不可分辨），有意口径见
-            # docs/roadmap.md 三·六 11⑤(b)。
-            # 第 9 轮评审 P2：仅 `str()` 化仍满足不了该不变量——bool 与其字符串形态
-            # `str()` 相同而解析不同：`_num` 视 bool 为 int（`True`→净额 1.0），字符串
-            # `"True"` 解析失败归 0；`str(False or "")==""` 而 `"False"` 保留原形，name
-            # 可分辨。同键下 `next(cid == chosen)` 取组内首行，选择随输入序翻转。现每段
-            # 带类型标签：`b`=bool、`s`=其余（None 折进 `s` 空段，11⑤(b) 口径不变），
-            # 段编码 `标签+长度:值`。恢复单向不变量：上游 JSON 值域（str/num/bool/null/
-            # 容器）内指纹相同 ⇒ 这 8 列解析输出全等 ⇒ 选中不可分辨；解析可分辨 ⇒ 键
-            # 必不同。数值↔同形字符串（`1` vs `"1"`）仍折叠——str 与解析输出同值，一致。
-            parts: list[str] = []
-            for key in (
-                "SECURITY_CODE",
-                "SECURITY_NAME_ABBR",
-                "EXPLANATION",
-                "BILLBOARD_NET_AMT",
-                "BILLBOARD_BUY_AMT",
-                "BILLBOARD_SELL_AMT",
-                "CLOSE_PRICE",
-                "CHANGE_RATE",
-            ):
-                val = row.get(key)
-                if val is None:
-                    kind, seg = "s", ""
-                elif isinstance(val, bool):  # 必须先于数值判断：bool 是 int 子类
-                    kind, seg = "b", str(val)
-                else:
-                    kind, seg = "s", str(val)
-                parts.append(f"{kind}{len(seg)}:{seg}")
-            candidate_id = tid or "#dt:" + "".join(parts)
+            # 兜底候选键 = 8 业务列行内容指纹（缺 TRADE_ID 时用；逐轮编码/标签史与不变量
+            # 见 `_lhb_fingerprint` docstring）。
+            candidate_id = tid or _lhb_fingerprint(row)
             merged.setdefault(item.code, []).append((candidate_id, item))
         # 补单#4：同票多榜记录折叠走共享选择器（|净额| 降序 + 候选键升序），
         # 不再「严格 abs > 后到者赢」——等绝对净额时旧写法取决于上游返回序。

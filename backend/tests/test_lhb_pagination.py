@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -26,6 +26,7 @@ import pytest
 from app.marketdata.infrastructure.eastmoney import (
     LHB_PAGE_SIZE,
     EastmoneyAdapter,
+    _lhb_fingerprint,
 )
 from app.shared.kernel.errors import DataUnavailable
 
@@ -347,7 +348,8 @@ async def test_dragon_tiger_fallback_key_whitespace_aliases_do_not_collide() -> 
     TRADE_ID、净额同缺→等值）编成**同一个键**，tie 时 `next(cid == chosen)`
     退回输入序；而 `parse_dragon_tiger` 取 name 用 `str(... or "")` **不 strip**，
     选中行的原始值仍可分辨——「指纹相同=选中不可分辨」的前提被 strip 打破。
-    现编码段值原样入指纹、带类型标签（None/`""` 折叠保留，与解析侧 `or ""` 一致），两键可分：
+    现编码段值原样入指纹、带类型标签（None 与其余 falsy 值折进空段，与解析侧 `or ""` 一致，
+    第 9/11 轮），两键可分：
     `s1:A` < `s3: A ` → 恒选无空白行。注入回 strip 编码时本用例红（两序结果互反）。
     """
     row_a = {"SECURITY_CODE": "600000", "SECURITY_NAME_ABBR": "A", "EXPLANATION": "B"}
@@ -360,7 +362,8 @@ async def test_dragon_tiger_fallback_key_whitespace_aliases_do_not_collide() -> 
         rows = await stub.adapter().get_dragon_tiger(TRADE_DATE)
         assert len(rows) == 1
         names.append(rows[0].name)
-    # 实测两行键（第 9 轮类型标签编码）："A"=`#dt:s6:600000s1:As1:Bs0:s0:s0:s0:s0:`、
+    # 实测两行键（第 11 轮归一后编码；本例各列皆为真值或 None，键与第 9 轮标签版逐字符同）：
+    # "A"=`#dt:s6:600000s1:As1:Bs0:s0:s0:s0:s0:`、
     # " A "=`#dt:s6:600000s3: A s1:Bs0:s0:s0:s0:s0:`；
     # name 段 `s1:A` < `s3: A ` → 恒选 `"A"` 行（断言值即原始 name，证明非偶然同值）。
     assert names == ["A", "A"], f"空白别名同指纹碰撞，折叠退回输入序依赖: {names}"
@@ -451,7 +454,7 @@ async def test_dragon_tiger_fallback_key_survives_colon_shifted_values() -> None
         names.append(rows[0].name)
     # 实测两行键：X=`#dt:s6:600000s2:A:s1:Bs0:s0:s0:s0:s0:`、Y=`#dt:s6:600000s1:As2::Bs0:s0:s0:s0:s0:`；
     # name 段 `s1:A`（Y）< `s2:A:`（X）→ 恒选 Y 行（name="A"）。旧裸冒号拼接两行同键
-    # `#dt:600000:A::B:::::`——那正是本用例摘掉新编码时要变红的碰撞。
+    # `#dt:600000:A::B:::::`——那正是本用例注入回裸冒号拼接时要变红的碰撞。
     assert names == ["A", "A"], f"兜底键被冒号挪位碰撞，折叠退回输入序依赖: {names}"
 
 
@@ -462,8 +465,9 @@ async def test_dragon_tiger_fallback_key_type_aliases_do_not_collide() -> None:
     `_num` 把 bool 当 int（`True`→1.0、`False`→0.0），而字符串 `"True"` 解析失败→净额
     归 0；name/reason 走 `str(v or "")`，`False`→`""` 而 `"False"`→`"False"`。于是
     「指纹相同=选中不可分辨」在混型输入下不成立，`next(cid == chosen)` 取组内首个，
-    选择随输入序翻转。现每段带类型标签（`b`=bool、`s`=其余；None 归 `s` 空段，
-    None↔`""` 折叠口径不变，见 docs/roadmap.md 三·六 11⑤(b)），类型不同→键不同。
+    选择随输入序翻转。现每段带类型标签（`b`=bool、`s`=其余；None 与其余 falsy 值归 `s` 空段，
+    见第 11 轮；None↔`""` 折叠口径不变，见 docs/roadmap.md 三·六 11⑤(b)），规则是
+    「解析可分辨 ⇒ 键必不同」而非「类型不同 ⇒ 键必不同」（`1` 与 `"1"` 解析同值，仍同键）。
     注入回无类型标签的编码时本用例红（两输入序选择互反）。
     """
     # 段一：净额列 bool True vs 字符串 "True"（解析净额 1.0 vs 0，输出可分辨）。
@@ -520,6 +524,63 @@ async def test_dragon_tiger_fallback_key_type_aliases_do_not_collide() -> None:
     )
 
 
+def test_dragon_tiger_fallback_key_falsy_alias_matrix() -> None:
+    """第 11 轮评审 P2：非 bool falsy 值与同形字符串不得同键——不变量按实际达成的域断言。
+
+    第 9 轮类型标签只给 bool 加 `b`、None 归 `s` 空段，其余一律 `s`+`str()`；于是
+    `0`/`"0"`、`0.0`/`"0.0"`、`[]`/`"[]"`、`{}`/`"{}"` 在 name 列同键，而解析侧
+    `str(v or "")` 把 falsy 折成空串、同形字符串保留原形，两行输出可分辨——
+    「指纹相同 ⇒ 这 8 列解析输出全等」当时只在 bool 域内被堵住，falsy 域仍是假的
+    （第 9 轮注释里那句「上游 JSON 值域内」是过度声明，见本函数注入说明）。
+    现非 bool falsy 先按解析端折叠规则归一成空段再编码（见 `_lhb_fingerprint`）。
+    六组同一处逐对断言两个维度，各自独立：键是否相同、name 解析输出是否相同；
+    单向不变量「同指纹 ⇒ 同输出」再单独断言一次。注入回第 9 轮编码
+    （falsy 走 `s`+`str()`）时首组即红在不变量断言上，键维度断言随后也红。
+    """
+    as_of = datetime(2026, 11, 25, 16, 0, tzinfo=UTC)
+    ingested_at = datetime(2026, 11, 25, 16, 30, tzinfo=UTC)
+
+    def _row(value: Any) -> dict[str, Any]:
+        return {"SECURITY_CODE": "600000", "SECURITY_NAME_ABBR": value, "EXPLANATION": "B"}
+
+    def _name(value: Any) -> str:
+        return EastmoneyAdapter.parse_dragon_tiger(
+            _row(value), trade_date=TRADE_DATE, as_of=as_of, ingested_at=ingested_at
+        ).name
+
+    # (类型值, 字符串值, 期望同键, 期望同 name 输出)
+    # falsy 四组：解析侧空串 vs 原形字符串，输出可分辨 → 键必分（第 11 轮修复点）。
+    # `1`/`"1"`：str() 与解析同值 → 同键同输出（`str()` 归一的必然结果，折叠一致，见 roadmap 11⑤(b)）。
+    # `True`/`"True"`：name 输出同为 `"True"`，但 bool 带 `b` 标签且净额可分辨 → 键必分（第 9 轮）。
+    matrix: list[tuple[Any, str, bool, bool]] = [
+        (0, "0", False, False),
+        (0.0, "0.0", False, False),
+        ([], "[]", False, False),
+        ({}, "{}", False, False),
+        (1, "1", True, True),
+        (True, "True", False, True),
+    ]
+    for typed, text, want_same_key, want_same_name in matrix:
+        fp_typed, fp_text = _lhb_fingerprint(_row(typed)), _lhb_fingerprint(_row(text))
+        name_typed, name_text = _name(typed), _name(text)
+        # 维度一：同键 ⇒ 同输出（被 falsy 别名违反的那条不变量）。
+        if fp_typed == fp_text:
+            assert name_typed == name_text, (
+                f"{typed!r} vs {text!r} 同指纹却解析可分辨：{fp_typed!r} → "
+                f"name {name_typed!r} / {name_text!r}"
+            )
+        # 维度二：键关系本身。
+        assert (fp_typed == fp_text) is want_same_key, (
+            f"{typed!r} vs {text!r} 键关系应为{'同' if want_same_key else '异'}键: "
+            f"{fp_typed!r} / {fp_text!r}"
+        )
+        # 维度三：解析输出关系本身。
+        assert (name_typed == name_text) is want_same_name, (
+            f"{typed!r} vs {text!r} name 解析应为{'同' if want_same_name else '异'}值: "
+            f"{name_typed!r} / {name_text!r}"
+        )
+
+
 async def test_dragon_tiger_requests_trade_id_and_folds_deterministically() -> None:
     """第 3 轮评审 P2：dragon-tiger 读侧 columns 必须带 TRADE_ID；缺字段时兜底键确定。
 
@@ -555,10 +616,11 @@ async def test_dragon_tiger_requests_trade_id_and_folds_deterministically() -> N
         rows2 = await stub2.adapter().get_dragon_tiger(TRADE_DATE)
         assert len(rows2) == 1
         picks.append(rows2[0].net_buy)
-    # 实测两行键：`#dt:6:6000003:探针股3:理由甲3:5000:0:0:0:` vs
-    # `#dt:6:6000003:探针股3:理由乙4:-5000:0:0:0:`；首个差异在 reason 段，
+    # 实测两行键（现行编码；本例各列只有真值字符串与 None，第 11 轮 falsy 归一不改这两类段，键与
+    # 第 9 轮标签版逐字符相同）：甲=`#dt:s6:600000s3:探针股s3:理由甲s3:500s0:s0:s0:s0:` vs
+    # 乙=`#dt:s6:600000s3:探针股s3:理由乙s4:-500s0:s0:s0:s0:`；首个差异在 reason 段，
     # 乙(U+4E59) < 甲(U+7532)，恒选「理由乙」的 -500 行——关键在两输入序一致，
-    # 不随上游返回序漂移（旧三段键 `#code:reason:净额` 的写法已随第 6 轮编码废弃）。
+    # 不随上游返回序漂移（第 6 轮裸长度前缀键 `#dt:6:6000003:探针股…` 已随第 9 轮废弃）。
     assert picks[0] == picks[1] == Decimal("-500.0"), (
         f"缺 TRADE_ID 时折叠随输入序漂移：{picks}"
     )
