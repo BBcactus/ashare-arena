@@ -43,6 +43,10 @@ class _FakeResult:
     def all(self) -> list[Any]:
         return self._rows
 
+    def first(self) -> Any:
+        # G-1 的 partial 缺口 EXISTS 探测走 `.limit(1) + first()`。
+        return self._rows[0] if self._rows else None
+
 
 def _tables_of(stmt: Any) -> set[str]:
     """语句引用的表名（含 join 两侧）；用于给假 session 分发罐装行。"""
@@ -103,6 +107,9 @@ class _FakeSession:
             "lhb_stock_stat": lhb_stats or [],
             "lhb_record": lhb_records,
             "sector_member": [],
+            # G-1 起装配会独立查 `market_data_gap` 的 lhb partial 未收口 EXISTS：
+            # 罐装空行 = 无未收口缺口，published 语义由 records 行本身决定。
+            "market_data_gap": [],
         }
         self.statements: list[Any] = []
 
@@ -130,6 +137,7 @@ class _FakeSession:
             "stock_theme",
             "zt_pool",
             "sector_member",
+            "market_data_gap",
         ):
             if table in tables:
                 return _FakeResult(self._filter_bound_day(stmt, self._canned.get(table) or []))
@@ -160,21 +168,24 @@ def _primary_true_predicates(stmt: Any) -> list[Any]:
 
 
 async def test_lhb_query_structure_primary_filter_columns_and_order() -> None:
-    """结构断言：四列投影 + is_primary=true 谓词 + trade_id 定序。
+    """结构断言：五列投影 + is_primary=true 谓词 + trade_id 定序。
 
     谓词走表达式树识别，`is_(True)` 与 `== true` 两种等价写法都认；删谓词、换表、
-    改投影或去掉排序会变红。`reason` 是理由文案的窗口判据（item 60），计分不用。
+    改投影或去掉排序会变红。`reason` 是理由文案的窗口判据（item 60），计分不用；
+    `trade_id` 是席位挂接复合键与 primary 选择器的消费列（C 片 F5/F4），投影缺它
+    会让挂接退回裸键。
     """
     session = _FakeSession(lhb_records=[])
     await SqlCandidateSource(session).load(DAY)  # type: ignore[arg-type]
 
     stmt = _lhb_stmt(session)
     assert set(stmt.selected_columns.keys()) == {
+        "trade_id",
         "code",
         "net_buy",
         "accum_amount",
         "reason",
-    }, "投影必须是 code + 两计分金额 + 窗口判据；删/加列都说明装配契约变了"
+    }, "投影必须是 trade_id + code + 两计分金额 + 窗口判据；删/加列都说明装配契约变了"
     assert _primary_true_predicates(stmt), "primary 过滤丢了：非 primary 行会进装配"
     order_names = [getattr(clause, "name", None) for clause in stmt._order_by_clauses]
     assert order_names == ["trade_id"], f"primary 异常日取值顺序不确定：{order_names}"

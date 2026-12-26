@@ -225,6 +225,9 @@ class MarketDataContainer:
         self.primary: Any | None = None
         # 兼容老装配点（调度/探活按属性名取适配器）；主源不是东财时为 None
         self.eastmoney: Any | None = None
+        # 第 6 轮评审 P3：dragon-tiger 列表读侧缺口记录器（装配前先占位，
+        # `_attach_lhb_gap_recorder` 未就绪时适配器保持仅日志）。
+        self.gap_recorder: Any | None = None
         self.calendar: EastmoneyCalendarAdapter | None = None
 
         self.quote_port: Any | None = None
@@ -308,6 +311,18 @@ class MarketDataContainer:
         self.source_minute_port: Any = None
         self.source_overseas_port: Any = None
 
+    def _attach_lhb_gap_recorder(self, adapter: Any) -> None:
+        """给东财适配器注入 `(lhb, partial)` 缺口记录器（第 6 轮评审 P3）。
+
+        读侧「未取尽」此前只在日志可见，调用方拿裸 list 无从判断；缺口行让
+        管理端与「已发布」判据跨进程可见（docs/mcp-tools.md 已发布口径）。
+        只对实现了 attach 的适配器生效；记录器尚未装配时跳过，之后经
+        `_source()` 建出的实例自然带上。
+        """
+        attach = getattr(adapter, "attach_lhb_gap_recorder", None)
+        if attach is not None and self.gap_recorder is not None:
+            attach(self.gap_recorder)
+
     def _source(
         self, name: str, plugins: str, *, capability: DataCapability | None = None
     ) -> Any:
@@ -322,6 +337,7 @@ class MarketDataContainer:
             # 路由按能力懒建时可能建出 EastmoneyAuctionAdapter 等，不能覆盖它。
             if name == "eastmoney" and capability is None:
                 self.eastmoney = obj
+            self._attach_lhb_gap_recorder(obj)
         return self._sources[key]
 
     def _port_for(self, name: str, capability: DataCapability) -> Any | None:
@@ -532,6 +548,7 @@ class MarketDataContainer:
         )
         if primary_name == "eastmoney":
             self.eastmoney = self.primary
+            self._attach_lhb_gap_recorder(self.primary)
 
         # 五档盘口：按配置从注册表选源（默认腾讯，东财不返回五档）；管理端探活
         # 与快照采集都按 depth_port / depth_batch_port 取，不再固定指向腾讯。

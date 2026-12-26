@@ -22,6 +22,18 @@ from typing import Any, Protocol
 #: `_record_gaps` 据此不写缺口，并把历史上同类未解决行合上。
 EXPECTED_SKIP_GAP_KIND = "expected_skip"
 
+#: 「本批数据不完整」标记行的 `code` 段（配合 `data_point="lhb"` / `"auction"`）。
+#: 为什么复用 `market_data_gap` 而不是新表/新列：partial 状态需要跨轮询持久
+#: （当天已落库 ≠ 完整落库），缺口表已有幂等键、resolve 语义与管理端可见性；
+#: 完整批次落库后由采集用例 `resolve`，未收口的 partial 行让窗口轮询继续补采、
+#: 让评分/重评分侧按「未发布」处理（不把缺行当未上榜真 0）。见
+#: `docs/collection-schedule.md` 龙虎榜窗口轮询与竞价两节。
+PARTIAL_GAP_CODE = "partial"
+
+#: 龙虎榜在调度/缺口体系里的数据点 id（与 `system.domain.datasource` 注册表、管理端
+#: 缺口筛选同一口径；partial 收口行即挂在这个点上）。
+LHB_DATA_POINT = "lhb"
+
 #: 允许的 error_type 取值（写库前归一，避免同一类错误出现多个叫法）。
 GAP_ERROR_TYPES = frozenset(
     {
@@ -138,8 +150,16 @@ class GapRecorderPort(Protocol):
         detail: dict[str, Any] | None = None,
         trace_id: str = "",
         now: datetime | None = None,
+        reopen: bool = True,
     ) -> bool:
-        """写一行缺口；返回 True 表示这是本轮第一次出现（可发 data_gap 事件）。"""
+        """写一行缺口；返回 True 表示这是本轮第一次出现（可发 data_gap 事件）。
+
+        `reopen=True`（默认，采集侧语义）：同键行已 `resolved` 也重新打开并
+        +attempts——窗口关闭后的手动重采若又遇失败，必须让「未完整」重新可见。
+        `reopen=False`（读侧语义，第 7 轮评审 §3）：只在无行/行未收口时新建或
+        累加；已 `resolved` 的行只更新 `last_seen_at`/`detail` 留痕，不重新打开
+        ——读侧一次未取尽不构成「已收口日期的本地数据又不完整」的证据。
+        """
         ...
 
     async def resolve(
@@ -151,4 +171,18 @@ class GapRecorderPort(Protocol):
         now: datetime | None = None,
     ) -> int:
         """把 `(trade_date, data_point, code)` 的未解决行置为已解决，返回行数。"""
+        ...
+
+    async def has_open(
+        self,
+        *,
+        trade_date: date,
+        data_point: str,
+        code: str = "",
+    ) -> bool:
+        """该数据点当天是否还有未解决的缺口行（只读探测）。
+
+        窗口轮询用它区分「已落库」与「完整落库」：存在未收口的 partial 行时，
+        当天还不能算落完。实现方是只读查询，不加锁、不改行。
+        """
         ...

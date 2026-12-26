@@ -2,7 +2,7 @@
 title: MCP 工具清单
 aliases: [MCP Tools, 工具清单]
 status: stable
-updated: 2026-12-25
+updated: 2026-12-26
 tags: [doc/spec, domain/agent]
 code_anchor: [backend/app/agent/api/mcp_server.py]
 ---
@@ -1044,17 +1044,21 @@ playbook_key 不存在报 `replay.invalid_request`。
   保留）。**它是本批写入标记，不是库内存在性**。
   **口径变更**：P7 之前 `market` 是「营业部/席位行数」（与 `orgs` 同为计数，取自 `replace_lhb_derived` 返回值第二项），
   现改为 0/1 标记——无调用方读该字段，属对外审计口径的显式披露，由 `tests/test_lhb_sync_window.py::test_sync_lhb_fact_*` 锁住。
-- `landed`（仅 `skip_if_landed=True` 且库里该目标日已有 `lhb_record` 行时的早退分支）：
-  直接返回 `{"trade_date", "landed": true}`，**不爬上游、不写库、不派生**。它读的是
-  **库里**该目标日是否已有任意榜单行（跨批次：手动补跑 / 历史回补也算），不是本批写入
-  标记；该分支没有 `records` / `stats` 等其它字段。
+- `landed`（仅 `skip_if_landed=True` 且该目标日**已落库且未收口缺口清空**时的早退分支）：
+  直接返回 `{"trade_date", "landed": true}`，**不爬上游、不写库、不派生**。判据是
+  `lhb_landed`：库里该目标日**有 `lhb_record` 行，且没有未收口的 partial 缺口行**
+  （`market_data_gap` 中 `data_point=lhb, code=partial, resolved_at IS NULL`；C 路线
+  评审 F1 把「任意行即 landed」改成此口径——半页落库不算已采集，窗口轮询要继续补，
+  缺口行 resolve 后才恢复早退；第 6 轮评审 P3 起列表读侧未取尽也会开同款行，只记不 resolve，判据口径不变；第 7 轮 P3a/§3 起读侧按同键 `source=''` 落行且 `reopen=False`——SyncLhb 已收口的行不会被一次读侧未取尽重开，只更新留痕字段；读侧可见性由 open 缺口行承载，TTL 内缓存命中不重复点名/补写行，`landed` 判定不受影响）。它读的是**库里**存在性（跨批次：手动补跑 / 历史回补
+  也算），不是本批写入标记；该分支没有 `records` / `stats` 等其它字段。
 - `primary_anomalies`（P9 新增）：**目标日** `is_primary` 条数不为 1 的股票 → 条数映射。
   键是**归一化 code**（`normalize_code`，与 `replace_lhb_derived` 的去重键一致——
   `sh600000` / `600000` 算同一票）：`{"600000": 0}` = 该票 0 条主记录、`{"600000": 2}` = 2 条。
   **空对象有两种语义，消费方别混读**：正常路径 = 目标日每只票都恰好 1 条（全部正常）；
   `no_target_rows` 跳过分支（见下）= **未经校验**（本批没有目标日明细，无从统计）。
-  **派生统计按归一 code 建键**（2026-12-06 P10）：`stock_stats` / `market_stat` /
-  `org_stats` 统一按归一 code 去重 primary、留第一条（与仓储去重键一致）——0 条仍让该票
+  **派生统计按归一 code 建键**（2026-12-06 P10，选择器为 C 路线评审 F4 更新）：`stock_stats` / `market_stat` /
+  `org_stats` 统一按归一 code 折叠、多条 primary 走共享确定性选择器 `select_primary_trade_id`
+  （|净额| 降序 + trade_id 升序，与评分/展示同一判据）——0 条仍让该票
   无个股统计、市场家数少算；≥2 条 / 混写不再出现「同一票两行被仓储静默吞掉」，家数算
   一家、金额与营业部桶不重复计，`stats` 是去重后的行数（正常重写时与库内目标日行数一致；
   `no_target_rows` 分支 `stats=0` 且库内既有行保留）。**raw 层不做归一**：

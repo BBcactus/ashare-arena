@@ -175,9 +175,16 @@ class IndexKline(Base):
 
 
 class QuoteTick(Base):
-    """3 秒行情快照。`ts` 是 as_of；`etl_error` 标记采集异常（缺数据不当 0）。
+    """盘中行情快照 tick（30s collector 为主写方；开启 `QUOTE_STREAM_ENABLED` 时另有 3s 流）。
 
-    写入量最大的一张表（全市场 × 每 3 秒 ≈ 500 万行/天）：主键 `(code, ts)` 兼作
+    `ts` 是 as_of；`etl_error` 标记采集异常（缺数据不当 0）。
+
+    写入量最大的一张表。容量口径唯一定义在 `docs/collection-schedule.md`「盘中行情快照
+    采集」（评审 F8，本注释只引用）：30s 快照 **collector-only** 配置上限
+    `SNAPSHOT_MAX_SYMBOLS=200` × 30s × 4h ≈ 9.6 万行/天，全市场理论上限 ≈ 240 万行/天；
+    该 9.6 万不含另一个写入方——可选的 3s quote_stream（`QUOTE_STREAM_ENABLED` 默认关，
+    `QUOTE_STREAM_MAX_SYMBOLS` 默认 50、硬顶 100）开启时最多另计
+    100 × (4h/3s) ≈ 48 万行/天（补单#5，别把 9.6 万当整表上限）。主键 `(code, ts)` 兼作
     「单票最新/序列」索引，另留一个 `ts` 索引给「某一时刻全市场截面」。
     """
 
@@ -1206,9 +1213,15 @@ class MarketSourceHealth(Base):
 class MarketDataGap(Base):
     """采集缺口行（P3.3）：一次调度数据点失败/空结果的显式记录。
 
-    只记调度链路（sync_runner 的采集任务），实时读请求失败只更新源健康。
+    只记调度链路（sync_runner 的采集任务），实时读请求失败只更新源健康；
+    例外是 `(lhb, partial)` 这类**日级完整性标记**：列表读侧未取尽也可写
+    （第 6/7 轮评审），但它与采集侧同键（`source=''`）、且只记不 resolve、
+    `reopen=False`——已 `resolved` 的行只更新留痕不重开（读侧的偶发失败不
+    翻转已收口日期的已发布判据）。
     行按 `(trade_date, data_point, code, source)` 幂等累加 attempts，恢复后
     置 `resolved_at` 而不删除；保留任务只清已解决且超过保留天数的旧行。
+    采集侧 `record` 默认 `reopen=True`：已 resolve 的同键行遇新失败会重新
+    打开并 +attempts（窗口关后的手动重采失败必须重新可见）。
     """
 
     __tablename__ = "market_data_gap"

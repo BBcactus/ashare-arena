@@ -4,8 +4,12 @@
 - **只在「交易日 + 09:25–09:31」窗口采**：09:30 一开盘，最新价就混入连续竞价，
   抓晚了数据就不纯；宁可当天缺数据，也不要把开盘后的价格当竞价写进去。
 - **幂等**：按 `(code, trade_date)` 落库；同一窗口重复跑只在价格/量额变化时更新。
-- **缺数据写 gap 不崩**：单页失败在适配器里跳过，整轮失败记 gap 等下一轮；
-  节假日 / 窗口外直接 skipped，不伪造数据。
+- **缺数据写 gap 不崩，且 partial ≠ 采齐**（C 路线评审 F3 改口径）：适配器返回
+  `(ticks, failed_pages, truncated)` 完整性元数据，单页失败/触顶截断**不再**被当
+  「宁可少几只」的正常轮——本批照落、记 partial 缺口（`market_data_gap`
+  data_point=auction, code=partial）并以 `skipped="fetch_failed"` 让调度器在窗口内
+  继续补采；窗口关后仍有未收口 partial 的，写终态 failure（task_run error），
+  竞价不可回填。旧实现「只要当天有任一行即判已采」会造成覆盖假绿。
 - **脏行不静默**：全批价格 ≤0 / 代码非法时返回 `skipped="invalid_rows"` 并带
   `auction:invalid_rows:<n>`（属可重试态，窗口内下一轮再试）；部分非法时合法行照常
   落库，gap 仍记被跳过的条数。
@@ -22,6 +26,7 @@ from datetime import date, datetime, time
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
+from app.marketdata.domain.gap import PARTIAL_GAP_CODE
 from app.marketdata.domain.source_health import current_source
 from app.marketdata.domain.volume_unit import is_volume_unit_suspect, volume_unit_gap
 from app.shared.kernel.errors import InvalidArgument
@@ -53,9 +58,13 @@ AUCTION_DATA_POINT = "auction"
 class AuctionCollectResult:
     """一轮竞价采集的结果（可直接 to_payload 落日志/接口）。
 
-    `failure` 只用于**窗口关后仍然没有当天数据**（或数据源未配置）这种确定性失败：
-    调度器看到它就把 task_run 标 error；窗口内的瞬时失败（`fetch_failed` / `empty`）
-    照旧留空，让调度器下一 tick 重试，不提前报警。
+    `failure` 只用于**窗口关后仍然没有当天数据**（或数据源未配置、当天只有
+    partial 残缺）这种确定性失败：调度器看到它就把 task_run 标 error；窗口内的
+    瞬时失败（`fetch_failed` / `empty`）照旧留空，让调度器下一 tick 重试，不提前
+    报警。`skipped="fetch_failed"` 同样出现在**已写了部分行但本批不完整**的轮次
+    （`failed_pages>0` 或 `truncated`，C 路线评审 F3）：partial 不满足「当天已采」
+    语义，窗口内必须继续补。`failed_pages` / `truncated` 是适配器上报的完整性
+    元数据原样透出（探活等无批次的 skipped 轮为 0/False）。
     """
 
     ran: bool
@@ -66,6 +75,8 @@ class AuctionCollectResult:
     gaps: tuple[str, ...]
     as_of: datetime
     failure: str | None = None
+    failed_pages: int = 0
+    truncated: bool = False
 
     def to_payload(self) -> dict:
         return {
@@ -77,6 +88,8 @@ class AuctionCollectResult:
             "gaps": list(self.gaps),
             "as_of": to_beijing_iso(self.as_of),
             "failure": self.failure,
+            "failed_pages": self.failed_pages,
+            "truncated": self.truncated,
         }
 
 
@@ -109,12 +122,17 @@ class CollectAuction:
             moment = to_cn(as_of).time()
             if moment >= AUCTION_WINDOW_END:
                 # 窗口已关：先排除非交易日，再看当天到底有没有落库。
-                # 有数据（手动补过/上一轮成功但没记 done）就正常跳过；
+                # 有数据且无未收口 partial → 正常跳过（手动补过/上一轮成功但没记 done）；
+                # 有数据但存在未收口 partial → 竞价不可回填，终态失败必须可见；
                 # 没数据就是末次失败，必须让 task_run 和缺口表都看得见。
                 if not await self._is_trading_day(as_of, gaps):
                     return self._skipped("non_trading_day", as_of, trade_date, gaps)
                 if await self._auction_stored(trade_date):
-                    return self._skipped("outside_auction_window", as_of, trade_date, gaps)
+                    if not await self._auction_partial_open(trade_date):
+                        return self._skipped(
+                            "outside_auction_window", as_of, trade_date, gaps
+                        )
+                    return self._window_partial(as_of, trade_date, gaps)
                 return await self._window_missed(as_of, trade_date, gaps)
             if moment < AUCTION_WINDOW_START:
                 return self._skipped("outside_auction_window", as_of, trade_date, gaps)
@@ -132,8 +150,24 @@ class CollectAuction:
                 failure="竞价数据源不可用（auction_source 未配置），当日竞价无法采集",
             )
 
+        failed_pages = 0
+        truncated = False
+        fetch_batch = getattr(self._source, "fetch_auction_batch", None)
         try:
-            rows = await self._source.fetch_auction()
+            if fetch_batch is not None:
+                snapshot = await fetch_batch()
+                rows = list(snapshot.ticks)
+                failed_pages = int(snapshot.failed_pages)
+                truncated = bool(snapshot.truncated)
+            else:
+                # 未实现批次契约的源只能给出「行数」，给不出「完整性」。
+                # 生产装配（东财/Sina/routed）都已实现；这里留列表回退只为兼容旧
+                # 测试替身与未升级插件，warning 点名，不把「没元数据」静默当完整。
+                logger.warning(
+                    "竞价：取数源 %s 未实现 fetch_auction_batch，无法判定翻页完整性，按取到即完整处理",
+                    type(self._source).__name__,
+                )
+                rows = await self._source.fetch_auction()
         except Exception as exc:  # noqa: BLE001 — 单源失败降级为 gap，不把定时任务打挂
             logger.warning("集合竞价采集失败: %s: %s", type(exc).__name__, exc)
             gaps.append(f"auction:fetch_failed:{type(exc).__name__}")
@@ -185,8 +219,23 @@ class CollectAuction:
                 invalid_rows,
                 len(valid),
             )
+        partial = failed_pages > 0 or truncated
+        if partial:
+            if failed_pages:
+                gaps.append(f"auction:pages_failed:{failed_pages}")
+            if truncated:
+                gaps.append("auction:truncated")
         if not valid:
             reason = "invalid_rows" if invalid_rows else "empty"
+            if partial:
+                # 一页都没落成也要把 partial 记进缺口表（跨进程可见、等下一轮补）。
+                await self._settle_partial_gap(
+                    trade_date,
+                    partial=True,
+                    failed_pages=failed_pages,
+                    truncated=truncated,
+                    as_of=as_of,
+                )
             return AuctionCollectResult(
                 ran=False,
                 skipped=reason,
@@ -196,6 +245,8 @@ class CollectAuction:
                 written=0,
                 gaps=tuple(gaps),
                 as_of=as_of,
+                failed_pages=failed_pages,
+                truncated=truncated,
             )
 
         written = await self._repository.upsert_auction(
@@ -205,14 +256,33 @@ class CollectAuction:
             ingested_at=as_of,
             source=current_source(),
         )
+        if partial:
+            logger.warning(
+                "集合竞价：本批不完整（failed_pages=%s truncated=%s），已落 %s 行，"
+                "记 partial 缺口并以 fetch_failed 让窗口内下一轮继续补",
+                failed_pages, truncated, written,
+            )
+        # 完整轮 resolve partial 缺口（当天转「已采齐」）；partial 轮 record
+        # （窗口续跑 + 管理端可见）。窗口关后 `_auction_partial_open` 读同一行定终态。
+        await self._settle_partial_gap(
+            trade_date,
+            partial=partial,
+            failed_pages=failed_pages,
+            truncated=truncated,
+            as_of=as_of,
+        )
         return AuctionCollectResult(
             ran=True,
-            skipped=None,
+            # partial 不满足「当天已采」语义：借调度器既有 RETRYABLE_SKIPS 续跑，
+            # 不改调度器全局判据。
+            skipped="fetch_failed" if partial else None,
             trade_date=trade_date,
             fetched=len(rows),
             written=written,
             gaps=tuple(gaps),
             as_of=as_of,
+            failed_pages=failed_pages,
+            truncated=truncated,
         )
 
     async def _apply_listing_limits(
@@ -289,6 +359,97 @@ class CollectAuction:
         return self._skipped(
             "window_missed", as_of, trade_date, gaps, failure=failure
         )
+
+    def _window_partial(
+        self, as_of: datetime, trade_date: date, gaps: list[str]
+    ) -> AuctionCollectResult:
+        """窗口关后当天仍有未收口 partial 缺口：残缺不可回填，终态失败必须可见。
+
+        `market_data_gap`（data_point=auction, code=partial）行是窗口轮就已写好的
+        事实，这里只补 `window_missed` 的 skipped 态（非 RETRYABLE，调度器记
+        `_done` + task_run error），不再重复 record——重复 record 会把窗口期的
+        原始 detail（failed_pages/truncated）覆盖成空壳。
+        """
+        gaps.append("auction:window_missed_partial")
+        failure = (
+            f"竞价窗口 {AUCTION_WINDOW_START:%H:%M}–{AUCTION_WINDOW_END:%H:%M} 已结束，"
+            f"{trade_date} 仅部分页落库（存在未收口的 partial 缺口）；"
+            "09:30 后抓到的是连续竞价价，残缺竞价不可回填"
+        )
+        logger.error("集合竞价当天数据不完整：%s", failure)
+        return self._skipped("window_missed", as_of, trade_date, gaps, failure=failure)
+
+    async def _settle_partial_gap(
+        self,
+        trade_date: date,
+        *,
+        partial: bool,
+        failed_pages: int,
+        truncated: bool,
+        as_of: datetime,
+    ) -> None:
+        """完整→resolve、不完整→record（auction · code=partial 行）。
+
+        `has_auction` 只能回答「有没有行」，答不了「全不全」；partial 缺口行是
+        完整性的持久事实（管理端 / 窗口关后判定都读它）。记录器不可用或未配置时
+        只在日志点名——partial 的窗口内续跑仍由 fact 的 skipped 态保证。
+        """
+        if self._gap_recorder is None:
+            if partial:
+                logger.warning("竞价：未配置缺口记录器，partial 状态无法持久（窗口关后不可见）")
+            return
+        try:
+            if partial:
+                await self._gap_recorder.record(
+                    trade_date=trade_date,
+                    data_point=AUCTION_DATA_POINT,
+                    error_type="insufficient_rows",
+                    code=PARTIAL_GAP_CODE,
+                    detail={
+                        "failed_pages": failed_pages,
+                        "truncated": truncated,
+                        "served_from": "scheduled_sync",
+                        "note": "竞价翻页未取尽，已落库部分保留、窗口内继续补采",
+                    },
+                    now=as_of,
+                )
+            else:
+                await self._gap_recorder.resolve(
+                    trade_date=trade_date,
+                    data_point=AUCTION_DATA_POINT,
+                    code=PARTIAL_GAP_CODE,
+                    now=as_of,
+                )
+        except Exception:
+            logger.warning("竞价：partial 缺口收口失败（%s）", trade_date, exc_info=True)
+
+    async def _auction_partial_open(self, trade_date: date) -> bool:
+        """当天是否存在未收口的 partial 缺口（窗口关后判「已采齐」的探测）。
+
+        探测不可用（未配置记录器 / 旧实现无 `has_open`）返回 False（按完整）——
+        与 `_auction_stored` 对旧仓储的兜底同向，宁漏报一次 partial，不误报
+        「已采齐」以外的态；但**查询抛错**按不完整处理：探测失败时把终态判成
+        「有缺口」比静默放行更可见。
+        """
+        probe = (
+            getattr(self._gap_recorder, "has_open", None)
+            if self._gap_recorder is not None
+            else None
+        )
+        if probe is None:
+            logger.warning("竞价：缺口记录器无 has_open 探测，无法判定 partial 收口，按完整处理")
+            return False
+        try:
+            return bool(
+                await probe(
+                    trade_date=trade_date,
+                    data_point=AUCTION_DATA_POINT,
+                    code=PARTIAL_GAP_CODE,
+                )
+            )
+        except Exception:
+            logger.warning("查询竞价 partial 缺口失败，按不完整处理", exc_info=True)
+            return True
 
     async def _auction_stored(self, trade_date: date) -> bool:
         """当天 `auction_daily` 是否已有行（判断窗口关后是真缺还是已经采过）。"""

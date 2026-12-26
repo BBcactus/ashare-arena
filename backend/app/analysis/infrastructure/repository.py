@@ -1,18 +1,26 @@
 """analysis 域仓储：读 marketdata 事实 + 读写 `candidates`。"""
 from __future__ import annotations
 
+import logging
 from datetime import date, datetime
 from typing import Any
 
-from sqlalchemy import Boolean, Date, Integer, column, delete, func, select, table
+from sqlalchemy import Boolean, Date, Integer, column, delete, func, literal_column, select, table
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analysis.application.scoring import LHB_BACKFILL_ANCHOR_TIME, CandidateSource
 from app.analysis.domain.scoring import is_scoring_concept
 from app.analysis.infrastructure.models import CandidateRow
+from app.marketdata.domain.gap import LHB_DATA_POINT, PARTIAL_GAP_CODE
+
+# 选主判据取 domain 纯函数（第 3 轮评审 P2：infra 读侧 import 另一域的
+# application 转口是反向依赖，转口只留给 application 调用方）。
+from app.marketdata.domain.lhb_primary import select_primary_trade_id
 from app.shared.infra.columns import AMOUNT, RATIO, TEXT, TZ
+from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.time import combine_cn, to_cn
+from app.shared.kernel.trading_rules import normalize_code
 
 #: 概念成员上限：超过它的概念是「选股标签」而不是题材（专精特新 1253 只、
 #: 央国企改革 1451 只、新能源车 726 只仍算题材），不参与主线共振计分。
@@ -69,8 +77,8 @@ _LHB_STOCK_STAT = table(
 )
 # 龙虎榜计分信号（v6）：只取 primary 记录。同一 (trade_date, code) 可能有「日涨幅偏离」
 # 「连续三日」等多条记录，金额**不可跨 trade_id 相加**（见 marketdata 的 LhbRecord 注释），
-# primary 保证每票每日一条；`trade_id` 只用于 ORDER BY（primary 异常日 ≥2 条时取最后一条，
-# 即最大 trade_id，顺序确定、可复现——异常由派生层 warning 点名，见 roadmap）。多日榜的 net_buy / accum_amount
+# primary 保证每票每日一条；primary 异常日（每 (trade_date, code) ≥2 条）不再按行序折叠，
+# 与派生/展示共用 `select_primary_trade_id`（|净额| 降序 + trade_id 升序，C 路线评审 F4）。多日榜的 net_buy / accum_amount
 # 是同一条记录的区间累计（区间天数 1/2/3 不等），比值同窗可比。`reason` 只用于给评分
 # 理由标注窗口（连续榜累计 / 单日榜，判据见 analysis 域 `lhb_window_text`），不参与计分。
 _LHB_RECORD = table(
@@ -85,6 +93,53 @@ _LHB_RECORD = table(
     # 补扫窗口的新鲜度判据（`SqlLhbBackfillRepository`）：primary 行的入库时刻。
     column("ingested_at", TZ),
 )
+# 采集缺口表（跨域只读投影）：LHB 的 partial 收口行挂在这（data_point=lhb,
+# code=partial）。评分/补扫的「已发布」判据必须与采集侧 `lhb_landed` 读同一事实源
+# ——只看 primary 行存在会把「部分落库」误判成「完整发布」（C 路线评审 F1）。
+_MARKET_DATA_GAP = table(
+    "market_data_gap",
+    column("trade_date", Date),
+    column("data_point", TEXT),
+    column("code", TEXT),
+    column("resolved_at", TZ),
+)
+
+
+def lhb_partial_open_exists(record_table):
+    """相关 EXISTS：`record_table` 所在行当日有未收口的 lhb partial 缺口行。
+
+    评分侧 `recent_lhb_dates` 与筛选侧 collected 共用（C 片第 2 轮 G-1）——
+    「当日龙虎榜是否完整」只看 `SyncLhb` 写的同一批 partial 行，一套事实一个口径。
+    """
+    return (
+        select(literal_column("1"))
+        .select_from(_MARKET_DATA_GAP)
+        .where(
+            _MARKET_DATA_GAP.c.trade_date == record_table.c.trade_date,
+            _MARKET_DATA_GAP.c.data_point == LHB_DATA_POINT,
+            _MARKET_DATA_GAP.c.code == PARTIAL_GAP_CODE,
+            _MARKET_DATA_GAP.c.resolved_at.is_(None),
+        )
+        .correlate(record_table)
+        .exists()
+    )
+
+
+async def _lhb_partial_open(session: AsyncSession, trade_date: date) -> bool:
+    """该交易日是否有未收口的 lhb partial 缺口行（只读探测，口径见 `domain/gap.py`）。"""
+    found = await session.execute(
+        select(_MARKET_DATA_GAP.c.trade_date)
+        .where(
+            _MARKET_DATA_GAP.c.trade_date == trade_date,
+            _MARKET_DATA_GAP.c.data_point == LHB_DATA_POINT,
+            _MARKET_DATA_GAP.c.code == PARTIAL_GAP_CODE,
+            _MARKET_DATA_GAP.c.resolved_at.is_(None),
+        )
+        .limit(1)
+    )
+    return found.first() is not None
+
+
 _SECTOR_MEMBER = table(
     "sector_member",
     column("board_code", TEXT),
@@ -121,6 +176,56 @@ _SECTOR_SNAPSHOT_MEMBER = table(
 def _time_of(value: Any):
     """timestamptz → 北京时间 `time`；None 保留 None。"""
     return to_cn(value).time() if value is not None else None
+
+
+def _norm_code(code: str | None) -> str:
+    """读侧统一归一 code（C 路线评审 F2）。
+
+    `lhb_record.code` 是 raw 列（写入口按 `LhbDetail.code` 原样写、不做归一，见
+    docs/data-model.md），非东财导入 / 回放 / 未来适配器可能留下 `sh600000` /
+    `600000` 混写形态。评分装配的 join / dict 键必须统一过 `normalize_code`，
+    否则同票混写日候选命中失败按真 0 计。非法值（理论不该出现在库里）不抛，
+    按原样当 key——读侧不能因一行脏数据打挂整轮评分。
+    """
+    if not code:
+        return ""
+    try:
+        return normalize_code(code)
+    except InvalidArgument:
+        return code
+
+
+logger = logging.getLogger(__name__)
+
+
+def _fold_by_norm(rows: list, *, label: str, trade_date: date) -> dict[str, Any]:
+    """按归一 code 折叠读侧行，**确定性择一并点名冲突**（C 片第 2 轮补单#1，P1）。
+
+    旧形态 `{_norm_code(row.code): row for ...}` 在混写日（同票 `600000` /
+    `sh600000` 两行业务列不同）由 dict 覆盖语义决定结果——「最后读到的那条」赢，
+    而查询没有 order_by，DB 返回序不保证，评分/筛选可能日间漂移到不同行且全程
+    静默。规则：调用方查询必须带 `order_by(<表>.c.code.asc())`，同归一键保留
+    **raw code 字典序最小**的首行（确定、可复现），冲突键计数并 warning 点名，
+    让「静默合并」变成「可见的已定择一」。
+    """
+    out: dict[str, Any] = {}
+    dup: list[str] = []
+    for row in rows:
+        key = _norm_code(row.code)
+        if key in out:
+            if key not in dup:
+                dup.append(key)
+            continue
+        out[key] = row
+    if dup:
+        logger.warning(
+            "读侧 %s %s 归一键混写冲突 %d 个（按 raw code 升序保留首行，业务值差异被折叠）：%s",
+            label,
+            trade_date,
+            len(dup),
+            "、".join(dup[:10]),
+        )
+    return out
 
 
 def _lhb_block(record: Any, stat: Any, *, published: bool) -> dict[str, Any] | None:
@@ -168,59 +273,84 @@ class SqlCandidateSource:
         if not pool:
             return None
 
-        flows = {
-            row.code: row
-            for row in (
-                await self._session.execute(
-                    select(_STOCK_FLOW).where(_STOCK_FLOW.c.trade_date == trade_date)
-                )
-            ).all()
-        }
-        themes = {
-            row.code: row
-            for row in (
-                await self._session.execute(
-                    select(_STOCK_THEME).where(_STOCK_THEME.c.trade_date == trade_date)
-                )
-            ).all()
-        }
-        lhbs = {
-            row.code: row
-            for row in (
-                await self._session.execute(
-                    select(_LHB_STOCK_STAT).where(_LHB_STOCK_STAT.c.trade_date == trade_date)
-                )
-            ).all()
-        }
-        lhb_records = {
-            row.code: row
-            for row in (
-                await self._session.execute(
-                    select(
-                        _LHB_RECORD.c.code,
-                        _LHB_RECORD.c.net_buy,
-                        _LHB_RECORD.c.accum_amount,
-                        _LHB_RECORD.c.reason,
+        # 补单#1（P1）：flows/themes/lhbs 折叠确定性 + 冲突点名——`order_by(code)`
+        # 后按 raw code 升序保留首行（规则见 `_fold_by_norm`），不再由 DB 返回序
+        # 决定「谁覆盖谁」，混写冲突不再静默。
+        flows = _fold_by_norm(
+            list(
+                (
+                    await self._session.execute(
+                        select(_STOCK_FLOW)
+                        .where(_STOCK_FLOW.c.trade_date == trade_date)
+                        .order_by(_STOCK_FLOW.c.code.asc())
                     )
-                    .where(
-                        _LHB_RECORD.c.trade_date == trade_date,
-                        _LHB_RECORD.c.is_primary.is_(True),
+                ).all()
+            ),
+            label="stock_flow",
+            trade_date=trade_date,
+        )
+        themes = _fold_by_norm(
+            list(
+                (
+                    await self._session.execute(
+                        select(_STOCK_THEME)
+                        .where(_STOCK_THEME.c.trade_date == trade_date)
+                        .order_by(_STOCK_THEME.c.code.asc())
                     )
-                    # primary 异常日（每 (trade_date, code) ≥2 条）下面的 dict 折叠会取最后一条
-                    # （= 最大 trade_id，因升序排序）；排序键固定，同一份数据重算结果可复现。
-                    # 正常链路每票每日恰一条（异常由派生层 warning 点名）。
-                    .order_by(_LHB_RECORD.c.trade_id)
+                ).all()
+            ),
+            label="stock_theme",
+            trade_date=trade_date,
+        )
+        lhbs = _fold_by_norm(
+            list(
+                (
+                    await self._session.execute(
+                        select(_LHB_STOCK_STAT)
+                        .where(_LHB_STOCK_STAT.c.trade_date == trade_date)
+                        .order_by(_LHB_STOCK_STAT.c.code.asc())
+                    )
+                ).all()
+            ),
+            label="lhb_stock_stat",
+            trade_date=trade_date,
+        )
+        # 读侧键口径（C 路线评审 F2/F4）：`lhb_record.code` 按原样存（raw 写入口不动），
+        # 这里统一过 `normalize_code` 再入 dict；同票同日 ≥2 条 primary 的异常日不再
+        # 「折叠取最大 trade_id」，改用与派生/展示同一个 `select_primary_trade_id`
+        # （|净额| 降序 + trade_id 升序），同一份数据三处选到同一条。
+        grouped: dict[str, list] = {}
+        for row in (
+            await self._session.execute(
+                select(
+                    _LHB_RECORD.c.trade_id,
+                    _LHB_RECORD.c.code,
+                    _LHB_RECORD.c.net_buy,
+                    _LHB_RECORD.c.accum_amount,
+                    _LHB_RECORD.c.reason,
                 )
-            ).all()
-        }
-        # 「当日榜单是否已发布」：一条 primary 记录都没有 = 还没落库（采集窗口 17:00–20:00）。
-        # 必须与「已发布但该票未上榜」分开传给评分（score_lhb 三态），否则 15:35 的
-        # 「还没落库」会被写成「没上榜所以 0 分」的无声 0（违反「缺数据不当 0」）。
-        # **假设当日一次整日落库**：采集侧 `_lhb_rows` 只取 pageSize=500 第一页、不读上游
-        # total / 不翻页（eastmoney.py），上游若分次发布或单日明细 >500 行，这里会把
-        # 「部分落库」误判成「已完整发布」，缺的票按未上榜记真 0。采集侧完整性缺口登记在
-        # docs/roadmap.md（P17 已知限制），本片不改采集链路。
-        lhb_published = bool(lhb_records)
+                .where(
+                    _LHB_RECORD.c.trade_date == trade_date,
+                    _LHB_RECORD.c.is_primary.is_(True),
+                )
+                .order_by(_LHB_RECORD.c.trade_id)
+            )
+        ).all():
+            grouped.setdefault(_norm_code(row.code), []).append(row)
+        lhb_records: dict[str, Any] = {}
+        for code, rows in grouped.items():
+            chosen = select_primary_trade_id((r.trade_id, r.net_buy) for r in rows)
+            lhb_records[code] = next(r for r in rows if str(r.trade_id) == chosen)
+        # 「当日榜单是否已完整发布」：存在 primary 记录 **且** 没有未收口的 partial
+        # 缺口行。必须与「已发布但该票未上榜」分开传给评分（score_lhb 三态），否则
+        # 15:35 的「还没落库」会被写成「没上榜所以 0 分」的无声 0（违反「缺数据不当
+        # 0」）。partial 判据消费采集侧 `SyncLhb` 写入的 `market_data_gap`
+        # （data_point=lhb, code=partial）行——三报表未全部翻页取尽的那批不算完整，
+        # 缺的票按未发布给 null，不按未上榜给真 0（C 路线评审 F1；旧注释里
+        # 「采集只取第一页、本片不改采集链路」的已知限制已随采集侧翻页修复关闭）。
+        lhb_published = bool(lhb_records) and not await _lhb_partial_open(
+            self._session, trade_date
+        )
 
         rows: list[dict[str, Any]] = []
         sector_counts: dict[str, int] = {}
@@ -228,15 +358,18 @@ class SqlCandidateSource:
             {stock.code for stock in pool}, concept_as_of=concept_as_of
         )
         for stock in pool:
-            theme = themes.get(stock.code)
+            # 查找键与上面各 dict 的键同口径（F2）：zt_pool.code 若与 flows/themes/
+            # lhbs/lhb_records 存的形态不同（带后缀/大小写差异），裸 stock.code 会静默 miss。
+            nkey = _norm_code(stock.code)
+            theme = themes.get(nkey)
             # zt_pool.sector 缺失时用个股题材里的行业兜底（题材表按代码+交易日一一对应）。
             sector = stock.sector or (theme.industry if theme else None)
             if sector:
                 sector_counts[sector] = sector_counts.get(sector, 0) + 1
 
-            flow = flows.get(stock.code)
-            stat = lhbs.get(stock.code)
-            record = lhb_records.get(stock.code)
+            flow = flows.get(nkey)
+            stat = lhbs.get(nkey)
+            record = lhb_records.get(nkey)
             rows.append(
                 {
                     "code": stock.code,
@@ -366,25 +499,30 @@ class SqlLhbBackfillRepository:
     跨域只读 ``lhb_record`` / ``sector_member_snapshot*`` 走本文件顶部的 `table()` 投影
     （不 import marketdata ORM）；``candidates`` 是本域表，直接用 ``CandidateRow``。
 
-    「已发布」与评分侧同一判据——**存在 primary 行**：`lhb_primary_published_at`
-    只看 ``is_primary=true``，某日只剩非 primary 行时返回 None（未发布），补扫不会
-    拿「任意行 landed」把它重写成未发布态。
+    「已发布」与评分侧同一判据——**存在 primary 行且无未收口 partial 缺口行**：
+    `lhb_primary_published_at` 只看 ``is_primary=true`` 并排除当日仍有
+    `market_data_gap`（data_point=lhb, code=partial）未收口行的日期，某日只剩非
+    primary 行或只落了一半报表时返回 None（未发布），补扫不会拿「任意行 landed /
+    部分页 landed」把它重写成未发布态（C 路线评审 F1）。
     """
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
     async def recent_lhb_dates(self, *, before: date, limit: int) -> list[date]:
-        """最近 limit 个**已发布**（存在 primary 行）的 LHB 交易日，严格早于 before、倒序。
+        """最近 limit 个**已完整发布**（存在 primary 行、无未收口 partial 缺口）的
+        LHB 交易日，严格早于 before、倒序。
 
         只数已发布日：只有非 primary 行的日期不占窗口位（评分侧同样不认它已发布），
-        否则它会挤掉一个真实交易日、却在补扫时以 ``unpublished`` 空转。
+        部分落库（partial 缺口未收口）的日期同样不占——否则它会挤掉一个真实交易日、
+        却在补扫时以 ``unpublished`` 空转。
         """
         stmt = (
             select(_LHB_RECORD.c.trade_date)
             .where(
                 _LHB_RECORD.c.trade_date < before,
                 _LHB_RECORD.c.is_primary.is_(True),
+                ~lhb_partial_open_exists(_LHB_RECORD),
             )
             .distinct()
             .order_by(_LHB_RECORD.c.trade_date.desc())
@@ -393,11 +531,15 @@ class SqlLhbBackfillRepository:
         return list((await self._session.execute(stmt)).scalars().all())
 
     async def lhb_primary_published_at(self, trade_date: date) -> datetime | None:
-        """该日榜单发布时刻 = primary 记录 ``max(ingested_at)``；None = 未发布。
+        """该日榜单发布时刻 = primary 记录 ``max(ingested_at)``；None = 未发布/不完整。
 
         用 primary 行的最晚入库时刻做新鲜度基线：评分只读 primary 行，非 primary
-        行晚到不会改变分数，不应触发重算。
+        行晚到不会改变分数，不应触发重算。当日仍有未收口的 lhb partial 缺口行时
+        按「未完整发布」返回 None——部分页落库不配触发覆盖重算（与 ``recent_lhb_dates``、
+        评分侧 ``lhb_published`` 同一判据）。
         """
+        if await _lhb_partial_open(self._session, trade_date):
+            return None
         return await self._session.scalar(
             select(func.max(_LHB_RECORD.c.ingested_at)).where(
                 _LHB_RECORD.c.trade_date == trade_date,

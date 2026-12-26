@@ -38,6 +38,7 @@ from app.marketdata.application.sector_flow_local import (
     is_dynamic_board,
     share_crowd,
 )
+from app.marketdata.domain.gap import LHB_DATA_POINT, PARTIAL_GAP_CODE
 from app.marketdata.domain.models import (
     AuctionFrame,
     AuctionTick,
@@ -90,6 +91,7 @@ from app.marketdata.infrastructure.models import (
     LhbSeatStats,
     LhbStockStat,
     MarginTradeDaily,
+    MarketDataGap,
     MarketIntraday,
     News,
     OverseasKline,
@@ -253,6 +255,13 @@ def _lhb_record_key(detail) -> str:
 
     去重、写入、精确删除三处必须用同一个口径——「按 `(trade_date, trade_id)` 精确删」
     一旦和写入键算得不一样，就会删不到要替换的那行、转头撞主键。
+    别把这里的键和 eastmoney 的 `#dt:` 指纹混成一件事（第 11 轮评审 P3 订正）：本函数产出的
+    `code:reason` 退化键**会落库**（`lhb_record.trade_id` / `lhb_seat.trade_id`），而 `#dt:`
+    只是 `get_dragon_tiger` 缺 TRADE_ID 时进程内折叠用的行内容指纹，不写进任何表。
+    退化键里的 `detail.code` 是上游原码（第 3 轮 R3 成文不变量）：适配器出口的 code
+    必须已是 `_norm_code` 幂等的归一分区形态，否则同票 `600000`/`sh600000` 会算出两个
+    退化键、拆成两行互删不到——与 eastmoney 分组键同一假设（同一指的是 code 归一假设，不是同一把键），
+    一并按 roadmap 三·六 11③ 的只读统计复核。
     """
     return detail.trade_id or f"{detail.code}:{detail.reason}"
 
@@ -1290,17 +1299,36 @@ class SqlSyncRepository:
         return int(result.rowcount or 0)
 
     async def lhb_landed(self, trade_date: date) -> bool:
-        """该交易日是否已有榜单行（只读一次存在性，不拉全表）。
+        """该交易日是否已**完整落库**（只读存在性 + partial 缺口收口，不拉全表）。
 
-        调度器窗口轮询用它判断「今天已经落过库就停」——手动 CLI 补过、历史回补过
+        调度器窗口轮询用它判断「今天已经完整落过库就停」——手动 CLI 补过、历史回补过
         的日期也算，避免 17:00–20:00 每 5 分钟重复爬东财。
+
+        C 路线评审 F1 改口径：**有行 ≠ 完整**。判定 = 当天有 `lhb_record` 行 **且**
+        没有未收口的 partial 缺口行（`market_data_gap` data_point=lhb, code=partial）。
+        partial 行由 `SyncLhb` 在「三报表未全部取尽」时写入、在完整批次落库时 resolve；
+        没有它，首轮只落部分页的日子会永远被跳过、缺行静默成永久缺口。
         """
         stmt = (
             select(LhbRecord.trade_date)
             .where(LhbRecord.trade_date == trade_date)
             .limit(1)
         )
-        return (await self._session.execute(stmt)).first() is not None
+        if (await self._session.execute(stmt)).first() is None:
+            return False
+        open_partial = (
+            await self._session.execute(
+                select(MarketDataGap.id)
+                .where(
+                    MarketDataGap.trade_date == trade_date,
+                    MarketDataGap.data_point == LHB_DATA_POINT,
+                    MarketDataGap.code == PARTIAL_GAP_CODE,
+                    MarketDataGap.resolved_at.is_(None),
+                )
+                .limit(1)
+            )
+        ).first()
+        return open_partial is None
 
     async def replace_lhb(
         self,
@@ -2954,20 +2982,31 @@ class SqlSyncRepository:
                 .order_by(LhbSeatRow.trade_date, LhbSeatRow.code)
             )
         ).all()
-        return [
-            LhbSeatEvent(
-                trade_date=row[0],
-                code=row[1],
-                seat_code=row[2],
-                seat_name=row[3] or "",
-                side=row[4],
-                buy=row[5],
-                sell=row[6],
-                net=row[7],
-                seat_type=row[8],
+        # 席位画像链路的读侧归一（C 片第 2 轮 G-2）：`lhb_seat.code` 是 raw 列，下游
+        # `lhb_stats` 的 cells 键与 `kline_closes` 的 bars 键都按 `normalize_code` 建
+        # （:1749/:1755 与 lhb_stats 侧），混写日（sh600000 / 600000）裸 code 会让同一
+        # 票拆双 cell、n_buy/n_sell 重复计、ret1/ret3 与连板静默缺。脏码保持原样交给
+        # 下游既有防御，不在这里抛。
+        out: list[LhbSeatEvent] = []
+        for row in rows:
+            try:
+                code = normalize_code(str(row[1]))
+            except InvalidArgument:
+                code = str(row[1])
+            out.append(
+                LhbSeatEvent(
+                    trade_date=row[0],
+                    code=code,
+                    seat_code=row[2],
+                    seat_name=row[3] or "",
+                    side=row[4],
+                    buy=row[5],
+                    sell=row[6],
+                    net=row[7],
+                    seat_type=row[8],
+                )
             )
-            for row in rows
-        ]
+        return out
 
     async def kline_closes(
         self, *, codes: Sequence[str], start: date, end: date

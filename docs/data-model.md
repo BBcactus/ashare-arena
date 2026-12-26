@@ -15,7 +15,7 @@ code_anchor: [backend/app, backend/alembic/versions]
 
 - 主键默认 `id bigint`（自增）；业务幂等键用 `UNIQUE`。
   **例外**：时序大表（`kline_daily` / `index_kline` / `quote_tick` / `quote_book` / `zt_pool` / `zb_pool` / `dt_pool` / `sprint_pool` / `auction_daily` / `sector_daily`）直接用业务唯一键做**复合主键**，不加 `id`——
-  `kline_daily` 单表 1800 万行级、`quote_tick` 每天 500 万行，多一个 `id` 代理主键就多养一棵同量级索引 + 每行 8 字节，纯浪费。事件流类（`event` / `audit_log` / `wake_queue` / `run_record`）保留 `id`，因为消费方按自增序做游标翻页。
+  `kline_daily` 单表 1800 万行级；`quote_tick` 按配置上限约 9.6 万行/天（`SNAPSHOT_MAX_SYMBOLS=200` × 30s × 4h；此为 30s 快照 collector-only 口径，不含可选 3s quote_stream——开启（默认关、≤50 只、硬顶 100）时最多另计约 48 万行/天，补单#5；全市场理论值约 240 万行/天，口径与算法唯一定义在 `collection-schedule.md`「盘中行情快照采集」，本文与 `domain/snapshot.py` 只引用不另立数字——C 路线评审 F8）。多一个 `id` 代理主键就多养一棵同量级索引 + 每行 8 字节，纯浪费。事件流类（`event` / `audit_log` / `wake_queue` / `run_record`）保留 `id`，因为消费方按自增序做游标翻页。
 - 时间戳 `timestamptz`；「事实时点」用 `as_of`、「入库时点」用 `ingested_at`（见 `time-semantics.md`）。
 - 金额 `Decimal(18,2)`（按分 ROUND_HALF_UP）；价格 `Decimal(10,3)`；数量 `int`（股）；比例 `Decimal(5,4)`（20% = 0.2000）。
   **涨跌幅 `change_pct` 一律存小数**（+9.99% → `0.0999`），不存百分数；数据源给的是百分数时先 ÷100。
@@ -934,8 +934,11 @@ updated_at / ingested_at        timestamptz
 > 适配器 `EastmoneyAdapter.parse_lhb_detail` 解析时已 `normalize_code`（`eastmoney.py:1412`），
 > 正常采集链路 raw 也是 6 位。混写只可能来自非东财导入 / `db_snapshot` 回放 / 未来适配器。
 > 派生表（`lhb_stock_stat` / `lhb_org`）的 `code` 与去重键统一按 `normalize_code`——同一票混写
-> `sh600000` / `600000` 在派生统计里算一家，家数 / 金额 / 营业部桶只留第一条 primary、不重复计；
-> 这是**防御性契约**，不是修复线上可观测的混写。
+> `sh600000` / `600000` 在派生统计里算一家；多条 primary 不再「留第一条」，走共享确定性选择器
+> `select_primary_trade_id`（|净额| 降序 + trade_id 升序 tie-break，C 路线评审 F4），评分装配、
+> 个股档案、席位挂接三处读侧同判据。读侧挂接键一律先 `normalize_code` 再匹配（raw 写入口不动，
+> F2）；筛选席位聚合按 `(trade_date, trade_id)` 复合键挂接，跨日复用 TRADE_ID 不串日互染（F5）；
+> 家数 / 金额 / 营业部桶不重复计。这是**防御性契约**，不是修复线上可观测的混写。
 
 `lhb_seat_stats` / `lhb_alias_profile` 的刷新口径（jobs `seat-stats`，每日 20:05；回填
 `backend/scripts/backfill_lhb_seat_stats.py`）：
@@ -1038,6 +1041,16 @@ updated_at / ingested_at        timestamptz
 与日终新鲜度守卫只扫未解决行。保留期 `MARKETDATA_GAP_RETENTION_DAYS`（默认 30 天），每天 04:20
 `gap-purge` 只删已解决且超期的行；写入/解决由 `SqlGapRecorder` 独立 session 完成，失败只 warning，
 不影响采集主链路。
+
+**完整性判据行（C 路线评审 F1/F3）**：龙虎榜三报表（明细/买席/卖席）任一未翻页取尽时
+`SyncLhb` 落库前记一行 `(data_point="lhb", code="partial", error_type="insufficient_rows",
+detail.partial_reports=[…])`；竞价分页有单页失败或触顶截断时 `CollectAuction` 记
+`(data_point="auction", code="partial")`，fact 带 `auction:pages_failed:n` / `auction:truncated`。
+这些 partial 行是下游「当天数据是否完整」的唯一判据——`lhb_landed`（重采跳过）、评分
+`lhb_published`、重评补扫 `recent_lhb_dates` 与 `lhb_primary_published_at` 都要求「有落库行
+**且**无未收口 partial 行」；下一轮采集完整后由用例 `resolve` 收口（F3：窗口关闭仍有未收口
+partial 时按 `window_missed` 末态失败点名，不再当已采齐）。「任一行即已落库/已发布」的旧判据
+已废——那会把 16:00 只落第一页的半张榜当完整，缺票按「没上榜」给真 0。
 
 ### 来源标记列（source，P3.1）
 
@@ -2792,7 +2805,7 @@ INDEX ix_candidates_date_role  (trade_date, role)
 >
 > **单位（2026-12-11 起）**：`seal_pct` / `turnover` 与 marketdata 的 `seal_ratio` / `turnover_pct` **同口径（ratio）**，直接透传、不换算。迁移 `20261211_candidates_ratio` 把历史行的百分数 ÷100 拉到 ratio，回填脚本 `backend/scripts/backfill_candidates_ratio.py` 可重算；`engine_version` 同步升到 `v3`。**旧库（`numeric(9,2)` 百分数）不要直接读**——先用迁移或回填脚本拉平。
 >
-> **龙虎榜计分（v6，2026-12-08 起）**：`dims.lhb` ≤10。信号取 `lhb_record` 的 **primary** 记录（每票每日一条；「连续三日」等多日榜的 `net_buy` 与 `accum_amount` 是同一条记录的区间累计——区间天数实测 1/2/3 天不等——比值同窗可比）：`net_buy > 0` 且 `net_buy / accum_amount ≥ 5%`（**Decimal 精确比较**）→ +10（满分上限、不做线性），净卖**不扣分**（`LHB_BONUS_MIN=-8` 保留未启用）。评分不读 `lhb_stock_stat` 四净额（`active_net_amt` 恒 NULL、`normal_net_amt` 含 active，相加即双计），候选装配也不再携带四净额（无消费方；要四净额走 `lhb_stock_stat` 直查或 `dragon_tiger_get`）。**三态语义**（`reasons` 可辨）：当日榜未发布（15:35 首评必为此时态）→ 0 分 + 「龙虎榜未发布（截至评分时点）」说明；已发布未上榜 → 真 0、无说明；已上榜 → 比值说明（命中带「加分 +10」；低于阈值的比值**向下截断**到 2 位小数，不会出现「5.00% 未达 5%」；理由按 `lhb_record.reason` 标注窗口——含「连续 / 累计 / 严重异常」的为「连续榜累计」，其余为「单日榜」，原因缺失时按单日处理并注明；只改文案，不改分数与 `ENGINE_VERSION`）。`accum_amount` 缺失/≤0 按 gap 计 0 并说明（adapter 缺额写 0，不得当 0 分母）；`net_buy`/`accum_amount` 为非有限值（NaN/±Infinity 脏数据）时同样按缺失处理走 gap 理由，不得抛异常打挂整轮评分。每日 15:35 `candidate-score` 首评；20:30 `candidate-rescore` 以**存在 primary 行**为已发布判据，并补扫最近 3 个**已发布** LHB 交易日（窗口内已发布且候选 `scored_at` 早于发布时刻才重算）——补扫用该交易日 **15:35 计划首评时点**的 as-of 概念成分快照（`sector_member_snapshot` 里 `as_of <= 交易日 15:35` 的最近一份完整快照；稳定锚点、重复补扫不漂移，不拿当前成分倒填历史日），无快照跳过（`no_snapshot`）、从未评分（`never_scored`）同样跳过（无首评基线，避免无基线补建），补建走 data_repair/人工（仍是当前成分口径，不能用于需要保持原概念维的历史日）；`LHB_BONUS_ENABLED=False` 紧急止血时整体跳过；列表接口的响应 `as_of` 是事实快照时点（当日 15:05），**写库时刻**由 `fact.scored_at`（该日 `max(ingested_at)`）表达，两者分开。
+> **龙虎榜计分（v6，2026-12-08 起）**：`dims.lhb` ≤10。信号取 `lhb_record` 的 **primary** 记录（每票每日一条；「连续三日」等多日榜的 `net_buy` 与 `accum_amount` 是同一条记录的区间累计——区间天数实测 1/2/3 天不等——比值同窗可比）：`net_buy > 0` 且 `net_buy / accum_amount ≥ 5%`（**Decimal 精确比较**）→ +10（满分上限、不做线性），净卖**不扣分**（`LHB_BONUS_MIN=-8` 保留未启用）。评分不读 `lhb_stock_stat` 四净额（`active_net_amt` 恒 NULL、`normal_net_amt` 含 active，相加即双计），候选装配也不再携带四净额（无消费方；要四净额走 `lhb_stock_stat` 直查或 `dragon_tiger_get`）。**三态语义**（`reasons` 可辨）：当日榜未发布（15:35 首评必为此时态）→ 0 分 + 「龙虎榜未发布（截至评分时点）」说明；已发布未上榜 → 真 0、无说明；已上榜 → 比值说明（命中带「加分 +10」；低于阈值的比值**向下截断**到 2 位小数，不会出现「5.00% 未达 5%」；理由按 `lhb_record.reason` 标注窗口——含「连续 / 累计 / 严重异常」的为「连续榜累计」，其余为「单日榜」，原因缺失时按单日处理并注明；只改文案，不改分数与 `ENGINE_VERSION`）。`accum_amount` 缺失/≤0 按 gap 计 0 并说明（adapter 缺额写 0，不得当 0 分母）；`net_buy`/`accum_amount` 为非有限值（NaN/±Infinity 脏数据）时同样按缺失处理走 gap 理由，不得抛异常打挂整轮评分。每日 15:35 `candidate-score` 首评；20:30 `candidate-rescore` 以**存在 primary 行且无未收口 `market_data_gap`（data_point=lhb, code=partial）行**为已发布判据（C 路线评审 F1 口径，半页落库不判已发布），并补扫最近 3 个**已发布** LHB 交易日（窗口内已发布且候选 `scored_at` 早于发布时刻才重算）——补扫用该交易日 **15:35 计划首评时点**的 as-of 概念成分快照（`sector_member_snapshot` 里 `as_of <= 交易日 15:35` 的最近一份完整快照；稳定锚点、重复补扫不漂移，不拿当前成分倒填历史日），无快照跳过（`no_snapshot`）、从未评分（`never_scored`）同样跳过（无首评基线，避免无基线补建），补建走 data_repair/人工（仍是当前成分口径，不能用于需要保持原概念维的历史日）；`LHB_BONUS_ENABLED=False` 紧急止血时整体跳过；列表接口的响应 `as_of` 是事实快照时点（当日 15:05），**写库时刻**由 `fact.scored_at`（该日 `max(ingested_at)`）表达，两者分开。
 
 ### fact_indicator_daily（P1 通用指标物化表，S8，派生表）
 ```
