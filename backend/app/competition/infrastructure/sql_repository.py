@@ -1,11 +1,11 @@
 """`ContestRepositoryPort` 的 PostgreSQL 实现。只做行 ↔ 领域对象搬运。"""
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,6 +26,8 @@ from app.competition.domain.ports import ContestAnnouncement
 from app.competition.infrastructure.models import AgentRecordRow, LeaderboardSnapshot
 from app.competition.infrastructure.models import Contest as ContestRow
 from app.competition.infrastructure.models import ContestEntry as EntryRow
+from app.shared.audit.records import AuditRecord
+from app.shared.audit.store import record as audit_record
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.catalog import match_type
 from app.shared.events.domain.models import NewEvent, WakePolicyRecord
@@ -153,6 +155,18 @@ class SqlContestRepository:
         row = await self.session.get(ContestRow, contest_id)
         return _contest(row) if row is not None else None
 
+    async def get_contest_refreshed(self, contest_id: int) -> Contest | None:
+        # 同 get_entry_refreshed（评审 P3-2）：`session.get` 命中身份映射就不发
+        # SELECT，`expire_on_commit=False` 下返回的是内存副本；必须新查询 +
+        # populate_existing 才拿到库值。不加行锁——串行化由调用方自己决定。
+        stmt = (
+            select(ContestRow)
+            .where(ContestRow.id == contest_id)
+            .execution_options(populate_existing=True)
+        )
+        row = (await self.session.execute(stmt)).scalar_one_or_none()
+        return _contest(row) if row is not None else None
+
     async def get_contest_for_update(self, contest_id: int) -> Contest | None:
         """锁读赛事行（`FOR UPDATE` + `populate_existing`，锁持有到事务提交）。
 
@@ -256,6 +270,17 @@ class SqlContestRepository:
         row = await self.session.get(EntryRow, entry_id)
         return None if row is None else _entry(row)
 
+    async def get_entry_refreshed(self, entry_id: int) -> ContestEntry | None:
+        # 身份映射里可能已有早先加载的陈旧对象（`session.get` 不发 SQL）；这里必须
+        # 用新 SELECT + populate_existing 拿到当前事务视角下已提交的行（评审 F-A4）。
+        stmt = (
+            select(EntryRow)
+            .where(EntryRow.id == entry_id)
+            .execution_options(populate_existing=True)
+        )
+        row = (await self.session.execute(stmt)).scalar_one_or_none()
+        return None if row is None else _entry(row)
+
     async def list_entries(self, contest_id: int) -> list[ContestEntry]:
         stmt = (
             select(EntryRow)
@@ -321,6 +346,56 @@ class SqlContestRepository:
         row.eliminated_at = entry.eliminated_at
         row.reason = entry.reason
         await self.session.flush()
+
+    async def save_entry_status_if(
+        self,
+        entry_id: int | None,
+        *,
+        expected: EntryStatus,
+        status: EntryStatus,
+        eliminated_at: datetime | None = None,
+        reason: str | None = None,
+    ) -> int:
+        """条件更新报名行（评审 F2）：只有库内状态仍等于 `expected` 才写。
+
+        用原生 UPDATE 而不是 ORM 整行写，判据与写入是同一条 SQL 的原子动作——
+        巡检读到的报名副本可能已被结算/取消收口（finished / cancelled），无条件
+        整行写回会把终态覆盖回 eliminated 并多发一条 `contest.eliminated` 幽灵事件。
+        返回受影响行数：0 表示状态已变，调用方跳过事件投递。写成功后本事务持有
+        该行锁到提交，调用方可安全地把内存实体同步成新值。
+        """
+        if entry_id is None:
+            return 0
+        result = await self.session.execute(
+            text(
+                "UPDATE contest_entry "
+                "SET status = :status, eliminated_at = :eliminated_at, reason = :reason "
+                "WHERE id = :id AND status = :expected"
+            ),
+            {
+                "status": status.value,
+                "eliminated_at": eliminated_at,
+                "reason": reason,
+                "id": entry_id,
+                "expected": expected.value,
+            },
+        )
+        await self.session.flush()
+        return int(result.rowcount or 0)
+
+    async def is_contest_settled(self, contest_id: int) -> bool:
+        """标量重读 `settled_at`（评审 F2）：不经 ORM 身份映射，重读才会看到并发提交。"""
+        row = (
+            await self.session.execute(
+                text("SELECT settled_at IS NOT NULL FROM contest WHERE id = :id"),
+                {"id": contest_id},
+            )
+        ).first()
+        return bool(row[0]) if row is not None else False
+
+    async def record_audit(self, record: AuditRecord) -> None:
+        """在用例事务内落一条审计（不 commit，与业务状态同事务提交，评审 F1）。"""
+        await audit_record(self.session, record)
 
     async def save_agent_records(self, records: list[AgentRecord]) -> int:
         """批量写战绩；同 (contest_id, agent_id) 已存在则跳过，返回新插入行数。"""

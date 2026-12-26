@@ -2,7 +2,7 @@
 title: 路线图与缺口
 aliases: [Roadmap, 路线图]
 status: living
-updated: 2026-12-23
+updated: 2026-12-25
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -212,6 +212,17 @@ code_anchor: []
 | DSH 权限档位 | 官方 adapter 不广告 mode；仅 `request_permission` 明确 allow 才选最宽项，标 `partial`，没有 full | 若 DSH 官方 adapter 后续新增广告 mode，再按真实 option id 接入并验证生效 |
 | DSH 默认传输与自定义模型继承 | `auto` 对 DSH 固定探测官方 `dsh --profile acp`，缺 dsh 明确报错、无 CLI 降级、不 npm 装 adapter；item 552 起只读 DSH profile/home patch 把本地配置无损翻译为临时 `--patch` 输入（系统临时目录、退出清理；不写 Arena 持久目录/不另存独立模型或凭据配置）继承自定义 provider 与显式默认模型（不改桌面/登录配置、不读凭据文件，`ARENA_DSH_INHERIT_MODELS` 可关，失败 fail-closed）；ACP `AcpConfig` 无 `reasoningEffort`，桌面推理档位与桌面 UI/工具插件不传递 | 升级本机 listener 后仍需真实环境端到端验收（本仓库仅隔离假 DSH + 开发机真实 DSH 探针验证） |
 | 阈值回收后的历史恢复端到端（item 170 第八轮登记，R2 覆盖缺口） | 无 `session/close` 能力或 close 失败/被取消达 `UNCONFIRMED_DISCARD_RECYCLE_THRESHOLD` 回收常驻 adapter 后，下一轮「带 `resume_id` 的历史恢复」只做了代码路径等价性核对，未做端到端用例 | 后续补：回收后带 `resume_id` 的 `session/list`/`session/resume` 端到端用例（隔离假 adapter） |
+
+## 三·十、A2 路线 F1–F5 修复片登记（P3 与边界，2026-12-25）
+
+| 项 | 现状与边界 | 待办 / 触发条件 |
+|---|---|---|
+| F1 同族三处审计（返工 N2 已收口） | 返工片已把 `admin.contest.transition` / `entry_approve` / `entry_reject` 三个动作套现成 `AuditRegistrar` 收进用例事务（`record_audit` 在 `repo.commit()` 之前）。注意 `TransitionContest` 的**取消分支**委托 `CancelContest`、自身没有提交点：两条审计（transition + cancel）经 `extra_audits` 随那个不可逆事务一起落。旧口径「`TransitionContest` 内部自动取消按设计不带审计（没有管理员操作者）」**只对 `AdvanceContestPhases` 的自动路径成立**——管理员经 `/transition` 手动取消时操作者明确存在，此前正落在「用例 commit → 路由写审计 → 二次提交」的崩溃窗口里，现已闭合 | `admin.contest.update` 只写赛制参数、无不可逆资金动作，维持路由侧写法；`ApproveEntry` 的真库注入用例已补（`test_approve_entry_audit_rolls_back_contest_side`，用 `test_contest_entry_fee_pool` 的真资金夹具搭前置，红点实证 `DID NOT RAISE`）。残留边界只是**资金侧**：扣报名费与建户注资走 adapter 自己的 `trading_repo_scope()` 独立事务，不随赛事侧回滚——这半条归 P1-1 资金口径片 |
+| ApproveEntry 扣费后无补偿回滚窗口（五轮 P3 登记） | `ApproveEntry` 扣报名费走 adapter 自己的 `trading_repo_scope()` 独立事务；扣费之后赛事侧写失败回滚时，**没有** JoinContest 式的补偿回滚（退费/释放账户那套补偿是沿报名顺序设计的，审批入口未复用）。收敛路径 = 管理员重批幂等 / 结算回款。登记为已知边界，非本片改动——资金侧原子化与 F1 边界、P1-1 同属一笔口径改造 | owner 拍板 P1-1 资金口径前不改业务代码；若要提前收敛，需在重批路径上实证「重复审批不重复扣费」并补真库用例 |
+| 奖金与账户收口仍在结算事务之外（F1 已知边界） | `TradingAccountAdapter.credit` / `release_contest_account` 走 `trading_repo_scope()`，各自独立提交。所以「审计写失败 → 结算回滚」时，奖金流水与账户归档已经落地；重放会撞 dedupe 收敛（由 P1-08 的 `test_settlement_replay_does_not_pay_different_agents` 钉住），但「结算的赛事侧与资金侧是一个原子动作」这个性质当前**不成立**。这与 P1-1（奖金池资金闸门的赞助语义）同属账务边界改造，主人未拍板前不动 | 主人定完 P1-1 资金口径后，把发奖与收口改成同事务（`outbox` 或把资金原语接进同一 session 作用域），并补「发奖中途崩溃 → 赛事与资金同时不可见」的真库用例 |
+| 报名状态取值文档残留（四轮评审 F-A8 更正登记） | 本行旧文案称「`data-model.md` 第 77 行把 `contest_entry.status` 写成 `pending_approval`」——**该说法不成立**：`git log -S pending_approval -- docs/data-model.md` 零命中，这份文档从未写过该值；`data-model.md` 的报名状态列现在（且历来）写的是正确的 `pending`（`EntryStatus.PENDING_APPROVAL` 的值）。真正的残留在 `docs/design/account-level-config.md:84`，把落库值写成了枚举名 `pending_approval`——**本轮已改为 `pending` 并注明枚举名/取值关系**。`check_docs.py` 不校验枚举取值（按全局约定也不为本片加新守卫），人改文档时按 `domain/models.py` 逐字对齐 | 已完成（`account-level-config.md` 修正 + 本行更正）；长期门禁想法（文档枚举 ↔ 代码枚举对照）如要做，另开片论证，不挂本片 |
+| F4 是契约修正而非已发作的错 | `_live_rank_key` 的真值判缺在当前唯一调用点（`GetLeaderboard` 递 `str(return_pct)`）不会把平盘选手踢出名次，所以修前修后线上可见行为相同；这条修的是封装与 `contest_rank_key` 判据不一致（下一个直接递 `Decimal` 的调用方就会踩）。`equity` 那半处改判据但量化后同值，不改变排序 | 无需跟进；`tests/test_contest_a2_mech_db.py` 两条用例已分别钉住判据与出口口径 |
+
 
 ## 四、尚未梳理（❌ 文档缺口）
 

@@ -324,7 +324,9 @@ class OrderMatcher:
         """跑一轮撮合，并把这一轮写进 `task_run`（running → ok/error）。"""
         if self._running:
             raise Conflict(
-                "撮合正在运行中，请稍后", detail={"name": MATCHER_TASK_NAME}
+                "撮合正在运行中，请稍后",
+                code="system.matcher_running",
+                detail={"name": MATCHER_TASK_NAME},
             )
         self._running = True
         started_at = now_cn()
@@ -341,25 +343,35 @@ class OrderMatcher:
                 "error": None,
             }
         )
-        run_id = (
-            await self._history.started(
-                MATCHER_TASK_NAME, trigger=trigger, started_at=started_at
-            )
-            if self._history is not None
-            else None
-        )
+        run_id: int | None = None
         try:
+            run_id = (
+                await self._history.started(
+                    MATCHER_TASK_NAME, trigger=trigger, started_at=started_at
+                )
+                if self._history is not None
+                else None
+            )
             summary = await self._run_once(now)
+        except asyncio.CancelledError:
+            # 九轮 P1：`started()` 原先在 try 之外——在置运行位后的任何 await 上
+            # 被取消（优雅停机、后台手动执行断连）都到不了 `finally`，`_running`
+            # 永久停在 True、`_health` 僵尸在 running，此后每轮都被自己挡成
+            # 永久 409 `system.matcher_running`。口径对齐调度器 `_run` 的
+            # CancelledError 分支：当场收口、取消继续传播。started() 若已把行
+            # 提交、却在收尾 await 被取消而交不出 run_id，recorder 按契约自收
+            # 该行（`TaskRunWriterPort.started`，十轮 A10-P2）；收口写自身
+            # 失败/再被取消则由调度器启动/周期 `abandon_running` 兜底。
+            self._finish_health(
+                ok=False, error="CancelledError: 任务被取消（进程重启或关闭）", started=started
+            )
+            await self._ledger_close_safe(
+                run_id, ok=False, error="CancelledError: 任务被取消（进程重启或关闭）"
+            )
+            raise
         except Exception as exc:
             self._finish_health(ok=False, error=_error_text(exc), started=started)
-            if self._history is not None:
-                await self._history.finished(
-                    run_id,
-                    ok=False,
-                    finished_at=now_cn(),
-                    duration_ms=self._health.get("duration_ms"),
-                    error=_error_text(exc),
-                )
+            await self._ledger_close_safe(run_id, ok=False, error=_error_text(exc))
             raise
         else:
             payload = asdict(summary)
@@ -375,6 +387,29 @@ class OrderMatcher:
             return summary
         finally:
             self._running = False
+
+    async def _ledger_close_safe(
+        self, run_id: int | None, *, ok: bool, error: str | None = None
+    ) -> None:
+        """台账 best-effort 收口：`finished()` 自身抛错只记 warning，不得顶掉本轮
+        真实结局（撮合异常/取消）。recorder 对 None run_id 本就是 no-op，这里直接
+        跳过，不空转一次调用。"""
+        if self._history is None or run_id is None:
+            return
+        try:
+            await self._history.finished(
+                run_id,
+                ok=ok,
+                finished_at=now_cn(),
+                duration_ms=self._health.get("duration_ms"),
+                error=error,
+            )
+        except Exception as ledger_exc:  # noqa: BLE001 - 台账收口尽力而为，失败只丢一行账
+            logger.warning(
+                "matcher: task_run 收口失败（保留本轮真实结局优先）run_id=%s：%s",
+                run_id,
+                ledger_exc,
+            )
 
     def _finish_health(
         self,

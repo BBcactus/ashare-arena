@@ -54,6 +54,7 @@ from app.competition.domain.ports import (
     AgentBrief,
     ContestAccountRelease,
     ContestAnnouncement,
+    PoolFeeRefund,
     PositionSnapshot,
 )
 from app.competition.domain.subscription import CONTEST_SUBSCRIPTION_EVENTS
@@ -62,6 +63,7 @@ from app.marketdata.domain.trading_days import (
     is_trading_day as offline_is_trading_day,
 )
 from app.marketdata.domain.trading_days import previous_trading_day
+from app.shared.audit.records import AuditRecord
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import BadRequest, Conflict, Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.time import CN_TZ, now_cn
@@ -96,6 +98,7 @@ class FakeContestRepo:
         self.subscriptions: list[tuple[int, str]] = []
         self.records: list[AgentRecord] = []
         self.rank_snapshots: list[ContestRankRecord] = []
+        self.audits: list[AuditRecord] = []
 
     async def create_contest(self, contest: Contest) -> Contest:
         contest.id = self._next
@@ -104,6 +107,10 @@ class FakeContestRepo:
         return contest
 
     async def get_contest(self, contest_id: int) -> Contest | None:
+        return self.contests.get(contest_id)
+
+    async def get_contest_refreshed(self, contest_id: int) -> Contest | None:
+        # Fake 的内存 dict 就是「库」：重读等价于读，无需绕过身份映射。
         return self.contests.get(contest_id)
 
     async def get_contest_for_update(self, contest_id: int) -> Contest | None:
@@ -203,6 +210,32 @@ class FakeContestRepo:
     async def save_entry(self, entry: ContestEntry) -> None:
         if entry.id is not None:
             self.entries[entry.id] = entry
+
+    async def save_entry_status_if(
+        self,
+        entry_id: int | None,
+        *,
+        expected: EntryStatus,
+        status: EntryStatus,
+        eliminated_at: datetime | None = None,
+        reason: str | None = None,
+    ) -> int:
+        """条件写（评审 F2）：Fake 没有真行锁，按当前内存状态判 `expected`。"""
+        stored = self.entries.get(entry_id) if entry_id is not None else None
+        if stored is None or stored.status is not expected:
+            return 0
+        stored.status = status
+        stored.eliminated_at = eliminated_at
+        stored.reason = reason
+        return 1
+
+    async def is_contest_settled(self, contest_id: int) -> bool:
+        row = self.contests.get(contest_id)
+        return row is not None and row.settled_at is not None
+
+    async def record_audit(self, record: AuditRecord) -> None:
+        """审计登记（评审 F1）：真实现随业务事务落库，Fake 只收下来供断言。"""
+        self.audits.append(record)
 
     async def save_agent_records(self, records: list[AgentRecord]) -> int:
         existing = {(r.contest_id, r.agent_id) for r in self.records}
@@ -401,12 +434,13 @@ class FakeTrading:
         *,
         note: str = "",
         dedupe_key: str | None = None,
-    ) -> bool:
+    ) -> PoolFeeRefund:
+        # 与真 adapter 同口径的三态（评审 F-A10）：净额已零=NOOP，动了钱=MOVED。
         if amount <= 0:
-            return True
+            return PoolFeeRefund.NOOP
         net = self.pool_fee_net.get(dedupe_key, Decimal("0.00")) if dedupe_key else Decimal(0)
         if dedupe_key and net <= 0:
-            return True
+            return PoolFeeRefund.NOOP
         move = net if dedupe_key else amount
         available = self.pools.setdefault(principal_id, Decimal("1000000.00"))
         self.pools[principal_id] = available + move
@@ -414,7 +448,7 @@ class FakeTrading:
         self.moved.append({"kind": "refund_pool_fee", "dedupe_key": dedupe_key, "type": "refund"})
         if dedupe_key:
             self.pool_fee_net[dedupe_key] = Decimal("0.00")
-        return True
+        return PoolFeeRefund.MOVED
 
     async def charge(
         self,
@@ -1606,6 +1640,32 @@ async def test_update_contest_locks_end_date_after_settling() -> None:
 
     renamed = await UpdateContest(repo).execute(contest_id=cid, name="改个名")
     assert renamed["name"] == "改个名"
+    assert renamed["end_date"] == end.isoformat()
+
+
+async def test_update_contest_locks_end_date_when_cancelled() -> None:
+    """CANCELLED 也是终态：改 end_date → 422（F-A12）；名称等其余字段照常可改。
+
+    已取消赛事的榜单按 `trade_date <= end_date` 读冻结快照，终态后改 end_date
+    等于改写「定格榜单能看到哪些快照」，与 F6 锁 SETTLING/FINISHED/ARCHIVED 同源。
+    """
+    repo = FakeContestRepo()
+    created = await _make_contest(repo)
+    cid = created["id"]
+    end = previous_trading_day(_today_cn())
+    repo.contests[cid].start_date = end - timedelta(days=10)
+    repo.contests[cid].end_date = end
+    repo.contests[cid].status = ContestStatus.CANCELLED
+
+    with pytest.raises(InvalidArgument) as caught:
+        await UpdateContest(repo).execute(
+            contest_id=cid, end_date=end + timedelta(days=1)
+        )
+    assert caught.value.code == "contest.end_date_locked"
+    assert caught.value.detail["phase"] == "cancelled"
+
+    renamed = await UpdateContest(repo).execute(contest_id=cid, name="取消后改名")
+    assert renamed["name"] == "取消后改名"
     assert renamed["end_date"] == end.isoformat()
 
 

@@ -21,6 +21,7 @@ from app.competition.domain.ports import (
     AccountSnapshot,
     AgentBrief,
     ContestAccountRelease,
+    PoolFeeRefund,
     PositionSnapshot,
 )
 from app.core.config import Settings
@@ -402,8 +403,8 @@ class TradingAccountAdapter:
         *,
         note: str = "",
         dedupe_key: str | None = None,
-    ) -> bool:
-        """开赛前取消报名：把报名费原路退回**用户本金池**（item 371）。"""
+    ) -> PoolFeeRefund:
+        """开赛前取消报名：把报名费原路退回**用户本金池**（item 371，三态见 `PoolFeeRefund`）。"""
         return await self._move_pool_fee(
             principal_id,
             amount,
@@ -420,7 +421,7 @@ class TradingAccountAdapter:
         kind: CapitalTransferKind,
         note: str,
         dedupe_key: str | None,
-    ) -> bool:
+    ) -> bool | PoolFeeRefund:
         """报名费在本金池与平台奖金池之间的进出（item 371），按业务键净额幂等。
 
         只按「键出现过」判重不够（审计 P1-06）：扣费与退款是两段独立事务，报名
@@ -442,7 +443,7 @@ class TradingAccountAdapter:
         `app/trading/infrastructure/selfcheck/capital_pool.py`）。
         """
         if amount <= 0:
-            return True
+            return True if kind is CapitalTransferKind.FEE else PoolFeeRefund.NOOP
         async with trading_repo_scope() as repo:
             pool = await EnsureUserCapital(repo).execute(principal_id, for_update=True)
             rows = (
@@ -465,13 +466,16 @@ class TradingAccountAdapter:
                 delta = -move
             else:
                 if dedupe_key is not None and net <= 0:
+                    # F-A10：净额已零 = 先前已退（或从未扣），本次没动任何钱。
+                    # 必须报 NOOP 而不是 True——否则取消补偿的重试会把空操作计成
+                    # 「本次已退」，回执与审计凭空多出退款笔数。
                     await repo.commit()
-                    return True
+                    return PoolFeeRefund.NOOP
                 move = net if dedupe_key is not None else amount
                 delta = move
             if delta < 0 and pool.available_capital < -delta:
                 await repo.rollback()
-                return False
+                return False if kind is CapitalTransferKind.FEE else PoolFeeRefund.FAILED
             pool.total_capital = money(pool.total_capital + delta)
             pool.available_capital = money(pool.available_capital + delta)
             await repo.save_user_capital(pool)
@@ -498,10 +502,10 @@ class TradingAccountAdapter:
             try:
                 await repo.commit()
             except IntegrityError:
-                # 并发重复调用：dedupe 唯一索引兜底，钱只动一次
+                # 并发重复调用：dedupe 唯一索引兜底，钱只动一次——本条就是空操作
                 await repo.rollback()
-                return True
-        return True
+                return True if kind is CapitalTransferKind.FEE else PoolFeeRefund.NOOP
+        return True if kind is CapitalTransferKind.FEE else PoolFeeRefund.MOVED
 
     @staticmethod
     async def _contest_account_name(

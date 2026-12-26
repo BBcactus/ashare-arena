@@ -5,10 +5,17 @@ from __future__ import annotations
 import asyncio
 from datetime import date, datetime, time, timedelta
 
+from app.competition.application.contest_autonomy import SKIP_BEFORE_REFLECT
 from app.core.config import settings
 from app.shared.kernel.time import CN_TZ, now_cn
 from app.system.application.scheduler import DataScheduler, Job, _needs_another_round
-from app.system.domain.task import KIND_DAILY, next_run_at, weekly_retry_backoff
+from app.system.domain.task import (
+    DAILY_RETRY_BACKOFF_SECONDS,
+    DAILY_RETRY_MAX_ATTEMPTS_PER_DAY,
+    KIND_DAILY,
+    next_run_at,
+    weekly_retry_backoff,
+)
 
 
 class _Calendar:
@@ -1961,3 +1968,337 @@ def test_t1_roll_job_registered_at_0915() -> None:
     assert "t1-roll" in jobs, "调度器缺少 t1-roll（T+1 解锁日任务）"
     assert jobs["t1-roll"].at == time(9, 15)
     assert jobs["t1-roll"].trading_day_only is True
+
+
+def test_daily_retry_budget_backs_off_and_caps_same_day(caplog) -> None:
+    """A2 三轮评审 P3-i：启用当日重试预算的日任务，退避放行、上限截断、超限可见。
+
+    逐场隔离的赛事作业把异常吞进回执后声明 `skipped=fetch_failed`，调度器当天续排——
+    没有预算时这是「每 20 秒重放一批发往行情源的全量请求」，一个确定性毒场能把当天
+    其余场次一起淹在请求洪流里（旧形态异常外溢死在毒场、后面的场根本不取数，反而没有
+    这个放大）。预算照 weekly 的 `_weekly_can_retry` 同形：阶梯退避 + 当日次数上限，
+    **用完只停当天**，次日预算重置——不是把 N1 修出来的自愈改回「静默不重试」。
+    """
+    import logging
+
+    attempts: list[int] = []
+
+    async def _flaky() -> dict:
+        attempts.append(1)
+        return {
+            "skipped": "fetch_failed",
+            "failed": [{"contest_id": i, "error": "RuntimeError"} for i in range(3)],
+        }
+
+    scheduler = _scheduler()
+    scheduler._jobs = [
+        Job(
+            "contest_close",
+            time(15, 35),
+            _flaky,
+            daily_retry_backoff=DAILY_RETRY_BACKOFF_SECONDS,
+        )
+    ]
+
+    async def _settle() -> None:
+        for _ in range(100):
+            await asyncio.sleep(0)
+            if not scheduler._running:
+                return
+        raise AssertionError("任务未在预期内结束")
+
+    async def scenario() -> None:
+        # 首跑（15:35）→ 2m 档内的 tick 被挡 → 到点放行第二次（15:37）。
+        assert await scheduler.tick(now=_at(15, 35)) == ["contest_close"]
+        await _settle()
+        assert await scheduler.tick(now=_at(15, 36)) == []
+        assert await scheduler.tick(now=_at(15, 37)) == ["contest_close"]
+        await _settle()
+        # 10m 档：15:38 被挡、15:47 放行第 3 次。
+        assert await scheduler.tick(now=_at(15, 38)) == []
+        assert await scheduler.tick(now=_at(15, 47)) == ["contest_close"]
+        await _settle()
+        # 30m / 1h / 2h 档依次放行第 4、5、6 次——第 6 次正是当日上限（含首跑）。
+        assert await scheduler.tick(now=_at(16, 17)) == ["contest_close"]
+        await _settle()
+        assert await scheduler.tick(now=_at(17, 17)) == ["contest_close"]
+        await _settle()
+        assert await scheduler.tick(now=_at(19, 17)) == ["contest_close"]
+        await _settle()
+        assert len(attempts) == DAILY_RETRY_MAX_ATTEMPTS_PER_DAY
+        # 上限用完后当天不再重跑。
+        for hm in ((19, 18), (21, 0), (23, 59)):
+            assert await scheduler.tick(now=_at(*hm)) == []
+        assert len(attempts) == DAILY_RETRY_MAX_ATTEMPTS_PER_DAY
+        # 次日预算重置（保留 N1 的自愈语义，不是永久静默）。
+        next_day = datetime(2026, 11, 21, 15, 35, tzinfo=CN_TZ)
+        assert await scheduler.tick(now=next_day) == ["contest_close"]
+        await _settle()
+
+    with caplog.at_level(logging.WARNING, logger="app.system.application.scheduler"):
+        asyncio.run(scenario())
+
+    assert len(attempts) == DAILY_RETRY_MAX_ATTEMPTS_PER_DAY + 1
+    assert "contest_close" not in scheduler._done, "预算截断不等于当天成功，_done 不能被写"
+    capped = [r for r in caplog.records if "重试预算已用完" in r.getMessage()]
+    assert len(capped) == 1, "超限必须留一条可见记录，且当天只警告一次"
+    assert "仍有 3 场未收口" in capped[0].getMessage()
+
+
+def test_session_close_reflect_gate_keeps_auto_round_and_never_spins():
+    """评审 F-A5：收盘闸门的盘中 skip 既不顶掉当天自动轮，也不自我重排。
+
+    一个场景钉住四条契约（任何一条被未来改动破坏都会红）：
+    1) 盘中手动 run_now 返回 `skipped=before_reflect_window`——平铺 fact 顶层键
+        必须被 `_needs_another_round` 读到（若这条作业日后被包装成
+        `{label: {"fact": …}}`，顶层丢键、判据恒 False、当天误记 done，这里就红）；
+    2) 15:10 之前的 tick 一律不启动该 job：`time_of_day < effective_at` 是收敛的
+        结构依据——能产出该 skip 的入口只有手动 run_now，定时器从不自我重排；
+        若有人日后挪走这道门、或把该 skip 改成收盘前可排的路径，`calls==1` 断言变红；
+    3) 15:10 起定时器照常执行并记 done；
+    4) done 之后当天不再重跑。
+    """
+    calls: list[int] = []
+    gate_open = {"v": False}
+
+    async def _close_like() -> dict:
+        calls.append(1)
+        if not gate_open["v"]:
+            return {"skipped": SKIP_BEFORE_REFLECT, "reason": "早于收盘口径"}
+        return {"trade_date": "2026-11-20", "snapshots": 1}
+
+    scheduler = _scheduler()
+    scheduler._jobs = [Job("contest-session-close", time(15, 10), _close_like)]
+
+    async def _settle() -> None:
+        for _ in range(100):
+            await asyncio.sleep(0)
+            if not scheduler._running:
+                return
+        raise AssertionError("任务未在预期内结束")
+
+    async def scenario() -> None:
+        # run_now 返回的是 `_record_end` 的健康条目；作业的平铺 fact 原样进
+        # entry["result"]（`_needs_another_round` 与恢复路径 `_fact_of` 读的都是它）。
+        entry = await scheduler.run_now("contest-session-close")
+        fact = entry["result"]
+        assert fact["skipped"] == SKIP_BEFORE_REFLECT
+        assert _needs_another_round(fact), (
+            "before_reflect_window 必须在 RETRYABLE_SKIPS：被闸门拒绝的一轮不等于跑完"
+        )
+        assert "contest-session-close" not in scheduler._done, (
+            "被拒的一轮若记了当天 done，15:10 自动轮就被顶掉——F-A5 的核心断言"
+        )
+        assert await scheduler.tick(now=_at(10, 30)) == []
+        assert await scheduler.tick(now=_at(14, 59)) == []
+        assert len(calls) == 1, "唯一一次执行是手动 run_now；收盘前定时器不得自我重排"
+        gate_open["v"] = True
+        assert await scheduler.tick(now=_at(15, 10)) == ["contest-session-close"]
+        await _settle()
+        assert scheduler._done.get("contest-session-close") == _at(15, 10).date()
+        assert len(calls) == 2
+        assert await scheduler.tick(now=_at(15, 20)) == [], "done 之后当天不再重跑"
+
+    asyncio.run(scenario())
+
+
+def test_run_now_respects_daily_retry_budget_with_visible_rejection():
+    """补单 P2：手动触发走与 tick 相同的当日预算 gate，拒绝 409 且分 reason、不占尝试。
+
+    旧形态 `run_now` 对 `daily_retry_backoff` 作业只 append 记账、从不拒绝——后台
+    「数据接口」页连点即可无上限触发全量扫描。修复后：冷却内/超上限都抛 Conflict
+    （detail.reason 分 `daily_retry_backoff` / `daily_retry_cap`），且**被拒不记账**
+    （与 tick「只在真正启动时记一次尝试」同口径）。
+    """
+    import pytest as _pytest
+
+    from app.shared.kernel.errors import Conflict as _Conflict
+
+    calls: list[int] = []
+
+    async def _ok() -> dict:
+        calls.append(1)
+        return {}
+
+    scheduler = _scheduler()
+    scheduler._jobs = [
+        Job(
+            "contest_bust",
+            time(15, 35),
+            _ok,
+            daily_retry_backoff=DAILY_RETRY_BACKOFF_SECONDS,
+        )
+    ]
+
+    async def scenario() -> None:
+        await scheduler.run_now("contest_bust")
+        assert len(calls) == 1
+        # 紧接着第二次：冷却（首档 2m）内直接 409，任务根本没跑。
+        with _pytest.raises(_Conflict) as exc:
+            await scheduler.run_now("contest_bust")
+        assert exc.value.detail["reason"] == "daily_retry_backoff"
+        assert exc.value.detail["attempts_today"] == 1
+        assert len(calls) == 1, "被拒的手动触发不得真正执行"
+        assert len(scheduler._daily_retries["contest_bust"]) == 1, (
+            "被拒不记账：否则连点「立即采集」会把当日预算白白耗尽"
+        )
+        # 冷却过了 → 放行（把账本里唯一一次尝试拨回 3 分钟前，等价于等了 ≥2m 档）。
+        ledger = scheduler._daily_retries["contest_bust"]
+        ledger[0] = ledger[0] - timedelta(seconds=180)
+        await scheduler.run_now("contest_bust")
+        assert len(calls) == 2
+        # 当日上限：账本打满后按 reason=daily_retry_cap 拒绝。
+        scheduler._daily_retries["contest_bust"] = [
+            now_cn() for _ in range(DAILY_RETRY_MAX_ATTEMPTS_PER_DAY)
+        ]
+        with _pytest.raises(_Conflict) as exc2:
+            await scheduler.run_now("contest_bust")
+        assert exc2.value.detail["reason"] == "daily_retry_cap"
+        assert len(calls) == 2, "超上限同样不得执行"
+
+    asyncio.run(scenario())
+
+
+def test_run_now_daily_retry_rejection_carries_stable_code_and_retry_after() -> None:
+    """六轮 P3：两条当日预算 409 带稳定机器码与结构化等待时长。
+
+    `docs/admin-console.md` 承诺按码分流（调用方判 `data.code`），旧实现只回默认
+    `conflict`、建议秒数埋在 message 文本里——文档口径先于能力。修复后：
+    - 冷却中 → `system.daily_retry_backoff`，`retry_after_seconds` = 下一档退避；
+    - 当日封顶 → `system.daily_retry_cap`，`retry_after_seconds` = 距自然日重置
+      （封顶后等完退避档仍会被拒，报档位秒数会误导无谓重试）；
+    两条的 detail 秒数与 message 同源（断言其出现在 message 文本里）。
+    """
+    import pytest as _pytest
+
+    from app.shared.kernel.errors import Conflict as _Conflict
+
+    calls: list[int] = []
+
+    async def _ok() -> dict:
+        calls.append(1)
+        return {}
+
+    scheduler = _scheduler()
+    scheduler._jobs = [
+        Job(
+            "contest_bust",
+            time(15, 35),
+            _ok,
+            daily_retry_backoff=DAILY_RETRY_BACKOFF_SECONDS,
+        )
+    ]
+
+    async def scenario() -> None:
+        await scheduler.run_now("contest_bust")
+        with _pytest.raises(_Conflict) as exc:
+            await scheduler.run_now("contest_bust")
+        assert exc.value.code == "system.daily_retry_backoff"
+        assert exc.value.to_payload()["code"] == "system.daily_retry_backoff"
+        detail = exc.value.detail
+        assert detail["reason"] == "daily_retry_backoff"
+        assert detail["attempts_today"] == 1
+        assert detail["retry_after_seconds"] > 0
+        assert str(detail["retry_after_seconds"]) in exc.value.message, (
+            "detail 秒数必须与 message 同源，不允许两处各算一遍"
+        )
+
+        scheduler._daily_retries["contest_bust"] = [
+            now_cn() for _ in range(DAILY_RETRY_MAX_ATTEMPTS_PER_DAY)
+        ]
+        with _pytest.raises(_Conflict) as exc2:
+            await scheduler.run_now("contest_bust")
+        assert exc2.value.code == "system.daily_retry_cap"
+        assert exc2.value.to_payload()["code"] == "system.daily_retry_cap"
+        detail2 = exc2.value.detail
+        assert detail2["reason"] == "daily_retry_cap"
+        assert detail2["retry_after_seconds"] > 0
+        assert str(detail2["retry_after_seconds"]) in exc2.value.message
+        assert len(calls) == 1, "两条被拒路径都不得真正执行任务"
+
+    asyncio.run(scenario())
+
+
+def test_run_now_running_conflict_carries_stable_code() -> None:
+    """七轮 P3：「任务正在运行中」409 带稳定机器码 `system.task_running`。
+
+    同函数里当日预算两条（六轮）与 weekly 两条（本轮）都进 `data.code`，唯独
+    「正在运行中」还吃默认 `conflict`——文档已承诺按码分流，调用方判不动这条。
+    真并发验证（不是手改 `_running` 造假象）：第一条 `run_now` 卡在等待里的慢任务
+    确实占着运行中集合，第二条同刻触发被拒；被拒方不得提前释放第一条的运行位。
+    detail 的 `name` 段保持原样（只加 code，不动既有契约）。
+    """
+    import pytest as _pytest
+
+    from app.shared.kernel.errors import Conflict as _Conflict
+
+    started = asyncio.Event()
+    stop = asyncio.Event()
+
+    async def _slow() -> dict:
+        started.set()
+        await stop.wait()
+        return {}
+
+    scheduler = _scheduler()
+    scheduler._jobs = [Job("slow", time(0, 0), _slow)]
+
+    async def scenario() -> None:
+        first = asyncio.create_task(scheduler.run_now("slow"))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        assert scheduler._running == {"slow"}, "前置：第一条确实跑着"
+        with _pytest.raises(_Conflict) as exc:
+            await scheduler.run_now("slow")
+        assert exc.value.code == "system.task_running"
+        assert exc.value.to_payload()["code"] == "system.task_running"
+        assert exc.value.http_status == 409
+        assert exc.value.detail == {"name": "slow"}
+        stop.set()
+        entry = await asyncio.wait_for(first, timeout=5)
+        assert entry["ok"] is True
+        assert "slow" not in scheduler._running, "被拒的第二条不得把第一条的运行位清掉"
+
+    asyncio.run(scenario())
+
+
+def test_manual_bypass_cap_false_weekly_rejections_carry_stable_codes() -> None:
+    """七轮 P3：weekly 两条手动拒绝（历史不可读 / 当日上限）带稳定机器码。
+
+    四轮 changelog 段（:6908）按 `weekly_daily_cap` 口径写的文档先于代码——当时
+    `data.code` 恒为默认 `conflict`，本轮补齐即对齐；`detail.reason` 旧段位保留
+    （同 `system.daily_retry_*` 的处理），`task_running` 无 retry_after_seconds、
+    weekly 两条的「等到何时」走自然日重置，见 `docs/admin-console.md`。
+    """
+    import pytest as _pytest
+
+    from app.shared.kernel.errors import Conflict as _Conflict
+
+    async def _run() -> dict:
+        raise AssertionError("被拒的手动触发不得真正执行")
+
+    strict = settings.model_copy(update={"weekly_manual_bypass_cap": False})
+
+    class _UnreadableHistory:
+        async def successful_result_variants(self, *, since, task_names):
+            return {name: [] for name in task_names}
+
+        async def attempt_times_since(self, *, since, task_names):
+            return None  # 读不出今天尝试过几次：不能确认是否已达上限
+
+    scheduler = DataScheduler(strict, _Market(), history=_UnreadableHistory())  # type: ignore[arg-type]
+    scheduler._jobs = [Job("members", time(0, 0), _run, weekly=True)]
+    with _pytest.raises(_Conflict) as exc_unreadable:
+        asyncio.run(scheduler.run_now("members"))
+    assert exc_unreadable.value.to_payload()["code"] == "system.weekly_history_unavailable"
+    assert exc_unreadable.value.detail["reason"] == "weekly_history_unavailable"
+
+    capped = DataScheduler(strict, _Market())  # type: ignore[arg-type]
+    capped._jobs = [Job("members", time(0, 0), _run, weekly=True)]
+    moment = now_cn()
+    capped._weekly_failures["members"] = [
+        moment - timedelta(minutes=offset) for offset in range(4)
+    ]
+    with _pytest.raises(_Conflict) as exc_capped:
+        asyncio.run(capped.run_now("members"))
+    assert exc_capped.value.to_payload()["code"] == "system.weekly_daily_cap"
+    assert exc_capped.value.detail["reason"] == "weekly_daily_cap"

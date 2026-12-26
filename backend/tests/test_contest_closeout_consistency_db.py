@@ -35,6 +35,7 @@ from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.core.config import settings
 from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import Conflict, DataUnavailable
+from tests.calendar_fixtures import close_round_gate
 from tests.test_contest_entry_fee_pool import (
     FEE,
     INITIAL,
@@ -356,7 +357,7 @@ async def test_archived_active_entry_not_written_into_rank_snapshot() -> None:
         async with session_scope() as session:
             result = await ContestSessionClose(
                 SqlContestRepository(session), SqlAgentDirectory(), _trading()
-            ).execute()
+            ).execute(**close_round_gate())
         assert any(
             gap == f"agent:{seeded.agent_id}.account.archived" for gap in result["gaps"]
         )

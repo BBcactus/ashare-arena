@@ -80,6 +80,33 @@ def weekly_retry_backoff(
     return float(backoff_seconds[index])
 
 
+#: 日任务「当天续排」的退避序列（秒）：2m → 10m → 30m → 1h → 2h。
+#: 与 `WEEKLY_BACKOFF_SECONDS` 同形：调度器 gate 与展示共用一份计算。给逐场隔离的
+#: 赛事作业用（A2 三轮评审 P3-i）：作业声明 `skipped=fetch_failed` 后 `_done` 不写、
+#: 每个 tick 都会重跑——一个确定性毒场会让每 20 秒对全部 running 场重发一整批行情
+#: 请求（旧形态循环死在毒场、后面的场根本不取数，反而没有这个放大）。预算与退避把
+#: 「当日自愈」和「请求放大」两头都按住。
+DAILY_RETRY_BACKOFF_SECONDS = (120.0, 600.0, 1800.0, 3600.0, 7200.0)
+#: 启用当日重试预算的日任务，每天最多尝试次数（含首跑）。计数在调度器进程内
+#: （同 weekly gate 的实时账），重启当天重新起算——重放的是至多一个预算的全量批次，
+#: 不是回到「每 tick 重跑」。
+DAILY_RETRY_MAX_ATTEMPTS_PER_DAY = len(DAILY_RETRY_BACKOFF_SECONDS) + 1
+
+
+def daily_retry_backoff(
+    attempt_count: int,
+    backoff_seconds: Sequence[float] = DAILY_RETRY_BACKOFF_SECONDS,
+) -> float:
+    """日任务今天已尝试 `attempt_count` 次后，距下一次尝试需要的冷却秒数。
+
+    索引口径与 `weekly_retry_backoff` 一致：第 1 次尝试后用首档（2m），用完末档。
+    """
+    if not backoff_seconds:
+        return 0.0
+    index = min(max(attempt_count, 1), len(backoff_seconds)) - 1
+    return float(backoff_seconds[index])
+
+
 _SLUG_RE = re.compile(r"[^a-z0-9_]+")
 
 

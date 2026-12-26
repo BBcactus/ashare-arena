@@ -88,6 +88,10 @@ class FakeRepo:
             return None
         return self.contest
 
+    async def get_contest_refreshed(self, contest_id: int) -> Contest | None:
+        # Fake 的「库」就是 self.contest：重读等价于读。
+        return await self.get_contest(contest_id)
+
     async def get_contest_for_update(self, contest_id: int) -> Contest | None:
         return await self.get_contest(contest_id)
 

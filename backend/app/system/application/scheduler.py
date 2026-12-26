@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import time as time_module
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -35,10 +36,12 @@ from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import Conflict, NotFound
 from app.shared.kernel.time import CN_TZ, combine_cn, now_cn, now_utc
 from app.system.domain.task import (
+    DAILY_RETRY_MAX_ATTEMPTS_PER_DAY,
     TRIGGER_MANUAL,
     TRIGGER_SCHEDULE,
     WEEKLY_MAX_ATTEMPTS_PER_DAY,
     TaskRunWriterPort,
+    daily_retry_backoff,
     weekly_retry_backoff,
 )
 
@@ -52,7 +55,12 @@ ERROR_TEXT_LIMIT = 500
 #: 本轮抓到的全是脏行（`invalid_rows`，竞价窗口内下一轮可能就正常了）。
 #: 窗口外（`outside_auction_window`）与节假日（`non_trading_day`）是确定性的，
 #: 重试只会空转，不算没干完。
-RETRYABLE_SKIPS = frozenset({"empty", "fetch_failed", "invalid_rows"})
+#: `before_reflect_window`（评审 F-A5）：收盘唤醒被时点闸门挡下——早于收盘口径的
+#: 执行**没做过任何写**，当天 15:10 后的自动轮仍是「待跑」；若把它记成干完，
+#: 盘中一次手动 run_now 就把当天唯一的自动轮顶掉，名次快照永远缺一天。
+RETRYABLE_SKIPS = frozenset(
+    {"empty", "fetch_failed", "invalid_rows", "before_reflect_window"}
+)
 
 #: 孤儿 running 行的兜底扫描间隔。启动时已经不看年龄全收一遍，这里的周期扫描只对付
 #: 「进程没死、任务却被静默取消（没走收尾）」的行——那种行只有年龄阈值能判出来。
@@ -293,6 +301,11 @@ class Job:
     trading_day_only: bool = True
     #: 每周成功一次；本周未成功时按交易日补跑（用于低频静态数据）。
     weekly: bool = False
+    #: 日任务当日重试预算（A2 评审 P3-i）：None = 不启用（沿用旧语义，声明「本轮没干完」
+    #: 就每 tick 续排）。启用时按该阶梯做相邻尝试的最小间隔，并限制每天总尝试次数
+    #: （含首跑，`DAILY_RETRY_MAX_ATTEMPTS_PER_DAY`）——给逐场隔离、把失败吞进回执的
+    #: 赛事作业用：毒场不再每 20 秒放大一批发往行情源的全量批次。
+    daily_retry_backoff: tuple[float, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -347,6 +360,11 @@ class DataScheduler:
         self._week_history_ready = False
         #: 周更任务**今天**的尝试时间（成功/失败都算；重启后从 task_run 恢复，跨天重置）
         self._weekly_failures: dict[str, list[datetime]] = {}
+        #: 启用当日重试预算的日任务，今天的尝试时间（A2 评审 P3-i；进程内账，
+        #: 重启当天重新起算——最多多放一个预算的批次，不会回到每 tick 重跑）
+        self._daily_retries: dict[str, list[datetime]] = {}
+        #: 「预算用完」警告每天一次（否则达到上限后的每个 tick 刷屏）
+        self._daily_retry_capped_warned: set[tuple[str, date]] = set()
         #: 测试注入：固定冷却（None = 按 `WEEKLY_BACKOFF_SECONDS` 退避）
         self._weekly_retry_seconds = (
             None if weekly_retry_seconds is None else max(0.0, weekly_retry_seconds)
@@ -396,13 +414,26 @@ class DataScheduler:
         run: Callable[[], Awaitable[object]],
         *,
         trading_day_only: bool = True,
+        daily_retry_backoff: Sequence[float] | None = None,
     ) -> None:
         """注册「每交易日 `at` 之后跑一次」的任务（如 09:20 记录当日基准权益）。
 
         `trading_day_only=False` 时周末也跑：运维巡检这类「表看着没坏、但系统可能卡着」的
         检查在非交易日同样有意义（唤醒积压 / 长事务 / 后台任务报错都没有交易日历概念）。
         """
-        self._jobs.append(Job(name, at, run, trading_day_only=trading_day_only))
+        self._jobs.append(
+            Job(
+                name,
+                at,
+                run,
+                trading_day_only=trading_day_only,
+                daily_retry_backoff=(
+                    tuple(daily_retry_backoff)
+                    if daily_retry_backoff is not None
+                    else None
+                ),
+            )
+        )
 
     # -- 生命周期 ---------------------------------------------------------
 
@@ -795,6 +826,30 @@ class DataScheduler:
             name, moment
         )
 
+    def _daily_retry_on(self, name: str, day: date) -> list[datetime]:
+        """该日任务当天（按调度 `day`，不是墙钟）的尝试时刻（预算与退避只数当天）。
+
+        参数是 `day` 而非「now」：tick/测试注入的 `moment` 可以与进程时钟不同——
+        用墙钟过滤会把补跑记账全滤掉，退避与上限形同不存在。
+        """
+        return [
+            at
+            for at in self._daily_retries.get(name, ())
+            if at.astimezone(CN_TZ).date() == day
+        ]
+
+    def _daily_retry_can(self, job: Job, moment: datetime) -> bool:
+        """当日重试预算 gate（A2 评审 P3-i，照 `_weekly_can_retry` 同形）：
+        今天尝试次数没到上限，且距最近一次尝试已过该档退避。"""
+        todays = self._daily_retry_on(job.name, moment.astimezone(CN_TZ).date())
+        if len(todays) >= DAILY_RETRY_MAX_ATTEMPTS_PER_DAY:
+            return False
+        if not todays:
+            return True
+        return (moment - max(todays)).total_seconds() >= daily_retry_backoff(
+            len(todays), job.daily_retry_backoff or ()
+        )
+
     async def _loop(self) -> None:
         while not self._stop.is_set():
             try:
@@ -839,6 +894,12 @@ class DataScheduler:
                     continue
                 if not self._weekly_can_retry(job.name, moment):
                     continue
+            if job.daily_retry_backoff is not None and not self._daily_retry_can(
+                job, moment
+            ):
+                # 当日重试预算：退避未到或次数用完，本轮不排（`_run` 里已把「本轮没干完」
+                # 记进健康与日志；预算用完时另有当日一次的 warning）。
+                continue
             if not self._window_due(job, day, time_of_day):
                 continue
             if job.name in self._running:  # 窗口冷却不 await，这里只是防御
@@ -848,6 +909,9 @@ class DataScheduler:
                 # 手动 `run_now` 也记同一本账（见 `run_now`），重启后 `attempt_times_since`
                 # 不按 trigger 过滤——三处口径一致，退避与每日上限才不会被绕过。
                 self._weekly_failures.setdefault(job.name, []).append(moment)
+            if job.daily_retry_backoff is not None:
+                # 与 weekly 同口径：启动即记账，手动与自动共用同一本账。
+                self._daily_retries.setdefault(job.name, []).append(moment)
             self._running.add(job.name)
             asyncio.create_task(
                 self._run(job, day, started_at=moment), name=f"market-job:{job.name}"
@@ -940,8 +1004,27 @@ class DataScheduler:
                 logger.info(
                     "周更任务本轮未完成，按退避在本周内重试 %s：%s", job.name, fact
                 )
+            if (
+                incomplete
+                and job.daily_retry_backoff is not None
+                and len(self._daily_retry_on(job.name, day))
+                >= DAILY_RETRY_MAX_ATTEMPTS_PER_DAY
+                and (job.name, day) not in self._daily_retry_capped_warned
+            ):
+                # 预算用完必须留可见记录（评审 P3-i）：剩余失败场当天不会再被重试，
+                # 调度页/日志里不能装作什么都没发生。每天只警告一次。
+                self._daily_retry_capped_warned.add((job.name, day))
+                remaining = fact.get("failed") if isinstance(fact, dict) else None
+                tail = f"，本轮仍有 {len(remaining)} 场未收口" if isinstance(remaining, list) else ""
+                logger.warning(
+                    "日任务当日重试预算已用完，当天不再续排：%s（上限 %d 次）%s",
+                    job.name,
+                    DAILY_RETRY_MAX_ATTEMPTS_PER_DAY,
+                    tail,
+                )
             if incomplete:
-                # 没跑完就不记 done：下一 tick（20s 后）从断点接着补。
+                # 没跑完就不记 done：下一 tick（20s 后）从断点接着补。启用当日重试预算的
+                # 任务（A2 P3-i）除外——续排由 `_daily_retry_can` 按阶梯放行，见 tick。
                 # 预算型任务（日线回补）靠这条把「一次 15 分钟」变成「一轮接一轮直到补齐」，
                 # 否则 `_done` 一天只放行一次，超出预算的票当天永远补不上。
                 logger.info("采集本轮未跑完，下一轮继续 %s：%s", job.name, fact)
@@ -985,7 +1068,9 @@ class DataScheduler:
             )
         if name in self._running:
             raise Conflict(
-                f"任务 {name} 正在运行中，请稍后", detail={"name": name}
+                f"任务 {name} 正在运行中，请稍后",
+                code="system.task_running",
+                detail={"name": name},
             )
         self._running.add(name)
         try:
@@ -1003,6 +1088,7 @@ class DataScheduler:
                             raise Conflict(
                                 f"无法从执行历史确认 {name} 今天的尝试次数，"
                                 "WEEKLY_MANUAL_BYPASS_CAP=false 时拒绝手动触发",
+                                code="system.weekly_history_unavailable",
                                 detail={"name": name, "reason": "weekly_history_unavailable"},
                             )
                         if (
@@ -1013,9 +1099,68 @@ class DataScheduler:
                                 f"任务 {name} 今天已尝试 {WEEKLY_MAX_ATTEMPTS_PER_DAY} 次"
                                 f"（上限 {WEEKLY_MAX_ATTEMPTS_PER_DAY}），"
                                 "WEEKLY_MANUAL_BYPASS_CAP=false 时拒绝手动触发",
+                                code="system.weekly_daily_cap",
                                 detail={"name": name, "reason": "weekly_daily_cap"},
                             )
                     self._weekly_failures.setdefault(name, []).append(started_at)
+                if job.daily_retry_backoff is not None:
+                    # 补单 P2：手动触发走与 tick 相同的当日预算 gate。评审指到旧形态
+                    # 只 `_daily_retries.append` 记账、从不拒绝——后台「数据接口」页反复
+                    # 点立即采集就能无上限触发全量扫描（对收盘作业还会绕过时点闸门之外
+                    # 的一切节流）。两种候选里选「共用预算」而非「人工 bypass+标注」：
+                    # 风险本身就是无限重触发，bypass 只是把无限改成有记录；人工确要
+                    # 重跑，最短只等多一档冷却（首档 2m），代价远小于账务风暴。
+                    # 被拒时抛 Conflict（409），detail.reason 区分冷却/上限——与 weekly
+                    # bypass=false 的返回形态同构；被拒不记尝试（与 tick「只在真正启动时
+                    # 记一次尝试」同口径）。
+                    if not self._daily_retry_can(job, started_at):
+                        todays = self._daily_retry_on(name, started_at.date())
+                        capped = len(todays) >= DAILY_RETRY_MAX_ATTEMPTS_PER_DAY
+                        if capped:
+                            # 封顶按自然日计（`_daily_retry_on` 按 CN 日期过滤）：等完
+                            # 末档退避也不会放行，须跨日重置——报档位秒数会误导无谓重试。
+                            next_reset = datetime.combine(
+                                started_at.date() + timedelta(days=1),
+                                time(0, 0),
+                                tzinfo=CN_TZ,
+                            )
+                            retry_after = max(
+                                1, math.ceil((next_reset - started_at).total_seconds())
+                            )
+                        else:
+                            # 冷却中：建议等待 = 下一档退避。与 message 同源，只算一遍。
+                            retry_after = int(
+                                daily_retry_backoff(
+                                    len(todays), job.daily_retry_backoff or ()
+                                )
+                            )
+                        raise Conflict(
+                            (
+                                f"任务 {name} 今天已尝试 {len(todays)} 次"
+                                f"（上限 {DAILY_RETRY_MAX_ATTEMPTS_PER_DAY}），"
+                                f"约 {retry_after}s 后当日预算按自然日重置，拒绝手动触发"
+                            )
+                            if capped
+                            else (
+                                f"任务 {name} 处于当日重试冷却"
+                                f"（距上次尝试需 ≥{retry_after}s），请稍后再手动触发"
+                            ),
+                            code=(
+                                "system.daily_retry_cap"
+                                if capped
+                                else "system.daily_retry_backoff"
+                            ),
+                            detail={
+                                "name": name,
+                                "reason": (
+                                    "daily_retry_cap" if capped else "daily_retry_backoff"
+                                ),
+                                "attempts_today": len(todays),
+                                "retry_after_seconds": retry_after,
+                            },
+                        )
+                    # 真正开跑才记账（与 tick 同一口径，见其注释）。
+                    self._daily_retries.setdefault(name, []).append(started_at)
                 return await self._run(
                     job, started_at.date(), trigger=TRIGGER_MANUAL, started_at=started_at
                 )

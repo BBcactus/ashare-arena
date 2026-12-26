@@ -42,6 +42,7 @@ from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.core.config import settings
 from app.shared.infra.db import session_scope
 from app.shared.kernel.time import now_cn, trade_date_of
+from tests.calendar_fixtures import close_round_gate
 
 LOOP_SCOPE = "session"
 pytestmark = pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
@@ -412,7 +413,7 @@ async def _run_close(contest_id: int) -> dict:
     async with session_scope() as session:
         return await ContestSessionClose(
             SqlContestRepository(session), SqlAgentDirectory(), _trading()
-        ).execute()
+        ).execute(**close_round_gate())
 
 
 # ---------------------------------------------------- 1. 盘前首日：无基线
