@@ -2,7 +2,7 @@
 
 机制（第 10 轮按源码复核）：`SqlTaskRunRecorder.started()` 在 `async with self._scope()` 内
 显式 `await session.commit()` 后走 `return int(row.id)`；而 `session_scope`
-（`app/shared/infra/db.py:78-87`）在 `yield` 之后**还要** `await session.commit()`，
+（`app/shared/infra/db.py`）在 `yield` 之后**还要** `await session.commit()`，
 `except` 只接 `Exception`。取消落在这个收尾 commit（或 close）await 上时：行已提交、
 `CancelledError` 不被 recorder 的 `except Exception` 接住、`return` 交不出 id →
 台账留一条悬挂 running 行，要等启动/周期 `abandon_running` 才收（进程存活时最长
@@ -14,7 +14,7 @@ best-effort 收成 error 终态；取消语义原样继续传播；收口写自�
 `abandon_running` 兜底（端口契约同步写进 `TaskRunWriterPort.started` docstring）。
 
 用例（十二轮 G12-1 补齐窗口判别力；全部**真 PG + 真 `SqlTaskRunRecorder`**）：
-① 取消落在收尾 await（`task.cancel()` 武装后落在真实悬挂 await 上，等价 db.py:84
+① 取消落在收尾 await（`task.cancel()` 武装后落在真实悬挂 await 上，等价 `session_scope`
    被取消）→ 当场收成 error；② 真 matcher 全链路：取消照传、`_running` 已清、台账
    无悬挂（仓储壳里 `raise AssertionError`——该用例 started() 必须先炸，走到仓储即
    失败）；③ `__aexit__` 收尾**路径**抛普通异常——异常经 `__aexit__` 打进生成器
@@ -24,7 +24,7 @@ best-effort 收成 error 终态；取消语义原样继续传播；收口写自�
    第 2 次=收尾 commit 抛普通异常），这才是 ③ 原宣称的窗口，十二轮补真；
    ⑤ 收口写（`_close_started_orphan` 的显式 `await session.commit()`）自身失败 → 按端口契约：
    行暂留 running + 记「收口失败」日志，最终 `abandon_running` 收掉；
-   ⑥ 变体 scope 收尾**不** commit（等价 db.py:84 兜底不可依赖）→ `_close_started_orphan`
+   ⑥ 变体 scope 收尾**不** commit（等价 `session_scope` 收尾 commit 兜底不可依赖）→ `_close_started_orphan`
    的显式 commit 是收口落库的唯一路径，注释掉该行 ⑥ 必红（那句 commit 的可证伪性）。
 无库环境 skip 仅允许发生在首探 `SELECT` 失败时（十二轮 G12-4：真写入回归成
 `SQLAlchemyError` 要记 fail，不许吞成 skip）。
@@ -89,7 +89,7 @@ async def _db_session():
 
 @asynccontextmanager
 async def _scope_like_session_scope():
-    """与 `app.shared.infra.db.session_scope`（db.py:78-87）同形：yield 之后再 commit。
+    """与 `app.shared.infra.db.session_scope` 同形：yield 之后再 commit。
 
     那个收尾 commit/close await 就是 A10-P2 取消的真实落点；全局 `session_scope`
     走进程级 engine，真库用例按本模块 engine 复制同形。
@@ -139,7 +139,7 @@ def _raise_at_first_exit(exc_factory):
     """首次「body 成功 → 收尾」把普通异常打进同形 scope 生成器的 **yield 点**。
 
     `cm.__aexit__(etype, exc, tb)` 让异常在生成器 yield 点注入，经
-    `except Exception: rollback; raise`（db.py:85-87 同形分支）传播——到 started()
+    `except Exception: rollback; raise`（`session_scope` 同形的 rollback 分支）传播——到 started()
     的**穿透形态**与收尾 commit 抛错一致，但**收尾 commit 本身没有执行**。
     「收尾 commit 自身失败」窗口由 `_scope_with_commit_fail_after` 定点注入覆盖
     （十二轮 G12-1）。只武装一次。
@@ -174,7 +174,7 @@ class _CommitGateSession:
 
     其余方法（add/execute/rollback/…）经 `__getattr__` 原样转发真 session，
     不碰 SQLAlchemy 内部；用来把注入点钉在「第 N 次 commit 调用」上——
-    started() 场景里第 1 次 = 显式 commit、第 2 次 = `db.py:84` 同形的收尾 commit。
+    started() 场景里第 1 次 = 显式 commit、第 2 次 = `session_scope` 同形的收尾 commit。
     """
 
     def __init__(self, session: Any, allowed: int, label: str) -> None:
@@ -214,7 +214,7 @@ def _scope_with_commit_fail_after(allowed: int, label: str):
 async def _scope_without_exit_commit():
     """变体 scope（G12-1 诉求 2）：收尾只 close/rollback、**不** commit。
 
-    等价「db.py:84 的兜底 commit 不可依赖」——recorder 里的显式 commit 成为该
+    等价「`session_scope` 的收尾 commit 兜底不可依赖」——recorder 里的显式 commit 成为该
     session 唯一落库路径，注释掉 `_close_started_orphan` 里那句显式 commit，收口用例必红。
     """
     async with _maker()() as session:
@@ -364,7 +364,7 @@ def test_started_aexit_path_error_after_row_persisted_closes_row() -> None:
 
 def test_started_exit_commit_itself_fails_after_row_persisted_closes_row() -> None:
     """窗口④（十二轮 G12-1 补真）：**收尾 commit 自身**失败——同 session 第 1 次
-    commit（插入后显式）成功放行、第 2 次（db.py:84 同形收尾）抛普通异常。
+    commit（插入后显式）成功放行、第 2 次（`session_scope` 同形收尾 commit）抛普通异常。
 
     这是窗口③用例十轮起宣称却从未真正测到的形态：行已在前一个 commit 落库、
     句柄交不出，started() 返回 None 且当场收口，不留悬挂给 2h 兜底。
@@ -426,7 +426,7 @@ def test_close_commit_failure_defers_to_abandon_running(caplog) -> None:
 
 def test_close_without_exit_commit_persists_via_explicit_commit() -> None:
     """窗口⑥（十二轮 G12-1 诉求 2，收口显式 commit 的判别力）：变体 scope 收尾**不** commit
-    （等价 db.py:84 兜底不可依赖）——收口只能靠 `_close_started_orphan` 的显式
+    （等价 `session_scope` 的收尾 commit 兜底不可依赖）——收口只能靠 `_close_started_orphan` 的显式
     commit。注释掉那句显式 commit 本用例必红：更新停在未提交事务里，session 关闭即回滚，
     行留 running。
     """
