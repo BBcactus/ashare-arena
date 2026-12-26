@@ -497,9 +497,10 @@ async def test_run_once_started_failure_does_not_wedge_matcher() -> None:
 
     红（4ee808ab）：`self._running = True` 之后、`try:` 之前有 `await
     self._history.started(...)`，抛错走不到 `finally`，之后每一轮都被自己挡成
-    Conflict(`system.matcher_running`)——「永久 409」。started() 失败拿不到
-    run_id，按 recorder 实现（失败即回滚、id 只在 commit 后可见）没有行需要
-    收口，台账也不得出现 `finished(None)` 空转。
+    Conflict(`system.matcher_running`)——「永久 409」。本 fake 的 started() 失败
+    不落库、交不出 run_id，台账不得出现 `finished(None)` 空转；真 recorder「行已
+    提交、句柄被取消」的窗口与就地收口见 `test_task_run_started_cancel_db.py`
+    （十轮 A10-P2）。
     """
     history = _StartedRaisesHistory()
     matcher = _lifecycle_matcher(history)
@@ -527,7 +528,7 @@ async def test_run_once_cancelled_at_started_does_not_wedge_matcher() -> None:
     with pytest.raises(asyncio.CancelledError):
         await task
     assert matcher._health["state"] == "error"
-    assert history.finished_calls == []  # 无 run_id，无行可收，也不空转
+    assert history.finished_calls == []  # fake 未插行：无 run_id，也不空转
     summary = await matcher.run_once(now=_AFTER_HOURS)
     assert summary.scanned == 0
 

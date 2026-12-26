@@ -358,9 +358,10 @@ class OrderMatcher:
             # 被取消（优雅停机、后台手动执行断连）都到不了 `finally`，`_running`
             # 永久停在 True、`_health` 僵尸在 running，此后每轮都被自己挡成
             # 永久 409 `system.matcher_running`。口径对齐调度器 `_run` 的
-            # CancelledError 分支：当场收口、取消继续传播。started() 被取消时
-            # 拿不到 run_id——recorder 的失败事务已回滚，本就没有行要收；
-            # 收口自身再被取消则由调度器启动/周期 `abandon_running` 兜底。
+            # CancelledError 分支：当场收口、取消继续传播。started() 若已把行
+            # 提交、却在收尾 await 被取消而交不出 run_id，recorder 按契约自收
+            # 该行（`TaskRunWriterPort.started`，十轮 A10-P2）；收口写自身
+            # 失败/再被取消则由调度器启动/周期 `abandon_running` 兜底。
             self._finish_health(
                 ok=False, error="CancelledError: 任务被取消（进程重启或关闭）", started=started
             )

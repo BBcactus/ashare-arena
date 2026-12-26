@@ -4,7 +4,9 @@
 `task_run` 写「这一轮跑了什么」，两边都依赖它，但它不属于任何一方的业务规则。
 任务清单、暂停语义、下一次执行时间仍归 `app.system.domain.task`。
 
-`TaskRunWriterPort` 的实现方必须自己吞掉写库异常（历史写失败不能拖垮任务本身）。
+`TaskRunWriterPort` 的实现方必须自己吞掉写库异常（历史写失败不能拖垮任务本身），
+但**不得吞 `CancelledError`**——「行已提交、句柄未交出去」就被取消的窗口按
+`started` 的契约就地收口后再传播取消（A10-P2）。
 """
 from __future__ import annotations
 
@@ -30,7 +32,15 @@ class TaskRunWriterPort(Protocol):
 
     async def started(
         self, task_name: str, *, trigger: str, started_at: datetime
-    ) -> int | None: ...
+    ) -> int | None:
+        """记一条 `running` 行，返回 run_id（None = 调用方拿不到句柄，按「无行可收」处理）。
+
+        实现方契约（A10-P2）：若行已提交、句柄却因取消/异常交不出，实现必须把
+        该行当场收成终态（best-effort；收口写自身失败就记日志，最终由
+        `abandon_running` 兜底），不得让台账悬着 running 行；`CancelledError`
+        收口后继续传播，不许吞。
+        """
+        ...
 
     async def finished(
         self,

@@ -1783,7 +1783,7 @@ async def _money_route_rolls_back_when_audit_write_fails(
                         {"c": contest_id, "a": str(joiner.agent_id)},
                     )
                 ).scalar()
-            assert row is None, "审计失败后不得留下报名行" 
+            assert row is None, "审计失败后不得留下报名行"
             _st, pool = await _contest_status_and_pool(contest_id)
             assert pool == Decimal("0.00"), "审计失败后报名费不得进池"
         else:
