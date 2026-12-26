@@ -1789,26 +1789,38 @@ class EastmoneyAdapter:
             # 第 7 轮评审 P2：段内旧写法还做了 `.strip()`，把 `"A"` 与 `" A "` 折叠
             # 成同段——而 `parse_dragon_tiger` 对 name/reason 用 `str(... or "")`、
             # **不**去空白，两条输出行并不等价，「指纹相同=输出不可分辨」被打破，
-            # tie 又退回输入序。现段值原样参与指纹（仅 `str()` 化），任一业务列的
+            # tie 又退回输入序。段值自此原样参与指纹（仅 `str()` 化），任一业务列的
             # 字符串形态不同（含首尾空白）→ 键不同；None 与空串的折叠**保留**，与
             # parse 侧 `or ""` 的归一严格一致（两者输出同样不可分辨），有意口径见
             # docs/roadmap.md 三·六 11⑤(b)。
-            candidate_id = tid or "#dt:" + "".join(
-                f"{len(seg)}:{seg}"
-                for seg in (
-                    str(row.get(key) if row.get(key) is not None else "")
-                    for key in (
-                        "SECURITY_CODE",
-                        "SECURITY_NAME_ABBR",
-                        "EXPLANATION",
-                        "BILLBOARD_NET_AMT",
-                        "BILLBOARD_BUY_AMT",
-                        "BILLBOARD_SELL_AMT",
-                        "CLOSE_PRICE",
-                        "CHANGE_RATE",
-                    )
-                )
-            )
+            # 第 9 轮评审 P2：仅 `str()` 化仍满足不了该不变量——bool 与其字符串形态
+            # `str()` 相同而解析不同：`_num` 视 bool 为 int（`True`→净额 1.0），字符串
+            # `"True"` 解析失败归 0；`str(False or "")==""` 而 `"False"` 保留原形，name
+            # 可分辨。同键下 `next(cid == chosen)` 取组内首行，选择随输入序翻转。现每段
+            # 带类型标签：`b`=bool、`s`=其余（None 折进 `s` 空段，11⑤(b) 口径不变），
+            # 段编码 `标签+长度:值`。恢复单向不变量：上游 JSON 值域（str/num/bool/null/
+            # 容器）内指纹相同 ⇒ 这 8 列解析输出全等 ⇒ 选中不可分辨；解析可分辨 ⇒ 键
+            # 必不同。数值↔同形字符串（`1` vs `"1"`）仍折叠——str 与解析输出同值，一致。
+            parts: list[str] = []
+            for key in (
+                "SECURITY_CODE",
+                "SECURITY_NAME_ABBR",
+                "EXPLANATION",
+                "BILLBOARD_NET_AMT",
+                "BILLBOARD_BUY_AMT",
+                "BILLBOARD_SELL_AMT",
+                "CLOSE_PRICE",
+                "CHANGE_RATE",
+            ):
+                val = row.get(key)
+                if val is None:
+                    kind, seg = "s", ""
+                elif isinstance(val, bool):  # 必须先于数值判断：bool 是 int 子类
+                    kind, seg = "b", str(val)
+                else:
+                    kind, seg = "s", str(val)
+                parts.append(f"{kind}{len(seg)}:{seg}")
+            candidate_id = tid or "#dt:" + "".join(parts)
             merged.setdefault(item.code, []).append((candidate_id, item))
         # 补单#4：同票多榜记录折叠走共享选择器（|净额| 降序 + 候选键升序），
         # 不再「严格 abs > 后到者赢」——等绝对净额时旧写法取决于上游返回序。

@@ -12,6 +12,13 @@ code_anchor: []
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
 
+### ✅ 已落地：C 路线第 9 轮修复——兜底指纹每段带类型标签，堵 `str()` 跨类型折叠（PR #472 第 9 轮，2026-12-26）
+
+- **P2 兜底指纹按 `str()` 折叠不同 Python 类型（`eastmoney._fetch_dragon_tiger`）**：第 7 轮编码只做 `str()` 归一，`True` 与 `"True"` 同段同键，但解析可分辨——`_num` 视 bool 为 int（`True`→净额 Decimal('1.0')），`"True"` 解析失败→0；name 侧 `str(False or "")==""` 而 `"False"` 保留原形。同键下 `next(cid == chosen)` 取组内首行，注释宣称的「指纹相同=选中不可分辨」「任一业务列的字符串形态不同→键不同」在混型输入下不成立（评审实测 KEY_EQUAL=True / OUTPUT_EQUAL=False）。修，选**(甲) 收口键**而非(乙) 收窄断言：上游这 8 列的真实值域本机无法核（roadmap 三·六 11⑤(a) 登记「未对真上游核实」），(乙) 要给的「值域就是上游可能给的形状」拿不出可核依据，而 bool 别名在 JSON 值域（`true`/`false`）内结构性可达——「现实中不会出现」不是依据。现每段带类型标签 `b`=bool、`s`=其余（None 折进 `s` 空段，与 `""` 同键的**有意折叠不变**，roadmap 三·六 11⑤(b)），段编码 `标签+长度:值`；恢复单向不变量「上游 JSON 值域内指纹相同⇒8 列解析输出全等、解析可分辨⇒键必不同」（数值↔同形字符串如 `1`/`"1"` str 与解析同值，折叠一致）。用例 `test_dragon_tiger_fallback_key_type_aliases_do_not_collide`：净额段 `True`/`"True"` 两输入序恒选 Decimal('1.0') 行、name 段 `False`/`"False"` 等 |净额| tie 两序一致；未修树注入形态即红（实测 `[Decimal('1.0'), Decimal('0')]` 两序互反）。既有三条折叠用例（空白别名、裸冒号边界、全缺列/None↔空串）不动断言全绿，其注释「实测两行键」四处按新编码重算更新；实现注释追加第 9 轮段并把第 7 轮句里的「现」字改为历史式。
+- **键形态变化的一次性迁移后果核**：`#dt:` 键只活在 `_fetch_dragon_tiger` 进程内折叠——全仓 `git grep "#dt:"` 命中仅编码处一行与本文件测试注释，不落 `market_data_gap`（缺口行 code 恒 `partial`/`''`、键为 `(trade_date, data_point, code, source)`，与指纹无关）、不落 `lhb_record`/`lhb_seat`（`trade_id` 取真 `TRADE_ID`，兜底键不入库）。故键形态变化**无一次性数据迁移**：`gap_recorder` 的 attempts 累加、缺口列表/评分侧「已发布」判据的页面可见性均不受影响，不存在「旧 open 行按新键不再匹配→先 resolve 再开新行」的路径；`select_primary_trade_id` 消费的是当次 fetch 的候选集，跨版本不混存。
+- **验证**：容器 `ruff check app tests` rc=0；alembic 单头 `20261316_strategy_execution`（本片零迁移，`git diff` 不含 `backend/alembic/**`）；分层 0 新增/4 存量；`test_lhb_pagination.py` 17 passed（+1 为本轮新用例）、`test_lhb_partial_gap_db.py` 带 `ARENA_DISPOSABLE_TEST_DB=1` 8 passed / 不带 8 skipped；九套件 168 passed（较第 8 轮 167 +1，即新增用例）；`check_docs.py` 0/0；`check_changelog_monotonic` 段数只增不减；`git diff --check 4d350dd8b0..HEAD` 干净；红→绿注入对照见 PR #472 第 9 轮小节。
+
+
 ### ✅ 已落地：C 路线第 8 轮修复——测试注释时态、changelog 历史句勘误、清理收窄与一次性库护栏（PR #472 第 8 轮，2026-12-26）
 
 - **C8-P3-1 过时红态措辞校正（`backend/tests/test_lhb_partial_gap_db.py`）**：同键合并用例的 docstring 写着裸「当前实现下本用例红（两行 `[("", 1), ("eastmoney", 1)]`…）」——该形态是第 6 轮实现，本头已修、用例为绿，「当前」失实；改为「第 6 轮实现下本用例红…，第 7 轮同键修复后绿」，缓存 pin 的「当前（第 6 轮）实现下」同步去掉「当前」二字。只动注释文本，断言不变。改后全文件 `grep -n 红` 逐处复核：其余红句均带条件式（「摘掉/注入/退回…时本用例红」）或轮次限定，无第二处裸「当前实现…红」。
