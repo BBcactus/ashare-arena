@@ -28,13 +28,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.shared.infra.db import session_scope
 from app.shared.kernel.trading_rules import Side
+from app.trading.application.matching import OrderMatcher
+from app.trading.application.orders import cancel_order_locked
 from app.trading.application.protection import cancel_account_protections
 from app.trading.application.trigger_engine import (
     FIRE_CLAIM_TIMEOUT_SECONDS,
     TriggerEngine,
     TriggerRunSummary,
 )
-from app.trading.domain.models import Order, OrderStatus
+from app.trading.domain.matching import plan_fills
+from app.trading.domain.models import MatchSummary, Order, OrderStatus
 from app.trading.domain.trigger import (
     OcoRole,
     OrderTrigger,
@@ -1016,4 +1019,322 @@ async def test_fire_normal_committed_child_writes_back_despite_advisory_busy() -
         for repo in repos:
             if repo.holder_task is not None:
                 await asyncio.wait_for(repo.holder_task, timeout=10)
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+class _LookupBarrierRepo(SqlTradingRepository):
+    """第 9 轮 G9-1 探针：冻结对方会话在「反查完毕、提交之前」。
+
+    `get_trigger_by_child_order` 反查发生在腿的 `child_order_id` 尚未回写落库
+    的窗口内——只能查到 None，保护联动（`on_child_fill` / `on_child_terminal`）
+    整条跳过。信号发出后等主流程 `_fire` 的回写事务提交完再返回，让对方的
+    终态提交恰好落在我们的回写窗口之后，复现真实交错而不是串行假象。
+    """
+
+    def __init__(
+        self,
+        session: AsyncSession,
+        *,
+        looked: asyncio.Event,
+        proceed: asyncio.Event,
+    ) -> None:
+        super().__init__(session)
+        self._looked = looked
+        self._proceed = proceed
+        self._signalled = False
+
+    async def get_trigger_by_child_order(self, child_order_id: int):
+        found = await super().get_trigger_by_child_order(child_order_id)
+        if not self._signalled:
+            self._signalled = True
+            assert found is None, "反查窗口未成立：腿已回写 child_order_id"
+            self._looked.set()
+            await asyncio.wait_for(self._proceed.wait(), timeout=10)
+        return found
+
+
+class _ChildTerminalRaceRepo(SqlTradingRepository):
+    """子单提交完成的瞬间起「对方会话终结子单」任务，并等它撞进反查窗口。
+
+    钩子只挂第一次 commit（即 `place_order` 的子单提交）：此后事务级 advisory
+    已随提交释放，对方会话拿得到锁；主流程随后继续回写区，被 `_LookupBarrierRepo`
+    卡在反查点——精确落在「对方反查完毕、提交之前」。
+    """
+
+    def __init__(
+        self,
+        session: AsyncSession,
+        *,
+        trigger_id: int,
+        other,
+        looked: asyncio.Event,
+        proceed: asyncio.Event,
+    ) -> None:
+        super().__init__(session)
+        self._trigger_id = trigger_id
+        self._other = other
+        self._looked = looked
+        self._proceed = proceed
+        self._armed = True
+        self.task: asyncio.Task | None = None
+
+    async def commit(self):
+        await super().commit()
+        if self._armed:
+            self._armed = False
+            child_order_id = (
+                await self.session.execute(
+                    text(
+                        "select id from oms_order where parent_trigger_id = :tid"
+                    ),
+                    {"tid": self._trigger_id},
+                )
+            ).scalar_one()
+            self.task = asyncio.create_task(
+                self._other(child_order_id, self._looked, self._proceed)
+            )
+            await asyncio.wait_for(self._looked.wait(), timeout=10)
+
+
+def _child_terminal_race_engine(
+    trigger_id: int,
+    *,
+    other,
+    looked: asyncio.Event,
+    proceed: asyncio.Event,
+) -> tuple[TriggerEngine, list[_ChildTerminalRaceRepo]]:
+    created: list[_ChildTerminalRaceRepo] = []
+
+    @asynccontextmanager
+    async def scope():
+        async with session_scope() as session:
+            repo = _ChildTerminalRaceRepo(
+                session,
+                trigger_id=trigger_id,
+                other=other,
+                looked=looked,
+                proceed=proceed,
+            )
+            created.append(repo)
+            yield repo
+
+    return (
+        TriggerEngine(scope, FakeMarket(_quote(), _book()), _settings()),
+        created,
+    )
+
+
+async def test_child_fill_in_writeback_window_is_reconciled_by_recover() -> None:
+    """第 9 轮 G9-1（甲）：另一会话在我们回写前完成全成交，腿必须由 `_recover` 收口。
+
+    基线缺陷：`_fire` 正常回写的事实取 `place_order` 的入队快照（fact 恒
+    submitted），期间不重读子单实况；状态+令牌守卫只挡「迟到回写覆盖已推进
+    的腿」，挡不住反方向——对方（matcher 独立事务的 `settle_fills`）在
+    「child_order_id 未回写」窗口内反查拿不到腿，`on_child_fill` 整条跳过，
+    我们随后把腿写成 `child_live` 挂在已成交的子单上；`_recover` 只扫
+    `[firing]`，错配成为稳态（预留不清、腿永远停在 child_live）。
+
+    修复后：`_recover` 末尾对 `[child_live]` 做对账扫描（先账户 advisory 再
+    行锁，与 `_recover_one` 同序），子单已成交 → 本腿落 `filled`、预留清零、
+    保留子单引用（`on_child_terminal` 成交口径），与无竞争路径同一稳态。
+    变异守卫（先红）：删掉对账扫描 → 本腿停在 child_live，断言
+    `'child_live' == 'filled'` 红。
+    """
+    principal_id = OWNER_PRINCIPAL_ID
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    await _seed_position(account_id, qty=100)
+    stop_id, profit_id = await _seed_oco(account_id)
+
+    looked = asyncio.Event()
+    proceed = asyncio.Event()
+    repos: list[_ChildTerminalRaceRepo] = []
+    try:
+        engine = _plain_engine()
+        async with session_scope() as session:
+            stop = await SqlTradingRepository(session).get_trigger(stop_id)
+        claimed = await engine._claim(stop, _quote(), NOW)
+        assert claimed is not None
+        assert (await _trigger_state(profit_id))[0] == "paused"
+
+        async def other_fill(child_order_id: int, lk: asyncio.Event, pr: asyncio.Event):
+            async with session_scope() as session:
+                repo = _LookupBarrierRepo(session, looked=lk, proceed=pr)
+                assert await repo.try_lock_account(account_id)
+                order = await repo.get_order_for_update(child_order_id)
+                assert order is not None
+                account = await repo.get_account(account_id, for_update=True)
+                assert account is not None
+                position = await repo.get_position(account_id, CODE, for_update=True)
+                assert position is not None
+                plan = plan_fills(
+                    side=Side.SELL,
+                    limit_price=order.price,
+                    remaining_qty=order.remaining_qty,
+                    book=_book(),
+                )
+                assert plan.fills
+                await OrderMatcher.settle_fills(
+                    repo=repo,
+                    order=order,
+                    account=account,
+                    position=position,
+                    plan=plan,
+                    quote=_quote(),
+                    now=NOW,
+                    summary=MatchSummary(),
+                    protection_enabled=True,
+                    match_type="continuous",
+                )
+                await repo.commit()
+
+        race_engine, repos = _child_terminal_race_engine(
+            stop_id, other=other_fill, looked=looked, proceed=proceed
+        )
+        summary = TriggerRunSummary()
+        await race_engine._fire(claimed, Decimal("9.00"), NOW, summary)
+        proceed.set()
+        for repo in repos:
+            if repo.task is not None:
+                await asyncio.wait_for(repo.task, timeout=10)
+
+        # 前提（基线缺陷形态本身）：回写按入队快照落了 child_live，子单已终态。
+        status, _retry, child_ref, _seq = await _trigger_state(stop_id)
+        assert status == "child_live", status
+        assert child_ref is not None
+        async with session_scope() as session:
+            child = await SqlTradingRepository(session).get_order(child_ref)
+        assert child is not None and child.status is OrderStatus.FILLED, (
+            "注入前提未成立：子单未在全成交路径落终态"
+        )
+
+        recover_summary = TriggerRunSummary()
+        async with session_scope() as session:
+            await engine._recover(
+                SqlTradingRepository(session), NOW, recover_summary
+            )
+
+        status2, retry2, child_ref2, _seq2 = await _trigger_state(stop_id)
+        assert status2 == "filled", (
+            f"子单已全成交后腿仍挂在 {status2}：_recover 收不了 child_live 错配"
+            "（基线在此红）"
+        )
+        assert retry2 == 0
+        assert child_ref2 == child_ref, "filled 收口保留子单引用（on_child_terminal 口径）"
+        assert recover_summary.recovered == 1, recover_summary.as_dict()
+        assert recover_summary.blocked == 0, recover_summary.as_dict()
+        async with session_scope() as session:
+            reserved = (
+                await session.execute(
+                    text(
+                        "select reserved_qty from oms_order_trigger where id = :tid"
+                    ),
+                    {"tid": stop_id},
+                )
+            ).scalar_one()
+        assert reserved == 0, "成交收口必须清零组预留"
+    finally:
+        proceed.set()
+        for repo in repos:
+            if repo.task is not None:
+                await asyncio.gather(repo.task, return_exceptions=True)
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_child_cancel_in_writeback_window_is_reconciled_by_recover() -> None:
+    """第 9 轮 G9-1（乙）：另一会话在我们回写前完成撤单，腿必须由 `_recover` 收口。
+
+    基线缺陷同甲：对方 `cancel_order_locked(protection_enabled=True)` 的反查落在
+    「child_order_id 未回写」窗口内拿不到腿 → `on_child_terminal` 跳过——本腿
+    不回 armed 重试、不清幂等键、`resume_siblings` 不执行，兄弟腿永久停在
+    `paused`；我们随后仍按入队快照把腿写成 `child_live` 挂在已撤子单上。
+
+    修复后：`_recover` 的 child_live 对账扫描按 `on_child_terminal` 既有口径收口
+    ——回 armed、retry_count+1、清 child_order_id/幂等键、兄弟腿 resume 回 armed，
+    与无竞争路径同一稳态。变异守卫（先红）：删掉对账扫描 → 本腿停在 child_live、
+    兄弟腿停在 paused，两条断言均红。
+    """
+    principal_id = OWNER_PRINCIPAL_ID
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    await _seed_position(account_id, qty=100)
+    stop_id, profit_id = await _seed_oco(account_id)
+
+    looked = asyncio.Event()
+    proceed = asyncio.Event()
+    repos: list[_ChildTerminalRaceRepo] = []
+    try:
+        engine = _plain_engine()
+        async with session_scope() as session:
+            stop = await SqlTradingRepository(session).get_trigger(stop_id)
+        claimed = await engine._claim(stop, _quote(), NOW)
+        assert claimed is not None
+        assert (await _trigger_state(profit_id))[0] == "paused"
+
+        async def other_cancel(
+            child_order_id: int, lk: asyncio.Event, pr: asyncio.Event
+        ) -> None:
+            async with session_scope() as session:
+                repo = _LookupBarrierRepo(session, looked=lk, proceed=pr)
+                assert await repo.try_lock_account(account_id)
+                order = await repo.get_order_for_update(child_order_id)
+                assert order is not None
+                account = await repo.get_account(account_id, for_update=True)
+                assert account is not None
+                await cancel_order_locked(
+                    repo,
+                    order,
+                    account,
+                    now=NOW,
+                    protection_enabled=True,
+                )
+                await repo.commit()
+
+        race_engine, repos = _child_terminal_race_engine(
+            stop_id, other=other_cancel, looked=looked, proceed=proceed
+        )
+        summary = TriggerRunSummary()
+        await race_engine._fire(claimed, Decimal("9.00"), NOW, summary)
+        proceed.set()
+        for repo in repos:
+            if repo.task is not None:
+                await asyncio.wait_for(repo.task, timeout=10)
+
+        status, _retry, child_ref, _seq = await _trigger_state(stop_id)
+        assert status == "child_live", status
+        assert child_ref is not None
+        async with session_scope() as session:
+            child = await SqlTradingRepository(session).get_order(child_ref)
+        assert child is not None and child.status is OrderStatus.CANCELLED, (
+            "注入前提未成立：子单未在撤单路径落终态"
+        )
+        # 撤单方反查不到腿：兄弟腿此时仍应停在 paused（基线缺陷形态）。
+        assert (await _trigger_state(profit_id))[0] == "paused", (
+            "反查窗口内 on_child_terminal 被跳过：兄弟腿不该已被 resume"
+        )
+
+        recover_summary = TriggerRunSummary()
+        async with session_scope() as session:
+            await engine._recover(
+                SqlTradingRepository(session), NOW, recover_summary
+            )
+
+        status2, retry2, child_ref2, _seq2 = await _trigger_state(stop_id)
+        assert status2 == "armed", (
+            f"子单已撤后腿仍挂在 {status2}：_recover 收不了 child_live 错配"
+            "（基线在此红）"
+        )
+        assert retry2 == 1, "死子单收口与正常终态一致消耗一次重试"
+        assert child_ref2 is None, "回 armed 必须清 child_order_id（on_child_terminal 口径）"
+        assert await _trigger_key(stop_id) is None, "必须清幂等键，下一轮换新键出新单"
+        assert (await _trigger_state(profit_id))[0] == "armed", (
+            "兄弟腿必须随收口 resume（基线在此红：永远停在 paused）"
+        )
+        assert recover_summary.recovered == 1, recover_summary.as_dict()
+        assert recover_summary.blocked == 0, recover_summary.as_dict()
+    finally:
+        proceed.set()
+        for repo in repos:
+            if repo.task is not None:
+                await asyncio.gather(repo.task, return_exceptions=True)
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)

@@ -576,25 +576,32 @@ class TriggerEngine:
                 return
             order_id = (result.fact or {}).get("id")
             fact_status = (result.fact or {}).get("status")
-            # 取锁口径（A1 第 7 轮 A7-1，订正第 6 轮注释的假陈述：place_order 在
-            # `orders.py` 尾部即 commit，事务级 advisory 随提交释放，正常路径回到
-            # 这里时同样不持锁——「重复获取按引用计数恒真」只对 place_order 尚未
-            # 提交的分支成立）：
+            # 取锁口径（A1 第 7 轮 A7-1；第 9 轮 G9-1 订正前版假陈述——「状态+令牌
+            # 守卫」只兜住一个方向：place_order 在 `orders.py` 尾部即 commit，事务级
+            # advisory 随提交释放，正常路径回到这里时同样不持锁——「重复获取按引用
+            # 计数恒真」只对 place_order 尚未提交的分支成立）：
             # - 幂等重放（result.extra["duplicate"]）：place_order 走取 advisory
-            #   之前的早返回、或 23505 回滚后回读，本事务无锁且无未提交写；下面
-            #   filled/cancelled/expired 分支含跨兄弟腿多行写（`on_child_terminal`
-            #   → `resume_siblings`），必须与认领/拒单回写/恢复同序「先 advisory
-            #   再行锁」，否则和「持 advisory 等本腿行锁」的并发路径成环（第 6 轮
-            #   P2-①）。拿不到锁保持 firing 不动，腿与事件由 `_recover_one` 超时
-            #   收口（崩溃补发同 dedupe 键）。
+            #   之前的早返回、或 23505 回滚后回读，本事务无锁且无未提交写；重放
+            #   统一先取 advisory（下方门），其中 cancelled/expired 分支经
+            #   `on_child_terminal` → `resume_siblings` 可跨兄弟腿写，filled 分支
+            #   只写本腿一行。必须与认领/拒单回写/恢复同序「先 advisory 再行锁」，
+            #   否则和「持 advisory 等本腿行锁」的并发路径成环（第 6 轮 P2-①）。
+            #   拿不到锁保持 firing 不动，腿与事件由 `_recover_one` 超时收口
+            #   （崩溃补发同 dedupe 键）。
             # - 正常新下单（非 duplicate）：子单已随 place_order 的事务提交，fact
             #   恒为 submitted（下单=入队非成交），回写只是本腿单行叶子写 + 事件
             #   insert，不重取 advisory——重取会把「子单已提交、腿待回写」的窗口挂
             #   到账户锁竞争上：锁被占时整轮回写跳过，腿停在 firing、无子单引用也
             #   无触发事件，只能等 `_recover_one` 按 `FIRE_CLAIM_TIMEOUT_SECONDS`
             #   超时补发（第 7 轮评审探针实测 blocked=1、约 30s+ 一个 matcher 周期
-            #   自愈）。matcher 在提交后抢先成交的竞态由下方状态+令牌守卫兜住：
-            #   迟到回写不覆盖已推进的腿；事件 dedupe 键含 fire_seq，不重复唤醒。
+            #   自愈）。回写不重读子单实况：对方（matcher `settle_fills` /
+            #   `cancel_order_locked`）若在「child_order_id 未回写落库」的窗口内把
+            #   子单推进到终态，其 `get_trigger_by_child_order` 反查拿不到腿、保护
+            #   联动整条跳过；状态+令牌守卫挡不住这一方向——本轮认领仍处 firing、
+            #   令牌相符，腿照旧被写成 child_live 挂在已终结的子单上。该错配由
+            #   `_recover` 末尾的 child_live 对账扫描收口（第 9 轮 G9-1），最迟下
+            #   一个恢复周期收敛到与正常联动同一稳态；事件 dedupe 键含 fire_seq，
+            #   不重复唤醒。
             if (result.extra or {}).get("duplicate") and not await _try_lock_with_retry(
                 repo, trigger.account_id
             ):
@@ -731,6 +738,63 @@ class TriggerEngine:
                 continue
             if await self._recover_one(repo, trigger, now, summary):
                 summary.recovered += 1
+        await self._reconcile_live_legs(repo, now, summary)
+
+    async def _reconcile_live_legs(
+        self, repo: TradingRepository, now: datetime, summary: TriggerRunSummary
+    ) -> None:
+        """`[child_live]` 挂着已终态子单的对账扫描（A1 第 9 轮 G9-1）。
+
+        `_fire` 正常回写按 `place_order` 的入队快照落库、不重读子单实况；另一会话
+        若在 `child_order_id` 未回写的窗口内终结子单（成交/撤/废），其反查拿不到腿、
+        保护联动整条跳过，留下「腿 child_live、子单已终态」的稳态错配。这里每恢复
+        周期兜底收口：子单仍在途（open）直接跳过、零写入；已终态按
+        `on_child_terminal` 既有口径流转，与无竞争路径收敛到同一稳态——已成交 →
+        `filled` 且预留清零（保留子单引用）；撤/废且仍有余仓 → 回 `armed` 重试并
+        resume 兄弟腿；无仓或超出重试预算 → `rejected` 并 resume 兄弟腿。
+        对方会话在我们回写前已完整提交的变体（第 8 轮 O-1）同被本扫描覆盖：
+        判定只看扫描时刻的库内状态，与对方提交相对回写的先后无关。
+        """
+        for trigger in await repo.list_triggers_by_status(
+            [TriggerStatus.CHILD_LIVE], limit=50
+        ):
+            if trigger.child_order_id is None:
+                continue
+            child = await repo.get_order(trigger.child_order_id)
+            if child is None or child.status.is_open:
+                continue
+            if await self._reconcile_live_leg(repo, trigger, now, summary):
+                summary.recovered += 1
+
+    async def _reconcile_live_leg(
+        self,
+        repo: TradingRepository,
+        trigger: OrderTrigger,
+        now: datetime,
+        summary: TriggerRunSummary,
+    ) -> bool:
+        """单腿对账。锁序与 `_recover_one` 全同：先账户 advisory、再本腿行锁，
+        不引入反向边；advisory 拿不到本轮整体跳过（腿保持 child_live，下一轮恢复
+        再来，自愈），不写任何状态。收口不补发事件：触发事件已随 `_fire` 回写投出，
+        订单级事件（成交/撤单）属于对方事务，重发只会靠 dedupe 键丢弃、徒增噪声。
+        """
+        if not await repo.try_lock_account(trigger.account_id):
+            summary.blocked += 1
+            summary.gaps.append(f"trigger:{trigger.id}:account.busy")
+            return False
+        fresh = await repo.get_trigger_for_update(trigger.id) if trigger.id else None
+        if fresh is None or fresh.status is not TriggerStatus.CHILD_LIVE:
+            return False
+        child = (
+            await repo.get_order(fresh.child_order_id)
+            if fresh.child_order_id is not None
+            else None
+        )
+        if child is None or child.status.is_open:
+            # 快照后子单被重新打开/替换（理论分支）：锁内复核不放行，本轮零写入。
+            return False
+        await protection.on_child_terminal(repo, fresh, child, now=now)
+        return True
 
     async def _recover_one(
         self,
