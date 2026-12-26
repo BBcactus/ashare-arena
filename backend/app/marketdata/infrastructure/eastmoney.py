@@ -460,8 +460,8 @@ def _lhb_fingerprint(row: dict[str, Any]) -> str:
       会把 `lhb_stats.market_stat` 炸掉。要说清这是**兄弟入口**的事，不是本函数所在入口的
       流水（第 15 轮评审 C15-4 订正上一轮把两条入口串成一句的写法）：`market_stat` /
       `derive_lhb` 只吃 `LhbDetail`，来自 `parse_lhb_detail`（同一上游列 `BILLBOARD_NET_AMT`、
-      同一个 `_dec`，但那里是 `net_buy=net if net is not None else buy-sell`，连
-      `or Decimal(0)` 都不折）；本入口的 `DragonTiger` 只出给 `GetDragonTiger` 快照与
+      同一个 `_dec`，但那里是 `net_buy=net if net is not None else buy_amount - sell_amount`（两个局部量 `buy_amount` / `sell_amount`；构造 `LhbDetail` 时写的
+      `buy_amt` / `sell_amt` 只是它们的别名，故此处不写成 `buy_amt - sell_amt`），连 `or Decimal(0)` 都不折）；本入口的 `DragonTiger` 只出给 `GetDragonTiger` 快照与
       `get_dragon_tiger` 调用方，不进派生统计。炸的机理：净额为 NaN 时 `_ratio` 静默返回 NaN
       （实测 `Decimal('NaN').quantize(Decimal('0.0001'))` 不抛，且 `NaN == 0` 为 False，零分母
       守卫也挡不住），要到**有序比较**才抛 `decimal.InvalidOperation`；实测两处抛点（夹具是
