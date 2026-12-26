@@ -21,7 +21,7 @@ from app.shared.kernel.time import CN_TZ
 from app.shared.kernel.trading_rules import Side
 from app.trading.application import rules as rules_uc
 from app.trading.application.orders import PlaceOrderCommand, place_order, replace_order
-from app.trading.domain.models import Position
+from app.trading.domain.models import OrderStatus, Position
 from app.trading.domain.trade_rule import (
     RuleContext,
     RuleType,
@@ -562,6 +562,77 @@ async def test_replace_buy_is_checked_by_min_order_amount() -> None:
         )
     assert excinfo.value.code == "rule.min_order_amount"
     assert repo.orders[order_id].qty == 100
+
+
+@pytest.mark.asyncio
+async def test_replace_buy_down_to_filled_qty_closes_as_filled_without_new_exposure_rules() -> None:
+    """A1 评审 F4：部分成交的买单改量到已成交量 = 只取消剩余敞口。
+
+    `new_remaining = qty − filled_qty = 0` 没有「新买的部分」，不得被
+    `min_order_amount`（0 元 < 下限）/ `buy_time_window` 这类**新增买入敞口**
+    规则拦死——代码本来就按 FILLED 收口这条路径，拦它等于逼用户走撤单。
+    """
+    repo, market = _setup_agent()
+    first = await place_order(repo, market, _settings(), _buy(qty=500), now=NOW)
+    order_id = _order_id(first)
+    order = repo.orders[order_id]
+    order.filled_qty = 300
+    order.filled_amount = Decimal("3000.00")
+    order.status = OrderStatus.PARTIAL
+    await rules_uc.add_rule(
+        repo, agent_id=AGENT_ID, rule_type="min_order_amount", params={"min_amount": 2000}
+    )
+
+    result = await replace_order(
+        repo,
+        market,
+        _settings(),
+        order_id,
+        Decimal("10.00"),
+        300,
+        agent_id=AGENT_ID,
+        now=NOW,
+    )
+
+    new_order = repo.orders[result.fact["new_order_id"]]
+    assert new_order.status is OrderStatus.FILLED, (
+        "改量到已成交量应直接按 FILLED 收口"
+    )
+    assert new_order.qty == 300 and new_order.filled_qty == 300
+    assert repo.orders[order_id].status is OrderStatus.CANCELLED  # 旧单照常被 replace 收掉
+    # 剩余敞口冻结全部释放：改单前冻 200 股的量（500−300），改后应为 0。
+    assert repo.orders[order_id].qty == 500
+
+
+@pytest.mark.asyncio
+async def test_replace_buy_with_remaining_below_min_amount_is_still_rejected() -> None:
+    """F4 反例守卫：改单后仍有新增敞口且金额低于下限 → 闸门不能被整体关掉。"""
+    repo, market = _setup_agent()
+    first = await place_order(repo, market, _settings(), _buy(qty=500), now=NOW)
+    order_id = _order_id(first)
+    order = repo.orders[order_id]
+    order.filled_qty = 300
+    order.filled_amount = Decimal("3000.00")
+    order.status = OrderStatus.PARTIAL
+    await rules_uc.add_rule(
+        repo, agent_id=AGENT_ID, rule_type="min_order_amount", params={"min_amount": 2000}
+    )
+
+    # 改到 400：剩余 100 股 × 10.00 = 1000 元 < 2000 → 仍拒，旧单不动。
+    with pytest.raises(Forbidden) as excinfo:
+        await replace_order(
+            repo,
+            market,
+            _settings(),
+            order_id,
+            Decimal("10.00"),
+            400,
+            agent_id=AGENT_ID,
+            now=NOW,
+        )
+    assert excinfo.value.code == "rule.min_order_amount"
+    assert repo.orders[order_id].status is OrderStatus.PARTIAL
+    assert repo.orders[order_id].qty == 500
 
 
 @pytest.mark.asyncio

@@ -1149,12 +1149,14 @@ class _PauseSecondAccountReadRepo(SqlTradingRepository):
 
 
 async def test_auction_settle_second_order_rereads_account_under_lock() -> None:
-    """同账户两只票的竞价单在同一结算会话里连续成交：第二单不得用旧账户对象回写。
+    """同账户两只票的竞价单在同一结算会话里连续成交：第二票不得用旧账户对象回写。
 
-    `SettleOpenAuction` 全程一个会话、每单 commit（`expire_on_commit=False`）。
-    旧实现第二单的 `get_account(for_update=True)` 命中第一单留下的旧 `CapitalAccount`
-    （cash=98994.99），把两次成交之间提交的 +50000 入金整行回写抹掉（97989.98）；
-    修复后 `get_account_for_update` 锁内读列，入金保留（147989.98）。
+    `SettleOpenAuction` 全程一个会话、每 code 一个事务（A1 评审 F1 后为「一 code
+    一 commit、批内逐单 flush」；`expire_on_commit=False`）。
+    旧实现第二票的 `get_account(for_update=True)` 命中第一票留下的旧
+    `CapitalAccount`（cash=98994.99），把两次结算之间提交的 +50000 入金整行回写
+    抹掉（97989.98）；修复后 `get_account_for_update` 锁内读列，入金保留
+    （147989.98）。
     """
     principal_id = uuid.uuid4()
     security_inserted = await _seed_security()
@@ -1238,15 +1240,28 @@ class _HoldPositionRepo(SqlTradingRepository):
 
     修复前 auction/收口走 `get_position(for_update=True)`，第二次读会命中它；
     修复后走 `get_position_for_update`（列读）。两个方法都经过本钩子，红→绿对比
-    发生在同一探针位置。`after_first_commit` 模拟「两单之间并发提交的持仓变化」。
+    发生在同一探针位置。`after_first_commit` 模拟「跨事务边界并发提交的持仓
+    变化」；`on_first_flush` 钉住 A1 评审 F1 后的新事务形态——同 code 两单合并
+    为一个批次事务、单与单之间只 flush，回调落在「第一单已写入批次、尚未
+    commit」的窗口里。
     """
 
-    def __init__(self, session, *, account_id, code, after_first_commit=None):
+    def __init__(
+        self,
+        session,
+        *,
+        account_id,
+        code,
+        after_first_commit=None,
+        on_first_flush=None,
+    ):
         super().__init__(session)
         self._account_id = account_id
         self._code = code
         self._after_first_commit = after_first_commit
+        self._on_first_flush = on_first_flush
         self._commits = 0
+        self._first_flush_done = False
         self.held = None
 
     async def _preload(self) -> None:
@@ -1269,6 +1284,12 @@ class _HoldPositionRepo(SqlTradingRepository):
         await self._preload()
         return await super().get_position_for_update(account_id, code)
 
+    async def flush(self) -> None:
+        await super().flush()
+        if self._on_first_flush is not None and not self._first_flush_done:
+            self._first_flush_done = True
+            await self._on_first_flush()
+
     async def commit(self) -> None:
         await super().commit()
         self._commits += 1
@@ -1289,12 +1310,16 @@ async def _bump_frozen_qty(account_id: UUID, code: str, delta: int) -> None:
 
 
 async def test_auction_settle_second_sell_order_rereads_position_under_lock() -> None:
-    """同票两张竞价卖单：第一单提交后并发 +50 冻结，第二单不得整行回写冲掉它。
+    """同票两张竞价卖单共用一个批次事务：批内列读累计、并发持仓写被行锁挡住。
 
-    `SettleOpenAuction` 全程一个会话、每单 commit（`expire_on_commit=False`）。
-    旧实现第二单的 `get_position(for_update=True)` 命中第一单留下的旧
-    `OmsPosition`（frozen=100），解冻后整行写回 frozen=0，冲掉两单之间提交的
-    +50（评审 C1 实测 0 vs 50）。修复后卖单持仓读走 `get_position_for_update`。
+    A1 评审 F1 把结算改成「一 code 一事务、单与单之间只 flush」，旧的「两单
+    之间并发提交」窗口由批次事务本身关闭。本用例钉住新契约：
+    ① 第二单列读看到第一单的解冻（预加载的旧 `OmsPosition` 强引用仍在，若
+      第二单回退到 `get_position(for_update=True)` 命中身份映射旧值即红）；
+    ② 第一单 flush 之后、批次 commit 之前，外部事务更新持仓必须被行锁挡住
+      （`55P03`），不会再出现「解冻被冲掉」。
+    基线红：旧实现逐单 commit、批次内不 flush——探针钩子（首次 flush）根本
+    不会被触发，`probe == []`；新实现探针命中 `blocked` 且最终 frozen=0。
     """
     principal_id = uuid.uuid4()
     security_inserted = await _seed_security()
@@ -1326,24 +1351,41 @@ async def test_auction_settle_second_sell_order_rereads_position_under_lock() ->
             CODE2: (100, 0),
         }
 
-        bumped = asyncio.Event()
+        probe: list[str] = []
 
-        async def _after_first_commit() -> None:
-            await _bump_frozen_qty(account_id, CODE, 50)
-            bumped.set()
+        async def _probe_concurrent_bump() -> None:
+            """批内（第一单已写、未 commit）尝试外部更新持仓：有行锁必被挡。"""
+            async with session_scope() as other:
+                try:
+                    await other.execute(text("set local lock_timeout = '200ms'"))
+                    await other.execute(
+                        text(
+                            "update oms_position set frozen_qty = frozen_qty + 50"
+                            " where account_id = :aid and code = :code"
+                        ),
+                        {"aid": account_id, "code": CODE},
+                    )
+                    probe.append("applied")
+                except DBAPIError as exc:
+                    assert getattr(exc.orig, "sqlstate", None) == "55P03", exc
+                    await other.rollback()
+                    probe.append("blocked")
 
         async with session_scope() as session:
             repo = _HoldPositionRepo(
                 session,
                 account_id=account_id,
                 code=CODE,
-                after_first_commit=_after_first_commit,
+                on_first_flush=_probe_concurrent_bump,
             )
             summary = await SettleOpenAuction(repo, market, _settings()).execute(
                 now=AUCTION_SETTLE_NOW
             )
-            assert bumped.is_set()
 
+        assert probe == ["blocked"], (
+            "批次事务未在第一单 flush 后、commit 前持有持仓行锁："
+            f"外部更新结果 {probe}（旧逐单 commit 形态下探针不会触发）"
+        )
         assert summary.filled_orders == 2, summary
         snap = await _snapshot(account_id)
         positions = {p.code: p for p in snap["positions"]}
@@ -1351,8 +1393,19 @@ async def test_auction_settle_second_sell_order_rereads_position_under_lock() ->
             positions[CODE].qty_total,
             positions[CODE].qty_available,
             positions[CODE].frozen_qty,
-        ) == (100, 100, 50), "第二张竞价卖单按旧持仓回写，冲掉并发提交的 50 股冻结"
+        ) == (100, 100, 0), "第二张竞价卖单的持仓读未按批次内累计（解冻丢失/被冲掉）"
         assert {o.status for o in snap["orders"]} == {"filled"}
+        async with session_scope() as session:
+            settlement_status = (
+                await session.execute(
+                    text(
+                        "select status from oms_auction_settlement"
+                        " where trade_date = :d and code = :c"
+                    ),
+                    {"d": AUCTION_DAY, "c": CODE},
+                )
+            ).scalar_one()
+        assert settlement_status == "settled"
     finally:
         await _cleanup(
             account_id,

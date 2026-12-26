@@ -2,7 +2,7 @@
 title: 风控引擎
 aliases: [Risk Control, 风控]
 status: stable
-updated: 2026-12-21
+updated: 2026-12-26
 tags: [doc/reference, domain/trading]
 code_anchor: [backend/app/trading]
 ---
@@ -463,7 +463,25 @@ owner 拍板接通成**真总开关**：关着时**平台触发的下单全部�
   只读本次申报价量，不看现价、涨跌停或盘口是否可成交——平台无纯市价单（限价即申报价），
   涨跌停/不可成交仍由行情与撮合处理，规则不重复判。阈值与金额相等放行、小于才拒；
   `min_amount` 须为有限数字（拒绝 bool/字符串）、`0 < min_amount <= 100000000` 元、最多两位小数，
-  否则 422 `rule.invalid_params`。改卖单按 `new_remaining × 新限价` 判（`new_remaining=0` 不判）。
+  否则 422 `rule.invalid_params`。改卖单按 `new_remaining × 新限价` 判（`new_remaining=0` 不判）；
+  改买单同理（A1 评审 F4）：`new_remaining=0` 的改量等于「只取消剩余敞口」，是收口而不是新增
+  买入敞口，不进入 `min_order_amount` / `buy_time_window` 等新增敞口闸门，直接按 FILLED 收口；
+  `new_remaining > 0` 仍按 `新限价 × 剩余量` 全量过闸（见 `docs/trading-engine.md` §9.4）。
+  策略版本闸门（item 641 S3）同口径（A1 第 3 轮 P2）：`new_remaining=0` 的零剩余收口
+  跳过 `_authorize_strategy`、归属三列随单透传，`new_remaining > 0` 仍完整过版本闸门；
+  这是对 #473 策略闸顺序的必要适配，否则收口路径与撤单语义自相矛盾。
+  试验预算闸门（item 635）同口径（A1 第 4 轮 P2-A）：`new_remaining=0` 也**不进**
+  `_authorize_trial` 的暂停/耗尽/限额判定（预算 paused/exhausted 时纯收口请求照常放行、
+  试验归属随单透传），否则收口被整笔拒掉。两条旁路只豁免「新增买入敞口」那一类校验，
+  **归属完整性闸保留**（A1 第 4 轮 P2-B）：策略归属三列要么全空（存量/手工无归因单）、
+  要么全齐，只缺若干列仍按 `strategy.guard_unavailable` 拒——三列在库与迁移里都可空、
+  仓储层也不校验，旁路不能变成脏归属的续命口子。
+  守卫撤单范围同步收窄（A1 第 4 轮 P2-A）：`SqlTrialBudgetGuard.authorize_order` 的状态
+  非 active 分支只撤「本次请求对应的那条在途买单」（改单传 `current_order`；下单路径尚无
+  订单，一条都不撤），**不再按 `trial_budget_id` 批量撤同预算其它在途买单**——此前一次被拒
+  的改单会把兄弟单一起撤掉并随 `replace_order rejected` 审计提交，属跨单副作用。预算整体撤单
+  仍由状态迁移入口负责：手动 pause/retire、自动停用（`_stop_budget`）、到期（`expire_if_due`）、
+  成交前 fail-closed（`allow_buy_settlement`），口径见 `docs/trial-budget.md` §3/§8。
 - **买入时间窗口径（item 582）**：`start`/`end` 严格 `HH:MM`（两位小时两位分钟，北京时间
   00:00–23:59），必填且 `start < end`，不支持跨午夜；非法 422 `rule.invalid_params`。
   判定取 `RuleContext.now`（应用层传 `now`，缺省 `now_cn()`），转北京时间后截断到分钟比较

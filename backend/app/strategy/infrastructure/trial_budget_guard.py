@@ -260,12 +260,21 @@ class SqlTrialBudgetGuard:
         protection_enabled: bool | None = None,
         account: Account | None = None,
         prefer_order: Order | None = None,
+        only_order_id: int | None = None,
     ) -> list[int]:
         """撤销该预算剩余未成交买单并释放冻结（同事务、复用既有撤单账务）。
 
         不触碰卖单/保护腿（卖出允许平仓）。`account` 由调用方传入时必须是当前
         事务里已加行锁的账户对象（`place_order`/`settle_fills`/`replace_order`
         持有的同一对象），这样解冻现金反映到同一账户对象上，避免随后被旧值覆盖。
+
+        `prefer_order` 只决定撤单时复用哪个领域对象（并把终态同步回它），
+        **不缩小撤销范围**；要把范围收窄到某一条单，用 `only_order_id`
+        （A1 第 4 轮 P2-A：`authorize_order` 的暂停/耗尽分支只撤本次请求对应的
+        那条在途买单，不批量撤同预算的其它在途买单）。预算整体撤单的责任在
+        状态迁移入口：手动 pause/retire（`trial_budgets.py`）、自动停用
+        （`_stop_budget`）、到期（`expire_if_due`）、成交前 fail-closed
+        （`allow_buy_settlement`），这些仍按预算批量撤。
         """
         trading_repo = SqlTradingRepository(self._session, trial_guard=self)
         if not await trading_repo.try_lock_account(account_id):
@@ -285,6 +294,8 @@ class SqlTrialBudgetGuard:
         for candidate in open_orders:
             order_id = candidate.id
             if order_id is None:
+                continue
+            if only_order_id is not None and order_id != int(only_order_id):
                 continue
             fresh = await trading_repo.get_order_for_update(order_id)
             if fresh is None or fresh.trial_budget_id != trial_budget_id:
@@ -453,8 +464,21 @@ class SqlTrialBudgetGuard:
         now: datetime,
         account: Account | None = None,
         protection_enabled: bool | None = None,
+        current_order: Order | None = None,
     ) -> dict[str, Any]:
-        """买入前置校验（在既有硬风控之后）；卖出只解析归属不拦截。"""
+        """买入前置校验（在既有硬风控之后）；卖出只解析归属不拦截。
+
+        `current_order`：改单路径传入被改的原单（下单路径尚无订单，传 `None`）。
+        预算已暂停/耗尽/退役时，本分支只撤「本次请求对应的那条在途买单」——
+        有 `current_order` 就只撤它，没有就一条都不撤；**不再按预算批量撤同账户
+        其它在途买单**（A1 第 4 轮 P2-A：一次被拒的改单不该产生跨单撤销副作用，
+        之前它还把这些撤销连同 `rejected` 审计一起提交，见
+        `app/trading/application/orders.py` 的 `except DomainError` 分支）。
+        预算整体撤单仍由状态迁移入口负责：手动 pause/retire、自动停用
+        （`_stop_budget`）、到期（`expire_if_due`）、成交前 fail-closed
+        （`allow_buy_settlement`），契约见 `tests/test_trial_budget_order_flow_db.py`
+        的暂停撤单用例与 `docs/trial-budget.md` §8「停用为什么撤在途买单」。
+        """
         if trial_budget_id is None and not any(
             item is not None for item in (playbook_key, playbook_version)
         ):
@@ -520,19 +544,29 @@ class SqlTrialBudgetGuard:
         }
         side_value = str(getattr(side, "value", side)).lower()
         if side_value != "buy":
+            # 非买单的归属返回 = 预算行**现值**（本方法组装 attribution 的口径）；
+            # `replace_order` 的零剩余收口不调本方法、改为透传订单自身快照，两者
+            # 来源不同是有意的（A1 第 6 轮 P3-3，见 `docs/trial-budget.md` §3）。
             return attribution
 
         metrics = await self._metrics(budget, now)
         if budget.status != "active":
             block = _status_block(budget)
-            cancelled = await self.cancel_open_buy_orders(
-                account_id=budget.account_id,
-                trial_budget_id=persisted_id,
-                now=now,
-                reason=f"trial_budget_{budget.status}",
-                protection_enabled=protection_enabled,
-                account=account,
-            )
+            # 只撤本次请求对应的那条在途买单（改单传入的原单）；下单路径尚无订单，
+            # 因此一条都不撤——预算整体撤单归状态迁移入口（见本方法 docstring），
+            # 一次被拒的请求不做跨单撤销（A1 第 4 轮 P2-A）。
+            cancelled: list[int] = []
+            if current_order is not None and current_order.id is not None:
+                cancelled = await self.cancel_open_buy_orders(
+                    account_id=budget.account_id,
+                    trial_budget_id=persisted_id,
+                    now=now,
+                    reason=f"trial_budget_{budget.status}",
+                    protection_enabled=protection_enabled,
+                    account=account,
+                    prefer_order=current_order,
+                    only_order_id=int(current_order.id),
+                )
             raise Conflict(
                 block["message"],
                 code=block["code"],

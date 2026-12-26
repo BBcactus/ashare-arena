@@ -660,6 +660,10 @@ async def on_child_rejected(
                 trigger,
                 status=TriggerStatus.ARMED,
                 child_order_id=None,
+                # 业务拒单是「这一轮尝试已结束」：清键让下一轮 `_claim` 递增
+                # `fire_seq` 换新键（事件 dedupe 按 fire_seq，复用会把新一轮的
+                # triggered/rejected 吞掉）。
+                child_idempotency_key=None,
                 firing_since=None,
                 triggered_at=None,
                 retry_count=trigger.retry_count + 1,
@@ -687,10 +691,10 @@ async def release_claim(
     """把已认领但没下出去的腿退回 `armed`：不动 `retry_count`、不投事件。
 
     只给「子单撞上账户锁竞争（`account.busy`）」用（评审 324F-2R6X）：内部锁竞争
-    不是业务拒单。下一轮 `_claim` 重新认领会把 `fire_seq` 再 +1、生成新的幂等键；
-    本轮没有下出子单，旧键不会再被使用，所以直接退回 `armed` 是安全的。调用方需
-    已持账户 advisory，并在同一事务里 `resume_siblings`——否则 OCO 兄弟腿会停在
-    `paused`。
+    不是业务拒单。`place_order` 在拿账户 advisory 失败时**还没有任何订单写入**，
+    本轮不可能有子单，所以保留 `child_idempotency_key`、下一轮 `_claim` 复用同键
+    与同 `fire_seq` 是安全的；调用方需已持账户 advisory，并在同一事务里
+    `resume_siblings`——否则 OCO 兄弟腿会停在 `paused`。
     """
     await repo.save_trigger(
         replace(
@@ -756,6 +760,10 @@ async def on_child_terminal(
                 trigger,
                 status=TriggerStatus.ARMED,
                 child_order_id=None,
+                # 该键对应的子单已撤/废且留在 `oms_order`：不清键的话下一轮
+                # place_order 幂等回放会命中这张死子单，腿永远出不去新单。
+                # 清键让下一轮 `_claim` 递增 `fire_seq` 换新键。
+                child_idempotency_key=None,
                 firing_since=None,
                 triggered_at=None,
                 retry_count=trigger.retry_count + 1,

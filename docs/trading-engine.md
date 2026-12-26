@@ -2,7 +2,7 @@
 title: 撮合引擎
 aliases: [Trading Engine, 撮合]
 status: stable
-updated: 2026-12-21
+updated: 2026-12-26
 tags: [doc/reference, domain/trading]
 code_anchor: [backend/app/trading]
 ---
@@ -189,6 +189,7 @@ sequenceDiagram
 | 手动撤触发单 `cancel_trigger` | advisory → 触发单行（OCO 组） |
 | 触发拒单回写 `_fire` → `on_child_rejected` | advisory（短重试）→ 触发单行（本腿 + 兄弟腿） |
 | 锁竞争退回认领 `_fire` → `release_claim` | advisory（短重试）→ 触发单行（本腿 + 兄弟腿）；拿不到则保持 `firing` 交恢复 |
+| 超时恢复 `TriggerEngine._recover_one` | advisory → 触发单行（本腿；死子单分支含兄弟腿 `resume_siblings`）；拿不到本轮跳过、下一轮重来（A1 第 3 轮 P2） |
 | T+1 解锁 `roll_t1` | advisory → 持仓行（UPDATE） |
 | 归档作废 `terminate_archived_order` | 调用方已持 advisory/订单行/账户行 → 持仓行（仅卖单） |
 | 账户收口 `LiquidateAccountAtMarket.execute` | advisory → 账户行 → 触发单行 → 订单行 → 持仓行 |
@@ -198,14 +199,14 @@ sequenceDiagram
 
 **不变量**（2026-12-14 收紧，roadmap #20④）：
 
-1. 任何会写账户现金/持仓的路径都必须**先 advisory、再行锁**；不存在「持仓/账户 → 再取 advisory」的反向边。清算同样先 `try_lock_account`（拿不到按 `account.busy` 处理），一把 xact 锁覆盖整个清算事务，与撮合/下单/撤单/废单串行化。保护腿的**多行**写（`_claim` + `pause_siblings`、`cancel_trigger` 整组撤、`_fire` 的拒单回写/锁竞争退回）也走同一把 advisory；拿不到就跳过/留待恢复，不在行锁上排队。**`account.busy` 是内部锁竞争、不是业务拒单**：`place_order` 不为它投 `trading.order_rejected`、不写拒绝审计；`_fire` 把它退回 `armed`（`release_claim`，不动 `retry_count`、不投事件），下一轮重新认领——否则连续 4 次纯锁竞争就能把止损/止盈腿打成 `rejected`（评审 324F-2R6X，`tests/test_trading_trigger_claim_release_db.py`）。
+1. 任何会写账户现金/持仓的路径都必须**先 advisory、再行锁**；不存在「持仓/账户 → 再取 advisory」的反向边。清算同样先 `try_lock_account`（拿不到按 `account.busy` 处理），一把 xact 锁覆盖整个清算事务，与撮合/下单/撤单/废单串行化。保护腿的**多行**写（`_claim` + `pause_siblings`、`cancel_trigger` 整组撤、`_fire` 的拒单回写/锁竞争退回/幂等重放回写（A1 第 6 轮 P2-①））也走同一把 advisory；拿不到就跳过/留待恢复，不在行锁上排队。**`account.busy` 是内部锁竞争、不是业务拒单**：`place_order` 不为它投 `trading.order_rejected`、不写拒绝审计；`_fire` 把它退回 `armed`（`release_claim`，不动 `retry_count`、不投事件），下一轮重新认领——否则连续 4 次纯锁竞争就能把止损/止盈腿打成 `rejected`（评审 324F-2R6X，`tests/test_trading_trigger_claim_release_db.py`）。
 2. 持仓行锁只在两种事务里出现：作为唯一一把锁（`place_order` SELL / 保护子单在 advisory 之后），或排在账户/订单行之后（撮合/撤单/废单/竞价/清算/T+1）。**BUY 不改持仓行，不得为它加行锁**——买入不冻 `frozen_qty`、`validate_buy_qty` 不看持仓。BUY 给 `check_agent_rules` 的持仓输入必须在**拿到 advisory 之后**读（无锁只读）：锁前快照可能已被并发成交改过，会放过实际超限的加仓单（评审 P2-1）。
 3. 资金分配/提取与归档退款统一「池 → 账户」：归档在 advisory 之后、账户行之前先解析 principal 并**只锁已存在**的本金池（不凭空按默认本金建 1M 池，评审 P2-3）；**有可用现金但没有池行**的历史/手工账户，归档在账户行锁内补一行**零新增本金**的池：`total = 该用户 principal 名下全部未归档账户的 Σ initial_capital`（含当前账户与其 agent 名下账户，口径同 `selfcheck.capital_pool`；比赛账户计入，平台账户无归属不走此分支）、`available = 0`，再把当前账户的现金按盈亏退回（评审 324F-2R6X P3-2，复评修正为全部账户播种：只播当前账户会让后续无池账户归档时 `total-available` 与 Σ ic 越差越远）。这一步是「账户 → 池」，只发生在池本来不存在的冷路径，且被同一把 advisory 与资金流串行化。`Allocate`/`Withdraw` 在 `EnsureUserCapital` 之前也取同一把 advisory，避免归档的「池不存在」窗口与建池并发交错。
 
 > **残余（不会成环，但要知道）**：
-> - 仍有三处只写**单条** trigger 行的路径不取 advisory——`_touch_observation`（观察字段）、`_recover_one`（崩溃恢复）、`_fire` 成功后的 `child_live` 回写。它们只锁自己那一行（叶子锁），不与持仓/账户/其他 trigger 行交叉，构不成 ABBA；OCO 兄弟腿的多行互更已由 `_claim` 的 advisory 串行化（`tests/test_trading_trigger_lock_order_db.py`）。
-> - **`_recover_one` 与慢 `_fire` 的竞态**：`firing` 超过 30s 被 `_recover` 判死时，原 `_fire` 的 `place_order` 理论上可能还没提交；`_recover_one` 查不到子单就退回 `armed`，下一轮用新 `fire_seq`（新幂等键）重新认领，极端情况下可能下出两张子单。只在单次 `place_order` 超过 `FIRE_CLAIM_TIMEOUT=30s`（网络/DB 极端慢）时成立；彻底消除需要给子单下单单开租约/心跳，未做，已登记 roadmap #20。
-> - **锁竞争退回拿不到 advisory 时不 resume 兄弟腿**：`_fire` 的 `account.busy` 退回走 `release_claim` + `resume_siblings`，拿不到 advisory 时保持 `firing`，交给 `_recover_one` 超时退回 `armed`（单行写，不取 advisory）；此时 OCO 兄弟腿可能停在 `paused` 直到整组被人工撤/清算。真实撮合/清算事务很短、`_try_lock_with_retry` 通常 100ms 内成功，概率低；已登记 roadmap #20。
+> - 不取 advisory 的写路径只有**单行叶子写**、构不成 ABBA：`_touch_observation`（观察字段，只锁自己那一行，不与持仓/账户/其他 trigger 行交叉），以及 `_fire` 正常新下单的 child_live 回写（本腿单行 trigger 回写 + 事件 insert，见下）。OCO 兄弟腿的多行互更已由 `_claim` 的 advisory 串行化（`tests/test_trading_trigger_lock_order_db.py`）。`_fire` 成功后的回写分两类：**幂等重放**（`result.extra["duplicate"]`，含 filled 终态与 cancelled/expired 收口）**自 A1 第 6 轮 P2-① 起先取 advisory**——重放走 `place_order` 取账户 advisory 之前的早返回（或 23505 回滚后回读），事务此刻不持锁，而 cancelled/expired 分支经 `on_child_terminal → resume_siblings` 跨兄弟腿写多行，不是叶子锁，必须与认领/拒单回写同序；拿不到保持 `firing`，交给 `_recover_one` 收口。**正常新下单**（非 duplicate）的 child_live 回写是单行叶子写 + 事件 insert，**不取 advisory**：`place_order` 在自己的事务提交时已释放事务级锁（`orders.py` 尾部 `await repo.commit()`）——A1 第 7 轮 A7-1 订正第 6 轮「正常下单路径已持同一事务级锁、重复获取恒真」的假陈述，重取会把「子单已提交、腿待回写」的窗口挂到账户锁竞争上（锁被占时整轮停在 `firing`、无 `child_order_id` 也无事件，等 `_recover_one` 30s 超时补发）。口径用例 `tests/test_trading_trigger_claim_release_db.py::test_fire_replay_filled_child_waits_for_account_advisory` / `::test_fire_replay_cancelled_child_waits_for_account_advisory` / `::test_fire_normal_committed_child_writes_back_despite_advisory_busy`。另记一处**有意的不对称**：同为「子单已撤/废回 armed」，`_recover_one` 保留 `child_order_id` 指向死子单（留痕，下一轮 `_claim` 已清键换新 seq，不会复用旧单），`on_child_terminal` 则置 `child_order_id=None`；两者都清 `child_idempotency_key`、`retry_count+1` 并 resume 兄弟腿。`_recover_one`（崩溃恢复）自 A1 第 3 轮 P2 起**也先取 advisory**——其死子单分支要按 `on_child_terminal` 口径 `resume_siblings` 写兄弟腿行，与认领同序「先 advisory 再行锁」，拿不到本轮跳过、下一轮重来（用例 `tests/test_trading_trigger_claim_release_db.py::test_recover_terminal_child_resumes_oco_sibling`）。
+> - ~~**`_recover_one` 与慢 `_fire` 的竞态**：`firing` 超过 30s 被 `_recover` 判死时，原 `_fire` 的 `place_order` 理论上可能还没提交；`_recover_one` 查不到子单就退回 `armed`，下一轮用新 `fire_seq`（新幂等键）重新认领，极端情况下可能下出两张子单。只在单次 `place_order` 超过 `FIRE_CLAIM_TIMEOUT=30s`（网络/DB 极端慢）时成立；彻底消除需要给子单下单单开租约/心跳，未做，已登记 roadmap #20。~~（A1 评审 F2 已修，零迁移：`_recover_one` 查不到子单退回 `armed` 时**保留 `child_idempotency_key`**，下一轮 `_claim` 复用同键同 `fire_seq`——慢尝试迟到落单会被 `place_order` 幂等回放 / `uq_oms_order_idempotency_key` 合并成同一张子单；需要真正「换一次尝试」的回 armed 路径（子单已撤/废、业务拒单）一律先清键，下一轮才递增 `fire_seq` 换新键。`_fire` 的回写带认领令牌 `(fire_seq, key)` 条件更新，迟到的旧尝试不能覆盖新一轮状态；对已终结的重放子单按 recover 同款口径收口（filled 直接终态 / 撤废走 `on_child_terminal`）。用例 `tests/test_trading_trigger_claim_release_db.py::test_recover_keeps_key_late_fire_and_reclaim_place_single_child`。）
+> - **锁竞争退回拿不到 advisory 时不 resume 兄弟腿**：`_fire` 的 `account.busy` 退回走 `release_claim` + `resume_siblings`，拿不到 advisory 时保持 `firing`，交给 `_recover_one` 超时退回 `armed`（恢复整体已先取 advisory，advisory 仍拿不到则本轮跳过；**无子单**分支退回 armed 属租约复用、保留键，不 resume 兄弟腿——防「迟到子单与新尝试双覆盖」，兄弟腿停在 `paused` 直到该腿再次出单收口或整组被人工撤/清算）。真实撮合/清算事务很短、`_try_lock_with_retry` 通常 100ms 内成功，概率低；已登记 roadmap #20。
 > - **清算 `account.busy` 的调用方**：`LiquidateAccountAtMarket` 拿不到 advisory 抛 `account.busy`，比赛收口/退赛调用方（`release_contest_account`）不做自动重试，依赖其两段收口均可重入、由上层整体重试；已登记 roadmap #20。
 > - **零现金无池兄弟账户的播种残余**：同一 principal 先归档一个有现金账户（触发补池播种，Σ ic 含仍存活的零现金无池兄弟账户），随后归档那个**零现金**兄弟账户时，`refund_archived_account` 因 `available_cash <= 0` 早退，不按 `pnl = 0 - ic` 冲减池 `total`，也不清零 `initial_capital`——该账户已归档、其 ic 却仍留在 `total - available` 里（评审探针 `used=7000`）。**影响**：恒等式 `total - available = Σ 未归档账户 initial_capital` 在这种形态下不再成立；资金本身不丢（差额只是“占用”标记虚高），自检 `capital_pool` 报 `mismatch` warn，但 `reconcile_capital_pool.py` 按约定不自动改池，不自动修。**触发条件**：同一 principal 有「零现金、无池」兄弟账户，且在池已存在之后才归档。**建议后续方向**：零现金归档在持 advisory 的同一事务里按 `pnl = -initial_capital` 冲减 `pool.total_capital` 并清零账户 `initial_capital`（不产生资金流水），或让自检/对账脚本识别「有池但已无未归档账户」的形态并按差额清理；两种都要先确认亏损记账的产品口径，故本 PR 只登记、不改行为。
 
@@ -304,7 +305,7 @@ gap（典型的纯部分成交，或只有 `slippage` 这类成交质量指标�
 
 **归档账户不撮合**：`_apply` 在账户行锁内发现 `account.archived` → 按撤单同一套账务解冻（买解冻资金、卖解冻数量）并把委托置 `cancelled`（reason「账户已归档，委托作废」），不产生成交。09:25 开盘竞价结算（`SettleOpenAuction._settle_order`）在账户行锁内做同一检查并复用同一段账务（`terminate_archived_order`），归档账户的残留竞价单不会在竞价结算里成交（PR #292 对抗评审 P2-1）。归档前置闸门（有持仓/在途委托拒归档）挡的是新残留，这一层挡的是历史残留与竞态：钱已退回本金池，再成交会把 `cash` 打成负数。
 
-**停用/软删 agent 的在途委托不撮合**（PR #344 评审 F4）：认证层只挡新请求，队列里的旧委托还会在下一轮成交。`_apply` 在账户行锁内用 `repo.agent_access_block_reason(agent_id)` 复查（跨域只读 `identity.agent.status/deleted_at`，`agent_id IS NULL` 的脚本单不查），命中 `agent.disabled` / `agent.deleted` 就按归档同一套账务解冻并置 `cancelled`（reason「agent 已停用/删除，委托作废」）；09:25 竞价结算做同一检查。`agent_id` 查不到行按 `agent.deleted` 处理（fail-closed）。保护 trigger 侧：`TriggerEngine.run_once` 一次性批量查 ARMED 腿的 agent 状态，命中即跳过评估（腿保持 `armed`，不认领、不生成子单）。`paused` 不在其中——暂停只停唤醒，撮合与保护照旧。
+**停用/软删 agent 的在途委托不撮合**（PR #344 评审 F4）：认证层只挡新请求，队列里的旧委托还会在下一轮成交。`_apply` 在账户行锁内用 `repo.agent_access_block_reason(agent_id)` 复查（跨域只读 `identity.agent.status/deleted_at`，`agent_id IS NULL` 的脚本单不查），命中 `agent.disabled` / `agent.deleted` 就按归档同一套账务解冻并置 `cancelled`（reason「agent 已停用/删除，委托作废」）；09:25 竞价结算做同一检查。`agent_id` 查不到行按 `agent.deleted` 处理（fail-closed）。保护 trigger 侧：`TriggerEngine.run_once` 一次性批量查 ARMED 腿的 agent 状态，命中即跳过评估（腿保持 `armed`，不认领、不生成子单）。`paused` 不在其中——暂停只停唤醒，撮合与保护照旧。**作废必须同时收口保护腿（A1 评审 F3）**：`terminate_order_for_reason` 在 `protection_enabled` 时于同一账户锁事务内走既有钩子——被作废的是买单则 `on_parent_terminal` 取消其 `pending_fill` 腿（已 armed 不动，与撤单同口径）；被作废的是保护子单则 `on_child_terminal` 让本腿离开 `child_live`（回 armed 时清 `child_idempotency_key`、加 `retry_count`）并 `resume_siblings` 放 OCO 兄弟腿回 armed——否则父单已终态、腿永远挂着旧 parent/死子单，而引擎只扫 armed，不会自愈。作废同时落一条 `actor_type=system`、`action=cancel_order` 的 append-only 审计（`detail` 带 reason/skip_code/account/code，可定位停用还是软删），归档作废同入口同口径。用例 `tests/test_trading_terminate_protection_db.py`（两种腿形态 + 审计）。
 
 #### 行情身份护栏（2026-12-04 600459 串号事故的治本闸）
 
@@ -335,14 +336,27 @@ T+1 解锁是日初作业，不再与连续竞价共用同一道时段闸：09:1
 
 - **绑定校验**：`validate_protect` 在 `place_order` 的任何持久化之前完成。`stop_loss_price` / `take_profit_price` 必须是 `0.01` 的整数倍且在 `0.01–1000000` 之间（三位小数、`1e100`、`1e-100` → `trigger.price_invalid`，`detail` 带字段名与原值）；相对比较（止损 < 现价 / 止盈 > 现价）用**量化到分后的值**——现价本身可能是三位小数（`Numeric(10,3)`），比较前同样量化。`stop_loss_pct` / `take_profit_pct` 按绑定现价解析出的绝对价也必须在 `0.01–1000000` 之间；激活时按成本价再解析，仍不足一分或超上限 → 该腿 `rejected`（reason `trigger.price_unresolvable`），不留在 `armed` 里空转。`stop_action` / `take_action` 的 `limit.price` 复用同一套价格规则（极端值同样转领域错误，不再 500），`opposite_best.buffer_bps` 限 `0–10000`；触发期若读到历史超界 `buffer_bps`，`action_price` 返回 `trigger.price_invalid` 阻断并写 `last_block_reason`，不再每轮抛异常。触发单里存的 `value` 因此总是两位小数的价格，`_spec_for` 再次 `round_price` 是幂等的。
 - **评估**：只扫 `status=armed` 的触发单，用 `quote.as_of` 判新鲜度（> `risk_quote_max_age_seconds` → `quote.stale`）、`trade_date` 判当日；条件成立才进入认领。
-- **认领**（短事务）：先 `try_lock_account`（拿不到 → 本轮跳过，不写状态）→ `SELECT ... FOR UPDATE` 锁触发单 → 复检 `armed` → `fire_seq += 1`、`status=firing`、写 `child_idempotency_key="protect:{id}:{fire_seq}"` → OCO 兄弟腿置 `paused` → commit。
-- **下单**（另一事务）：调 `place_order(origin="risk_trigger", priority=10, idempotency_key=child_idempotency_key)`；子单在锁持仓行之前先拿同一把账户 advisory（拿不到 → `account.busy`）。`account.busy` 是内部锁竞争，**不计入重试预算、不投拒单事件**：`_fire` 退回 `armed`（`release_claim`，兄弟腿 `resume`），下一轮重新认领；拿不到 advisory 时保持 `firing` 交给恢复逻辑。成功 → 回写 `child_live + child_order_id`（仅当仍是 `firing`，不复活已被清算取消的腿）；抛其它 `DomainError` → 该腿 `rejected`（持仓不足一类不可自愈拒因）或回到 `armed` 等下一轮（`retry_count ≤ MAX_PROTECTION_RETRY=3`）；拒单回写前重新取 advisory，拿不到则保持 `firing`。
-- **崩溃恢复**：`firing` 停留超过 `FIRE_CLAIM_TIMEOUT=30s` 视为上一轮死在半路；恢复时先按 `child_idempotency_key` 查 `oms_order.idempotency_key`——已存在就接上（open → `child_live`、终态 → 回 `armed`/`rejected`），**绝不重复下单**。
+- **认领**（短事务）：先 `try_lock_account`（拿不到 → 本轮跳过，不写状态）→ `SELECT ... FOR UPDATE` 锁触发单 → 复检 `armed` → **认领令牌**：`child_idempotency_key` 为空才 `fire_seq += 1` 并生成 `child_idempotency_key="protect:{id}:{fire_seq}"`；列上仍留有键 = 上一轮「确认无子单落库」的认领（超时恢复/锁竞争退回）→ **复用同键同 `fire_seq`**（A1 评审 F2 的租约口径，慢尝试迟到落单由幂等回放合并）→ `status=firing` → OCO 兄弟腿置 `paused` → commit。
+- **下单**（另一事务）：调 `place_order(origin="risk_trigger", priority=10, idempotency_key=child_idempotency_key)`；子单在锁持仓行之前先拿同一把账户 advisory（拿不到 → `account.busy`）。`account.busy` 是内部锁竞争，**不计入重试预算、不投拒单事件**：`_fire` 退回 `armed`（`release_claim`，保留键、兄弟腿 `resume`），下一轮重新认领；拿不到 advisory 时保持 `firing` 交给恢复逻辑。成功 → 回写 `child_live + child_order_id`（仅当仍是 `firing` **且认领令牌 `(fire_seq, key)` 一致**——迟到的旧尝试不能覆盖新一轮，也不复活已被清算取消的腿；重放到已终结子单时按恢复口径收口：filled 直接终态、撤/废走 `on_child_terminal`）；抛其它 `DomainError` → 该腿 `rejected`（持仓不足一类不可自愈拒因）或回到 `armed` 等下一轮（回 armed 时**清键**换新 `fire_seq`，`retry_count ≤ MAX_PROTECTION_RETRY=3`）；拒单回写前重新取 advisory，拿不到则保持 `firing`。
+- **崩溃恢复**：`firing` 停留超过 `FIRE_CLAIM_TIMEOUT=30s` 视为上一轮死在半路；恢复先取账户 advisory（拿不到本轮跳过、下一轮重来，A1 第 3 轮 P2），再按 `child_idempotency_key` 查 `oms_order.idempotency_key`——已存在就按子单实况三态接上：**已成交** → 本腿落 `filled` 且 `reserved_qty` 清零；**未成交/部分成交（在途 open）** → `child_live`；**撤/废** → 回 `armed`（回 armed 清键，与 `on_child_terminal` 同口径 `resume_siblings` 收 OCO 兄弟腿，否则认领时 paused 的兄弟腿永远出不去——A1 第 3 轮 P2），重试预算用尽 → `rejected`（同样 resume 兄弟腿）；**查不到也退回 `armed` 但保留键**：旧尝试若只是提交慢，随后落单会被幂等回放/唯一约束与新尝试合并成一张，同腿不会出第二笔子单（A1 评审 F2）。
+- **child_live 对账**（A1 第 9 轮 G9-1）：`_fire` 正常回写按 `place_order` 的入队快照落库、不重读子单实况，另一会话若赶在 `child_order_id` 回写落库前终结子单（成交/撤/废），其保护联动反查拿不到腿、整条跳过，会留下「腿 `child_live`、子单已终态」的稳态错配。`_recover` 每轮末尾扫一遍 `[child_live]` 腿对应子单（先账户 advisory 再行锁，与恢复同序）：子单在途 → 跳过、零写入；已成交 → `filled` 且预留清零（保留子单引用）；撤/废 → 按 `on_child_terminal` 口径回 `armed`（清键、清子单引用、resume 兄弟腿）或 `rejected`——最迟一个恢复周期收敛到与无竞争路径同一稳态。
 - **与成交同事务**：买单成交在 `_settle` 里直接把 `pending_fill` 改 `armed`（`reserved_qty = min(qty, filled_qty)`，按成本价解析 pct），卖单成交在同一事务里回写子单终态并按剩余持仓重算组预留。这里只改 `oms_order_trigger`，**不调 `place_order`**，所以不会出现「有成交没保护」或跨事务半更新。
 
 保护预留 `reserved_qty` 是**逻辑预留**：不写 `position.frozen_qty`，不走资金/持仓冻结账；人工卖出可以抢占，事后由 `reconcile_position` 把组预留缩到剩余持仓（降到 0 整组 `cancelled`）。动作定价与涨跌停/笼子共用 `price_band.effective_band()`：`far_limit` 取有效下沿（创业板笼子下沿 8.82 ≠ 跌停价 8.00），算不出区间就 `block("price_band.unavailable")`，不报 0 价。
 
 开关键 `settings.protection_enabled`（默认 `true`）：关掉后引擎与 `_settle` 里的保护联动全部 no-op，撮合行为与接入前逐字节一致。
+
+### 4.2 开盘集合竞价结算（`SettleOpenAuction`，研究 S2）
+
+09:25:10 的日任务把 09:15–09:25 竞价池里的委托按**真实开盘价**（auction_daily 优先、live quote 兜底，缺价写 gap 不自算）一次性撮合，账务复用 `settle_fills`（`match_type=open_auction`）。事务形态（A1 评审 F1）：
+
+- **一 code 一事务**：同一只票的本轮成交、台账行与事件在同一事务提交；单与单之间只 `flush()`（让后一单的账户/持仓列读看到前一单的写入），批次末尾一次 commit。异常整批回滚（`execute` 按 code 捕获、记 `auction.settle_failed:batch` 缺口、继续下一 code），库里不会出现「trade 已落、结算台账缺失」的半成品。
+- **汇总只报已提交的批次（A1 第 4 轮 P2-C）**：`AuctionSettleSummary` 的 `filled_orders/filled_qty/skipped/gaps/prices` 按 code 先写**批次暂存**，只有该 code 的事务 `commit()` 成功才合并进对外汇总（`_merge_settle_summary`）。回滚的批次零落库，就必须在汇总里也不存在——否则返回给 admin 任务/日志的计数与 `oms_trade` 对不上（台账都没落，汇总却报 2 笔成交），且 `prices`/`gaps` 会替一轮根本没生效的结算说话。该 code 的失败由 `except` 补一条 `auction.settle_failed:batch` 缺口如实反映。用例 `tests/test_trading_auction_settlement_retry_db.py::test_auction_record_failure_reports_no_uncommitted_counts`（注入 `upsert_auction_settlement` 抛错，落在「成交已 flush、批次未 commit」之后）。
+- **台账状态机**：`oms_auction_settlement.status` 三态——`settled`（本轮无待重试缺口）/ `partial`（本轮有 `auction.account_busy` / `auction.settle_failed` / `auction.settle_no_fill` 待重试缺口）/ `gap`（拿不到开盘价）。**只有 `settled` 短路重跑**；partial/gap 的 code 重跑（任务补跑 / admin 触发）会继续结剩余委托，`filled_orders/filled_qty` 跨轮累计、与真实 trade 对齐。`auction.settle_terminated`（R1）是**非重试注记**：委托在 `settle_fills` 内被试验预算守卫（item 635）或策略执行守卫（item 641）终止时，`cancel_open_buy_orders` 复用结算手上的同一领域对象走 `enter_terminal(CANCELLED)`，`auction_pending` 已按不变式清零——结算侧**不得回写** pending（终态行不在 `clear_auction_pending` 清理范围，回写即永久污染竞价池索引、回执自相矛盾），该缺口只进台账 `gap` 文案、不阻断 `settled`。
+- **重试幂等**：已成交委托 `auction_pending` 只在 `settle_fills` 真产生 fill 时清除（零成交回滚标记、订单留在竞价池），重跑由 pending 列表天然排除 + `oms_trade (order_id) WHERE match_type='open_auction'` 唯一索引兜底，不会二次成交。
+- **事件**：`trading.auction_settled` 每轮按账户发，dedupe 带 `status` 与**内容版本** `settle_revision`（`auction_settled:{date}:{code}:{account}:{status}:{revision}`，R2/P3-1）——revision 由回执可观察内容（status、定盘价、**竞价量额与来源**、code 级累计计数、本账户本轮成交、gap 集合）取 sha1 摘要：**累计计数 / gap 集合 / 账户结果 / 量额来源任一真的变化才换版本**（partial→partial 补进账、`auction_daily` 原地重采改量额都再叫醒一次），内容零变化的重跑同 key、被事件中枢 `on_conflict_do_nothing` 幂等吞掉，不刷屏。用内容摘要而非进程内轮次计数：计数器重启归零会破「同内容重放」幂等，持久化列又要迁移。
+
+用例：`tests/test_trading_auction_settlement_retry_db.py`（busy→partial→重试补结、批内异常无半成品、R1 预算守卫终止三变体不回写 pending、R2 换版本再叫醒+零变化去重）、`tests/test_trading_auction.py`（台账状态与零成交口径、dedupe revision 形态）、`tests/test_trading_order_atomicity_db.py`（批内 flush 后行锁探针）。
 
 ## 五、五档撮合算法（逐档吃单）
 
@@ -559,9 +573,12 @@ sequenceDiagram
 2. **partial 撤单只撤「剩余未成交」部分**，已成交的成交回报不受影响。
 3. 撤单与撮合竞争同一把账户锁 + 订单锁，谁先拿到谁先处理，另一方 `for update` 后复检状态。
 4. 撤单结果：状态 `cancelled`，剩余量 `qty - filled_qty` 对应的冻结全部解冻。
-5. **卖单解冻的持仓读法**：日终废单、09:25 竞价结算、归档作废都是逐单 commit 或跨事务，
-   持仓读必须走 `get_position_for_update`（列读 + 行锁）；只有收口撤单在**同一事务**里
-   对同一持仓累计解冻，才用 `get_position(for_update=True)` 的身份映射语义。
+5. **卖单解冻的持仓读法**：日终废单是逐单 commit；09:25 竞价结算 A1 评审 F1 后为
+   「一 code 一事务、批内逐单 flush」——同批第二单的持仓列读必须看到前单已 flush
+   的解冻；归档作废与撤单在调用方事务内累计。这些路径持仓读一律走
+   `get_position_for_update`（列读 + 行锁），不得命中身份映射旧对象；只有收口撤单
+   在**同一事务**里对同一持仓累计解冻，才用 `get_position(for_update=True)` 的
+   身份映射语义。
 
 ### 9.2 资金冻结 / 解冻精确时序
 
@@ -620,8 +637,35 @@ sequenceDiagram
    `_quote_and_band_check`）。买单随后在锁内重跑 `place_order` 同一套平台/风控闸门
    （`_buy_risk_gates`：mandate、异常暂停、日亏损熔断、账户规则、agent 自设规则、笔数），
    输入按**新增敞口** `price × (new_qty − filled_qty)`，本次改单计 1 笔新委托；
-   减量/降价也不豁免。改卖单不经过买入 `_buy_risk_gates`，仅在锁内可卖/申报校验后过
+   减量/降价也不豁免。**例外（A1 评审 F4）**：改量到已成交量（`new_remaining=0`）
+   等于「只取消剩余敞口」——没有新增买入可被约束，不进入 `_buy_risk_gates`
+   （含 `min_order_amount` / `buy_time_window`），按状态机直接 `FILLED` 收口；
+   拦它只会逼用户改走撤单。`new_remaining > 0` 仍全量过闸。
+   改卖单不经过买入 `_buy_risk_gates`，仅在锁内可卖/申报校验后过
    `min_sell_amount`（按改后剩余量 × 新限价；剩余 0 不判），拒单不持久化新单、旧单不变。
+   **策略版本闸门同口径（A1 第 3 轮 P2）**：`_authorize_strategy`（item 641 S3）同样
+   只拦「新增买入敞口」——`new_remaining=0` 的零剩余收口跳过版本闸、策略归属三列
+   随单透传（版本 paused/retired 也放行；否则 F4 的收口路径被策略闸拦死，与撤单
+   语义自相矛盾）；`new_remaining > 0` 仍完整过版本闸（fail-closed 不变）。这是对
+   #473 策略闸与 F4 交互回归的必要适配，用例
+   `tests/test_trading_replace_strategy_close_db.py`。
+   **试验预算闸同口径（A1 第 4 轮 P2-A）**：`_authorize_trial`（item 635）对
+   `new_remaining=0` 也走零敞口旁路——不进预算暂停/耗尽/限额判定、不让守卫代撤在途买单
+   （收口的撤单与解冻由本函数下方分支自己做），试验归属三列随单透传；否则预算一暂停，
+   收口请求先被守卫撤单再抛 Conflict，F4 路径在试验单上直接不可用。
+   **旁路只豁免「新增买入敞口」校验，归属完整性闸保留（A1 第 4 轮 P2-B）**：策略归属三列
+   `strategy_rule_id/strategy_version_id/strategy_signal_id` 在 `oms_order` 与迁移里都可空、
+   仓储直映射也不校验，所以零剩余旁路仍要求**要么全空**（存量/手工无归因单，透传不改变行为）
+   **要么全齐**，只缺若干列按 `strategy.guard_unavailable` 拒（与 `_authorize_strategy`
+   同码同口径）——旁路不是把脏归属续到下一张单的口子。
+   **守卫撤单范围（A1 第 4 轮 P2-A）**：`SqlTrialBudgetGuard.authorize_order` 在
+   `budget.status != "active"` 分支只撤「本次请求对应的那条在途买单」（改单经
+   `current_order` 传入原单；下单路径尚无订单，一条都不撤），不再按 `trial_budget_id`
+   批量撤同预算其它在途买单（此前一次被拒的改单会连带撤掉兄弟单，并把撤销与
+   `replace_order rejected` 审计一起提交，属跨单副作用）；预算整体撤单仍由状态迁移入口
+   负责（手动 pause/retire、`_stop_budget`、`expire_if_due`、`allow_buy_settlement`，
+   见 `docs/trial-budget.md` §3/§8）。用例
+   `tests/test_trading_replace_trial_close_db.py`（暂停/耗尽两态参数化 + `>0` 反例）。
 2. 新单 `filled_qty/filled_amount` **继承旧单**（累计成交不丢、最低佣金不重复收），
    `origin="replace"`、`replaces_order_id=旧单`、`submitted_at=now`，队列字段全空
    （**失去时间优先**，只改量不改价也一样）。新单不发 `submitted` 事件。

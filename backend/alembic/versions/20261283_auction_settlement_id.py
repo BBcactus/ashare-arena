@@ -20,11 +20,15 @@
 数据安全：已有行（若存在）保留——新列由序列回填后再换主键；`id` 是纯代理键，
 无外键引用，值变化不影响关联数据。downgrade 反向回填随机 uuid，同样不丢行。
 
-注意：`alembic check` 在本迁移后仍会报告同迁移的其它基线漂移——
-`auction_price` 精度（迁移 12,3 vs 模型 PRICE 10,3）、
+历史备注：本迁移落地时，`alembic check` 仍会报告同一基线的其它漂移——
+`auction_price` 精度（迁移 12,3 vs 旧模型 PRICE 10,3）、
 `ix_oms_auction_settlement_status` 列组合、`ix_oms_order_auction_pending`
-索引列，以及 `fact_indicator_daily_*` 分区表差异。它们不导致运行时失败，
-属本 item 之外的存量债（见 roadmap #20⑥ 与 item 85 changelog），本迁移不动。
+索引列，以及 `fact_indicator_daily_*` 分区表差异（当时属本 item 之外的存量债，
+见 roadmap #20⑥ 与 item 85 changelog，本迁移不动它们）。这些漂移其后已由
+item 101（2026-12-11，见 `docs/changelog.md`）清零：模型对齐库/迁移事实、
+分区子表进豁免过滤，清零后门禁 `alembic check` 当时输出
+`No new upgrade operations detected.`。其后新增迁移另起的漂移与本迁移文件
+无关（门禁现行状态以 CI 实测输出为准）。
 
 Revision ID: 20261283_auction_settlement_id
 Revises: 20261282_sector_member_code_idx

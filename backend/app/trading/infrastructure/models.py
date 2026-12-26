@@ -434,7 +434,7 @@ class OmsAuctionSettlement(Base):
     # 见 item 101）：比项目统一价格口径 PRICE(10,3) 更宽，只会更安全；
     # 保持模型跟库走，避免为收窄精度写一条重建表的迁移。
     auction_price: Mapped[Decimal | None] = mapped_column(Numeric(12, 3))
-    status: Mapped[str] = mapped_column(TEXT, nullable=False)  # settled | gap
+    status: Mapped[str] = mapped_column(TEXT, nullable=False)  # settled | partial | gap
     source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
     filled_orders: Mapped[int] = mapped_column(
         Integer, nullable=False, server_default=text("0")
