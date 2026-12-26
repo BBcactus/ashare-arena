@@ -23,6 +23,8 @@ from typing import Any
 import httpx
 import pytest
 
+from app.marketdata.domain.lhb_primary import abs_net
+from app.marketdata.domain.models import DragonTiger
 from app.marketdata.infrastructure.eastmoney import (
     LHB_PAGE_SIZE,
     EastmoneyAdapter,
@@ -467,7 +469,9 @@ async def test_dragon_tiger_fallback_key_type_aliases_do_not_collide() -> None:
     「指纹相同=选中不可分辨」在混型输入下不成立，`next(cid == chosen)` 取组内首个，
     选择随输入序翻转。现每段带类型标签（`b`=bool、`s`=其余；None 与其余 falsy 值归 `s` 空段，
     见第 11 轮；None↔`""` 折叠口径不变，见 docs/roadmap.md 三·六 11⑤(b)），规则是
-    「解析可分辨 ⇒ 键必不同」而非「类型不同 ⇒ 键必不同」（`1` 与 `"1"` 解析同值，仍同键）。
+    规则在**四项出值均为有限值**的行上是「解析可分辨 ⇒ 键必不同」而非「类型不同 ⇒ 键必不同」
+    （`1` 与 `"1"` 解析同值，仍同键；非有限值那一类同形别名不收键、只被剔出成立域，
+    见 `_lhb_fingerprint` docstring 第 13/14 轮条与本文件 `…_nonfinite_nan_alias…` 用例）。
     注入回无类型标签的编码时本用例红（两输入序选择互反）。
     """
     # 段一：净额列 bool True vs 字符串 "True"（解析净额 1.0 vs 0，输出可分辨）。
@@ -538,9 +542,10 @@ def test_dragon_tiger_fallback_key_falsy_alias_matrix() -> None:
     「指纹相同 ⇒ 这 8 列解析输出全等」当时只在 bool 域内被堵住，falsy 域仍是假的
     （第 9 轮注释里那句「上游 JSON 值域内」是过度声明，见本函数注入说明）。
     现非 bool falsy 先按解析端折叠规则归一成空段再编码（见 `_lhb_fingerprint`）。
-    六组同一处逐对断言两个维度，各自独立：键是否相同、name 解析输出是否相同；
+    十组同一处逐对断言两个维度，各自独立：键是否相同、name 解析输出是否相同；
     单向不变量「同指纹 ⇒ 同输出」再单独断言一次。注入回第 9 轮编码
-    （falsy 走 `s`+`str()`）时首组即红在不变量断言上，键维度断言随后也红。
+    （falsy 走 `s`+`str()`）时首组即红在不变量断言上，键维度断言随后也红；
+    注入回「None 另打标签」时 `None`↔`""` 组红在键维度断言（第 14 轮评审 P3 的取证注入）。
     """
     as_of = datetime(2026, 11, 25, 16, 0, tzinfo=UTC)
     ingested_at = datetime(2026, 11, 25, 16, 30, tzinfo=UTC)
@@ -557,13 +562,21 @@ def test_dragon_tiger_fallback_key_falsy_alias_matrix() -> None:
     # falsy 四组：解析侧空串 vs 原形字符串，输出可分辨 → 键必分（第 11 轮修复点）。
     # `1`/`"1"`：str() 与解析同值 → 同键同输出（`str()` 归一的必然结果，折叠一致，见 roadmap 11⑤(b)）。
     # `True`/`"True"`：name 输出同为 `"True"`，但 bool 带 `b` 标签且净额可分辨 → 键必分（第 9 轮）。
-    matrix: list[tuple[Any, str, bool, bool]] = [
+    # 后四组是**有意折叠**类（第 14 轮评审 P3 补，R14-8）：此前只有「异键」组被钉住，把 None 从
+    # falsy 空段拆成独立标签、或给真值容器另打标签，都不会让任何用例变红——折叠口径于是没有
+    # 证据。现同键 + 同 name 输出两条维度一起钉：`None`↔`""`、falsy↔`""`（解析端 `str(v or "")`
+    # 都得空串）、真值容器↔同形字符串 `[1]`↔`"[1]"`（`str()` 一致故同键，见 docstring 例外集）。
+    matrix: list[tuple[Any, Any, bool, bool]] = [
         (0, "0", False, False),
         (0.0, "0.0", False, False),
         ([], "[]", False, False),
         ({}, "{}", False, False),
         (1, "1", True, True),
         (True, "True", False, True),
+        (None, "", True, True),
+        (0, "", True, True),
+        ([], "", True, True),
+        ([1], "[1]", True, True),
     ]
     for typed, text, want_same_key, want_same_name in matrix:
         fp_typed, fp_text = _lhb_fingerprint(_row(typed)), _lhb_fingerprint(_row(text))
@@ -584,6 +597,67 @@ def test_dragon_tiger_fallback_key_falsy_alias_matrix() -> None:
             f"{typed!r} vs {text!r} name 解析应为{'同' if want_same_name else '异'}值: "
             f"{name_typed!r} / {name_text!r}"
         )
+
+
+def test_dragon_tiger_fallback_key_nonfinite_nan_alias() -> None:
+    """第 14 轮评审 P3（R14-8）：「NaN 剔出成立域」这条口径要有用例钉住，否则没有牙齿。
+
+    第 13 轮只把 `float("nan")`↔`"nan"` 的同键折叠与「`Decimal('NaN')` 不满足 `==` 自反」写进
+    `_lhb_fingerprint` docstring，没有任何用例钉这条关系——给 NaN 单独打一个类型标签（取消
+    该折叠）后本文件仍全绿，域限定于是成了不可证的声明。本用例钉四件事（键与出值都现跑取得，
+    不手抄字面量）：
+      1. `float("nan")` 与 `"nan"` 编成**同一个键**（现行折叠；「NaN 另打标签」的注入在此红）；
+      2. 两者解析出的 `net_buy` 都是 `Decimal("NaN")`；
+      3. 而 `Decimal("NaN") == Decimal("NaN")` 为 False——「同键 ⇒ 四项出值按 `==` 全等」在这一类
+         上**不成立**，故成立域按出值限定为有限值（见 docstring 第 13/14 轮条）；
+      4. 其余三项 code/name/reason 逐项相等、且选主侧 `abs_net` 把它归 0——差别只在 `==` 不自反，
+         不在解析分叉，也不在选主漂移（派生统计面的 `InvalidOperation` 敞口属 `lhb_stats` 存量
+         行为，登记在 docs/roadmap.md 三·六 11⑥，本用例不覆盖）。
+    对照 `Infinity`：`float("inf")` 与 `"inf"` 同键**且**自反相等，说明被剔出成立域的是 NaN
+    这一类，不是「所有非有限值都同键而不等」。
+    """
+    as_of = datetime(2026, 11, 25, 16, 0, tzinfo=UTC)
+    ingested_at = datetime(2026, 11, 25, 16, 30, tzinfo=UTC)
+
+    def _row(value: Any) -> dict[str, Any]:
+        return {
+            "SECURITY_CODE": "600000",
+            "SECURITY_NAME_ABBR": "N",
+            "EXPLANATION": "B",
+            "BILLBOARD_NET_AMT": value,
+        }
+
+    def _parse(value: Any) -> DragonTiger:
+        return EastmoneyAdapter.parse_dragon_tiger(
+            _row(value), trade_date=TRADE_DATE, as_of=as_of, ingested_at=ingested_at
+        )
+
+    fp_nan, fp_text = _lhb_fingerprint(_row(float("nan"))), _lhb_fingerprint(_row("nan"))
+    assert fp_nan == fp_text, (
+        "nan 与 \"nan\" 的 str() 同为 'nan'，现行编码必须同键（另打标签即破坏该口径）："
+        f"{fp_nan!r} / {fp_text!r}"
+    )
+    row_nan, row_text = _parse(float("nan")), _parse("nan")
+    assert str(row_nan.net_buy) == "NaN" and str(row_text.net_buy) == "NaN", (
+        f"_num 对两种形态都给 NaN、`or Decimal(0)` 折不掉："
+        f"{row_nan.net_buy!r} / {row_text.net_buy!r}"
+    )
+    assert (row_nan.net_buy == row_text.net_buy) is False, (
+        "本用例的前提：Decimal('NaN') 不自反——「同键 ⇒ 四项出值按 == 全等」因此不含这一类"
+    )
+    assert (row_nan.code, row_nan.name, row_nan.reason) == (
+        row_text.code,
+        row_text.name,
+        row_text.reason,
+    ), "同键两行的其余出值应逐项相等（差异只在 == 不自反）"
+    assert abs_net(row_nan.net_buy) == Decimal(0), "选主侧按 is_finite() 把非有限净额归 0"
+
+    fp_inf = _lhb_fingerprint(_row(float("inf")))
+    fp_inf_text = _lhb_fingerprint(_row("inf"))
+    assert fp_inf == fp_inf_text, f"inf 与 \"inf\" 同为 'inf'，应同键：{fp_inf!r} / {fp_inf_text!r}"
+    assert _parse(float("inf")).net_buy == _parse("inf").net_buy, (
+        "Decimal('Infinity') 自反相等，仍满足「同键 ⇒ 全等」，不该被算进域外"
+    )
 
 
 async def test_dragon_tiger_requests_trade_id_and_folds_deterministically() -> None:
