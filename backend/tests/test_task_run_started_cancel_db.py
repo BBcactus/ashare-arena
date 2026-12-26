@@ -22,10 +22,10 @@ best-effort 收成 error 终态；取消语义原样继续传播；收口写自�
    （原判「= 收尾 commit 失败」过宽，十二轮改准命名与 doc）；④ 收尾 commit
    **自身**失败——对同一 session 的 `commit()` 定点注入（第 1 次=显式 commit 放行、
    第 2 次=收尾 commit 抛普通异常），这才是 ③ 原宣称的窗口，十二轮补真；
-   ⑤ 收口写（`_close_started_orphan` 的 `:154` commit）自身失败 → 按端口契约：
+   ⑤ 收口写（`_close_started_orphan` 的显式 `await session.commit()`）自身失败 → 按端口契约：
    行暂留 running + 记「收口失败」日志，最终 `abandon_running` 收掉；
-   ⑥ 变体 scope 收尾**不** commit（等价 db.py:84 兜底不可依赖）→ `:154` 显式
-   commit 是收口落库的唯一路径，注释掉该行 ⑥ 必红（`:154` 的可证伪性）。
+   ⑥ 变体 scope 收尾**不** commit（等价 db.py:84 兜底不可依赖）→ `_close_started_orphan`
+   的显式 commit 是收口落库的唯一路径，注释掉该行 ⑥ 必红（那句 commit 的可证伪性）。
 无库环境 skip 仅允许发生在首探 `SELECT` 失败时（十二轮 G12-4：真写入回归成
 `SQLAlchemyError` 要记 fail，不许吞成 skip）。
 """
@@ -215,7 +215,7 @@ async def _scope_without_exit_commit():
     """变体 scope（G12-1 诉求 2）：收尾只 close/rollback、**不** commit。
 
     等价「db.py:84 的兜底 commit 不可依赖」——recorder 里的显式 commit 成为该
-    session 唯一落库路径，`:154` 一注释掉，收口用例必红。
+    session 唯一落库路径，注释掉 `_close_started_orphan` 里那句显式 commit，收口用例必红。
     """
     async with _maker()() as session:
         try:
@@ -390,8 +390,8 @@ def test_started_exit_commit_itself_fails_after_row_persisted_closes_row() -> No
 
 
 def test_close_commit_failure_defers_to_abandon_running(caplog) -> None:
-    """窗口⑤（十二轮 G12-1）：取消后进收口、`_close_started_orphan` 的 commit
-    （`:154`）**定点抛普通异常**——按端口契约：行暂留 running、记「收口失败」日志，
+    """窗口⑤（十二轮 G12-1）：取消后进收口、`_close_started_orphan` 的显式 commit
+    **定点抛普通异常**——按端口契约：行暂留 running、记「收口失败」日志，
     最终由 `abandon_running` 收掉；取消语义不受影响。"""
     name = f"{PREFIX}a10p2closefail"
     caplog.set_level(logging.ERROR)
@@ -400,7 +400,7 @@ def test_close_commit_failure_defers_to_abandon_running(caplog) -> None:
         recorder = SqlTaskRunRecorder(
             scope=_scope_calls(
                 _cancel_at_first_exit(),  # ① started 收尾被取消 → 进收口
-                _scope_with_commit_fail_after(0, "收口 commit"),  # ② :154 必炸
+                _scope_with_commit_fail_after(0, "收口 commit"),  # ② 收口显式 commit 必炸
                 _scope_like_session_scope,  # ③ abandon_running 正常落库
             )
         )
@@ -425,9 +425,9 @@ def test_close_commit_failure_defers_to_abandon_running(caplog) -> None:
 
 
 def test_close_without_exit_commit_persists_via_explicit_commit() -> None:
-    """窗口⑥（十二轮 G12-1 诉求 2，`:154` 判别力）：变体 scope 收尾**不** commit
+    """窗口⑥（十二轮 G12-1 诉求 2，收口显式 commit 的判别力）：变体 scope 收尾**不** commit
     （等价 db.py:84 兜底不可依赖）——收口只能靠 `_close_started_orphan` 的显式
-    commit。注释掉 `:154` 本用例必红：更新停在未提交事务里，session 关闭即回滚，
+    commit。注释掉那句显式 commit 本用例必红：更新停在未提交事务里，session 关闭即回滚，
     行留 running。
     """
     name = f"{PREFIX}a10p2noexit"
@@ -443,7 +443,7 @@ def test_close_without_exit_commit_persists_via_explicit_commit() -> None:
     rows = _scenario(body, lambda: _cleanup(name))
     print("A12P2_NOEXIT_ROWS", rows)
     assert [s for s, _ in rows] == ["error"], (
-        f"收口依赖 :154 的显式 commit；丢了它这里就会留 running 行：{rows}"
+        f"收口依赖 `_close_started_orphan` 的显式 commit；丢了它这里就会留 running 行：{rows}"
     )
 
 
