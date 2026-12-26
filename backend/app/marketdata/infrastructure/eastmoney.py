@@ -433,9 +433,11 @@ def _lhb_fingerprint(row: dict[str, Any]) -> str:
     - 第 11 轮评审 P2：对非 bool 的 falsy 值先按解析端折叠规则归一再编码——None 与 falsy
       值（`""`/`0`/`0.0`/`[]`/`{}`）统一落 `s` 空段（解析侧 `str(v or "")` 恰得 `""`；
       `net_buy` 经 `or Decimal(0)` 归一，出值同为 `Decimal(0)`）；bool 仍走 `b` 标签；
-      其余真值原样 `s`+`str()`。由此不变量在**四项出值均为有限值**的行上成立（第 13 轮评审 P3
-      把域从「实际达成的域」收窄、第 14 轮评审 P3 改成按**出值**表述——按输入类型枚举会漏：
-      `"nan"` 属 str 却解析出 NaN，仍在域外；非有限值另见末条）：指纹相同 ⇒ 每列同 kind
+      其余真值原样 `s`+`str()`。由此不变量在**数值出值 `net_buy` 为有限值**的行上成立
+      （第 13 轮评审 P3 把域从「实际达成的域」收窄、第 14 轮评审 P3 改成按出值表述——按输入
+      类型枚举会漏：`"nan"` 属 str 却解析出 NaN，仍在域外；第 15 轮评审 C15-7 再把这条出值
+      收到唯一的数值项——四项出值里 `code`/`name`/`reason` 是字符串，「有限」只对 `net_buy`
+      有意义，写「四项出值均为有限值」是把字符串也算进了判据；非有限值另见末条）：指纹相同 ⇒ 每列同 kind
       同段值 ⇒ `parse_dragon_tiger` 出值全等（该入口由行内容决定的出值只有 code/name/
       net_buy/reason 四项，BUY/SELL/CLOSE/CHANGE 纳入指纹只为行内容稳定、不参与出值），
       选中在折叠与择一侧不可分辨；反向「解析可分辨 ⇒ 键必不同」同域成立。一致折叠保留：
@@ -454,24 +456,35 @@ def _lhb_fingerprint(row: dict[str, Any]) -> str:
       差别只在 NaN 的 `==` 不自反，消费方按 `str()`/`repr()` 或 `abs_net` 都分不开它们；
       ② **选主**环节（`select_primary_trade_id` 的元组排序）已按 `lhb_primary.py` 的
       `is_finite()` 归 0（第 6 轮评审 P1 收口，实测两输入序结果一致），不改 `_dec` 不影响
-      **选主**确定性——但第 14 轮评审 P2 证明「它是唯一敞口」是假的：派生统计面
-      `lhb_stats.market_stat` 仍会炸。净额为 NaN 时 `_ratio` 静默返回 NaN（实测
-      `Decimal('NaN').quantize(Decimal('0.0001'))` 不抛，且 `NaN == 0` 为 False，零分母
-      守卫也挡不住），要到**有序比较**才抛 `decimal.InvalidOperation`；实测两处抛点：
-      有 `inst` 席位时在 `if score >= Decimal("0.1")` 的资金状态分类，无 `inst` 席位但
-      primary ≥2 条时在 `top = sorted(key=lambda d: d.net_buy or Decimal(0))` 的取净买入
-      前十——异常经 `derive_lhb` 抛穿即中断整批同步。所以本条「不改编码」只说明**指纹键**
-      不因非有限值分叉，不代表非有限净额在下游安全；那属存量 `lhb_stats` 行为，本轮未加
-      有限值闸门，已按现状登记 roadmap 三·六 11⑥（第 14 轮）；③ `_dec` 是全适配器共用的
+      **选主**确定性——但第 14 轮评审 P2 证明「它是唯一敞口」是假的：非有限净额在派生统计面
+      会把 `lhb_stats.market_stat` 炸掉。要说清这是**兄弟入口**的事，不是本函数所在入口的
+      流水（第 15 轮评审 C15-4 订正上一轮把两条入口串成一句的写法）：`market_stat` /
+      `derive_lhb` 只吃 `LhbDetail`，来自 `parse_lhb_detail`（同一上游列 `BILLBOARD_NET_AMT`、
+      同一个 `_dec`，但那里是 `net_buy=net if net is not None else buy-sell`，连
+      `or Decimal(0)` 都不折）；本入口的 `DragonTiger` 只出给 `GetDragonTiger` 快照与
+      `get_dragon_tiger` 调用方，不进派生统计。炸的机理：净额为 NaN 时 `_ratio` 静默返回 NaN
+      （实测 `Decimal('NaN').quantize(Decimal('0.0001'))` 不抛，且 `NaN == 0` 为 False，零分母
+      守卫也挡不住），要到**有序比较**才抛 `decimal.InvalidOperation`；实测两处抛点（夹具是
+      `LhbDetail(net_buy=Decimal("NaN"), is_primary=True)` 配 `LhbSeat(seat_type="inst")`，
+      即入口 B 的产物）：有 `inst` 席位时在 `if score >= Decimal("0.1")` 的资金状态分类，
+      无 `inst` 席位但 primary ≥2 条时在 `top = sorted(key=lambda detail: detail.net_buy or
+      Decimal(0))` 的取净买入前十——异常经 `sync.SyncLhb` 调的 `derive_lhb` 抛穿即中断整批
+      同步。所以本条「不改编码」只说明**指纹键**不因非有限值分叉，不代表非有限净额在下游
+      安全；那属存量 `lhb_stats` 行为，第 14 轮未加有限值闸门，已按现状登记 roadmap 三·六 11⑥；③ `_dec` 是全适配器共用的
       数值入口（K 线/涨停池/席位金额都经它），在这里为 NaN 改归 0 属跨面行为改动，超出本片
       「零行为改动」范围——真要收口应连同写侧入库拦截一起立项（同一登记）。可达性：`resp.json()`
       就是 `json.loads(content)`（httpx `_models.py`），默认 `parse_constant` 接受 `NaN`/
       `Infinity` 字面量，加上字符串形态本就能解析，所以**不能写成「现实中不会到达」**，
-      只能写成「成立域不含非有限值」。非有限值在本入口的实际路径：指纹照编（同 `str()` 同键）
-      → `DragonTiger.net_buy` 原样带 `Decimal("NaN")` 返回给调用方 → 选主按 `abs_net` 归 0
-      参与排序（确定性保住），但派生统计侧会在有序比较处抛 `InvalidOperation`（见②），
-      单条 primary 时则把 `NaN` 原样带进 `LhbMarketStatRow.net_amt`（实测）；要判两个净额
-      是否同一值，消费方须先 `is_finite()` 再比，别用裸 `==`。
+      只能写成「成立域不含非有限值」。非有限值的路径按入口分两条写（C15-4）：
+      **入口 A**（本函数所在的 `_fetch_dragon_tiger` / `parse_dragon_tiger`）——指纹照编
+      （同 `str()` 同键）→ `DragonTiger.net_buy` 原样带 `Decimal("NaN")` 返回给
+      `GetDragonTiger` 等调用方 → 折叠选主按 `abs_net` 归 0 参与排序（确定性保住），
+      该入口不把数据送进 `market_stat` / `derive_lhb`；**入口 B**（同列同 `_dec` 的
+      `parse_lhb_detail` → `LhbDetail.net_buy`）——NaN 随 `SyncLhb` 进 `replace_lhb` 落
+      `lhb_record.net_buy`，并进 `derive_lhb` 的 `market_stat`：两处有序比较抛
+      `InvalidOperation`（见②，实测夹具即此类对象），单条 primary 且无 `inst` 席位时不抛、
+      把 `NaN` 原样带进 `LhbMarketStatRow.net_amt`（实测）。要判两个净额是否同一值，
+      消费方须先 `is_finite()` 再比，别用裸 `==`。
     """
     parts: list[str] = []
     for key in (

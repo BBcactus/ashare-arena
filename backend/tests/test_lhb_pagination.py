@@ -468,10 +468,13 @@ async def test_dragon_tiger_fallback_key_type_aliases_do_not_collide() -> None:
     归 0；name/reason 走 `str(v or "")`，`False`→`""` 而 `"False"`→`"False"`。于是
     「指纹相同=选中不可分辨」在混型输入下不成立，`next(cid == chosen)` 取组内首个，
     选择随输入序翻转。现每段带类型标签（`b`=bool、`s`=其余；None 与其余 falsy 值归 `s` 空段，
-    见第 11 轮；None↔`""` 折叠口径不变，见 docs/roadmap.md 三·六 11⑤(b)），规则是
-    规则在**四项出值均为有限值**的行上是「解析可分辨 ⇒ 键必不同」而非「类型不同 ⇒ 键必不同」
-    （`1` 与 `"1"` 解析同值，仍同键；非有限值那一类同形别名不收键、只被剔出成立域，
-    见 `_lhb_fingerprint` docstring 第 13/14 轮条与本文件 `…_nonfinite_nan_alias…` 用例）。
+    见第 11 轮；None↔`""` 折叠口径不变，见 docs/roadmap.md 三·六 11⑤(b)）。规则是
+    「解析可分辨 ⇒ 键必不同」而非「类型不同 ⇒ 键必不同」（`1` 与 `"1"` 解析同值，仍同键），
+    且只在**数值出值 `net_buy` 为有限值**的行上成立——第 15 轮评审 C15-1 修此处叠字、
+    C15-7 把上一轮「四项出值均为有限值」订正为按数值项表述（`code`/`name`/`reason` 是字符串，
+    「有限」只对 `net_buy` 有意义）；非有限值那一类同形别名不收键、只被剔出成立域，
+    见 `_lhb_fingerprint` docstring 第 13/14 轮条与本文件
+    `test_dragon_tiger_fallback_key_nonfinite_nan_alias` 用例。
     注入回无类型标签的编码时本用例红（两输入序选择互反）。
     """
     # 段一：净额列 bool True vs 字符串 "True"（解析净额 1.0 vs 0，输出可分辨）。
