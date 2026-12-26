@@ -1355,6 +1355,10 @@ async def test_child_cancel_in_writeback_window_is_reconciled_by_recover() -> No
 #: 阶段被评头（`b58fcd78`）还没有该常量，import 会让整文件在收集期报错，
 #: 拿不到「断言级」的红。数值与 `trigger_engine.CHILD_LIVE_RECONCILE_LIMIT` 同值。
 _SCAN_WINDOW = 50
+#: `reconcile_position` 的取数窗口上限（与 `protection.py` 的
+#: `_RECONCILE_WINDOW_LIMIT` 同值；不导入私有常量，保证「基线旧码 + 本用例」
+#: 的注入跑能正常收集（A1 第 13 轮 A13-1））。
+_RECONCILE_WINDOW = 200
 
 
 def _shallow_book(depth: int) -> BookView:
@@ -1540,9 +1544,19 @@ async def test_child_live_scan_rotates_past_blocked_head() -> None:
     本轮跳过」的腿反复算进窗口，尾部永远进不来。修法要同时给轮转（游标推到批尾、
     下一轮从之后接着扫，扫到尾再回绕）和可观测信号（取满上限记 gap + health 计数）。
 
-    变异守卫应变红：① 候选查询退回定长前缀 → 第 51 条腿永不被扫；
-    ② 只下推过滤不轮转 → 第二轮窗口仍被 50 条 locked 腿占满，第 51 条腿仍停在
-    child_live；断言 `still child_live != filled` 红。
+    变异守卫与首红的映射（A1 第 13 轮 A13-8 三条注入现跑，命令与日志登记在
+    `docs/changelog.md` 第 13 轮段）：
+    ① 候选查询退回定长前缀（回 `list_triggers_by_status([CHILD_LIVE], limit=50)`，
+    游标参数随之下线）→ 本用例首红落在**下方尾腿收口断言**（`child_live != filled`），
+    甲用例首红落在其「终态腿没被扫到」断言——「第 51 条腿永不被扫」在两用例都成立，
+    红的断言位置不同；
+    ② 只撤游标轮转、保留下推与 capped 留痕（取候选时 `after_id` 恒置空）→
+    本用例首红同样落在**下方尾腿收口断言**（旧句「断言 `still child_live != filled`
+    红」对这一形成立）；
+    ③ 完整回退 `b58fcd78`（无下推、无轮转、也无 capped 留痕）→ 首红落在**上一段
+    的 capped 留痕断言**（「截断必须留痕」），被引尾腿消息串在该基线日志零出现
+    ——第 11 轮 changelog/PR 转录的「基线红」正是这一形，原文错把首红记到尾腿断言
+    （A1 第 13 轮 A13-6 订正）。
     """
     principal_id = OWNER_PRINCIPAL_ID
     security_inserted = await _seed_security()
@@ -1589,7 +1603,8 @@ async def test_child_live_scan_rotates_past_blocked_head() -> None:
                 await engine._recover(SqlTradingRepository(session), NOW, round2)
             assert (await _trigger_state(tail_leg))[0] == "filled", (
                 "前 50 条账户锁忙的腿把窗口占满后，尾腿仍进不了候选集"
-                "（基线在此红：无下推、无轮转）"
+                "（撤轮转/退定长前缀形态在此先红；完整基线 `b58fcd78` 复跑时"
+                "首红在上一段 capped 留痕断言，跑不到本行）"
             )
             assert round2.recovered == 1, round2.as_dict()
             # 本轮没取满上限 → 游标复位，截断记号随之清掉（不留「上上轮还忙」的假信号）。
@@ -1617,8 +1632,9 @@ class _MissedReconcileRepo(SqlTradingRepository):
     与第 9 轮的 `_ChildTerminalRaceRepo` 方向相反：那边把对方冻在「反查完毕、提交
     之前」，让**我们**先落 `child_live`——于是对方的 `reconcile_position` 反而看得见
     腿、把预留缩掉。这里要复现的是「腿还停在 `firing` 时部分成交已整笔提交」：
-    `reconcile_position` 的状态集合是 `[armed, paused, child_live]`
-    （`protection.py:584-587`），firing 的本腿不在里面，预留因此从没被缩。钩子只挂
+    `reconcile_position` 的取数状态集合是 `[armed, paused, child_live]`
+    （`protection.py` 的 `reconcile_position` 里 `list_triggers_by_account` 调用），
+    firing 的本腿不在里面，预留因此从没被缩。钩子只挂
     第一次 `commit()`（`place_order` 的子单提交；此后事务级 advisory 已随提交释放，
     对方拿得到锁），等对方整笔结束才返回，回写随后按入队快照把腿落成
     「child_live + 预留 100 + 持仓只剩 60」的超发形态。
@@ -1732,11 +1748,12 @@ async def test_partial_fill_then_cancel_rearms_leg_with_reserved_capped_to_remai
     """第 11 轮 G11-2（全链路）：部分成交 → 撤余量 → 再次评估，回 armed 必须按余仓校正预留。
 
     基线缺陷：`on_child_terminal` 撤/废分支回 `armed` 时原样保留 `reserved_qty`
-    （`protection.py:757-775`），且该路径不经 `reconcile_position`。当部分成交落在
+    （`protection.py` 的 `on_child_terminal` 撤/废分支），且该路径不经
+    `reconcile_position`。当部分成交落在
     腿仍 `firing` 的窗口里（G9-1 那个反查失败窗口），预留从没被缩过 → 撤掉余量后
     腿带着「预留 100 / 余仓 60」回 armed。下一轮评估取 `qty = reserved_qty or qty`
-    （`trigger_engine.py:320`）与 `position.sellable_qty` 比，恒被
-    `t1.unsellable`（`domain/trigger.py:269-271`）拦住——腿永久出不去单，止损/止盈
+    （`trigger_engine.py` 的 `_evaluate_one`）与 `position.sellable_qty` 比，恒被
+    `t1.unsellable`（`domain/trigger.py` 的 T1 可售量判据）拦住——腿永久出不去单，止损/止盈
     保护静默失效，且没有任何状态变化提示。
 
     变异守卫（还原撤/废分支应变红）：把 `reserved_qty=keep` 去掉 → 预留停在 100，
@@ -1869,5 +1886,134 @@ async def test_recover_commit_failure_reports_no_uncommitted_recovered() -> None
         assert (await _trigger_state(needy))[0] == "child_live", "回滚后库内状态不变"
         health = engine.health(NOW)
         assert health["recovered"] == 0, health
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def _seed_armed_legs(
+    account_id: uuid.UUID, count: int, *, reserved: int = 100
+) -> list[int]:
+    """批量种 `count` 条同账户同代码的 `armed` 腿（无子单），用于占满
+    `reconcile_position` 的 id 降序取数窗口（A1 第 13 轮 A13-1 探针）。"""
+    ids: list[int] = []
+    async with session_scope() as session:
+        repo = SqlTradingRepository(session)
+        for _ in range(count):
+            leg = await repo.add_trigger(
+                OrderTrigger(
+                    account_id=account_id,
+                    code=CODE,
+                    side=Side.SELL,
+                    kind=TriggerKind.STOP_LOSS,
+                    status=TriggerStatus.ARMED,
+                    qty=100,
+                    reserved_qty=reserved,
+                    trigger_spec={"field": "price", "op": "lte", "value": "9.00"},
+                    action_spec={"type": "order", "price": "market", "qty": 100},
+                    armed_at=NOW,
+                )
+            )
+            assert leg.id is not None
+            ids.append(leg.id)
+    return ids
+
+
+class _NoFocusRowRepo(SqlTradingRepository):
+    """探针：定向补取按 id 取不到焦点腿行（模拟补取失败），覆盖判定必须为 False。
+
+    生产不可达路径——引擎调用点此刻持该行行锁，行不会消失；本夹具只为把
+    「未覆盖不计数」的守卫钉住（A1 第 13 轮 A13-1 甲/乙取舍里保留的失败出口）。
+    """
+
+    def __init__(self, session: AsyncSession, hidden_id: int) -> None:
+        super().__init__(session)
+        self._hidden_id = hidden_id
+
+    async def get_trigger(self, trigger_id: int):
+        if trigger_id == self._hidden_id:
+            return None
+        return await super().get_trigger(trigger_id)
+
+
+async def test_child_live_reconcile_focus_leg_outside_window_gets_targeted_fetch() -> None:
+    """A1 第 13 轮 A13-1：超发腿落在 `reconcile_position` 200 取数窗口之外时必须被定向补取收口，且「计数=真实回写」。
+
+    基线缺陷：形态 2 分支调 `reconcile_position` 后**无条件** `return True`，
+    调用方随即 `summary.recovered += 1`；而取数窗口是账户活跃腿 id 降序前 200
+    条（跨代码共享），同账户同代码活跃腿超过 200 条且候选腿 id 落在窗口之外时，
+    本腿没有任何写入仍被计一次「恢复」——与第 11 轮 G11-3 刚钉死的「汇总只报
+    已提交批次/计数=真实回写」口径相悖（登记残余②的同形截断在计数侧的交互）。
+
+    修法（乙案）：`reconcile_position` 增 `focus_trigger_id`，本腿不在窗口内时
+    按 id 定向补取并入重算集合，返回值即覆盖判定；引擎仅在覆盖为真时计数。
+    本用例构造 200 条窗口内 armed 腿把焦点腿挤出窗口：改前焦点腿预留停在 100
+    （断言 `100 == 60` 红，且 `recovered == 1` 是零写入的假计数）；改后预留被
+    收口到余仓 60、计数与回写一致（绿）。
+    """
+    principal_id = OWNER_PRINCIPAL_ID
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    await _seed_position(account_id, qty=60)
+    try:
+        (focus,) = await _seed_child_live_legs(
+            account_id, 1, child_status=OrderStatus.SUBMITTED, reserved=100
+        )
+        padded = await _seed_armed_legs(account_id, _RECONCILE_WINDOW)
+        assert min(padded) > focus, "补位腿必须全部排在焦点腿之后（id 更大）"
+
+        engine = _plain_engine()
+        summary = TriggerRunSummary()
+        async with session_scope() as session:
+            await engine._recover(SqlTradingRepository(session), NOW, summary)
+
+        reserved = await _leg_reserved(focus)
+        assert reserved == 60, (
+            f"焦点腿预留仍为 {reserved}：同账户活跃腿超过 200 条窗口上限时本腿被"
+            "挤出 `reconcile_position` 取数集合，基线对它零写入仍计入 recovered"
+            "（基线在此红）"
+        )
+        assert summary.recovered == 1, summary.as_dict()
+        # 候选活腿本身不被终结（形态 2 口径），子单引用保留。
+        status, _retry, child_ref, _seq = await _trigger_state(focus)
+        assert status == "child_live" and child_ref is not None
+        # §5.6 联动：焦点腿吃满余仓 60 后，窗口内更晚的 armed 组 `keep==0`
+        # 整组落 cancelled——「只改预留、不动状态」只对候选腿成立（A13-2）。
+        pad_status, *_ = await _trigger_state(padded[0])
+        assert pad_status == "cancelled", (
+            f"窗口内其余组未按 §5.6 重算：padded[0]={pad_status}"
+        )
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_child_live_reconcile_uncovered_focus_is_not_counted() -> None:
+    """A1 第 13 轮 A13-1 失败出口守卫：覆盖判定为 False 时零计数、记 gap。
+
+    由守卫钉住，非可达路径：引擎调用点持焦点腿行锁，定向补取在生产不会
+    取不到行；本用例用 `_NoFocusRowRepo` 强行让补取返回 None，验证「未覆盖
+    绝不计数」的账目口径（改前无覆盖判定、无条件计数，本用例断言红）。
+    """
+    principal_id = OWNER_PRINCIPAL_ID
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    await _seed_position(account_id, qty=60)
+    try:
+        (focus,) = await _seed_child_live_legs(
+            account_id, 1, child_status=OrderStatus.SUBMITTED, reserved=100
+        )
+        await _seed_armed_legs(account_id, _RECONCILE_WINDOW)
+
+        engine = _plain_engine()
+        summary = TriggerRunSummary()
+        async with session_scope() as session:
+            await engine._recover(
+                _NoFocusRowRepo(session, hidden_id=focus), NOW, summary
+            )
+
+        assert summary.recovered == 0, summary.as_dict()
+        assert any(
+            f"trigger:{focus}:reconcile.uncovered" in gap for gap in summary.gaps
+        ), summary.gaps
+        assert await _leg_reserved(focus) == 100, "未覆盖时本腿必须零写入"
     finally:
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)

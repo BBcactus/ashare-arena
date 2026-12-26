@@ -159,8 +159,10 @@ class TriggerEngine:
         #: 就推到批尾、下一轮从其后接着扫，取不满则复位从头再来——纯公平轮转，进程内
         #: 状态即可（丢了最多少轮转一次，不影响收口正确性）。
         self._child_live_after_id: int | None = None
-        #: 最近一次**完成的**对账扫描是否取满上限（1=那轮没扫完，被截断不静默；进
-        #: `health()`）。本轮在扫描前就抛错时保留上轮值——它仍是「最近一次扫描」的事实。
+        #: 最近一次**完成的**对账扫描是否取满上限（1=那轮**可能**没扫完——取满按保守
+        #: 记截断、不静默；进 `health()`）。本轮在扫描前就抛错时保留上轮值——它仍是
+        #: 「最近一次扫描」的事实。窗口内可能全被锁内复核跳过、也可能恰好吃满但已
+        #: 扫尽，故「取满」不是「未扫完」的必然证明（A1 第 13 轮 A13-12 措辞收窄）。
         self._child_live_capped = 0
         self._health: dict[str, object] = {
             "state": "never",
@@ -798,15 +800,20 @@ class TriggerEngine:
         2. **预留超发**——子单仍在途，腿的 `reserved_qty` 却已超过 `position.qty_total`
            （部分成交落在腿仍 `firing` 的窗口时，`reconcile_position` 只看
            `[armed, paused, child_live]`、看不见本腿，预留因此从没被缩）。锁内按余仓
-           重算整组预留，只改 `reserved_qty`，不动状态、不提前终结活腿（G11-2）。
+           重算整组预留：候选腿自身只改 `reserved_qty`、不动状态、不提前终结（G11-2）。
+           「不动状态」只对被扫的候选腿成立——同一路径经 `reconcile_position` 还会按
+           §5.6 重算窗口内其余腿，同组/后组的 `armed`/`paused` 兄弟腿在 `keep == 0`
+           时会被落 `cancelled`（`expires_reason=position_closed`），本扫描可以改其它
+           腿的状态（A1 第 13 轮 A13-2 订正）。
            持仓行不存在的腿不进这一判据——那种形态由评估侧 `t1.unsellable` 与 matcher
            的 `reconcile_position` 负责，扫描不在此替它们终结活腿。
 
         候选带 id 游标轮转（第 11 轮 G11-1 乙）：上一轮取满 `CHILD_LIVE_RECONCILE_LIMIT`
         就把游标推到批尾、下一轮从其后接着扫，取不满则复位从头再来。否则「前一批账户
         advisory 被占 → 本轮整体跳过」的腿会靠 `ORDER BY id ASC` 反复占满同一个窗口，
-        尾部的待收口腿永远进不来。取满上限意味着本轮没扫完，因此记
-        `trigger:child_live.capped` gap 并把 `health()["reconcile_capped"]` 置 1——
+        尾部的待收口腿永远进不来。取满上限意味着本轮**可能**没扫完（保守推断，不是
+        必然事实——见属性注释），因此记 `trigger:child_live.capped` gap 并把
+        `health()["reconcile_capped"]` 置 1——
         被截断不静默，也据此说明收敛时间没有「最迟一个恢复周期」那种绝对保证。
         """
         candidates = await repo.list_child_live_legs_to_reconcile(
@@ -864,10 +871,23 @@ class TriggerEngine:
         if (fresh.reserved_qty or 0) > position.qty_total:
             # 形态 2：预留超发 → 按余仓重算整组预留（`reconcile_position` 对 child_live
             # 腿正是「只同步预留、终态交 on_child_*」的口径，同账户同代码的其它组也
-            # 一并按从旧到新的余量分配，避免本组挤占）。
-            await protection.reconcile_position(
-                repo, fresh.account_id, fresh.code, position, now=now
+            # 一并按从旧到新的余量分配，避免本组挤占）。A1 第 13 轮 A13-1：取数窗口
+            # 是账户活跃腿 id 降序前 200 条（跨代码共享），同账户活跃腿超过 200 时
+            # 本腿会被挤出窗口、整条路径零写入——此前仍无条件 `return True` 被计入
+            # `recovered`，与本头 G11-3「计数=已提交真实回写」口径相悖。现把本腿 id
+            # 交给 `reconcile_position` 定向补取，仅当本腿确已进入重算集合才计数；
+            # 未覆盖则记 gap、不计数。
+            covered = await protection.reconcile_position(
+                repo,
+                fresh.account_id,
+                fresh.code,
+                position,
+                now=now,
+                focus_trigger_id=fresh.id,
             )
+            if not covered:
+                summary.gaps.append(f"trigger:{fresh.id}:reconcile.uncovered")
+                return False
             return True
         return False
 

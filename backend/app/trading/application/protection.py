@@ -568,6 +568,10 @@ def _resolve_pct(
     return resolved, False
 
 
+#: `reconcile_position` 的取数窗口上限（id 降序，跨代码共享，A1 第 13 轮 A13-1）。
+_RECONCILE_WINDOW_LIMIT = 200
+
+
 async def reconcile_position(
     repo: TradingRepository,
     account_id: UUID,
@@ -575,20 +579,55 @@ async def reconcile_position(
     position: Position | None,
     *,
     now: datetime,
-) -> None:
+    focus_trigger_id: int | None = None,
+) -> bool:
     """持仓变化后按剩余持仓重算组预留（§5.6）。
 
     不关心是人工卖还是保护子单成交：组预留总量不得超过 `position.qty_total`，
     从最新组往后（id 小的先保留）缩减；某组降到 0 则整组 `cancelled`。
+    「重算」不止改数字：窗口内 `armed`/`paused` 的同组或后组腿 `keep == 0` 时
+    会随本函数落 `cancelled`（`expires_reason=position_closed`），被改状态的
+    是候选腿之外的腿（A1 第 13 轮 A13-2 口径订正，见 `trigger_engine` 侧）。
+
+    返回值为取数覆盖判定（A1 第 13 轮 A13-1）：取数窗口是账户全部活跃腿的
+    id 降序前 200 条（跨代码共享），同账户活跃腿超过 200 时待收口的旧腿会被
+    挤出窗口、整条路径对它零写入。传 `focus_trigger_id` 时，True 表示该腿确已
+    进入本轮重算集合（在窗口内，或不在窗口时按 id 定向补取成功并入——本腿
+    id 最小，在 `_ordered_group` 的升序里排最先，其 keep 只从 remaining 扣，
+    不受窗口漏掉的后组影响）；该腿已不在库或不再符合取数口径（code/side/状态
+    不匹配）时返回 False，调用方不得据此计数。未传 `focus_trigger_id` 时返回
+    「窗口未被证实截断」（取回条数不足上限），撮合清算等无焦点路径沿用原行为、
+    忽略该返回值。
     """
     triggers = await repo.list_triggers_by_account(
         account_id,
         statuses=[TriggerStatus.ARMED, TriggerStatus.PAUSED, TriggerStatus.CHILD_LIVE],
-        limit=200,
+        limit=_RECONCILE_WINDOW_LIMIT,
     )
     active = [t for t in triggers if t.code == code and t.side is Side.SELL]
+    if focus_trigger_id is None:
+        covered = len(triggers) < _RECONCILE_WINDOW_LIMIT
+    else:
+        covered = any(t.id == focus_trigger_id for t in active)
+        if not covered:
+            # 定向补取本腿（A1 第 13 轮 A13-1）：把「计数=真实回写」从汇总侧
+            # （G11-3）推进到取数侧——本腿不进集合就绝不落写、也绝不计数。
+            leg = await repo.get_trigger(focus_trigger_id)
+            if (
+                leg is not None
+                and leg.code == code
+                and leg.side is Side.SELL
+                and leg.status
+                in (
+                    TriggerStatus.ARMED,
+                    TriggerStatus.PAUSED,
+                    TriggerStatus.CHILD_LIVE,
+                )
+            ):
+                active.append(leg)
+                covered = True
     if not active:
-        return
+        return covered
     remaining = position.qty_total if position is not None else 0
     for legs in _ordered_group(active):
         reserved = _group_reserved(legs)
@@ -620,6 +659,7 @@ async def reconcile_position(
                 await repo.save_trigger(
                     replace(leg, reserved_qty=keep, updated_at=now)
                 )
+    return covered
 
 
 async def on_parent_terminal(
