@@ -576,15 +576,28 @@ class TriggerEngine:
                 return
             order_id = (result.fact or {}).get("id")
             fact_status = (result.fact or {}).get("status")
-            # 幂等重放（fact_status 为终态）走的是 `orders.py` place_order 取账户
-            # advisory **之前**的早返回，本事务此刻没有持锁；而下面的 cancelled/
-            # expired 分支经 `on_child_terminal → resume_siblings` 跨兄弟腿写多行，
-            # 必须与认领/拒单回写/恢复同序「先 advisory 再行锁」——否则和「持
-            # advisory 等本腿行锁」的并发路径成环（A1 第 6 轮 P2-①）。拿不到锁保持
-            # firing 不动：重放路径 place_order 无未提交写，腿与事件由 `_recover_one`
-            # 超时收口（崩溃补发同 dedupe 键）。正常下单路径 place_order 已持同一
-            # 事务级 advisory，这里的重复获取按引用计数恒真，不改变锁序也不引入等待。
-            if not await _try_lock_with_retry(repo, trigger.account_id):
+            # 取锁口径（A1 第 7 轮 A7-1，订正第 6 轮注释的假陈述：place_order 在
+            # `orders.py` 尾部即 commit，事务级 advisory 随提交释放，正常路径回到
+            # 这里时同样不持锁——「重复获取按引用计数恒真」只对 place_order 尚未
+            # 提交的分支成立）：
+            # - 幂等重放（result.extra["duplicate"]）：place_order 走取 advisory
+            #   之前的早返回、或 23505 回滚后回读，本事务无锁且无未提交写；下面
+            #   filled/cancelled/expired 分支含跨兄弟腿多行写（`on_child_terminal`
+            #   → `resume_siblings`），必须与认领/拒单回写/恢复同序「先 advisory
+            #   再行锁」，否则和「持 advisory 等本腿行锁」的并发路径成环（第 6 轮
+            #   P2-①）。拿不到锁保持 firing 不动，腿与事件由 `_recover_one` 超时
+            #   收口（崩溃补发同 dedupe 键）。
+            # - 正常新下单（非 duplicate）：子单已随 place_order 的事务提交，fact
+            #   恒为 submitted（下单=入队非成交），回写只是本腿单行叶子写 + 事件
+            #   insert，不重取 advisory——重取会把「子单已提交、腿待回写」的窗口挂
+            #   到账户锁竞争上：锁被占时整轮回写跳过，腿停在 firing、无子单引用也
+            #   无触发事件，只能等 `_recover_one` 按 `FIRE_CLAIM_TIMEOUT_SECONDS`
+            #   超时补发（第 7 轮评审探针实测 blocked=1、约 30s+ 一个 matcher 周期
+            #   自愈）。matcher 在提交后抢先成交的竞态由下方状态+令牌守卫兜住：
+            #   迟到回写不覆盖已推进的腿；事件 dedupe 键含 fire_seq，不重复唤醒。
+            if (result.extra or {}).get("duplicate") and not await _try_lock_with_retry(
+                repo, trigger.account_id
+            ):
                 summary.blocked += 1
                 summary.gaps.append(f"trigger:{trigger.id}:account.busy")
                 return

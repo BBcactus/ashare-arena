@@ -656,7 +656,8 @@ async def test_recover_terminal_child_resumes_oco_sibling() -> None:
 class _CountingLockRepo(SqlTradingRepository):
     """记录本事务 `try_lock_account` 的实际调用次数（A1 第 6 轮 P2-② 探针）。
 
-    重放路径的 place_order 在 advisory 之前早返回，正常路径已持同一把事务级锁；
+    重放路径的 place_order 在取 advisory 之前早返回（第 7 轮 A7-1 口径订正：正常
+    路径也在 `orders.py` 尾部 commit 后释放事务级锁，回到回写区时同样不持锁）；
     所以重放事务里计数为 0 = 回写发生在无锁状态下。沿用本文件
     `_ReleaseAdvisoryOnBusyRepo`/`_CancelBeforeWritebackRepo` 的覆写探针手法。
     """
@@ -736,7 +737,7 @@ async def test_fire_replay_filled_child_waits_for_account_advisory() -> None:
     基线缺陷：重放路径走 `orders.py` place_order 取账户 advisory **之前**的幂等
     早返回（`_fire` 里 fact_status=filled/cancelled 即此形态），本事务不持账户锁，
     :579 起却直接 `get_trigger_for_update` 回写——cancelled 分支更要经
-    `on_child_terminal → resume_siblings` 跨兄弟腿写多行，违反 §5 锁表
+    `on_child_terminal → resume_siblings` 跨兄弟腿写多行，违反 §4 锁顺序表
     「先 advisory 再行锁」的不变量（filled 分支单行、同批统一口径，防后续
     在该分支加跨腿写时无声破约）。
 
@@ -882,4 +883,137 @@ async def test_fire_replay_cancelled_child_waits_for_account_advisory() -> None:
         assert (await _trigger_state(profit_id))[0] == "armed", "兄弟腿必须随收口 resume"
         assert free_summary.blocked == 0, free_summary.as_dict()
     finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+class _PostCommitContentionRepo(SqlTradingRepository):
+    """第 7 轮 A7-1 探针：在 `_fire` 内 place_order 提交完成的瞬间挂入账户锁竞争。
+
+    事务级 advisory 随 `orders.py` 的 commit 释放，评审要复现的正是「子单已提交、
+    trigger 回写尚未发生」窗口内锁被他人占用。钩子只挂第一次 commit（即子单提交）：
+    此时持锁者尚未进场，place_order 自身的 `try_lock_account` 不受影响；`_fire`
+    末尾的提交也不受影响。等 `held` 置位（advisory 已实际占到）才把 `_fire` 放回
+    回写区，保证竞争窗口覆盖取锁点。
+    """
+
+    def __init__(
+        self,
+        session: AsyncSession,
+        *,
+        account_id: uuid.UUID,
+        held: asyncio.Event,
+        release: asyncio.Event,
+    ) -> None:
+        super().__init__(session)
+        self._account_id = account_id
+        self._held = held
+        self._release = release
+        self._armed = True
+        self.holder_task: asyncio.Task | None = None
+
+    async def commit(self):
+        await super().commit()
+        if self._armed:
+            self._armed = False
+            self.holder_task = asyncio.create_task(
+                _hold_advisory(
+                    self._account_id, held=self._held, release=self._release
+                )
+            )
+            await asyncio.wait_for(self._held.wait(), timeout=10)
+
+
+def _post_commit_contention_engine(
+    account_id: uuid.UUID,
+    *,
+    held: asyncio.Event,
+    release: asyncio.Event,
+) -> tuple[TriggerEngine, list[_PostCommitContentionRepo]]:
+    created: list[_PostCommitContentionRepo] = []
+
+    @asynccontextmanager
+    async def scope():
+        async with session_scope() as session:
+            repo = _PostCommitContentionRepo(
+                session, account_id=account_id, held=held, release=release
+            )
+            created.append(repo)
+            yield repo
+
+    return (
+        TriggerEngine(scope, FakeMarket(_quote(), _book()), _settings()),
+        created,
+    )
+
+
+async def test_fire_normal_committed_child_writes_back_despite_advisory_busy() -> None:
+    """第 7 轮 A7-1：正常下单已提交后的回写不得挂到账户 advisory 竞争上。
+
+    基线缺陷（第 6 轮 P2-① 引入）：`_fire` 成功回写区统一先取 advisory，也罩住了
+    正常新下单一支——place_order 提交子单时事务级 advisory 已释放，此刻锁被别的
+    会话占用就把整轮回写跳过：子单已进队列，腿却停在 `firing`、无 `child_order_id`
+    也无 `trading.order_triggered` 事件，只能等 `_recover_one` 按 30s 认领超时补发
+    （评审探针实测 blocked=1，约 30s + 至多一个 matcher 周期才自愈）。
+
+    变异守卫（先红，回退修复即可复现）：把取锁条件改回无条件 → 本用例红
+    `'firing' == 'child_live'`、事件数 0。修复后（取锁收窄到 `duplicate` 重放）：
+    正常路径 fact=submitted 的单行叶子回写 + 事件同轮落地；两条 replay 用例与
+    锁序套件不受影响（重放 busy 段仍是零写入契约）。
+    """
+    principal_id = OWNER_PRINCIPAL_ID
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    await _seed_position(account_id, qty=100)
+    stop_id, profit_id = await _seed_oco(account_id)
+
+    held = asyncio.Event()
+    release = asyncio.Event()
+    repos: list[_PostCommitContentionRepo] = []
+    try:
+        engine = _plain_engine()
+        async with session_scope() as session:
+            stop = await SqlTradingRepository(session).get_trigger(stop_id)
+        claimed = await engine._claim(stop, _quote(), NOW)
+        assert claimed is not None
+        assert (await _trigger_state(profit_id))[0] == "paused"
+
+        contention_engine, repos = _post_commit_contention_engine(
+            account_id, held=held, release=release
+        )
+        summary = TriggerRunSummary()
+        await contention_engine._fire(claimed, Decimal("9.00"), NOW, summary)
+
+        # 子单确已随 place_order 的事务提交——这是探针窗口的成立前提。
+        async with session_scope() as session:
+            child_states = list(
+                (
+                    await session.execute(
+                        text(
+                            "select status from oms_order"
+                            " where parent_trigger_id = :tid"
+                        ),
+                        {"tid": stop_id},
+                    )
+                ).scalars()
+            )
+        assert child_states == ["submitted"], child_states
+
+        status, retry, child_ref, _seq = await _trigger_state(stop_id)
+        assert status == "child_live", (
+            f"账户锁被占时正常回写仍被挂起：{status}（基线在此红）"
+        )
+        assert child_ref is not None, "child_order_id 未回写（基线在此红）"
+        assert retry == 0
+        assert summary.blocked == 0, summary.as_dict()
+        assert (
+            await _event_count(account_id, "trading.order_triggered")
+        ) == 1, "正常回写轮未投 order_triggered 事件（基线在此红）"
+        assert (await _trigger_state(profit_id))[0] == "paused", (
+            "child_live 回写不动兄弟腿：OCO 互撤归成交结算路径"
+        )
+    finally:
+        release.set()
+        for repo in repos:
+            if repo.holder_task is not None:
+                await asyncio.wait_for(repo.holder_task, timeout=10)
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)
