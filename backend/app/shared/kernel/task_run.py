@@ -33,7 +33,11 @@ class TaskRunWriterPort(Protocol):
     async def started(
         self, task_name: str, *, trigger: str, started_at: datetime
     ) -> int | None:
-        """记一条 `running` 行，返回 run_id（None = 调用方拿不到句柄，按「无行可收」处理）。
+        """记一条 `running` 行，返回 run_id。
+
+        None = 调用方拿不到句柄，按「无需动作」处理（十二轮 G12-4）：实现可能已按
+        下述契约当场收口该行，**不得**据此推断库里必然无行；也**不必**替实现补收——
+        真要补，兜底点是 `abandon_running`，不是调用方自己猜行号。
 
         实现方契约（A10-P2）：若行已提交、句柄却因取消/异常交不出，实现必须把
         该行当场收成终态（best-effort；收口写自身失败就记日志，最终由

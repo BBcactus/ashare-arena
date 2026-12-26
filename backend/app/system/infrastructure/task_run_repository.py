@@ -133,9 +133,12 @@ class SqlTaskRunRecorder:
     async def _close_started_orphan(self, run_id: int | None, *, error: str) -> None:
         """收口「行已提交但调用方拿不到句柄」的 running 行（best-effort，A10-P2）。
 
-        `run_id is None` 时显式 commit 未成功、本就无行可收。收口写自身失败
-        （连接已断，或二次取消打进来）只记日志，最终仍由 `abandon_running`
-        （启动 `older_than=0` / 周期默认阈值）兜底——调用方的取消/异常语义不受影响。
+        `run_id is None` 时显式 commit 未成功、本就无行可收。收口写自身失败分两条路
+        （十二轮 G12-2 按代码实况改准）：普通异常（连接已断等）被 `except Exception`
+        接住 → 记日志，转交 `abandon_running`（启动 `older_than=0` / 周期默认阈值）兜底；
+        二次取消**不被接住**——`CancelledError` 是 `BaseException` 子类，`except Exception`
+        拦不住它，本条日志不会打出、取消直接继续向上传播，行同样由 `abandon_running` 收。
+        两条路都不改变调用方的取消/异常语义。
         """
         if run_id is None:
             return

@@ -13,16 +13,29 @@
 best-effort 收成 error 终态；取消语义原样继续传播；收口写自身失败仍由
 `abandon_running` 兜底（端口契约同步写进 `TaskRunWriterPort.started` docstring）。
 
-用例全部**真 PG + 真 `SqlTaskRunRecorder`**：取消注入落在收尾阶段的真实悬挂
-await 上（等价 db.py:84 被取消），只用例壳的仓储是空壳——该用例里 started()
-必须先炸，走到仓储即失败。无库环境 CI 跳过（不许假绿）。
+用例（十二轮 G12-1 补齐窗口判别力；全部**真 PG + 真 `SqlTaskRunRecorder`**）：
+① 取消落在收尾 await（`task.cancel()` 武装后落在真实悬挂 await 上，等价 db.py:84
+   被取消）→ 当场收成 error；② 真 matcher 全链路：取消照传、`_running` 已清、台账
+   无悬挂（仓储壳里 `raise AssertionError`——该用例 started() 必须先炸，走到仓储即
+   失败）；③ `__aexit__` 收尾**路径**抛普通异常——异常经 `__aexit__` 打进生成器
+   yield 点，走 `except Exception: rollback; raise`，收尾 commit 本身**未执行**
+   （原判「= 收尾 commit 失败」过宽，十二轮改准命名与 doc）；④ 收尾 commit
+   **自身**失败——对同一 session 的 `commit()` 定点注入（第 1 次=显式 commit 放行、
+   第 2 次=收尾 commit 抛普通异常），这才是 ③ 原宣称的窗口，十二轮补真；
+   ⑤ 收口写（`_close_started_orphan` 的 `:154` commit）自身失败 → 按端口契约：
+   行暂留 running + 记「收口失败」日志，最终 `abandon_running` 收掉；
+   ⑥ 变体 scope 收尾**不** commit（等价 db.py:84 兜底不可依赖）→ `:154` 显式
+   commit 是收口落库的唯一路径，注释掉该行 ⑥ 必红（`:154` 的可证伪性）。
+无库环境 skip 仅允许发生在首探 `SELECT` 失败时（十二轮 G12-4：真写入回归成
+`SQLAlchemyError` 要记 fail，不许吞成 skip）。
 """
 from __future__ import annotations
 
 import asyncio
+import logging
 import sys
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
@@ -123,11 +136,13 @@ def _cancel_at_first_exit():
 
 
 def _raise_at_first_exit(exc_factory):
-    """首次「body 成功 → 收尾」把普通异常打回同形 scope 生成器的收尾 commit 路径。
+    """首次「body 成功 → 收尾」把普通异常打进同形 scope 生成器的 **yield 点**。
 
     `cm.__aexit__(etype, exc, tb)` 让异常在生成器 yield 点注入，经
-    `except Exception: rollback; raise`（db.py:85-87 同形分支）传播——
-    与收尾 commit 自身抛 OperationalError 的穿透形态一致。只武装一次。
+    `except Exception: rollback; raise`（db.py:85-87 同形分支）传播——到 started()
+    的**穿透形态**与收尾 commit 抛错一致，但**收尾 commit 本身没有执行**。
+    「收尾 commit 自身失败」窗口由 `_scope_with_commit_fail_after` 定点注入覆盖
+    （十二轮 G12-1）。只武装一次。
     """
     armed = {"pending": True}
 
@@ -144,11 +159,82 @@ def _raise_at_first_exit(exc_factory):
             armed["pending"] = False
             exc = exc_factory()
             # 手工驱动的 __aexit__ 只返回「是否抑制」，异常要自己重抛——
-            # 重抛形态 = db.py:84 收尾 commit 抛错经 except/rollback 再 raise
+            # 注入形态 = 异常在 yield 点打进生成器，走 except/rollback 再 raise
+            # （收尾 commit 未执行；它自身失败的窗口见 `_scope_with_commit_fail_after`）
             if not await cm.__aexit__(type(exc), exc, exc.__traceback__):
                 raise exc
         else:
             await cm.__aexit__(None, None, None)
+
+    return scope
+
+
+class _CommitGateSession:
+    """透明代理：同一 session 上第 `allowed` 次以后的 `commit()` 抛普通异常。
+
+    其余方法（add/execute/rollback/…）经 `__getattr__` 原样转发真 session，
+    不碰 SQLAlchemy 内部；用来把注入点钉在「第 N 次 commit 调用」上——
+    started() 场景里第 1 次 = 显式 commit、第 2 次 = `db.py:84` 同形的收尾 commit。
+    """
+
+    def __init__(self, session: Any, allowed: int, label: str) -> None:
+        self._session = session
+        self._allowed = allowed
+        self._label = label
+        self._commits = 0
+
+    async def commit(self) -> None:
+        self._commits += 1
+        if self._commits > self._allowed:
+            raise RuntimeError(f"{self._label}：第 {self._commits} 次 commit 定点注入失败")
+        await self._session.commit()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._session, name)
+
+
+def _scope_with_commit_fail_after(allowed: int, label: str):
+    """同形 scope（yield 之后再 commit），但本 session 第 >allowed 次 commit 抛普通异常。"""
+
+    @asynccontextmanager
+    async def scope():
+        async with _maker()() as raw:
+            session = _CommitGateSession(raw, allowed, label)
+            try:
+                yield session
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                raise
+
+    return scope
+
+
+@asynccontextmanager
+async def _scope_without_exit_commit():
+    """变体 scope（G12-1 诉求 2）：收尾只 close/rollback、**不** commit。
+
+    等价「db.py:84 的兜底 commit 不可依赖」——recorder 里的显式 commit 成为该
+    session 唯一落库路径，`:154` 一注释掉，收口用例必红。
+    """
+    async with _maker()() as session:
+        try:
+            yield session
+        except Exception:
+            await session.rollback()
+            raise
+
+
+def _scope_calls(*factories):
+    """按 recorder 对 scope 的调用次序分发夹具（①started ②收口 ③abandon…），耗尽后沿用末个。"""
+    state = {"n": 0}
+
+    @asynccontextmanager
+    async def scope():
+        factory = factories[min(state["n"], len(factories) - 1)]
+        state["n"] += 1
+        async with factory() as session:
+            yield session
 
     return scope
 
@@ -176,6 +262,17 @@ async def _cleanup(name: str | None = None, *, since: datetime | None = None) ->
 
 
 def _scenario(body, cleanup) -> Any:
+    """模块 loop 上跑用例；**只有首探 SELECT 失败才 skip**（十二轮 G12-4）。
+
+    旧形态把整个 run 的 `SQLAlchemyError` 一律转 skip——真写入路径若回归成
+    SQLAlchemyError 也会被记成 skip 而不是 fail。改后 body/cleanup 抛出的异常
+    原样上抛记 fail，skip 只保留「环境无库」这一种来源。
+    """
+
+    async def _probe() -> None:
+        async with _db_session() as session:
+            await session.execute(select(1))
+
     async def _run() -> Any:
         try:
             return await body()
@@ -183,9 +280,10 @@ def _scenario(body, cleanup) -> Any:
             await cleanup()
 
     try:
-        return _loop().run_until_complete(_run())
-    except (OSError, SQLAlchemyError) as exc:  # 无库环境（CI）跳过，不许假绿
-        pytest.skip(f"真库不可用：{exc}")
+        _loop().run_until_complete(_probe())
+    except (OSError, SQLAlchemyError) as exc:  # 环境无库（CI）→ skip，不许假绿
+        pytest.skip(f"真库不可用（首探 SELECT 失败）：{exc}")
+    return _loop().run_until_complete(_run())
 
 
 # ---------------------------------------------------------------------------
@@ -237,14 +335,21 @@ def test_run_once_started_exit_cancel_clears_bit_and_closes_row() -> None:
     assert rows[0][0] == "error", f"残留无人收口的 running 行：{rows}"
 
 
-def test_started_exit_commit_error_after_row_persisted_closes_row() -> None:
-    """扩面：同一收尾窗口抛**普通异常**（收尾 commit 失败）也是「行已提交、句柄已丢」，
-    started() 返回 None 的同时必须把行当场收口，不留给 2h 兜底。"""
+def test_started_aexit_path_error_after_row_persisted_closes_row() -> None:
+    """窗口③（十二轮 G12-1 改准）：`__aexit__` 收尾**路径**抛普通异常。
+
+    注入形态 = 异常经 `__aexit__` 打进同形生成器的 yield 点，走
+    `except Exception: rollback; raise`——到 started() 的穿透与收尾 commit 抛错
+    一致，但那条 commit **未执行**。原用例名/doc 宣称「收尾 commit 失败」，过宽
+    （十轮红→绿③口径同），十二轮订正：本用例只守「路径普通异常」，
+    「收尾 commit 自身失败」由下一条定点注入用例覆盖。started() 返回 None 的
+    同时必须当场收口，不留给 2h 兜底。
+    """
     name = f"{PREFIX}a10p2exc"
 
     async def body():
         recorder = SqlTaskRunRecorder(
-            scope=_raise_at_first_exit(lambda: RuntimeError("收尾 commit 炸")),
+            scope=_raise_at_first_exit(lambda: RuntimeError("收尾路径抛错")),
         )
         run_id = await recorder.started(name, trigger=TRIGGER_MANUAL, started_at=now_cn())
         return run_id, await _rows_for(name)
@@ -255,6 +360,91 @@ def test_started_exit_commit_error_after_row_persisted_closes_row() -> None:
     statuses = [status for status, _error in rows]
     assert statuses == ["error"], f"残留无人收口的 running 行：{rows}"
     assert rows[0][1]  # 收口原因必须落进 error 列，不能悄悄改写
+
+
+def test_started_exit_commit_itself_fails_after_row_persisted_closes_row() -> None:
+    """窗口④（十二轮 G12-1 补真）：**收尾 commit 自身**失败——同 session 第 1 次
+    commit（插入后显式）成功放行、第 2 次（db.py:84 同形收尾）抛普通异常。
+
+    这是窗口③用例十轮起宣称却从未真正测到的形态：行已在前一个 commit 落库、
+    句柄交不出，started() 返回 None 且当场收口，不留悬挂给 2h 兜底。
+    """
+    name = f"{PREFIX}a10p2exitfail"
+
+    async def body():
+        recorder = SqlTaskRunRecorder(
+            scope=_scope_calls(
+                _scope_with_commit_fail_after(1, "收尾 commit"),
+                _scope_like_session_scope,  # 收口走正常 scope，验证 commit 放行时能收
+            )
+        )
+        run_id = await recorder.started(name, trigger=TRIGGER_MANUAL, started_at=now_cn())
+        return run_id, await _rows_for(name)
+
+    run_id, rows = _scenario(body, lambda: _cleanup(name))
+    print("A12P2_EXITCOMMIT_ROWS", rows)
+    assert run_id is None
+    statuses = [status for status, _error in rows]
+    assert statuses == ["error"], f"收尾 commit 自身失败也必须当场收口：{rows}"
+    assert "收尾报错" in (rows[0][1] or "")
+
+
+def test_close_commit_failure_defers_to_abandon_running(caplog) -> None:
+    """窗口⑤（十二轮 G12-1）：取消后进收口、`_close_started_orphan` 的 commit
+    （`:154`）**定点抛普通异常**——按端口契约：行暂留 running、记「收口失败」日志，
+    最终由 `abandon_running` 收掉；取消语义不受影响。"""
+    name = f"{PREFIX}a10p2closefail"
+    caplog.set_level(logging.ERROR)
+
+    async def body():
+        recorder = SqlTaskRunRecorder(
+            scope=_scope_calls(
+                _cancel_at_first_exit(),  # ① started 收尾被取消 → 进收口
+                _scope_with_commit_fail_after(0, "收口 commit"),  # ② :154 必炸
+                _scope_like_session_scope,  # ③ abandon_running 正常落库
+            )
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await recorder.started(name, trigger=TRIGGER_MANUAL, started_at=now_cn())
+        dangling = await _rows_for(name)
+        done = await recorder.abandon_running(
+            finished_at=now_cn(), older_than=timedelta(0)
+        )
+        return dangling, done, await _rows_for(name)
+
+    dangling, done, rows = _scenario(body, lambda: _cleanup(name))
+    print("A12P2_DANGLING", dangling, "AFTER_ABANDON", rows, "N=", done)
+    assert [s for s, _ in dangling] == ["running"], (
+        f"收口写失败不得由别处悄悄改写，行应暂留 running 等兜底：{dangling}"
+    )
+    assert any("收口失败" in rec.getMessage() for rec in caplog.records), (
+        "收口写失败必须记「收口失败」日志（排障者按此找兜底路径）"
+    )
+    assert done >= 1, f"abandon_running 应回收该悬挂行：n={done}"
+    assert [s for s, _ in rows] == ["error"], f"兜底后行应终态：{rows}"
+
+
+def test_close_without_exit_commit_persists_via_explicit_commit() -> None:
+    """窗口⑥（十二轮 G12-1 诉求 2，`:154` 判别力）：变体 scope 收尾**不** commit
+    （等价 db.py:84 兜底不可依赖）——收口只能靠 `_close_started_orphan` 的显式
+    commit。注释掉 `:154` 本用例必红：更新停在未提交事务里，session 关闭即回滚，
+    行留 running。
+    """
+    name = f"{PREFIX}a10p2noexit"
+
+    async def body():
+        recorder = SqlTaskRunRecorder(
+            scope=_scope_calls(_cancel_at_first_exit(), _scope_without_exit_commit)
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await recorder.started(name, trigger=TRIGGER_MANUAL, started_at=now_cn())
+        return await _rows_for(name)
+
+    rows = _scenario(body, lambda: _cleanup(name))
+    print("A12P2_NOEXIT_ROWS", rows)
+    assert [s for s, _ in rows] == ["error"], (
+        f"收口依赖 :154 的显式 commit；丢了它这里就会留 running 行：{rows}"
+    )
 
 
 @asynccontextmanager
