@@ -330,6 +330,36 @@ def test_parse_lhb_detail_marks_institution_and_north():
     assert len(detail.to_payload()["seats_sell"]) == 1
 
 
+def test_parse_lhb_detail_falls_back_to_buy_minus_sell_when_net_column_absent():
+    """上游不返回 `BILLBOARD_NET_AMT` 时，净额必须由买额减卖额得出，不能当 0（第 20 轮 K20-4 补的牙齿）。
+
+    锁的是 `parse_lhb_detail` 里的回退分支 `net_buy=net if net is not None else buy_amount -
+    sell_amount`：`net` 为 None 时 `net_buy` 必须等于两个局部量之差。把回退改成 `Decimal(0)`
+    （「缺列当 0」）本用例必红——那既违「缺数据写 gap 不当 0」的铁律，也正是 docstring 曾误写
+    `buy-sell` 所指向的那条无覆盖分支。
+    """
+    detail = EastmoneyAdapter.parse_lhb_detail(
+        {
+            "SECURITY_CODE": "600000",
+            "SECURITY_NAME_ABBR": "浦发银行",
+            "CLOSE_PRICE": 10.7,
+            "CHANGE_RATE": 9.98,
+            "TURNOVERRATE": 5.12,
+            "ACCUM_AMOUNT": 1300000000.0,
+            "BILLBOARD_BUY_AMT": 70000000,
+            "BILLBOARD_SELL_AMT": 10000000,
+            "EXPLANATION": "日涨幅偏离值达7%",
+        },
+        trade_date=date(2026, 11, 18),
+        as_of=INGESTED,
+        ingested_at=INGESTED,
+    )
+    assert detail.buy_amt == Decimal(70000000)
+    assert detail.sell_amt == Decimal(10000000)
+    assert detail.net_buy != Decimal(0), "净额缺列被当成 0，违「缺数据不当 0」"
+    assert detail.net_buy == Decimal(70000000) - Decimal(10000000)
+
+
 def test_parse_zt_reason_splits_tags_and_keeps_reason():
     from app.marketdata.infrastructure.ths import parse_zt_reason
 
