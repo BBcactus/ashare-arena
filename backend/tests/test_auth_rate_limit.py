@@ -1159,8 +1159,20 @@ async def test_auth_throttle_purge_job_deletes_only_expired_unlocked() -> None:
     有界清扫的三条边界：过期未锁 → 删；未过期 → 留；过期但仍在锁定期 → 留（惩罚期不因
     清扫而提前解除）；别的命名空间同样只按过期条件处置，不越权。
 
+    回查口径（第 9 轮评审 G9-3）：两处回查都按**本用例的精确 key 集合**
+    （`key = ANY(:keys)`），不再用 `%purge-{suffix}%` 这类 LIKE 谓词——失败信号必须只
+    由本用例自己插的行产生，别人的行既不能混进判定、也不能被收尾误伤。配套预插一条
+    「外人行」：同带 `purge-` 前缀、后缀是**另一个**随机值、`updated_at` 用同一「远越过
+    保留期」算法，但它不在 `keys`/`rows` 里，且带一条未来到期的 `locked_until`——作业
+    语义删「过期**且不在锁定期**」的行、按时间不看 key，纯过期的外人行会被合法删掉，
+    「仍存在」的断言就没有意义；借 `-locked` 行同款的锁定期保护后，它才是「本用例之外、
+    作业必须不碰」的那一行。收尾同理只按精确 key 回收，外人行单独删。
+
     摘除点：把作业体改回无 `updated_at < cutoff` / 锁定期条件的整表删除 → 「留」的两条
-    断言红；把 `_BATCH_DELETE` 的锁定条件去掉 → `locked_key` 被删，红。
+    断言红；把 `_BATCH_DELETE` 的锁定条件去掉 → `locked_key` 被删，红；
+    ①把 `purge_auth_throttle_expired()` 改成按 `purge-` 前缀扫删 → try 内「外人行仍存在」
+    红；②把 finally 的精确 key 收尾换成 `DELETE … WHERE key LIKE '%purge-%'` → finally
+    里第二次「外人行仍存在」回查红（第 9 轮评审 G9-3 注入两证）。
     """
     from app.main import purge_auth_throttle_expired
 
@@ -1178,6 +1190,9 @@ async def test_auth_throttle_purge_job_deletes_only_expired_unlocked() -> None:
         f"user-refresh:ip:purge-{suffix}-fresh": (now, None, False),
     }
     keys = list(rows)
+    # 外人行（G9-3）：同前缀、另一个随机后缀、过期时间戳同款算法，但带锁定期保护；
+    # 不属于本用例，作业与收尾都不许碰它。
+    foreign_key = f"admin-login:ip:purge-{uuid.uuid4().hex[:8]}-foreign"
     try:
         async with session_scope() as session:
             for key, (updated, locked, _expect) in rows.items():
@@ -1189,17 +1204,41 @@ async def test_auth_throttle_purge_job_deletes_only_expired_unlocked() -> None:
                     ),
                     {"k": key, "ws": updated, "lu": locked, "u": updated},
                 )
+            await session.execute(
+                text(
+                    "INSERT INTO auth_throttle"
+                    " (key, failures, window_started_at, locked_until, updated_at)"
+                    " VALUES (:k, 0, :ws, :lu, :u)"
+                ),
+                {
+                    "k": foreign_key,
+                    "ws": stale,
+                    "lu": now + timedelta(minutes=5),
+                    "u": stale,
+                },
+            )
 
         result = await purge_auth_throttle_expired()
 
         assert isinstance(result, dict) and set(result) == {"deleted", "batches"}, result
         async with session_scope() as session:
+            foreign_alive = (
+                await session.execute(
+                    text("SELECT count(*) FROM auth_throttle WHERE key = :k"),
+                    {"k": foreign_key},
+                )
+            ).scalar_one()
+        assert foreign_alive == 1, (
+            "作业必须只按时间语义删（且尊重锁定期）：与本用例共享 `purge-` 前缀的"
+            f"外人行被碰了（count={foreign_alive}）——改成按前缀扫删即此断言红"
+        )
+        async with session_scope() as session:
             left = {
                 row[0]
                 for row in (
                     await session.execute(
-                        text("SELECT key FROM auth_throttle WHERE key LIKE :p"),
-                        {"p": f"%purge-{suffix}%"},
+                        text("SELECT key FROM auth_throttle WHERE key = ANY(:keys)"),
+                        {"keys": keys},
                     )
                 ).all()
             }
@@ -1220,13 +1259,27 @@ async def test_auth_throttle_purge_job_deletes_only_expired_unlocked() -> None:
         async with session_scope() as session:
             leftover = (
                 await session.execute(
-                    text("SELECT count(*) FROM auth_throttle WHERE key LIKE :p"),
-                    {"p": f"%purge-{suffix}%"},
+                    text("SELECT count(*) FROM auth_throttle WHERE key = ANY(:keys)"),
+                    {"keys": keys},
                 )
             ).scalar_one()
         assert leftover == 0, (
-            f"收尾后按本用例 suffix 回查必须 0 行，实剩 {leftover}——回收漏了"
+            f"收尾后按本用例精确 key 集合回查必须 0 行，实剩 {leftover}——回收漏了"
         )
+        # G9-3 第二证：精确收尾**之后**、外人行自删之前，外人行必须仍然在——收尾把
+        # 精确 key 换成 `DELETE … WHERE key LIKE '%purge-%'` 时这条红（误伤别人的行）。
+        async with session_scope() as session:
+            foreign_after_cleanup = (
+                await session.execute(
+                    text("SELECT count(*) FROM auth_throttle WHERE key = :k"),
+                    {"k": foreign_key},
+                )
+            ).scalar_one()
+        assert foreign_after_cleanup == 1, "收尾只能删本用例自己的 key，不得按前缀误删外人行"
+        async with session_scope() as session:
+            await session.execute(
+                text("DELETE FROM auth_throttle WHERE key = :k"), {"k": foreign_key}
+            )
 
 
 def test_auth_throttle_purge_job_is_registered_on_scheduler() -> None:

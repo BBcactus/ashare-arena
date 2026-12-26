@@ -43,6 +43,26 @@ def _cookie_sent_to(cookie_path: str, request_path: str) -> bool:
     return cookie_path.endswith("/") or request_path[len(cookie_path)] == "/"
 
 
+def _cookie_attrs(raw: str) -> dict[str, str]:
+    """把一条 `Set-Cookie` 原文拆成属性表（键小写、值去引号、布尔属性存空串）。
+
+    G9-1（第 9 轮评审）：浏览器删 Cookie 按「名字 + Domain + Path」**全等**匹配——
+    `path=/api/v1/admin` 这类子串断言对 `Path=/api/v1/admin-v2` 也放行，签发/清除
+    属性一旦分叉就删不掉废票。属性断言一律解析后比全等（与
+    `test_user_session_db._cookie_attrs` 同口径；上面 `max-age=0` 的两处过滤是
+    「哪条是清除头」的分类谓词，不是属性断言，保持不变）。
+    """
+    attrs: dict[str, str] = {}
+    for piece in raw.split(";")[1:]:
+        p = piece.strip().replace('"', "")
+        if "=" in p:
+            k, _, v = p.partition("=")
+            attrs[k.strip().lower()] = v.strip()
+        elif p:
+            attrs[p.lower()] = ""
+    return attrs
+
+
 def test_cookie_path_covers_admin_and_strategy_routes() -> None:
     assert COOKIE_PATH == "/api/v1"
     for request_path in (
@@ -75,9 +95,9 @@ def test_set_session_cookie_path_and_legacy_cleanup(
     assert f"{settings.admin_cookie_name}=session-token" in issued[0]
 
     assert len(cleared) == len(LEGACY_COOKIE_PATHS)
-    assert any(
-        f"path={legacy_path}".lower() in cookie.lower()
-        for legacy_path, cookie in zip(LEGACY_COOKIE_PATHS, cleared, strict=True)
+    legacy_paths = {_cookie_attrs(cookie).get("path") for cookie in cleared}
+    assert legacy_paths == set(LEGACY_COOKIE_PATHS), (
+        f"清除头的 Path 必须逐个全等命中旧口径，实得 {sorted(x or '' for x in legacy_paths)}"
     )
 
 
@@ -88,7 +108,8 @@ def test_clear_session_cookie_expires_current_and_legacy_paths() -> None:
     assert len(cookies) == 1 + len(LEGACY_COOKIE_PATHS)
     for expected_path in (COOKIE_PATH, *LEGACY_COOKIE_PATHS):
         assert any(
-            f"path={expected_path}".lower() in cookie.lower() and "max-age=0" in cookie.lower()
+            _cookie_attrs(cookie).get("path") == expected_path
+            and _cookie_attrs(cookie).get("max-age") == "0"
             for cookie in cookies
         ), expected_path
 

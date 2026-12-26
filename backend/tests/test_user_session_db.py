@@ -1,6 +1,6 @@
 """用户会话撤销真库回归（item 224，`docs/security.md` §一「会话撤销与刷新族」）。
 
-二十六条用例（第 17 条按三种撤销原因参数化，收集到 28 个用例）逐条对应「先红后绿」判据
+二十八条用例（第 17 条按三种撤销原因参数化，收集到 30 个用例）逐条对应「先红后绿」判据
 （摘除点见各用例 docstring）：
 
 1. 登出后旧 access 立即 401；
@@ -41,7 +41,12 @@
     （`Retry-After` / `auth.rate_limited`）不变，重用的撤销与审计照常落库、族内不留
     活链（第 5 轮评审 P2-2：文档承诺在 429 出口漏了）；
 26. 并发事务刚插入的活链不得被「单次撤族 0 行」判成已收口：确认轮按新快照补撤并按
-    首次重用告警，顺序重复重放仍只落一条审计（第 5 轮评审 P1，交错由 pg_locks 观测定序）。
+    首次重用告警，顺序重复重放仍只落一条审计（第 5 轮评审 P1，交错由 pg_locks 观测定序）；
+27. 重放检测分支（`user_sessions.py:235`）的判据**后半句**单独用例：可控替身造
+    「撤族 0 行 + 确认轮见 1 条活链」，必须仍抛 `RefreshReuseDetected` 且 `live_rows`
+    透传非 0（第 9 轮评审 G9-2，真库窄窗口走不到）；
+28. 并发落败分支（`:279`）同口径的第二条：`revoke_by_id` 判负、重读 `rotated`、
+    确认轮见活链 → 事件照抛（G9-2 的另一半句）。
 
 迁移 `upgrade/downgrade` 往返与「存量不回填」按 `tests/test_migrations.py` 的既有口径
 在真库手工实测（命令与结果见 PR 描述），本文件用已升好头的库跑。
@@ -51,6 +56,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from dataclasses import replace
 from datetime import timedelta
 
 import pytest
@@ -61,12 +67,20 @@ from starlette.requests import Request
 from app.agent.api import routes as agent_routes
 from app.core.config import settings as app_settings
 from app.identity.api.deps import user_identity
+from app.identity.api.user_routes import REFRESH_COOKIE_PATH
 from app.identity.application.admin_users import ResetUserPassword, SetUserStatus
 from app.identity.application.user_sessions import (
     PurgeExpiredUserSessions,
+    RefreshReuseDetected,
     RefreshUserSession,
 )
 from app.identity.application.users import RegisterUser
+from app.identity.domain.models import UserAccount
+from app.identity.domain.session import (
+    SessionRevokeReason,
+    UserSession,
+    refresh_token_digest,
+)
 from app.identity.infrastructure.session_repository import SqlUserSession
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.infra.db import get_session_factory, session_scope
@@ -328,15 +342,18 @@ async def test_login_token_lifetimes_and_cookie_flags(api_client: AsyncClient) -
     days = (row_exp - now_utc()).total_seconds() / 86400
     assert abs(days - settings.user_refresh_ttl_days) < 1.0
 
-    # Cookie 属性：HttpOnly + SameSite=Lax + Path=/api/v1/auth（Secure 由 dev 推导为 False）。
-    cookie = next(
-        raw
-        for raw in resp.headers.get_list("set-cookie")
-        if raw.startswith(f"{REFRESH_COOKIE}=")
+    # Cookie 属性（G9-1，第 9 轮评审）：解析后对**全等**判，不用子串匹配。
+    # 子串断言的漏洞与第 6 轮 C6-2 同源——`"Path=/api/v1/auth" in cookie` 对
+    # `Path=/api/v1/auth/refresh` 也放行，`"samesite=lax" in cookie.lower()` 对
+    # `SameSite=laxx` 之类畸形值同样放行。Path 锚定 `REFRESH_COOKIE_PATH` 常量
+    # （签发侧的权威口径，不在测试里重打字面量）；httponly 是布尔属性，
+    # `_cookie_attrs` 对裸属性存空串（见其实现）。Secure 由 dev 推导为 False。
+    issued_attrs = _cookie_attrs(resp.headers)
+    assert "httponly" in issued_attrs and issued_attrs["httponly"] == "", (
+        f"签发头必须显式带布尔属性 HttpOnly：{resp.headers.get_list('set-cookie')}"
     )
-    assert "HttpOnly" in cookie
-    assert "samesite=lax" in cookie.lower()
-    assert "Path=/api/v1/auth" in cookie
+    assert issued_attrs.get("samesite") == "lax", issued_attrs
+    assert issued_attrs.get("path") == REFRESH_COOKIE_PATH, issued_attrs
     # refresh 明文绝不进响应体（前端脚本读不到）。
     assert "refresh" not in resp.json()["data"]
 
@@ -518,13 +535,15 @@ async def test_refresh_failure_clears_refresh_cookie(api_client: AsyncClient) ->
         assert cleared, f"{label}：401 必须带清 Cookie 头"
         head = cleared[0]
         assert head.split(";", 1)[0].replace('"', "") == f"{REFRESH_COOKIE}=", head
-        assert _cookie_attrs(resp.headers).get("path") == issued_path, (
+        cleared_attrs = _cookie_attrs(resp.headers)
+        assert cleared_attrs.get("path") == issued_path, (
             f"{label}：清除头 Path 必须与签发完全相等——浏览器按名字+Domain+Path 全等"
             f"匹配删 Cookie，子串匹配会放行 `Path={issued_path}/refresh` 这类分叉：{head}"
         )
-        assert "HttpOnly" in head, head
-        assert "SameSite=lax" in head, head
-        assert "Max-Age=0" in head, head
+        # G9-1：清除头的其余属性同样解析后全等判（HttpOnly 布尔属性存空串、Max-Age 是 "0"）。
+        assert "httponly" in cleared_attrs and cleared_attrs["httponly"] == "", head
+        assert cleared_attrs.get("samesite") == "lax", head
+        assert cleared_attrs.get("max-age") == "0", head
 
 
 # ------------------------------------------------- 5c refresh 失败按 IP 节流（P3-4/N2）
@@ -602,13 +621,15 @@ async def test_locked_429_responses_also_clear_refresh_cookie(
         assert cleared, f"{resp.status_code} 响应必须带清 Cookie 头：{resp.headers}"
         head = cleared[0]
         assert head.split(";", 1)[0].replace('"', "") == f"{REFRESH_COOKIE}=", head
-        assert _cookie_attrs(resp.headers).get("path") == issued_path, (
+        cleared_attrs = _cookie_attrs(resp.headers)
+        assert cleared_attrs.get("path") == issued_path, (
             f"清除头 Path 必须与签发**完全相等**（浏览器按全等匹配删 Cookie；"
             f"旧子串断言对 `Path={issued_path}/refresh` 也放行，第 6 轮评审 C6-2）：{head}"
         )
-        assert "HttpOnly" in head, head
-        assert "SameSite=lax" in head, head
-        assert "Max-Age=0" in head, head
+        # G9-1：HttpOnly/SameSite/Max-Age 一并改成解析后全等，与 5b 同一口径。
+        assert "httponly" in cleared_attrs and cleared_attrs["httponly"] == "", head
+        assert cleared_attrs.get("samesite") == "lax", head
+        assert cleared_attrs.get("max-age") == "0", head
         return head
 
     try:
@@ -718,6 +739,210 @@ async def test_repeated_replay_of_rotated_ticket_alerts_only_once(
     assert dead.status_code == 401, dead.text
     rows = await _session_rows(user_id)
     assert rows and all(row.revoked_at is not None for row in rows)
+
+
+# -------------------- 5d2 确认轮触顶带活链仍须告警：判据后半句的用例（G9-2，第 9 轮评审）
+
+
+class _StubSessions:
+    """`UserSessionPort` 的可控替身（G9-2）：只造用例要的那组返回值，其余成员按契约补齐。
+
+    为什么要替身而不是真库：要覆盖的判据分支是 `outcome.revoked == 0 and
+    outcome.live_rows == 0` 的**后半句**——「撤族 0 行但确认轮按新快照看见族里仍有活链」。
+    真库造这个状态要并发事务在确认轮的每个快照间隙里精确插入并提交新行，是
+    `test_reuse_revoke_must_not_miss_concurrently_inserted_row` 用 `pg_locks` 观测定序
+    才勉强复现一次的窄窗口，且那局里 `revoke_family` 第 2 轮就能撤到行（`revoked != 0`），
+    走的仍是前半句就为假的路径；5d 场景则确认轮恒见 0。所以这里直接钉住端口的两个
+    返回值，把分支单独照出来（与 5d docstring 的判据口径一致，缺的就是这条）。
+    """
+
+    def __init__(
+        self,
+        rows: dict[str, UserSession],
+        *,
+        revoked_per_call: int = 0,
+        live_per_call: int = 1,
+    ) -> None:
+        self._rows = rows
+        self._revoked_per_call = revoked_per_call
+        self._live_per_call = live_per_call
+        self.revoke_family_calls = 0
+        self.mark_used_calls: list[uuid.UUID] = []
+
+    async def create(
+        self,
+        *,
+        session_id: uuid.UUID,
+        user_id: uuid.UUID,
+        family_id: uuid.UUID,
+        refresh_hash: str,
+        expires_at,
+        device_label: str,
+        ip_token: str | None,
+        now,
+    ) -> None:
+        raise AssertionError("重用分支不应签发新会话")
+
+    async def get_by_jti(self, session_id):  # pragma: no cover - 本用例不读 jti
+        return self._rows.get(str(session_id))
+
+    async def get_by_refresh_hash(self, refresh_hash: str):
+        return self._rows.get(refresh_hash)
+
+    async def mark_used(self, session_id, *, now) -> None:
+        self.mark_used_calls.append(session_id)
+
+    async def revoke_by_id(self, session_id, *, reason, now) -> bool:
+        raise AssertionError("重用检测分支的入口在 revoke_by_id 之前，不应走到")
+
+    async def revoke_family(self, family_id, *, reason, now) -> int:
+        self.revoke_family_calls += 1
+        return self._revoked_per_call
+
+    async def count_active_in_family(self, family_id, *, now) -> int:
+        return self._live_per_call
+
+    async def revoke_all_for_user(self, user_id, *, reason, now):  # pragma: no cover
+        raise AssertionError("本用例不涉及全端登出")
+
+    async def purge_expired(self, *, cutoff, batch_size):  # pragma: no cover
+        raise AssertionError("本用例不涉及回收")
+
+    async def commit(self) -> None:  # pragma: no cover - 用例只 flush，提交由调用方决定
+        return None
+
+
+class _StubRepo:
+    """`IdentityRepositoryPort` 的最小替身：只答 `get_user_by_id`（:279 分支要过用户闸）。"""
+
+    def __init__(self, user: UserAccount) -> None:
+        self._user = user
+
+    async def get_user_by_id(self, user_account_id):
+        return self._user if user_account_id == self._user.id else None
+
+
+def _stub_user_session(
+    *, user_id: uuid.UUID, family_id: uuid.UUID, now, revoked: bool
+) -> UserSession:
+    row = UserSession(
+        id=uuid.uuid4(),
+        user_id=user_id,
+        family_id=family_id,
+        created_at=now,
+        expires_at=now + timedelta(days=30),
+        device_label="stub",
+    )
+    if revoked:
+        return replace(
+            row,
+            revoked_at=now,
+            revoke_reason=SessionRevokeReason.ROTATED.value,
+        )
+    return row
+
+
+def _stub_usecase(sessions: _StubSessions, repo: _StubRepo) -> RefreshUserSession:
+    return RefreshUserSession(
+        sessions=sessions,
+        repo=repo,
+        jwt_secret="stub-secret",
+        access_ttl_minutes=15.0,
+        refresh_ttl_days=30.0,
+    )
+
+
+@module_loop
+async def test_revoked_replay_with_live_survivor_still_raises_reuse() -> None:
+    """守 `user_sessions.py:235` 判据的**后半句**（G9-2，第 9 轮评审）。
+
+    入口：旧票已 `rotated`、再次出示（重放检测分支）。确认轮看见族里**仍有 1 条活链**
+    （替身把「撤到 0 行 + 数到 1 条活」钉死，即第 5 轮 P1 的触顶形态）——这时绝不能按
+    「盗用已记过账」收普通 401：族里真留着能用换新票的活行，本笔撤族虽为 0 行，事件仍要
+    抛出去让路由写审计，并把 `live_rows` 透传进异常供值守判读。
+    摘除点：把 `:235` 的判据写成 `if outcome.revoked == 0:`（删掉 `and
+    outcome.live_rows == 0`）→ 本用例红（拿到 `TokenError` 而不是
+    `RefreshReuseDetected`）；现有真库用例（5d 与并发用例）摘掉后半句全绿——正是零覆盖。
+    """
+    now = now_utc()
+    user_id, family_id = uuid.uuid4(), uuid.uuid4()
+    token = "replayed-old-ticket"
+    digest = refresh_token_digest(token, secret="stub-secret")
+    row = _stub_user_session(
+        user_id=user_id, family_id=family_id, now=now, revoked=True
+    )
+    sessions = _StubSessions({digest: row}, revoked_per_call=0, live_per_call=1)
+    usecase = _stub_usecase(sessions, _StubRepo(_stub_account(user_id)))
+
+    with pytest.raises(RefreshReuseDetected) as caught:
+        await usecase.execute(refresh_token=token, now=now)
+
+    assert caught.value.live_rows == 1, (
+        "确认轮按新快照看见活链时必须透传非 0 残量，让值守知道族没死透"
+    )
+    assert caught.value.family_id == family_id
+    assert sessions.mark_used_calls == [row.id]
+
+
+def _stub_account(user_id: uuid.UUID) -> UserAccount:
+    return UserAccount(
+        id=user_id,
+        principal_id=uuid.uuid4(),
+        username="stub-user",
+        display_name="stub-user",
+    )
+
+
+@module_loop
+async def test_concurrent_loser_with_live_survivor_still_raises_reuse() -> None:
+    """守 `user_sessions.py:279` 判据的**后半句**（G9-2，第 9 轮评审）。
+
+    入口：本次读到**未撤销**的活票 → `revoke_by_id()` 返回 False（被并发胜者抢先把票
+    作废）→ 重读仍是 `rotated`，落进并发落败分支。确认轮同样看见族里留着 1 条活链：
+    与 `:235` 同口径，判据的后半句不成立就不能收普通 401，要抛
+    `RefreshReuseDetected` 并带上 `live_rows`。真库同样走不到这个状态，原因见
+    `_StubSessions` 的 docstring（P1 用例的窗口里本笔能撤到行、5d 的确认轮恒见 0）。
+    摘除点：把 `:279` 的判据写成 `if outcome.revoked == 0:` → 本用例红；`:235` 那条
+    不受影响仍绿（两条各自守一处，注入要分两次做）。
+    """
+    now = now_utc()
+    user_id, family_id = uuid.uuid4(), uuid.uuid4()
+    token = "double-spend-loser-ticket"
+    # 首读未撤销（过得了 `row.revoked` 与过期/停用三道闸），`revoke_by_id` 判负；
+    # 重读拿到胜者写下的 `rotated` 现行态（同一行、同一 id，只是撤销态更新）——
+    # 替身按「读次数」给两次不同快照。
+    first_read = _stub_user_session(
+        user_id=user_id, family_id=family_id, now=now, revoked=False
+    )
+    second_read = replace(
+        first_read,
+        revoked_at=now,
+        revoke_reason=SessionRevokeReason.ROTATED.value,
+    )
+
+    class _RacySessions(_StubSessions):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            self._refresh_reads = 0
+
+        async def get_by_refresh_hash(self, refresh_hash: str):
+            self._refresh_reads += 1
+            return first_read if self._refresh_reads == 1 else second_read
+
+        async def revoke_by_id(self, session_id, *, reason, now) -> bool:
+            return False  # 并发胜者已把同一张票作废
+
+    sessions = _RacySessions({}, revoked_per_call=0, live_per_call=1)
+    usecase = _stub_usecase(sessions, _StubRepo(_stub_account(user_id)))
+
+    with pytest.raises(RefreshReuseDetected) as caught:
+        await usecase.execute(refresh_token=token, now=now)
+
+    assert caught.value.live_rows == 1, (
+        "落败分支同样要按新快照的活链判：透传非 0 残量，不静默当已撤干净"
+    )
+    assert caught.value.family_id == family_id
+    assert sessions.mark_used_calls == [second_read.id]
 
 
 # --------------------------------------------- 5e 锁定只拦失败尝试，不连坐有效票（P3-2）
