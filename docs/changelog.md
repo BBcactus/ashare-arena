@@ -11,6 +11,20 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：存量红测试对齐反枚举口径 401（item 246，2026-12-27）
+
+- **问题（存量红，非本片引入）**：基线 `6de56d31df9a23598bbcc45c0ff42c8002e1f854` 上 `backend/tests/test_auth_rate_limit.py::test_admin_disabled_response_does_not_leak_admin_user_id` 红——`_seed_admin` 后把 `admin_user.status` 置 `disabled`，再用正确口令调 `POST /api/v1/admin/auth/login`，用例断言 `403` + `data.code == "forbidden"`，实际返回 `401`（`tests/test_auth_rate_limit.py:758` `assert 401 == 403`）。
+- **根因**：实现按反枚举口径已把「停用账号口令正确」也归到 `Unauthorized(ADMIN_BAD_CREDENTIALS_MESSAGE)`——`backend/app/identity/application/admin_auth.py:262-268` 停用分支（`if not user.active:` → `raise _audit_linked(Unauthorized(ADMIN_BAD_CREDENTIALS_MESSAGE), user.id, reason="disabled")`），对外与错口令/未知用户名「同 401 同文案」不可区分、防管理员账号枚举（BF2 与用户登录侧同口径；停用原因只以 `audit_reason="disabled"` 随 `admin.login.failed` 审计 detail 落库，不进 HTTP body）；测试仍停在旧的 403/`forbidden` 断言。`admin_auth.py` 本片未改一行。
+- **改动文件（2 个）**：
+  - `backend/tests/test_auth_rate_limit.py`：仅 `test_admin_disabled_response_does_not_leak_admin_user_id` 一条用例，旧断言 2 行替换为对齐实跑值的断言（`status_code == 401`、`data.code == "unauthorized"`、`data.message == "用户名或密码错误"`），保留「`admin_user_id` 不进 `resp.text`」「`detail` 不在 `data`」两条守卫和 `audit_log.actor_id == admin_id` 校验；补注释写明反枚举口径并引 `admin_auth.py:262-268`。实跑响应体：`{"code":401,"message":"用户名或密码错误","data":{"code":"unauthorized","message":"用户名或密码错误"}}`（`data.code` 无 `auth.` 前缀，区别于 429 的 `auth.rate_limited`）。
+  - `docs/changelog.md`：本段（纯追加）。
+- **红→绿证据**（隔离临时库 `admin401f_*`，`alembic upgrade head` 后跑，收尾 DROP）：
+  - 红：基线跑 `backend/.venv/bin/python -m pytest "tests/test_auth_rate_limit.py::test_admin_disabled_response_does_not_leak_admin_user_id" -q` → rc=1，`assert 401 == 403`（`tests/test_auth_rate_limit.py:758`）。
+  - 绿：改后跑 `backend/.venv/bin/python -m pytest tests/test_auth_rate_limit.py -q` → rc=0，`25 passed in 64.00s`。
+- **门禁逐项**：`pytest tests/test_auth_rate_limit.py` rc=0（25 passed）；仓根 `python3 scripts/check_docs.py` rc=0（0 error 0 warning）；`ruff check tests/test_auth_rate_limit.py` rc=0；`.claude/skills/arena-backend/scripts/check-layering.py` rc=0（0 新增违规 / 4 存量）；`check_changelog_monotonic 6de56d31df9a23598bbcc45c0ff42c8002e1f854 <交付头>` rc=0 与 `git diff --check 6de56d31df9a23598bbcc45c0ff42c8002e1f854 <交付头>` rc=0（提交后对基线→交付头区间跑；交付头即 PR 头提交，40 位哈希见 PR 描述与 worker 报告——changelog 在本提交内无法自指自身哈希）。
+- **与 #477 的关系**：PR #477（JWT 片，被评头 `76f45f9582c85b7f33522be0ad7fd04def3a72e5`）的同名 diff 也改了 `admin_auth.py` 与 `test_auth_rate_limit.py`；本片只在 develop 基线 `6de56d31df9a23598bbcc45c0ff42c8002e1f854` 上改这一条用例的断言与 changelog，合并先后由协调端定。
+- **item 246**：存量红测试对齐 401（主人 2026-12-27 拍板「另开一片改测试对齐 401」）。
+
 ### ✅ 已落地：全量测试静态契约回归修复（item 643，2026-12-25）
 
 - **表注册清单**：`backend/tests/test_schema.py` 的 `EXPECTED_TABLES` 补齐近期 18 张新表（策略规则 12 张、交易日志/复盘 2 张、试验预算 3 张、`agent_capability_upgrade`、`playbook_version`），并全部列入 `MARKETDATA_TABLES` 排除集（策略/日志/预算按业务时间，能力台账按 `observed_at`，均无 `ingested_at`）；未删表、未放宽断言。
