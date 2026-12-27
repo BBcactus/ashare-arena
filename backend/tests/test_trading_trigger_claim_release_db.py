@@ -2667,3 +2667,76 @@ async def test_no_child_recover_and_release_claim_keep_reserved_when_position_ro
         )
     finally:
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_recover_no_child_resumes_oco_sibling() -> None:
+    """A1 第 21 轮甲（P1）：`_recover_one` 无子单分支退回 armed 时必须收 OCO 兄弟腿。
+
+    基线缺陷（第 20 轮两路独立真库探针同形复现，形态 `after_claim firing paused`
+    → `after_recover armed paused`）：`_claim` 认领时 `pause_siblings` 把 OCO 兄弟腿
+    置 `paused`；`_recover_one` 的 `child is None` 分支保存本腿 `armed` 后直接
+    `return True`，同函数的 `resume_siblings` 只在死子单分支执行——本腿超时且无子单
+    退回 armed 后，兄弟腿停在 `paused`；本腿若不再触发，另一条保护腿永远进不了
+    评估/下单。
+
+    修法与 `release_claim` / 死子单分支同形：同一事务（账户 advisory + 本腿行锁
+    已持有）内 `protection.resume_siblings(repo, fresh, now=now)`，只把兄弟腿从
+    `paused` 放回 `armed`；本腿保留的 `child_idempotency_key` / `fire_seq` 不动
+    （迟到子单与本腿新尝试仍由同键幂等回放合并成同一张子单）。
+
+    变异守卫：删掉无子单分支的 `resume_siblings` → 兄弟腿仍是 "paused"，核心断言红。
+    """
+    principal_id = OWNER_PRINCIPAL_ID
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    await _seed_position(account_id, qty=200)
+    stop_id, profit_id = await _seed_oco(account_id)
+    try:
+        engine = _plain_engine()
+        async with session_scope() as session:
+            stop = await SqlTradingRepository(session).get_trigger(stop_id)
+        assert stop is not None
+        claimed = await engine._claim(stop, _quote(), NOW)
+        assert claimed is not None
+        expected_key = f"protect:{stop_id}:1"
+        assert claimed.child_idempotency_key == expected_key
+        assert (await _trigger_state(stop_id))[0] == "firing"
+        assert (await _trigger_state(profit_id))[0] == "paused", (
+            "认领后兄弟腿应先 paused（`_claim` 的 `pause_siblings`）"
+        )
+
+        # 无子单（不落 oms_order）：超时恢复走 `child is None` 分支回 armed。
+        later = NOW + timedelta(seconds=FIRE_CLAIM_TIMEOUT_SECONDS + 1)
+        async with session_scope() as session:
+            repo = SqlTradingRepository(session)
+            summary = TriggerRunSummary()
+            await engine._recover(repo, later, summary)
+            await repo.commit()
+        assert summary.recovered == 1, summary.as_dict()
+
+        status, retry, child_ref, seq = await _trigger_state(stop_id)
+        assert (status, retry, child_ref, seq) == ("armed", 0, None, 1), (
+            status,
+            retry,
+            child_ref,
+            seq,
+        )
+        assert await _trigger_key(stop_id) == expected_key, (
+            "无子单恢复保留幂等键（租约），下一轮 `_claim` 复用同键同 fire_seq"
+        )
+        assert (await _trigger_state(profit_id))[0] == "armed", (
+            "无子单恢复漏 resume_siblings，OCO 兄弟腿停在 paused（基线在此红）"
+        )
+
+        # 重入幂等：本腿已非 firing，第二轮 recover 不再改任何状态。
+        async with session_scope() as session:
+            repo = SqlTradingRepository(session)
+            again = TriggerRunSummary()
+            await engine._recover(repo, later + timedelta(seconds=1), again)
+            await repo.commit()
+        assert again.recovered == 0, again.as_dict()
+        assert (await _trigger_state(stop_id))[0] == "armed"
+        assert (await _trigger_state(profit_id))[0] == "armed"
+        assert await _trigger_key(stop_id) == expected_key
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)

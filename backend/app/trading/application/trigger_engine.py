@@ -928,6 +928,8 @@ class TriggerEngine:
 
         A1 第 3 轮 P2：死子单分支要按 `on_child_terminal` 既有口径收 OCO 兄弟腿
         （`resume_siblings`）——认领已把兄弟腿置 `paused`，不收口它就永远出不去。
+        A1 第 21 轮甲：无子单分支收同一口径（第 3 轮只改了死子单分支，无子单分支
+        当时按「租约复用故不 resume」留在册，第 20 轮两路复评并批判 P1、本轮收口）。
         兄弟腿行写必须与认领/清算同序「先账户 advisory 再行锁」，否则会和
         「持 advisory 等本腿行锁」的认领成环；advisory 拿不到本轮整体跳过
         （腿保持 firing，下一轮恢复再来，自愈），不写任何状态。
@@ -954,8 +956,10 @@ class TriggerEngine:
             # `_evaluate_one` 取 `qty = reserved_qty or qty` 恒被 `t1.unsellable`
             # 拦住，保护静默不出单且无状态变化可查。死子单分支的持仓取数在下方
             # 分支之后才发生、本分支先返回，故在此按同一 `_maybe_position` 口径
-            # 另取一次；持仓行不存在时不夹（与 `on_child_terminal` /
-            # `on_child_rejected` 同口径）。
+            # 另取一次；持仓行不存在时不夹（与 `release_claim` /
+            # `on_child_rejected` 同口径——A1 第 21 轮戊订正：`on_child_terminal`
+            # 缺行时 `has_position` 为假、直接落 `rejected`，没有「回 armed 且不夹」
+            # 这条臂，不引作本口径先例）。
             position = await _maybe_position(repo, fresh)
             fresh.status = TriggerStatus.ARMED
             fresh.firing_since = None
@@ -965,6 +969,19 @@ class TriggerEngine:
                 )
             fresh.updated_at = now
             await repo.save_trigger(fresh)
+            # A1 第 21 轮甲（P1）：无子单分支与死子单分支 / `release_claim` 同口径
+            # resume OCO 兄弟腿——认领时被 `pause_siblings` 置 `paused` 的腿不会自己
+            # 回来；本腿此后若不再触发，另一条保护腿就永久停在 `paused`，不进评估
+            # 也不出单。resume 只改兄弟腿状态（paused→armed），不为本腿产生第二笔
+            # 子单：键复用与幂等回放发生在**本腿**的 `place_order` 路径，兄弟腿是
+            # 另一条腿、另有自己的键。即便兄弟腿抢先认领把本腿挤回 `paused`，也不会
+            # 出现两笔卖单同时挂在同一持仓上：任一腿的卖单在 `place_order` 报单时就
+            # 冻结 `position.frozen_qty`（`orders.py:1318`），另一腿的评估
+            # （`t1.unsellable`）与下单（`risk.insufficient_position`，
+            # `orders.py:1162-1169`）都被 `sellable_qty`（`domain/models.py:228-229`）
+            # 拦住——前提是同组两腿建腿 `qty` 相同（`protection.py:373`）、组预留按
+            # max 只占一份（`reconcile_position` 的 `_group_reserved`）。
+            await protection.resume_siblings(repo, fresh, now=now)
             logger.warning("trigger %s firing 超时且无子单，退回 armed（保留幂等键）", fresh.id)
             return True
         # 崩溃补发（§8.8 风险 1）：子单已确定但 `_fire` 没来得及提交事件。
