@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
 
@@ -2015,5 +2016,146 @@ async def test_child_live_reconcile_uncovered_focus_is_not_counted() -> None:
             f"trigger:{focus}:reconcile.uncovered" in gap for gap in summary.gaps
         ), summary.gaps
         assert await _leg_reserved(focus) == 100, "未覆盖时本腿必须零写入"
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def _seed_oco_child_live_pair(account_id: uuid.UUID) -> tuple[int, int, uuid.UUID]:
+    """种一对同 OCO 组、都带超发预留 100 的腿（A1 第 15 轮 A15-1 探针夹具）。
+
+    形态取自第 11 轮 G11-2 的真实交错结果：`stop` 已回写成 `child_live`（子单在途、
+    部分成交落在它仍 `firing` 的窗口里，预留从没被缩过），`profit` 停在 `paused`
+    （认领时被 `pause_siblings` 按住，预留仍是绑定时的 100）。两腿先落库、id 排在
+    补位腿之前，因此会**一起**被 `reconcile_position` 的 id 降序 200 窗口挤出。
+    返回 `(stop_id, profit_id, oco_group)`。
+    """
+    group = uuid.uuid4()
+    async with session_scope() as session:
+        repo = SqlTradingRepository(session)
+        child = await repo.add_order(
+            Order(
+                account_id=account_id,
+                code=CODE,
+                side=Side.SELL,
+                price=Decimal("9.00"),
+                qty=100,
+                status=OrderStatus.SUBMITTED,
+                reason="A1 第 15 轮 A15-1 探针子单",
+                idempotency_key=f"probe:{uuid.uuid4()}",
+                submitted_at=NOW,
+                origin="risk_trigger",
+                priority=10,
+            )
+        )
+        stop = await repo.add_trigger(
+            replace(
+                _leg(account_id, group, OcoRole.STOP),
+                status=TriggerStatus.CHILD_LIVE,
+                child_order_id=child.id,
+                child_idempotency_key=f"protect:probe:{uuid.uuid4()}",
+                fire_seq=1,
+                triggered_at=NOW,
+            )
+        )
+        profit = await repo.add_trigger(
+            replace(_leg(account_id, group, OcoRole.PROFIT), status=TriggerStatus.PAUSED)
+        )
+        assert child.id is not None and stop.id is not None and profit.id is not None
+        return stop.id, profit.id, group
+
+
+async def _group_legs(group: uuid.UUID) -> dict[int, tuple[str, int]]:
+    """该 OCO 组全部腿的 `{id: (status, reserved_qty)}`。"""
+    async with session_scope() as session:
+        rows = (
+            await session.execute(
+                text(
+                    "select id, status, reserved_qty from oms_order_trigger"
+                    " where oco_group = :g"
+                ),
+                {"g": group},
+            )
+        ).all()
+    return {row[0]: (row[1], row[2]) for row in rows}
+
+
+#: `_reconcilable_leg` / 窗口取数的状态口径（与 `protection._RECONCILE_ACTIVE_STATUSES`
+#: 同值）。这里写死字面量而不 import 私有常量：注入跑用的是基线旧码，那个常量在
+#: 基线上不存在，import 会让整文件在收集期报错、拿不到「断言级」的红。
+_GROUP_ACTIVE_STATUSES = ("armed", "paused", "child_live")
+
+
+async def test_child_live_reconcile_pulls_whole_oco_group_into_recalculation() -> None:
+    """A1 第 15 轮 A15-1：焦点腿与同组兄弟一起被挤出取数窗口时，整组必须一并进入重算。
+
+    基线缺陷（第 13 轮 A13-1 修法的残余）：形态 2 的定向补取只 `get_trigger(focus)`
+    补**焦点这一行**，`_ordered_group` 与 `_group_reserved`（取组内
+    `max(reserved_qty)`）因此在这份残缺集合上算组预留。同组兄弟与焦点一起被 200 窗口
+    挤出时，本轮对它零写入——它的旧超发值既不进 `_group_reserved`、也不被写回，
+    于是库内真实组预留 = max(焦点新值 60, 兄弟旧值 100) = **100 > `position.qty_total`
+    60**，直接违反 `reconcile_position` docstring 自述的那条不变式。更糟的是
+    `resume_siblings` 只把 `paused` 翻回 `armed`、**完全不碰 `reserved_qty`**，兄弟会带着
+    超发值重新参与触发；在该账户活跃腿降到 200 以下之前没有任何路径自愈。
+
+    不变式口径（为什么断言用「组内 max」而不是「组内求和」）：本仓的保护预留对 OCO 组
+    取 **max** 而非求和——`_group_reserved` 就是 `max(t.reserved_qty for t in legs)`，
+    且 `remaining -= keep` 每组只扣一次；OCO 语义下同组只会有一条腿真正出单，两腿各自
+    `reserved_qty=60` 时该组占用的可售余量是 60 股、不是 120 股。所以「组内所有活跃腿
+    reserved 之和 ≤ qty_total」在**修好的代码上也不成立**（本例修好后两腿都是 60、和为
+    120 > 60），它不是本函数维护的不变式；成立的判据是「组预留（max）≤ qty_total」且
+    「组内每条活跃腿各自 ≤ qty_total」，本用例按这两条钉，同时把和值 120 作为
+    max 语义的反证留在下面一行断言里。
+
+    变异守卫（还原为「只补焦点一行」应变红）：删掉按 `oco_group` 并入兄弟的那段 →
+    兄弟预留停在 100，`sorted(...) == [60, 60]` 与组 max 判据两条同时红；焦点腿与
+    `recovered` 计数不受牵连（第 13 轮 A13-1 的既有断言仍绿），说明本轮新增判据确实
+    只钉「整组进集合」这一件事。
+    """
+    principal_id = OWNER_PRINCIPAL_ID
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    await _seed_position(account_id, qty=60)
+    try:
+        focus, sibling, group = await _seed_oco_child_live_pair(account_id)
+        padded = await _seed_armed_legs(account_id, _RECONCILE_WINDOW)
+        assert min(padded) > max(focus, sibling), (
+            "补位腿必须全部排在两腿之后（id 更大），否则两腿不会一起被挤出窗口"
+        )
+
+        engine = _plain_engine()
+        summary = TriggerRunSummary()
+        async with session_scope() as session:
+            await engine._recover(SqlTradingRepository(session), NOW, summary)
+
+        # 焦点腿按第 13 轮口径收口（回归不变的一防线）。
+        assert summary.recovered == 1, summary.as_dict()
+        legs = await _group_legs(group)
+        assert legs[focus][1] == 60, f"焦点腿预留 {legs[focus][1]}，未按余仓 60 收口"
+
+        # 本轮新判据：被挤出窗口的同组兄弟必须一起被重算写回。
+        assert legs[sibling][1] == 60, (
+            f"同组兄弟腿预留仍为 {legs[sibling][1]}：基线只补取焦点一行，兄弟被取数窗口"
+            "挤出后既不参与 `_group_reserved`、也不被写回，库内真实组预留 100 > 余仓 60"
+            "（基线在此红）"
+        )
+        active_reserved = [q for st, q in legs.values() if st in _GROUP_ACTIVE_STATUSES]
+        assert sorted(active_reserved) == [60, 60], (
+            f"组内活跃腿预留不是逐腿对齐到余仓：{active_reserved} / {legs}"
+        )
+        assert max(active_reserved) <= await _position_qty_total(account_id), (
+            f"组预留（max）{max(active_reserved)} 仍超过 position.qty_total"
+        )
+        # max 语义的反证：两腿各 60、和 120 > 余仓 60 是**预期**结果，不是残余缺陷。
+        assert sum(active_reserved) == 120, (
+            f"组内求和 {sum(active_reserved)} 变了：本例假定 OCO 组预留按 max 记账，"
+            "若改成求和口径，上面两条判据与本行要一并重估"
+        )
+        # 状态侧不受牵连：焦点仍 child_live（子单在途，不提前终结），兄弟仍 paused。
+        assert legs[focus][0] == "child_live", legs
+        assert legs[sibling][0] == "paused", (
+            f"兄弟腿状态被改成 {legs[sibling][0]}：keep=60 ≠ 0，本轮只该缩预留"
+        )
+        # §5.6 联动不变：窗口内更晚的补位组 `keep == 0` 整组落 cancelled。
+        assert (await _trigger_state(padded[0]))[0] == "cancelled"
     finally:
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)

@@ -127,6 +127,15 @@ def _merge_committed(target: TriggerRunSummary, batch: TriggerRunSummary) -> Non
     与事件负载就会向 ops 报「已恢复 N 条」而实况为 0（与第 4 轮 P2-C「commit 失败不
     合并结算汇总」同形）。因此恢复批次写进独立的暂存 `batch`，只有 `repo.commit()`
     正常返回才合并；批次中途抛错则暂存整体丢弃，整轮只记 `errors`。
+
+    只合并 `recovered/blocked/no_data/errors` 与 `gaps`，**`armed`/`fired` 不参与合并**，
+    理由是这两个计数不属于恢复批次、且合并会各自得出错值（A1 第 15 轮 A15-10）：
+    `armed` 在 `run_once` 里由评估阶段**整体赋值** `summary.armed = len(armed)`，而该
+    赋值发生在本函数之后——恢复批次若贡献过 `armed`，合并结果会先被写入、随后被那次
+    赋值静默覆盖（今天 `_recover` 根本不写 `armed`，所以两种口径看不出差别，一旦有
+    人给它加值就会拿到「看着对、实际被吃掉」的数）；`fired` 只在评估阶段的 `_fire`
+    路径累加，恢复批次若也往里加，整轮的 `fired` 就从「本轮评估下出去几笔子单」变成
+    「评估下有几笔 + 恢复补下有几笔」的混合值，与 health/selfcheck 对该字段的口径不符。
     """
     target.recovered += batch.recovered
     target.blocked += batch.blocked
@@ -877,6 +886,12 @@ class TriggerEngine:
             # `recovered`，与本头 G11-3「计数=已提交真实回写」口径相悖。现把本腿 id
             # 交给 `reconcile_position` 定向补取，仅当本腿确已进入重算集合才计数；
             # 未覆盖则记 gap、不计数。
+            # 覆盖判定按「焦点所在的整个 OCO 组」计（A1 第 15 轮 A15-1）：`reconcile_position`
+            # 补取焦点时一并取回同组活跃兄弟腿，所以 covered=True 意味着整组都参与了
+            # 重算、组预留按全组真实值取 max。**它不等于「该账户该码全部腿收口」**：
+            # 被窗口挤出的其它组腿本轮零写入、且不留痕（这一形态既不是 capped 也不是
+            # uncovered，三形态的划分与后续改造指向见 `docs/trading-engine.md` 的
+            # child_live 对账节与 changelog 第 15 轮段 A15-3/A15-9）。
             covered = await protection.reconcile_position(
                 repo,
                 fresh.account_id,
@@ -886,7 +901,9 @@ class TriggerEngine:
                 focus_trigger_id=fresh.id,
             )
             if not covered:
-                summary.gaps.append(f"trigger:{fresh.id}:reconcile.uncovered")
+                gap = f"trigger:{fresh.id}:reconcile.uncovered"
+                if gap not in summary.gaps:
+                    summary.gaps.append(gap)
                 return False
             return True
         return False

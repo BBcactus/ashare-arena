@@ -571,6 +571,24 @@ def _resolve_pct(
 #: `reconcile_position` 的取数窗口上限（id 降序，跨代码共享，A1 第 13 轮 A13-1）。
 _RECONCILE_WINDOW_LIMIT = 200
 
+#: `reconcile_position` 的重算状态口径：窗口取数与定向补取必须用同一集合，否则
+#: 「补取到的腿」和「窗口里的腿」不是同一批东西（A1 第 15 轮 A15-1）。
+_RECONCILE_ACTIVE_STATUSES = (
+    TriggerStatus.ARMED,
+    TriggerStatus.PAUSED,
+    TriggerStatus.CHILD_LIVE,
+)
+
+
+def _reconcilable_leg(leg: OrderTrigger | None, code: str) -> bool:
+    """这条腿是否属于本码本次重算的集合（同码、卖向、状态在口径内）。"""
+    return (
+        leg is not None
+        and leg.code == code
+        and leg.side is Side.SELL
+        and leg.status in _RECONCILE_ACTIVE_STATUSES
+    )
+
 
 async def reconcile_position(
     repo: TradingRepository,
@@ -592,40 +610,54 @@ async def reconcile_position(
     返回值为取数覆盖判定（A1 第 13 轮 A13-1）：取数窗口是账户全部活跃腿的
     id 降序前 200 条（跨代码共享），同账户活跃腿超过 200 时待收口的旧腿会被
     挤出窗口、整条路径对它零写入。传 `focus_trigger_id` 时，True 表示该腿确已
-    进入本轮重算集合（在窗口内，或不在窗口时按 id 定向补取成功并入——本腿
-    id 最小，在 `_ordered_group` 的升序里排最先，其 keep 只从 remaining 扣，
-    不受窗口漏掉的后组影响）；该腿已不在库或不再符合取数口径（code/side/状态
-    不匹配）时返回 False，调用方不得据此计数。未传 `focus_trigger_id` 时返回
-    「窗口未被证实截断」（取回条数不足上限），撮合清算等无焦点路径沿用原行为、
-    忽略该返回值。
+    进入本轮重算集合，**且连同它所在的整个 OCO 组一起进入**（A1 第 15 轮 A15-1）：
+    补取不止焦点单行，还按 `list_triggers_by_oco_group` 把同组的活跃兄弟腿并入——
+    只补焦点一行时，被窗口挤出的兄弟带着旧 `reserved_qty` 留在库里，本函数按残缺
+    集合算出的组预留（`_group_reserved` 取组内 max）会小于库内真实组预留，可以
+    超过 `position.qty_total`，违反本 docstring 上面那条不变式。True 的口径到此
+    为止是「焦点所在组进了集合」，**不是**「同账户同代码全部腿进了集合」：被窗口
+    挤出的其它组的腿本轮仍零写入（形态与留痕见 `trigger_engine` 侧注释与
+    `docs/changelog.md` 第 15 轮段）。
+    补取到的本腿通常排 `_ordered_group` 升序的最前，但这是**窗口形态推出来的
+    条件性结论**而非固有属性（A1 第 15 轮 A15-8 措辞订正）：窗口保留的是 id 降序
+    前 200 条，所以被挤出的腿 id 必小于窗口内全部腿；整组并入后本组的排序键取到
+    组内**真实**最早 id（那可能是某条同样被挤出的兄弟腿，未必是本腿），本组在
+    `_ordered_group` 升序里的位次因此与库内一致、其 keep 只从 remaining 扣，不受
+    窗口漏掉的后组影响；前提一旦改变（窗口上限调大、或改按其它键下推分页使被补取
+    腿的 id 不再小于窗口内腿），该排序结论就不成立。该腿已不在库或不再符合取数
+    口径（code/side/状态不匹配）时返回 False，调用方不得据此计数。未传
+    `focus_trigger_id` 时返回「窗口未被证实截断」（取回条数不足上限），撮合清算等
+    无焦点路径沿用原行为、忽略该返回值。
     """
     triggers = await repo.list_triggers_by_account(
         account_id,
-        statuses=[TriggerStatus.ARMED, TriggerStatus.PAUSED, TriggerStatus.CHILD_LIVE],
+        statuses=list(_RECONCILE_ACTIVE_STATUSES),
         limit=_RECONCILE_WINDOW_LIMIT,
     )
     active = [t for t in triggers if t.code == code and t.side is Side.SELL]
     if focus_trigger_id is None:
         covered = len(triggers) < _RECONCILE_WINDOW_LIMIT
     else:
-        covered = any(t.id == focus_trigger_id for t in active)
-        if not covered:
+        focus = next((t for t in active if t.id == focus_trigger_id), None)
+        if focus is None:
             # 定向补取本腿（A1 第 13 轮 A13-1）：把「计数=真实回写」从汇总侧
             # （G11-3）推进到取数侧——本腿不进集合就绝不落写、也绝不计数。
             leg = await repo.get_trigger(focus_trigger_id)
-            if (
-                leg is not None
-                and leg.code == code
-                and leg.side is Side.SELL
-                and leg.status
-                in (
-                    TriggerStatus.ARMED,
-                    TriggerStatus.PAUSED,
-                    TriggerStatus.CHILD_LIVE,
-                )
-            ):
+            if _reconcilable_leg(leg, code):
                 active.append(leg)
-                covered = True
+                focus = leg
+        covered = focus is not None
+        if focus is not None and focus.oco_group is not None:
+            # 整组并入（A1 第 15 轮 A15-1）：焦点与同组兄弟可以一起被挤出窗口，
+            # 只补焦点会让 `_group_reserved` 在残缺集合上取 max，兄弟的旧超发值
+            # 既不参与重算、也不被写回，之后随 `resume_siblings` 原样回到 armed
+            # 继续参与触发。该查询按 `oco_group` 全取、无 limit，组不会被再次截断。
+            seen = {t.id for t in active}
+            for leg in await repo.list_triggers_by_oco_group(focus.oco_group):
+                if leg.id in seen or not _reconcilable_leg(leg, code):
+                    continue
+                active.append(leg)
+                seen.add(leg.id)
     if not active:
         return covered
     remaining = position.qty_total if position is not None else 0
