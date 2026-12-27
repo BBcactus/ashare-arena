@@ -366,11 +366,14 @@ def test_parse_lhb_detail_converts_string_net_column_to_decimal():
     """上游把净额列回成字符串时，`net_buy` 必须归一为 Decimal，不能让字符串原样穿透（第 22 轮 I-1）。
 
     锁的是 `parse_lhb_detail` 里 `net = _dec(row.get("BILLBOARD_NET_AMT"))` 的类型归一：`_dec`
-    经 `_num` 对字符串走 `float(text)`，故 `"1300000000.0"` 变 `Decimal`。把该行改成
+    经 `_num` 对字符串走 `float(text)`，故 `"630000000.0"` 变 `Decimal`。把该行改成
     `net = row.get("BILLBOARD_NET_AMT")`（去掉 `_dec`）本用例必红——`LhbDetail` 是
     `@dataclass(frozen=True, slots=True)` 且无 `__post_init__`，字符串会一路穿透到 `net_buy`。
-    净额刻意取与「买额 − 卖额」不等的值，顺带锁住「净额列在场时用净额列、不走回退分支」，
-    与 `test_parse_lhb_detail_falls_back_to_buy_minus_sell_when_net_column_absent` 各锁一条分支。
+    净额串刻意取 `"630000000.0"`：既 ≠ 买额 − 卖额（60000000），也 ≠ `ACCUM_AMOUNT`
+    （1300000000.0），故「取 `BILLBOARD_NET_AMT` 列」「换取累计成交列」「走回退分支」三态
+    互斥、任一被写入都必红（第 24 轮 C24-6 乙案；改前净额串与 `ACCUM_AMOUNT` 同值，
+    换列变异测不出，「用净额列」这层含义当时不在判据内）。
+    它与 `test_parse_lhb_detail_falls_back_to_buy_minus_sell_when_net_column_absent` 各锁一条分支。
     """
     buy_amt = 70000000
     sell_amt = 10000000
@@ -384,7 +387,7 @@ def test_parse_lhb_detail_converts_string_net_column_to_decimal():
             "ACCUM_AMOUNT": 1300000000.0,
             "BILLBOARD_BUY_AMT": buy_amt,
             "BILLBOARD_SELL_AMT": sell_amt,
-            "BILLBOARD_NET_AMT": "1300000000.0",
+            "BILLBOARD_NET_AMT": "630000000.0",
             "EXPLANATION": "日涨幅偏离值达7%",
         },
         trade_date=date(2026, 11, 18),
@@ -393,7 +396,7 @@ def test_parse_lhb_detail_converts_string_net_column_to_decimal():
     )
     got = type(detail.net_buy).__name__
     assert isinstance(detail.net_buy, Decimal), f"净额字符串未归一，net_buy 实际类型 {got}"
-    assert detail.net_buy == Decimal("1300000000.0")
+    assert detail.net_buy == Decimal("630000000.0"), "净额未取 BILLBOARD_NET_AMT 列值"
     assert detail.net_buy != Decimal(buy_amt) - Decimal(sell_amt), "净额列被回退分支覆盖"
 
 
