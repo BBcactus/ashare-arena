@@ -2609,8 +2609,8 @@ async def test_no_child_recover_and_release_claim_keep_reserved_when_position_ro
 ):
     """A1 第 19 轮 P1-1（缺失不夹臂）：持仓行不存在时两条分支都保持原预留。
 
-    口径与 `on_child_terminal` / `on_child_rejected` 一致：`if position is not
-    None` 才夹。用 `_NoPositionRowRepo` 让 `get_position` 恒返回 None：走
+    口径与 `release_claim` / `on_child_rejected` 一致（A1 第 21 轮戊订正指代）：
+    `if position is not None` 才夹。用 `_NoPositionRowRepo` 让 `get_position` 恒返回 None：走
     「无子单恢复」与 `release_claim` 两条分支回 armed 后 `reserved_qty` 必须仍是
     100（写成「无持仓按 0 夹」会把它清成 0；写成无条件 `position.qty_total` 会
     在缺失臂抛 AttributeError）。
