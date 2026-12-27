@@ -2430,3 +2430,240 @@ async def test_child_live_capped_gap_not_double_counted_when_summary_spans_round
         assert summary.as_dict()["gaps"].count("trigger:child_live.capped") == 1
     finally:
         await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+# ---------------------------------------------------------------------------
+# 第 19 轮 P1-1：firing 腿另两条「回 armed」分支（无子单恢复 / release_claim）
+# 也要按余仓夹预留
+# ---------------------------------------------------------------------------
+
+
+class _NoPositionRowRepo(SqlTradingRepository):
+    """`get_position` 恒返回 None：模拟持仓行缺失（第 19 轮 P1-1「缺失不夹」臂）。"""
+
+    async def get_position(self, account_id, code, *, for_update: bool = False):
+        return None
+
+
+async def test_recover_no_child_rearms_with_reserved_capped_to_position() -> None:
+    """A1 第 19 轮 P1-1（`_recover_one` 无子单分支）：回 armed 前必须按余仓夹预留。
+
+    基线缺陷：`_recover_one` 的 `if child is None:` 分支回 `armed` 时只清
+    `firing_since`，不碰 `reserved_qty`；该路径不经 `reconcile_position`，且
+    `firing` 腿不在重算状态集合里——认领窗口内持仓下降（人工卖出/部分成交）后，
+    腿带着「预留 100 > 余仓 60」回 `armed`，下一轮 `_evaluate_one` 取
+    `qty = reserved_qty or qty` 与 `sellable_qty` 比，恒被 `t1.unsellable`
+    （`domain/trigger.py:269-271`）拦住——保护静默不出单且无状态变化可查。第 17
+    轮 Q1 只覆盖了死子单分支与 `on_child_rejected`，本分支（超时恢复、无子单）
+    漏了；`_maybe_position` 在该分支之后才调，本分支须另取一次持仓。
+
+    变异守卫：去掉本分支回 armed 前的夹值 → 预留停在 100，断言 `100 == 60` 红；
+    评估轮 `blocked == 1`、`last_block_reason == t1.unsellable`。
+    """
+    principal_id = OWNER_PRINCIPAL_ID
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    await _seed_position(account_id, qty=100)
+    async with session_scope() as session:
+        leg = await SqlTradingRepository(session).add_trigger(_lonely_leg(account_id))
+    assert leg.id is not None
+    trigger_id = leg.id
+    try:
+        engine = _plain_engine()
+        async with session_scope() as session:
+            trigger = await SqlTradingRepository(session).get_trigger(trigger_id)
+        assert trigger is not None
+        claimed = await engine._claim(trigger, _quote(), NOW)
+        assert claimed is not None
+        expected_key = f"protect:{trigger_id}:1"
+        assert claimed.child_idempotency_key == expected_key
+        assert (await _trigger_state(trigger_id))[0] == "firing"
+
+        # firing 窗口内人工卖出 40：持仓 100 → 60，本腿预留仍 100（同形前置）。
+        await _manual_sell_settle(account_id, qty=40)
+        assert (await _trigger_state(trigger_id))[0] == "firing", "本腿须先停在 firing"
+        assert await _leg_reserved(trigger_id) == 100, (
+            "注入前提未成立：firing 窗口内的持仓下降不该缩本腿预留"
+        )
+        assert await _position_qty_total(account_id) == 60, "交错后持仓应剩 60"
+
+        # 无子单（不落 oms_order）：超时恢复走 `child is None` 分支回 armed。
+        later = NOW + timedelta(seconds=FIRE_CLAIM_TIMEOUT_SECONDS + 1)
+        async with session_scope() as session:
+            repo = SqlTradingRepository(session)
+            summary = TriggerRunSummary()
+            await engine._recover(repo, later, summary)
+            await repo.commit()
+        assert summary.recovered == 1, summary.as_dict()
+
+        status, retry, child_ref, seq = await _trigger_state(trigger_id)
+        assert status == "armed", status
+        assert retry == 0, "无子单恢复不消耗重试预算"
+        assert child_ref is None
+        assert seq == 1, "无子单恢复保留幂等键（租约），fire_seq 不推进"
+        assert await _trigger_key(trigger_id) == expected_key
+        reserved = await _leg_reserved(trigger_id)
+        assert reserved == 60, (
+            f"`_recover_one` 无子单分支回 armed 未按余仓校正预留：{reserved} > 余仓 60"
+            "（基线在此红）"
+        )
+
+        # 再次评估：预留已等于余仓，腿必须重新可评估（不再被 t1.unsellable 永拦）。
+        async with session_scope() as session:
+            inner = SqlTradingRepository(session)
+            leg_now = await inner.get_trigger(trigger_id)
+            position = await inner.get_position(account_id, CODE)
+        assert leg_now is not None and position is not None
+        eval_summary = TriggerRunSummary()
+        await _plain_engine()._evaluate_one(leg_now, position, NOW, eval_summary)
+        assert eval_summary.blocked == 0, (
+            f"评估轮被拦（基线在此红：超发预留 → t1.unsellable）："
+            f"{eval_summary.as_dict()} / last_block_reason="
+            f"{await _leg_block_reason(trigger_id)}"
+        )
+        assert await _leg_block_reason(trigger_id) != "t1.unsellable"
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_release_claim_rearms_with_reserved_capped_to_position() -> None:
+    """A1 第 19 轮 P1-1（`protection.release_claim`）：回 armed 前必须按余仓夹预留。
+
+    基线缺陷：`release_claim` 的 `replace(...)` 写回 `status=ARMED,
+    firing_since=None, triggered_at=None`，不碰 `reserved_qty`。该路径同样不经
+    `reconcile_position`，且 `firing` 腿不在重算状态集合里——锁竞争退回认领的
+    窗口内若有部分成交/人工卖出，腿带着「预留 100 > 余仓 60」回 `armed`，下一轮
+    评估恒被 `t1.unsellable` 拦住，保护静默失效。用例走生产调用链
+    `TriggerEngine._release_claim → protection.release_claim`（前置账户 advisory
+    与令牌守卫由引擎侧完成）。
+
+    变异守卫：去掉 `release_claim` 里按余仓夹值 → 预留停在 100，断言 `100 == 60`
+    红；评估轮 `blocked == 1`、`last_block_reason == t1.unsellable`。
+    """
+    principal_id = OWNER_PRINCIPAL_ID
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    await _seed_position(account_id, qty=100)
+    async with session_scope() as session:
+        leg = await SqlTradingRepository(session).add_trigger(_lonely_leg(account_id))
+    assert leg.id is not None
+    trigger_id = leg.id
+    try:
+        engine = _plain_engine()
+        async with session_scope() as session:
+            trigger = await SqlTradingRepository(session).get_trigger(trigger_id)
+        assert trigger is not None
+        claimed = await engine._claim(trigger, _quote(), NOW)
+        assert claimed is not None
+        assert (await _trigger_state(trigger_id))[0] == "firing"
+
+        # firing 窗口内人工卖出 40：持仓 100 → 60，本腿预留仍 100（同形前置）。
+        await _manual_sell_settle(account_id, qty=40)
+        assert (await _trigger_state(trigger_id))[0] == "firing", "本腿须先停在 firing"
+        assert await _leg_reserved(trigger_id) == 100, (
+            "注入前提未成立：firing 窗口内的持仓下降不该缩本腿预留"
+        )
+        assert await _position_qty_total(account_id) == 60, "交错后持仓应剩 60"
+
+        # 锁竞争退回认领：advisory 空闲、令牌守卫通过，经 `release_claim` 回 armed。
+        release_summary = TriggerRunSummary()
+        async with session_scope() as session:
+            repo = SqlTradingRepository(session)
+            await engine._release_claim(repo, claimed, NOW, release_summary)
+        assert release_summary.blocked == 1, release_summary.as_dict()
+        assert any("account.busy" in gap for gap in release_summary.gaps), (
+            release_summary.gaps
+        )
+
+        status, retry, child_ref, seq = await _trigger_state(trigger_id)
+        assert status == "armed", status
+        assert retry == 0, "锁竞争退回认领不消耗重试预算"
+        assert child_ref is None
+        assert seq == 1
+        reserved = await _leg_reserved(trigger_id)
+        assert reserved == 60, (
+            f"`release_claim` 回 armed 未按余仓校正预留：{reserved} > 余仓 60"
+            "（基线在此红）"
+        )
+
+        # 再次评估：预留已等于余仓，腿必须重新可评估（不再被 t1.unsellable 永拦）。
+        async with session_scope() as session:
+            inner = SqlTradingRepository(session)
+            leg_now = await inner.get_trigger(trigger_id)
+            position = await inner.get_position(account_id, CODE)
+        assert leg_now is not None and position is not None
+        eval_summary = TriggerRunSummary()
+        await _plain_engine()._evaluate_one(leg_now, position, NOW, eval_summary)
+        assert eval_summary.blocked == 0, (
+            f"评估轮被拦（基线在此红：超发预留 → t1.unsellable）："
+            f"{eval_summary.as_dict()} / last_block_reason="
+            f"{await _leg_block_reason(trigger_id)}"
+        )
+        assert await _leg_block_reason(trigger_id) != "t1.unsellable"
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)
+
+
+async def test_no_child_recover_and_release_claim_keep_reserved_when_position_row_missing() -> (
+    None
+):
+    """A1 第 19 轮 P1-1（缺失不夹臂）：持仓行不存在时两条分支都保持原预留。
+
+    口径与 `on_child_terminal` / `on_child_rejected` 一致：`if position is not
+    None` 才夹。用 `_NoPositionRowRepo` 让 `get_position` 恒返回 None：走
+    「无子单恢复」与 `release_claim` 两条分支回 armed 后 `reserved_qty` 必须仍是
+    100（写成「无持仓按 0 夹」会把它清成 0；写成无条件 `position.qty_total` 会
+    在缺失臂抛 AttributeError）。
+    """
+    principal_id = OWNER_PRINCIPAL_ID
+    security_inserted = await _seed_security()
+    account_id = await _seed_account(principal_id)
+    await _seed_position(account_id, qty=100)
+    async with session_scope() as session:
+        repo = SqlTradingRepository(session)
+        leg_a = await repo.add_trigger(_lonely_leg(account_id))
+        leg_b = await repo.add_trigger(_lonely_leg(account_id))
+    assert leg_a.id is not None and leg_b.id is not None
+    try:
+        engine = _plain_engine()
+        async with session_scope() as session:
+            a = await SqlTradingRepository(session).get_trigger(leg_a.id)
+            b = await SqlTradingRepository(session).get_trigger(leg_b.id)
+        assert a is not None and b is not None
+        claimed_a = await engine._claim(a, _quote(), NOW)
+        assert claimed_a is not None
+
+        # 无子单恢复（持仓行缺失）：保留原预留 100。
+        later = NOW + timedelta(seconds=FIRE_CLAIM_TIMEOUT_SECONDS + 1)
+        async with session_scope() as session:
+            summary = TriggerRunSummary()
+            await engine._recover(_NoPositionRowRepo(session), later, summary)
+            await session.commit()
+        assert summary.recovered == 1, summary.as_dict()
+        status_a, _retry_a, _child_a, seq_a = await _trigger_state(leg_a.id)
+        assert (status_a, seq_a) == ("armed", 1), (status_a, seq_a)
+        assert await _leg_reserved(leg_a.id) == 100, (
+            "持仓行缺失时无子单恢复不该改预留（缺失不夹口径）"
+        )
+
+        # release_claim（持仓行缺失）：保留原预留 100。
+        claimed_b = await engine._claim(b, _quote(), NOW)
+        assert claimed_b is not None
+        async with session_scope() as session:
+            release_summary = TriggerRunSummary()
+            await engine._release_claim(
+                _NoPositionRowRepo(session), claimed_b, NOW, release_summary
+            )
+        assert release_summary.blocked == 1, release_summary.as_dict()
+        status_b, retry_b, child_b, seq_b = await _trigger_state(leg_b.id)
+        assert (status_b, retry_b, child_b, seq_b) == ("armed", 0, None, 1), (
+            status_b,
+            retry_b,
+            child_b,
+            seq_b,
+        )
+        assert await _leg_reserved(leg_b.id) == 100, (
+            "持仓行缺失时 release_claim 不该改预留（缺失不夹口径）"
+        )
+    finally:
+        await _cleanup(account_id, principal_id, security_inserted=security_inserted)

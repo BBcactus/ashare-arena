@@ -947,8 +947,22 @@ class TriggerEngine:
             # 与键都不动，下一轮 `_claim` 复用同键：若旧尝试只是提交慢于超时、随后
             # 落单，place_order 的幂等回放/`uq_oms_order_idempotency_key` 会把它与
             # 新尝试合并成同一张子单，不会产生第二笔同腿子单（§3.4 租约口径）。
+            # A1 第 19 轮 P1-1：与死子单分支 / `on_child_rejected` / `release_claim`
+            # 同一口径——回 armed 前按余仓夹预留。`firing` 腿不在
+            # `reconcile_position` 的重算状态集合里，认领窗口内的部分成交/人工卖出
+            # 从不缩本腿预留；不夹就带着「预留 > 余仓」回 armed，下一轮
+            # `_evaluate_one` 取 `qty = reserved_qty or qty` 恒被 `t1.unsellable`
+            # 拦住，保护静默不出单且无状态变化可查。死子单分支的持仓取数在下方
+            # 分支之后才发生、本分支先返回，故在此按同一 `_maybe_position` 口径
+            # 另取一次；持仓行不存在时不夹（与 `on_child_terminal` /
+            # `on_child_rejected` 同口径）。
+            position = await _maybe_position(repo, fresh)
             fresh.status = TriggerStatus.ARMED
             fresh.firing_since = None
+            if position is not None:
+                fresh.reserved_qty = min(
+                    fresh.reserved_qty or fresh.qty, position.qty_total
+                )
             fresh.updated_at = now
             await repo.save_trigger(fresh)
             logger.warning("trigger %s firing 超时且无子单，退回 armed（保留幂等键）", fresh.id)

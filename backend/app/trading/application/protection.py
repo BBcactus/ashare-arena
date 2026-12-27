@@ -789,11 +789,26 @@ async def release_claim(
     本轮不可能有子单，所以保留 `child_idempotency_key`、下一轮 `_claim` 复用同键
     与同 `fire_seq` 是安全的；调用方需已持账户 advisory，并在同一事务里
     `resume_siblings`——否则 OCO 兄弟腿会停在 `paused`。
+
+    A1 第 19 轮 P1-1：回 `armed` 前按余仓夹预留（与 `on_child_terminal` /
+    `on_child_rejected` 同一口径）——本腿在 `firing` 期间不在
+    `reconcile_position` 的重算状态集合里，认领窗口内的部分成交/人工卖出从不缩
+    本腿预留；不夹就带着「预留 > 余仓」回 `armed`，下一轮 `_evaluate_one` 取
+    `qty = reserved_qty or qty` 恒被 `t1.unsellable` 拦住。调用方已持账户
+    advisory 并重读了本腿行锁（`trigger_engine._release_claim` 的令牌守卫），
+    此处只读持仓行、不再取新锁；持仓行不存在时保持原样不夹（同
+    `on_child_rejected` 口径）。
     """
+    position = await repo.get_position(trigger.account_id, trigger.code)
     await repo.save_trigger(
         replace(
             trigger,
             status=TriggerStatus.ARMED,
+            reserved_qty=(
+                min(trigger.reserved_qty or trigger.qty, position.qty_total)
+                if position is not None
+                else trigger.reserved_qty
+            ),
             firing_since=None,
             triggered_at=None,
             updated_at=now,
