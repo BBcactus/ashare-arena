@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-25
+updated: 2026-12-27
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
