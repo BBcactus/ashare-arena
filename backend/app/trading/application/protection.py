@@ -603,9 +603,11 @@ async def reconcile_position(
 
     不关心是人工卖还是保护子单成交：组预留总量不得超过 `position.qty_total`，
     从最新组往后（id 小的先保留）缩减；某组降到 0 则整组 `cancelled`。
-    「重算」不止改数字：窗口内 `armed`/`paused` 的同组或后组腿 `keep == 0` 时
-    会随本函数落 `cancelled`（`expires_reason=position_closed`），被改状态的
-    是候选腿之外的腿（A1 第 13 轮 A13-2 口径订正，见 `trigger_engine` 侧）。
+    「重算」不止改数字：本轮重算集合内（含整组并入补取的腿）`armed`/`paused` 的
+    同组或后组腿 `keep == 0` 时会随本函数落 `cancelled`（`expires_reason=
+    position_closed`），被改状态的是候选腿之外的腿（A1 第 13 轮 A13-2 口径订正、
+    第 17 轮 Q9 措辞订正：整组并入后重算集合已不等于取数窗口的截断集，旧枚举把
+    `keep == 0` 落 `cancelled` 的覆盖面写窄了，见 `trigger_engine` 侧）。
 
     返回值为取数覆盖判定（A1 第 13 轮 A13-1）：取数窗口是账户全部活跃腿的
     id 降序前 200 条（跨代码共享），同账户活跃腿超过 200 时待收口的旧腿会被
@@ -621,10 +623,15 @@ async def reconcile_position(
     补取到的本腿通常排 `_ordered_group` 升序的最前，但这是**窗口形态推出来的
     条件性结论**而非固有属性（A1 第 15 轮 A15-8 措辞订正）：窗口保留的是 id 降序
     前 200 条，所以被挤出的腿 id 必小于窗口内全部腿；整组并入后本组的排序键取到
-    组内**真实**最早 id（那可能是某条同样被挤出的兄弟腿，未必是本腿），本组在
-    `_ordered_group` 升序里的位次因此与库内一致、其 keep 只从 remaining 扣，不受
-    窗口漏掉的后组影响；前提一旦改变（窗口上限调大、或改按其它键下推分页使被补取
-    腿的 id 不再小于窗口内腿），该排序结论就不成立。该腿已不在库或不再符合取数
+    组内**可重算**成员的最早 id——只有过 `_reconcilable_leg` 的组员才进 `active`，
+    `firing`/`filled`/`pending_fill` 与异码组员被过滤、不参与排序键（它可能仍是
+    某条同样被挤出的兄弟腿，未必是本腿；A1 第 17 轮 Q7 措辞订正：原文写「组内
+    **真实**最早 id」，越过了过滤口径）；本组在 `_ordered_group` 升序里因此排在
+    **本轮重算集合内**最前、其 keep 只从 remaining 扣，不受窗口漏掉的后组影响——
+    被 200 取数窗口挤出的其它组根本不进本轮集合，故「最前」只在本轮重算集合内
+    可比，前提未变时才对库内全体组的次序有代表性（A1 第 17 轮 Q8 措辞订正：原文
+    写「位次与库内一致」，超出可证范围）；前提一旦改变（窗口上限调大、或改按其它
+    键下推分页使被补取腿的 id 不再小于窗口内腿），该排序结论就不成立。该腿已不在库或不再符合取数
     口径（code/side/状态不匹配）时返回 False，调用方不得据此计数。未传
     `focus_trigger_id` 时返回「窗口未被证实截断」（取回条数不足上限），撮合清算等
     无焦点路径沿用原行为、忽略该返回值。
@@ -727,10 +734,25 @@ async def on_child_rejected(
     """
     retryable = reason not in TERMINAL_REJECTIONS
     if retryable and trigger.retry_count < MAX_PROTECTION_RETRY:
+        # A1 第 17 轮 Q1：与 `on_child_terminal` 撤/废分支同一口径（第 11 轮 G11-2）
+        # ——回 armed 前按余仓夹预留。本分支此前不动 `reserved_qty`：`firing` 腿不在
+        # `reconcile_position` 的重算状态集合里，认领窗口内的部分成交/人工卖出从不
+        # 缩本腿预留；不夹就带着「预留 > 余仓」回 armed，下一轮 `_evaluate_one` 取
+        # `qty = reserved_qty or qty` 恒被 `t1.unsellable` 拦住，保护静默不出单且无
+        # 状态变化可查。取数与调用方同事务：唯一生产调用方 `_fire` 的拒单回写分支
+        # 已先拿到账户 advisory 并重读本腿（状态+令牌守卫），此处只读持仓行，不再
+        # 取新锁。持仓行不存在时保持原样不夹（与本头 child_live 扫描「持仓行不存在
+        # 的腿不在此判据」同口径）。
+        position = await repo.get_position(trigger.account_id, trigger.code)
         await repo.save_trigger(
             replace(
                 trigger,
                 status=TriggerStatus.ARMED,
+                reserved_qty=(
+                    min(trigger.reserved_qty or trigger.qty, position.qty_total)
+                    if position is not None
+                    else trigger.reserved_qty
+                ),
                 child_order_id=None,
                 # 业务拒单是「这一轮尝试已结束」：清键让下一轮 `_claim` 递增
                 # `fire_seq` 换新键（事件 dedupe 按 fire_seq，复用会把新一轮的

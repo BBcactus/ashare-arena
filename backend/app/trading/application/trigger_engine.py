@@ -811,9 +811,11 @@ class TriggerEngine:
            `[armed, paused, child_live]`、看不见本腿，预留因此从没被缩）。锁内按余仓
            重算整组预留：候选腿自身只改 `reserved_qty`、不动状态、不提前终结（G11-2）。
            「不动状态」只对被扫的候选腿成立——同一路径经 `reconcile_position` 还会按
-           §5.6 重算窗口内其余腿，同组/后组的 `armed`/`paused` 兄弟腿在 `keep == 0`
-           时会被落 `cancelled`（`expires_reason=position_closed`），本扫描可以改其它
-           腿的状态（A1 第 13 轮 A13-2 订正）。
+           §5.6 重算本轮重算集合内其余腿（含整组并入补取的腿；A1 第 17 轮 Q9 措辞
+           订正：整组并入后重算集合已不等于取数窗口的截断集），同组/后组的
+           `armed`/`paused` 兄弟腿在 `keep == 0` 时会被落 `cancelled`
+           （`expires_reason=position_closed`），本扫描可以改其它腿的状态（A1 第 13
+           轮 A13-2 订正）。
            持仓行不存在的腿不进这一判据——那种形态由评估侧 `t1.unsellable` 与 matcher
            的 `reconcile_position` 负责，扫描不在此替它们终结活腿。
 
@@ -832,7 +834,14 @@ class TriggerEngine:
         if len(candidates) >= CHILD_LIVE_RECONCILE_LIMIT and tail_id is not None:
             self._child_live_after_id = tail_id
             self._child_live_capped = 1
-            summary.gaps.append("trigger:child_live.capped")
+            # A1 第 17 轮 Q6：第 15 轮 A15-2 的「`summary.gaps` 追加同形去重」只落在
+            # 未覆盖分支；`capped` 是常量串、非 id 作用域，同轮本也只该出现一次。
+            # summary 由调用方传入、生命周期可跨轮（`_recover` 的 summary 不是被约束
+            # 一轮一次的性质）：裸 append 会在跨轮复用时每轮重复计一次，被 health 与
+            # selfcheck 读成「截断发生了 N 次」。改为与 `run_once` 账户忙分支 /
+            # `_merge_committed` 同一去重写法。
+            if "trigger:child_live.capped" not in summary.gaps:
+                summary.gaps.append("trigger:child_live.capped")
         else:
             self._child_live_after_id = None
             self._child_live_capped = 0
@@ -984,6 +993,18 @@ class TriggerEngine:
         if fresh.retry_count < protection.MAX_PROTECTION_RETRY:
             fresh.retry_count += 1
             fresh.status = TriggerStatus.ARMED
+            # A1 第 17 轮 Q1：与 `on_child_terminal` 撤/废分支同一口径（第 11 轮 G11-2）
+            # ——回 armed 前按余仓夹预留。`firing` 腿不在 `reconcile_position` 的重算
+            # 状态集合里，认领窗口内的部分成交/人工卖出从不缩本腿预留；不夹就带着
+            # 「预留 > 余仓」回 armed，下一轮 `_evaluate_one` 取 `qty = reserved_qty
+            # or qty` 恒被 `t1.unsellable` 拦住，保护静默不出单且无状态变化可查。
+            # 持仓在崩溃补发段（本事务、账户 advisory 内）已取到，直接复用；持仓行
+            # 不存在时不夹（那种形态的终结归属评估侧与 matcher 的 reconcile，与本头
+            # child_live 扫描同口径，本分支不代为改判）。
+            if position is not None:
+                fresh.reserved_qty = min(
+                    fresh.reserved_qty or fresh.qty, position.qty_total
+                )
         else:
             fresh.status = TriggerStatus.REJECTED
         await repo.save_trigger(fresh)
