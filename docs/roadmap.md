@@ -2,7 +2,7 @@
 title: 路线图与缺口
 aliases: [Roadmap, 路线图]
 status: living
-updated: 2026-12-25
+updated: 2026-12-26
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
