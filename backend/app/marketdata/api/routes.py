@@ -602,6 +602,13 @@ async def get_sector_trend_matrix(
         None, description="逗号分隔的板块代码（最多 60 个）；不传=该 kind 全板块"
     ),
     include_series: bool = Query(False, description="是否附带逐日序列（对齐 dates）"),
+    limit: int = Query(50, ge=1, le=600, description="按 sort 排序后返回前 N 个（默认 50）"),
+    sort: str = Query(
+        "change_pct",
+        pattern="^(change_pct|main_net|main_net_5d|main_net_20d|ret_5d|ret_20d|zt_count|zt_sum_5d|board_code)$",
+        description="排序字段，默认 change_pct",
+    ),
+    order: str = Query("desc", pattern="^(asc|desc)$", description="升序/降序，默认 desc"),
 ):
     """全板块多日趋势矩阵：最新快照 + 多日收益/均线/资金/涨停家数 + 领涨股。"""
     result = await _container(request).get_sector_trend_matrix.execute(
@@ -609,6 +616,9 @@ async def get_sector_trend_matrix(
         days=days,
         board_codes=board_codes,
         include_series=include_series,
+        limit=limit,
+        sort=sort,
+        order=order,
     )
     return api_ok(result.to_dict())
 

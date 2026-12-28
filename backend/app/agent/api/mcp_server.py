@@ -2304,6 +2304,8 @@ async def auction_get(
     "frames[]（t 为北京时间 HH:MM:SS，含虚拟匹配价/量/额、未匹配量/方向、买卖一档、昨收、涨跌幅）/"
     "summary（first_price/last_price/high/low/jump_at_0920{before,after,delta_pct}/"
     "peak_volume/touched_limit_up）。"
+    "说明：unmatched_volume/unmatched_side/match_amount 源端不提供，恒为 null（不估算）；"
+    "采集自 2026-12-23 起，保留期 AUCTION_FRAME_RETENTION_DAYS（当前 90 自然日），更早日无帧。"
     "失败/缺口：gap 说明该日该票无帧（auction_process.empty:<code>）、缺 X 帧、"
     "limit 截断，或未匹配量源端不可得（字段为 null，不估算）。"
 )
@@ -2690,11 +2692,13 @@ async def sector_flow_history_get(
     "单板块详情仍用 sector_profile_get / sector_flow_history_get。"
     "参数：kind=concept（默认，选股找主线优先概念）或 industry；days 默认 20、范围 5–60；"
     "board_codes 可选逗号分隔 BKxxxx（最多 60 个，只返回这些板块）；include_series=true 附带逐日序列"
-    "（dates 对齐的 close/change_pct/ma5/ma10/ma20/main_net/zt_count）。"
-    "返回：fact.kind/dates[]/provisional/count/boards[]（board_code/board_name/rank/latest_trade_date/"
-    "provisional/close/change_pct/ma5/ma10/ma20/above_ma5/above_ma10/above_ma20/ret_5d/ret_10d/ret_20d/"
-    "main_net/main_net_5d/10d/20d/zt_count/zt_sum_5d/10d/20d/leader{code,name,change_pct}）；"
-    "按最新 change_pct 降序，rank 为该 kind 全板块横截面名次。"
+    "（dates 对齐的 close/change_pct/ma5/ma10/ma20/main_net/zt_count）；"
+    "limit 默认 50（1–600），sort 默认 change_pct，可选 main_net/main_net_5d/main_net_20d/ret_5d/ret_20d/"
+    "zt_count/zt_sum_5d/board_code，order=desc（默认）/asc；rank 始终按 sort 对全板块排名后再截取。"
+    "返回：fact.kind/dates[]/provisional/sort/order/limit/total_count/returned/truncated/count/boards[]"
+    "（board_code/board_name/rank/latest_trade_date/provisional/close/change_pct/ma5/ma10/ma20/"
+    "above_ma5/above_ma10/above_ma20/ret_5d/ret_10d/ret_20d/main_net/main_net_5d/10d/20d/zt_count/"
+    "zt_sum_5d/10d/20d/leader{code,name,change_pct}）；截断时 truncated=true 且 notes 提示。"
     "口径：官方日频 `sector_flow_daily`（15:40 入库）+ `zt_pool` 涨停家数；"
     "若当日官方行覆盖不足（<90%），最后一天为 `sector_flow_tick` 最后一拍的 provisional 聚合"
     "（fact.provisional 非 null，close 按昨收×平均涨跌估算，ma 使用估算收盘），notes 会说明，"
@@ -2710,11 +2714,25 @@ async def sector_trend_matrix_get(
     include_series: Annotated[
         bool, Field(description="是否附带逐日序列，默认 false")
     ] = False,
+    limit: Annotated[
+        int, Field(description="排序后返回前 N 个板块，默认 50，范围 1–600", ge=1, le=600)
+    ] = 50,
+    sort: Annotated[
+        str,
+        Field(
+            description="排序字段：change_pct（默认）/main_net/main_net_5d/main_net_20d/"
+            "ret_5d/ret_20d/zt_count/zt_sum_5d/board_code"
+        ),
+    ] = "change_pct",
+    order: Annotated[str, Field(description="asc 或 desc，默认 desc")] = "desc",
 ) -> dict[str, Any]:
     params: dict[str, Any] = {
         "kind": kind,
         "days": days,
         "include_series": include_series,
+        "limit": limit,
+        "sort": sort,
+        "order": order,
     }
     if board_codes:
         params["board_codes"] = board_codes

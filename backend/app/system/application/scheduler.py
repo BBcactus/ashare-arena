@@ -83,6 +83,14 @@ def _needs_another_round(fact: Any) -> bool:
         return False
     if fact.get("stopped") == "budget" and (fact.get("inserted") or 0) > 0:
         return True
+    # 板块资金流历史回填：本轮有成功写入但有缺口（stopped=True 且 rows>0），
+    # 下一 tick 只补缺口板块（已到目标日的会被 skipped）；只剩永久失败时不续跑。
+    if (
+        fact.get("stopped") is True
+        and "boards" in fact
+        and (fact.get("rows") or 0) > 0
+    ):
+        return True
     skipped = fact.get("skipped")
     return isinstance(skipped, str) and skipped in RETRYABLE_SKIPS
 

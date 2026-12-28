@@ -29,6 +29,17 @@ from app.shared.kernel.trading_rules import normalize_code
 RepoScope = Callable[[], AbstractAsyncContextManager[object]]
 
 _KINDS = ("industry", "concept")
+_TREND_SORT_FIELDS = (
+    "change_pct",
+    "main_net",
+    "main_net_5d",
+    "main_net_20d",
+    "ret_5d",
+    "ret_20d",
+    "zt_count",
+    "zt_sum_5d",
+    "board_code",
+)
 _TREND_EVIDENCE = (
     "本地 sector_flow_daily（官方日频，15:40 采集）+ zt_pool×sector_member（涨停家数）"
     "+ sector_flow_tick 最后一拍（当日 15:40 前 provisional）"
@@ -91,11 +102,22 @@ class GetSectorTrendMatrix:
         days: int = 20,
         board_codes: str | None = None,
         include_series: bool = False,
+        limit: int = 50,
+        sort: str = "change_pct",
+        order: str = "desc",
     ) -> ToolResult:
         if kind not in _KINDS:
             raise InvalidArgument(f"kind 只能是 {'/'.join(_KINDS)}，收到 {kind!r}")
         if not 5 <= days <= 60:
             raise InvalidArgument(f"days 必须在 5–60 之间，收到 {days}")
+        if not 1 <= limit <= 600:
+            raise InvalidArgument(f"limit 必须在 1–600 之间，收到 {limit}")
+        if sort not in _TREND_SORT_FIELDS:
+            raise InvalidArgument(
+                f"sort 只能是 {'/'.join(_TREND_SORT_FIELDS)}，收到 {sort!r}"
+            )
+        if order not in ("asc", "desc"):
+            raise InvalidArgument(f"order 只能是 asc/desc，收到 {order!r}")
         code_filter = [c.upper() for c in _parse_codes(board_codes)]
         if len(code_filter) > 60:
             raise InvalidArgument("board_codes 最多 60 个；全量看矩阵不要传 board_codes")
@@ -352,15 +374,23 @@ class GetSectorTrendMatrix:
                     }
                 boards.append(item)
 
-            boards.sort(
-                key=lambda row: (
-                    row["change_pct"] is None,
-                    -(row["change_pct"] or 0.0),
-                    row["board_code"],
-                )
-            )
+            if sort == "board_code":
+                boards.sort(key=lambda row: row["board_code"], reverse=(order == "desc"))
+            else:
+                def _sort_key(row: dict[str, Any]) -> tuple[int, float, str]:
+                    value = row.get(sort)
+                    if value is None:
+                        return (1, 0.0, row["board_code"])
+                    number = float(value)
+                    if order == "desc":
+                        number = -number
+                    return (0, number, row["board_code"])
+
+                boards.sort(key=_sort_key)
+            total_count = len(boards)
             for idx, row in enumerate(boards, start=1):
                 row["rank"] = idx
+            returned_boards = boards[:limit]
 
             notes: list[str] = []
             if provisional:
@@ -369,11 +399,16 @@ class GetSectorTrendMatrix:
                     "sector_flow_tick 最后一拍 provisional 聚合；close 为前收按成分平均涨跌幅估算，"
                     "ma5/10/20 使用估算收盘，15:40 后重查可得官方终值"
                 )
-            if not any(row.get("leader") for row in boards):
+            if not any(row.get("leader") for row in returned_boards):
                 notes.append("最新交易日缺 kline_daily 或 tick 快照，leader 为空（不是没有领涨股）")
-            if code_filter and len(boards) < len(code_filter):
+            if code_filter and total_count < len(code_filter):
                 missing_codes = sorted(set(code_filter) - {row["board_code"] for row in boards})
                 notes.append(f"未知/不在 {kind} 清单的 board_code：{','.join(missing_codes)}")
+            if total_count > len(returned_boards):
+                notes.append(
+                    f"结果按 {sort} {order} 排序，仅返回前 {len(returned_boards)}/{total_count} 个；"
+                    f"可用 limit（最大 600）、sort、order 或 board_codes 收敛"
+                )
 
             fact = {
                 "kind": kind,
@@ -383,8 +418,14 @@ class GetSectorTrendMatrix:
                 "last_date": last_date.isoformat(),
                 "provisional": provisional,
                 "include_series": include_series,
-                "count": len(boards),
-                "boards": boards,
+                "sort": sort,
+                "order": order,
+                "limit": limit,
+                "total_count": total_count,
+                "returned": len(returned_boards),
+                "truncated": total_count > len(returned_boards),
+                "count": len(returned_boards),
+                "boards": returned_boards,
             }
             return ok(fact, evidence=_TREND_EVIDENCE, as_of=now_cn(), notes=notes)
 
