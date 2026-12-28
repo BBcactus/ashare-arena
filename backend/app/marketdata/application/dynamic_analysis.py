@@ -18,7 +18,6 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable
 from contextlib import AbstractAsyncContextManager
 from datetime import date, datetime, timedelta
-from decimal import Decimal
 from typing import Any
 
 from app.shared.kernel.errors import InvalidArgument
@@ -258,7 +257,7 @@ class GetSectorTrendMatrix:
                     else:
                         zts.append(zt_map.get(board_code, {}).get(d))
 
-                def ma_at(idx: int, n: int) -> float | None:
+                def ma_at(idx: int, n: int, closes: list[Any] = closes) -> float | None:
                     if idx + 1 < n:
                         return None
                     window = closes[idx - n + 1 : idx + 1]
@@ -306,7 +305,7 @@ class GetSectorTrendMatrix:
                     and board_flow.get(output_dates[latest_row_idx], {}).get("provisional")
                 )
 
-                def ret(n: int) -> float | None:
+                def ret(n: int, closes: list[Any] = closes) -> float | None:
                     end_idx = None
                     for idx in range(len(closes) - 1, -1, -1):
                         if closes[idx] is not None:
@@ -320,11 +319,11 @@ class GetSectorTrendMatrix:
                         return None
                     return round(last / base - 1, 6)
 
-                def sum_flow(n: int) -> float | None:
+                def sum_flow(n: int, out_flow: list[Any] = out_flow) -> float | None:
                     vals = [v for v in out_flow[-n:] if v is not None]
                     return round(sum(vals), 2) if vals else None
 
-                def sum_zt(n: int) -> int | None:
+                def sum_zt(n: int, out_zt: list[Any] = out_zt) -> int | None:
                     vals = [v for v in out_zt[-n:] if v is not None]
                     return int(sum(vals)) if vals else None
 
@@ -506,8 +505,7 @@ class GetSectorRotation:
         # 窗口基准时刻：不晚于 latest_at - window 的最后一拍（没有则最早一拍）
         target = latest_at - timedelta(minutes=window_minutes)
         base_idx = bisect.bisect_right(times, target) - 1
-        if base_idx < 0:
-            base_idx = 0
+        base_idx = max(base_idx, 0)
         base_at = times[base_idx]
         elapsed_minutes = (latest_at - base_at).total_seconds() / 60.0
 
@@ -520,7 +518,9 @@ class GetSectorRotation:
             if latest is None:
                 continue
 
-            def val_at(at: datetime, key: str) -> float | None:
+            def val_at(
+                at: datetime, key: str, series_map: dict[Any, Any] = series_map
+            ) -> float | None:
                 row = series_map.get(at)
                 return None if row is None else _f(row.get(key))
 
@@ -673,6 +673,7 @@ class GetThemeValidation:
             latest_date = recent_dates[0]
             start = recent_dates[-1]
             rows = await repo.theme_rows(start, latest_date)  # type: ignore[attr-defined]
+            history_since = await repo.theme_first_date()  # type: ignore[attr-defined]
             kline_dates = await repo.kline_dates_between(start, max(today, latest_date))  # type: ignore[attr-defined]
             zt_rows = await repo.pool_codes_between("zt_pool", start, max(today, latest_date))  # type: ignore[attr-defined]
             zb_rows = await repo.pool_codes_between("zb_pool", start, max(today, latest_date))  # type: ignore[attr-defined]
@@ -808,9 +809,15 @@ class GetThemeValidation:
                 }
             )
 
+        pending_dates = [
+            d.isoformat() for d in sorted(per_day) if next_date_map.get(d) is None
+        ]
         notes: list[str] = []
-        if any(day["market"]["next_trade_date"] is None for day in days_out):
-            notes.append("最新交易日尚无次日 K 线：该日题材只有聚类、无次日验证值（null 不是 0）")
+        if pending_dates:
+            notes.append(
+                "以下交易日尚无次日 K 线：只有题材聚类、无次日验证值（null 不是 0）："
+                + ", ".join(pending_dates)
+            )
         if kw:
             notes.append(f"theme 过滤：{theme_filter!r}（大小写不敏感子串）；themes_count 为过滤后总数")
         notes.append(
@@ -818,6 +825,8 @@ class GetThemeValidation:
         )
         fact = {
             "latest_theme_date": latest_date.isoformat(),
+            "history_since": history_since.isoformat() if history_since else None,
+            "pending_dates": pending_dates,
             "days": days,
             "limit_per_day": limit,
             "theme_filter": theme_filter,
@@ -874,7 +883,7 @@ class GetForwardReturns:
         if asset == "stock":
             try:
                 parsed_codes = [normalize_code(c) for c in parsed_codes]
-            except Exception as exc:  # noqa: BLE001 - 统一转参数错误
+            except Exception as exc:
                 raise InvalidArgument(f"股票代码非法：{exc}") from exc
         else:
             parsed_codes = [c.upper() for c in parsed_codes]

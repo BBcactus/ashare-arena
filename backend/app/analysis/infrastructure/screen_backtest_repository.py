@@ -30,7 +30,7 @@ from app.analysis.application.run_screen_backtest import (
     BacktestChunkRequest,
     ScreenBacktestDay,
 )
-from app.analysis.application.screen_query import ScreenUniverse
+from app.analysis.application.screen_query import ScreenUniverse, SectorScope
 from app.analysis.domain.indicators import compute_cross_ranks
 from app.analysis.domain.screen_backtest import (
     ForwardBar,
@@ -40,6 +40,7 @@ from app.analysis.infrastructure.indicator_table import FACT_INDICATOR as _FACT_
 from app.analysis.infrastructure.screen_repository import (
     _DT_POOL,
     _FLOW,
+    _LHB_MAX_WINDOW,
     _MIN_LOOKBACK,
     _SECTOR_MEMBER,
     _SECTOR_META,
@@ -51,7 +52,10 @@ from app.analysis.infrastructure.screen_repository import (
     SqlScreenMarket,
     _as_float,
     _as_int,
+    _box_days_lookback,
+    _load_lhb,
     _primary_industry,
+    _sector_blanks,
     _version,
 )
 from app.shared.infra.columns import AMOUNT, ID, PRICE, RATIO, TEXT
@@ -194,9 +198,20 @@ class SqlScreenBacktestMarket(SqlScreenMarket):
         last_idx = bisect_left(calendar, days[-1])
         max_forward = max(request.forward_days)
         forward_end = calendar[min(len(calendar) - 1, last_idx + max_forward)]
-        window_start = calendar[max(0, first_idx - (_MIN_LOOKBACK - 1))]
+        lookback = max(
+            _MIN_LOOKBACK + _box_days_lookback(request.box_days_caps), _MIN_LOOKBACK
+        )
+        window_start = calendar[max(0, first_idx - (lookback - 1))]
 
         existing = await self._existing_tables()
+        want_sector = (
+            "sector_agg" in request.source_kinds or request.sector_name is not None
+        )
+        sector_scope = (
+            SectorScope(kind=request.sector_kind, name=request.sector_name)
+            if want_sector
+            else None
+        )
         securities = (
             await self._session.execute(
                 select(
@@ -395,7 +410,7 @@ class SqlScreenBacktestMarket(SqlScreenMarket):
         if {
             "sector_member",
             "sector_meta",
-        } <= existing and "sector_member" in request.needed_tables:
+        } <= existing and ("sector_member" in request.needed_tables or want_sector):
             industry_rows = (
                 await self._session.execute(
                     select(
@@ -520,6 +535,32 @@ class SqlScreenBacktestMarket(SqlScreenMarket):
             else:
                 pool_counts_by_day[day] = None
 
+        # -- 龙虎榜 / 板块聚合按信号日装载（只用 <=T 的历史，不引入未来函数） ----
+        lhb_by_day: dict[date, Any] = {}
+        lhb_avail_by_day: dict[date, dict[str, bool]] = {}
+        if "lhb_agg" in request.source_kinds:
+            for day in days:
+                day_idx = bisect_left(calendar, day)
+                lhb_dates = tuple(
+                    reversed(
+                        calendar[
+                            max(0, day_idx - (_LHB_MAX_WINDOW - 1)) : day_idx + 1
+                        ]
+                    )
+                )
+                lhb, lhb_availability = await _load_lhb(
+                    self._session, lhb_dates, existing
+                )
+                lhb_by_day[day] = lhb
+                lhb_avail_by_day[day] = lhb_availability
+
+        sector_by_day: dict[date, tuple[dict[str, dict[str, Any]], bool]] = {}
+        if sector_scope is not None:
+            for day in days:
+                sector_by_day[day] = await self._load_sector(
+                    day, sector_scope, existing
+                )
+
         # -- 逐信号日构横截面 + 截面排名 -----------------------------------------
         prices = _ChunkPriceSource(
             bars=bars_by_code,
@@ -529,7 +570,10 @@ class SqlScreenBacktestMarket(SqlScreenMarket):
         result: list[ScreenBacktestDay | None] = []
         for day in days:
             day_idx = bisect_left(calendar, day)
-            day_window_start = calendar[max(0, day_idx - (_MIN_LOOKBACK - 1))]
+            day_window_start = calendar[max(0, day_idx - (lookback - 1))]
+            day_lhb = lhb_by_day.get(day)
+            caps = request.box_days_caps or None
+            sector_fallback = False
             valuation_day = valuation_by_day[day]
             flow_day = flow_by_day[day]
             indicator_day = indicator_by_day[day]
@@ -564,12 +608,17 @@ class SqlScreenBacktestMarket(SqlScreenMarket):
                         industry=industry_names.get(code),
                         concepts=concepts.get(code, ()),
                         indicator=indicator_day.get(code),
-                        lhb=None,
-                        box_days_caps=None,
+                        lhb=day_lhb,
+                        box_days_caps=caps,
                     )
                 )
             if request.needs_cross_ranks:
                 compute_cross_ranks(rows)
+            if sector_scope is not None:
+                sector_values, sector_fallback = sector_by_day[day]
+                blanks = _sector_blanks(sector_scope.kind)
+                for built in rows:
+                    built.update(sector_values.get(built["code"], blanks))
             if request.codes is None:
                 kline_ok = bool(bars_by_code)
                 valuation_ok = bool(valuation_day)
@@ -594,6 +643,7 @@ class SqlScreenBacktestMarket(SqlScreenMarket):
                 "fact_indicator_daily": "fact_indicator_daily" in existing,
                 "lhb_record": "lhb_record" in existing,
                 "lhb_seat": "lhb_seat" in existing,
+                **lhb_avail_by_day.get(day, {}),
             }
             result.append(
                 ScreenBacktestDay(
@@ -604,6 +654,7 @@ class SqlScreenBacktestMarket(SqlScreenMarket):
                         availability=availability,
                         data_version=_version(day, rows),
                         indicators_ready=indicator_ok,
+                        sector_membership_fallback=sector_fallback,
                     ),
                     prices=prices,
                     pool_counts=pool_counts_by_day[day],

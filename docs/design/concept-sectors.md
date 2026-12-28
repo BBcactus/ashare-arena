@@ -104,7 +104,7 @@ code_anchor: [backend/app/marketdata/application/get_profile.py, backend/app/mar
 | `sector_member` | 102,913 | 5,662 只股票 / 1,058 个板块 | concept 85,927 行覆盖 5,661 只；industry 16,986 行覆盖 5,662 只 |
 | `sector_daily` | 166,513 | concept 72,862（2026-04-17..11-30，152 天）/ industry 72,416（04-27..11-30） | sw1/sw2 止于 11-19 |
 | `sector_flow_daily` | 135,904 | 2026-05-06..11-30（142 天） | 板块资金流日频 |
-| `sector_flow_tick` | 685,848 | 盘中每 2 分钟逐只快照 | 只保留 5 天 |
+| `sector_flow_tick` | 685,848 | 盘中每 2 分钟逐只快照 | 默认保留 20 天 |
 | `sector_flow_recon` | 10 | 对拍留档 | — |
 
 **已存在的「个股 ↔ 概念板块」映射就是 `sector_member`**（`board_code + code`），不需要新建表。`sector_member` 列：`board_code / code / board_name / weight / ingested_at`——注意 **`board_name` 全表 0 行非空**，取名字必须 join `sector_meta`（或 `sector_daily`），这是一个容易踩的坑（`wake_snapshot_repository.py:108` 也专门注释了）。

@@ -730,7 +730,7 @@ ingested_at   timestamptz
 > **读路径**：`sector_water_get` / `GET /api/v1/market/sector-water` 盘中只查这张表（`source=local`，`as_of` = `captured_at`），
 > 不打上游——agent 再多也不放大东财压力。`sector_daily` 当天 15:25 落库后立刻切回收盘定格值（`source=sector_daily`）。
 >
-> **保留期**：`sector_flow_tick_retention_days`（默认 5 天），每天 16:36 `sector-flow-tick-purge` 清理。
+> **保留期**：`sector_flow_tick_retention_days`（默认 20 天），每天 16:36 `sector-flow-tick-purge` 清理。
 
 ### sector_flow_recon（板块资金本地口径 vs 上游的影子对拍留档）
 ```

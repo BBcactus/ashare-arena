@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 from sqlalchemy import delete, event, func, select, text
 
+from app.analysis.application.limit_up_history_query import LimitUpHistoryFacts
 from app.analysis.application.live_screen_overlay import (
     apply_live_overlay,
     ensure_live_fields_supported,
@@ -463,11 +464,12 @@ def test_live_field_support_guard() -> None:
     assert live_field_supported("box_high_20") is True
     assert live_field_supported("sector_change_pct") is True
     assert live_field_supported("main_net") is False
-    assert live_field_supported("lhb_net_amt_20d") is False
+    assert live_field_supported("lhb_net_amt_20d") is True
+    assert live_field_supported("limit_up_seal_60d") is True
     with pytest.raises(InvalidArgument) as exc:
         ensure_live_fields_supported(["close", "main_net", "lhb_net_amt_20d"])
     assert exc.value.code == "screen.live.unsupported_field"
-    assert set(exc.value.detail["fields"]) == {"main_net", "lhb_net_amt_20d"}
+    assert set(exc.value.detail["fields"]) == {"main_net"}
 
 
 # ---------------------------------------------------------------------------
@@ -514,6 +516,19 @@ def test_dsl_live_and_code_filter() -> None:
 # ---------------------------------------------------------------------------
 
 
+class _FakeLimitUpHistory:
+    def __init__(self) -> None:
+        self.calls: list[tuple[tuple[str, ...], tuple[date, ...]]] = []
+
+    async def load(self, codes: Any, dates: Any) -> LimitUpHistoryFacts:
+        code_tuple = tuple(codes)
+        self.calls.append((code_tuple, tuple(dates)))
+        return LimitUpHistoryFacts(
+            facts={code: {} for code in code_tuple},
+            listed_dates={code: None for code in code_tuple},
+        )
+
+
 def _query(
     market: ScreenMarketPort,
     *,
@@ -521,9 +536,11 @@ def _query(
     calendar: FakeCalendar | None = None,
     now: datetime = MOMENT,
     constraints: tuple[LimitUpConstraint, ...] = (),
+    limit_up_history: Any = None,
 ) -> ScreenQuery:
     return ScreenQuery(
         market,
+        limit_up_history=limit_up_history,
         now=lambda: now,
         live_quotes=quotes,
         calendar=calendar,
@@ -566,12 +583,19 @@ async def test_live_query_gates_calendar_ports_and_constraints() -> None:
     assert await _live_error(_query(market, quotes=quotes, calendar=None), {}) == (
         "screen.live.unavailable"
     )
-    # 账户约束（依赖盘后涨停池）
+    # 账户约束（复用已结束交易日涨停事实，live 不再直接拒绝）
     constraint = LimitUpConstraint(rule_id=1, days=20, min_times=1)
-    assert await _live_error(
-        _query(market, quotes=quotes, calendar=FakeCalendar(), constraints=(constraint,)),
-        {},
-    ) == "screen.live.constraints_unsupported"
+    history = _FakeLimitUpHistory()
+    result = await _query(
+        market,
+        quotes=quotes,
+        calendar=FakeCalendar(),
+        constraints=(constraint,),
+        limit_up_history=history,
+    ).execute({"live": True})
+    assert result.gap is None
+    assert history.calls
+    market.live_calls.clear()
     # 非交易日（周六：时间在连续竞价，但日历说不是交易日）
     weekend = datetime(2026, 12, 19, 10, 0, tzinfo=CN)
     assert await _live_error(
@@ -627,15 +651,16 @@ async def test_live_query_gates_quotes_stale_and_unsupported_fields() -> None:
         ),
         {"where": {"field": "main_net", "op": ">", "value": 0}},
     ) == "screen.live.unsupported_field"
-    # 排序用到实时不可用字段
-    assert await _live_error(
-        _query(
-            market,
-            quotes=FakeQuotes([_quote("600001"), _quote("600011")]),
-            calendar=calendar,
-        ),
-        {"order_by": [{"field": "lhb_net_amt_20d", "dir": "desc"}]},
-    ) == "screen.live.unsupported_field"
+    # 龙虎榜字段在 live 下按 T-1 口径可用（排序不再报 unsupported）
+    rows = [_base_row("600001"), _base_row("600011")]
+    for row in rows:
+        row["lhb_net_amt_20d"] = 100.0
+    result = await _query(
+        FakeLiveMarket(rows),
+        quotes=FakeQuotes([_quote("600001"), _quote("600011")]),
+        calendar=calendar,
+    ).execute({"live": True, "order_by": [{"field": "lhb_net_amt_20d", "dir": "desc"}]})
+    assert result.gap is None
 
 
 async def test_live_query_success_outputs_realtime_p1_and_meta() -> None:

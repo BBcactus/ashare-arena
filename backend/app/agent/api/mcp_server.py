@@ -5461,7 +5461,7 @@ async def rule_remove(
     "where 节点是 {and|or|not:[...]} 或 {field,op,value}，op 取 = != > >= < <= in not_in between contains；"
     "字段对字段写 expr 当右值（如 {field:close,op:>=,expr:ma5}；带 value 时是右值系数，"
     "如 {field:volume,op:<=,expr:vol_ma5,value:0.6}），只支持数值字段、只看同一行；"
-    "box_days_{20,60} 可加 amp_cap（0–1，默认 0.15）。"
+    "box_days_{20,60} 可加 amp_cap（0–1，默认 0.15）；回测同样支持按信号日现算。"
     "板块字段 sector_* 指所属板块：默认取命中的概念里当日涨幅最高的那个，可按 kind+name 锁定具体板块；"
     "历史日期按当时的成分快照算，无板块归属/当日无行情是 null 不是 0。"
     "字段为 null 时任何算子都不命中，会记进 items[].missing（不静默当 false）。"
@@ -5478,10 +5478,12 @@ async def rule_remove(
     "用全市场实时快照现算价量、vol_mult_20、box_high_20/box_low_20/box_amp_20、box_days_20、"
     "up_from_low_20、change_pct_*、ma/vol_ma、rank_*/pct_rank_*、float_cap、sector_change_pct/"
     "sector_main_net/sector_rank；量能分子是当日截至 quote_as_of 的累计量（非全日终值），"
-    "箱体/均量分母窗口不含今日；资金流/PE/PB/总市值(除float_cap)/涨停池细节/龙虎榜/近60日涨停"
-    "实时不可用（条件用到报 screen.live.unsupported_field，展示字段 null 标 .live_unavailable）；"
+    "箱体/均量分母窗口不含今日；lhb_* 与 limit_up_seal_60d 可用（T-1/已结束交易日口径，不含今日盘中）；"
+    "资金流/PE/PB/总市值(除float_cap)/涨停池细节实时不可用（条件用到报 screen.live.unsupported_field，"
+    "展示字段 null 标 .live_unavailable）；"
     "不写 kline_daily/fact_indicator_daily/screen_live_hit；返回 fact.live（quote_as_of/coverage/sector/"
-    "gaps/semantics）、真实 as_of 与 missing 标记；不支持 account_id 的账户约束叠加。"
+    "gaps/semantics）、真实 as_of 与 missing 标记；传 account_id 时同样应用该账户生效中的买入必要条件"
+    "（基于已结束交易日涨停窗口，不计今日盘中）。"
     "实时时段/数据失败码：screen.live.outside_session（盘前/午休/盘后）、screen.live.not_trading、"
     "screen.live.history_missing、screen.live.quote_stale（快照过期）、screen.live.no_quotes、"
     "screen.live.quotes_unavailable。非盘中请去掉 live 查盘后物化口径。"
@@ -5563,7 +5565,8 @@ async def screen_explain(
     description="选股字段目录：每个字段的类型/单位/可用算子/数据来源/是否可排序分组。"
     "何时用：构造 screen_query 前先读一遍；报 screen.invalid_field/invalid_op 时对照这里。"
     "参数：category 可选 quote|flow|valuation|sector|profile，phase 可选 P0|P1|P2（缺省只返回 P0；"
-    "P1 指标要显式传 phase='P1'）；code 在 P0（ops = != in not_in）。"
+    "P1 指标要显式传 phase='P1'；P2 为计划/暂不做层，返回 available=false 的规划字段与原因，"
+    "不可用于查询/回测）；code 在 P0（ops = != in not_in）。"
     "口径：ratio 一律小数（0.05 = 5%）；字段为 null 表示当日无数据，不是 0；"
     "value_notes 说明 live=true 盘中口径与 code 归一化。"
     "返回：fact.fields[]（name/label/category/type/unit/ops/params/source.column/phase/"
@@ -5668,10 +5671,11 @@ async def screen_result_submit(
     "codes 可选股票池（最多 500 只，sh600519/600519.SH/600519 都会归一化成 600519）；"
     "limit 返回的信号日数（默认 20，最大 120）、offset 信号日偏移（默认 0，offset+limit ≤ 6000）；"
     "sample_limit 每个信号日最多返回多少条样本明细（默认 10，最大 50，0=只要统计）。"
-    "支持字段（87 个，名字同 screen_fields）：P0 物理列 45 个 + P1 物化指标 30 个（ma*/ema*/vol_*/"
-    "change_pct_2d..60d/up_from_low*/drawdown_from_high*/box_*）+ P1 截面排名 12 个（rank_*/pct_rank_*）。"
-    "不支持（直接报 screen.backtest.field_unsupported）：lhb_* 12 个、sector_* 6 个、limit_up_seal_60d；"
-    "amp_cap 也不支持（screen.backtest.amp_cap_unsupported）。传 codes 时截面排名只在池内计算。"
+    "支持字段（107 个，名字同 screen_fields）：P0 物理列 46 个 + P1 物化指标 30 个（ma*/ema*/vol_*/"
+    "change_pct_2d..60d/up_from_low*/drawdown_from_high*/box_*）+ P1 截面排名 12 个（rank_*/pct_rank_*）"
+    "+ lhb_* 12 个 + sector_* 6 个 + limit_up_seal_60d；box_days_* 支持 amp_cap 覆写按信号日现算。"
+    "lhb_* / limit_up_seal_60d 为 T 日及之前已结束交易日口径；可用 sector_kind/sector_name 锁定板块。"
+    "传 codes 时截面排名只在池内计算。"
     "收益口径：信号基于 T 日收盘后的日线（无未来函数）；入场 = T+1 开盘，出场 = T+N 收盘，"
     "T+N 是 kline_daily 日历上 T 之后第 N 个交易日（周末/节假日顺延，不跳过停牌）；"
     "复权：入场 adj_open 与出场 adj_close 都非空且 >0 用前复权（basis=adj），否则两端统一用不复权 "
@@ -5694,7 +5698,7 @@ async def screen_result_submit(
     "is_st/close/include 字段/forward.{N}{status,return,basis,entry_date,exit_date}，"
     "samples_truncated 标记是否被 sample_limit 截断）、pagination{page,page_size,total,total_pages}、limits。"
     "失败：screen.backtest.unknown_key/date_range_invalid/range_too_wide/invalid_forward_days/"
-    "invalid_codes/field_unsupported/amp_cap_unsupported/limit_out_of_range/offset_out_of_range/"
+    "invalid_codes/field_unsupported/limit_out_of_range/offset_out_of_range/"
     "sample_limit_out_of_range/no_trading_days/too_many_samples（命中超 20000 条）/day_unavailable、"
     "screen.field_unavailable / indicator.not_ready（当日源表无数据）、"
     "screen.backtest.timeout（超时：缩短区间、缩小 codes 或少用 P1 指标字段）。"
@@ -5730,6 +5734,14 @@ async def screen_backtest(
         int | None,
         Field(description="每个信号日最多返回的样本明细条数（默认 10，最大 50，0=不带样本）"),
     ] = None,
+    sector_kind: Annotated[
+        str | None,
+        Field(description="板块口径 concept/industry（仅当条件/展示用到 sector_* 或锁定板块时；默认 concept）"),
+    ] = None,
+    sector_name: Annotated[
+        str | None,
+        Field(description="锁定具体板块名（如 光纤概念），需与 sector_kind 配合；不传则取当日涨幅最高的命中板块"),
+    ] = None,
 ) -> dict[str, Any]:
     body: dict[str, Any] = {"start_date": start_date, "end_date": end_date}
     for key, value in (
@@ -5741,6 +5753,8 @@ async def screen_backtest(
         ("limit", limit),
         ("offset", offset),
         ("sample_limit", sample_limit),
+        ("sector_kind", sector_kind),
+        ("sector_name", sector_name),
     ):
         if value is not None:
             body[key] = value

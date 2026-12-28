@@ -219,6 +219,14 @@ class DynamicAnalysisRepository:
         )
         return [row["trade_date"] for row in rows]
 
+    async def theme_first_date(self) -> date | None:
+        rows = _rows(
+            await self._session.execute(
+                text("SELECT MIN(trade_date) AS first_date FROM theme_daily")
+            )
+        )
+        return rows[0]["first_date"] if rows else None
+
     async def theme_rows(
         self, start: date, end: date
     ) -> list[dict[str, Any]]:

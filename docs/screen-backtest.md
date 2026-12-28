@@ -26,8 +26,8 @@ code_anchor: [backend/app/analysis/domain/screen_backtest.py, backend/app/analys
   不另造一套条件语法。
 - **不逐日调 `screen_query`**：实测 `SqlScreenMarket.load()` 单日 1.8–3.1s，60 个信号日要 2–3 分钟；
   回测按块（20 个信号日）批量 SQL 取齐回看与前向窗口，算完即丢（§8）。
-- **只支持能按日批量装载的字段**：P0 物理列 46 + P1 物化指标 30 + P1 截面排名 12 = **88 个**；
-  龙虎榜聚合 12、板块聚合 6、`limit_up_seal_60d` 与 `amp_cap` 覆写**不支持**（显式报错，§3）。
+- **按日批量装载的字段**：P0 物理列 46 + P1 物化指标 30 + P1 截面排名 12 + 龙虎榜聚合 12 +
+  板块聚合 6 + `limit_up_seal_60d` = **107 个**；`box_days_*` 的 `amp_cap` 覆写按信号日现算（§3）。
 - **不是实盘预期**：收益是历史统计口径，不含滑点/手续费/整手/仓位约束，不能当实盘可成交收益。
 
 ## 2. 接口与请求
@@ -57,9 +57,10 @@ MCP 工具描述（`mcp_server.py`）与 `docs/mcp-tools.md` §三之九给出�
 | `offset` | `int` | 0 | ≥ 0，且 `offset + limit <= 6000` |
 | `sample_limit` | `int` | 10 | 每日 `samples[]` 与 `sample_codes[]` 上限，∈ `[0,50]`（0 = 只要统计，不出样本明细） |
 
-顶层**未知键直接报错**（`screen.backtest.unknown_key`）：`trade_date`、`sector_kind`、`sector_name`、
-`group_by`、`page`、`page_size` 等 `screen_query` 的参数不属于回测请求。请求常量在
-`domain/screen_backtest.py` 顶部，和本表一一对应。
+顶层**未知键直接报错**（`screen.backtest.unknown_key`）：`trade_date`、`group_by`、`page`、
+`page_size` 等 `screen_query` 的参数不属于回测请求。请求常量在 `domain/screen_backtest.py` 顶部，
+和本表一一对应。可选 `sector_kind`（`concept`/`industry`，默认 `concept`）、`sector_name`（锁定板块）
+用于 `sector_*` 字段或锁定板块聚合范围（与 `screen_query` 同口径；历史日按当日及之前最近成分快照）。
 
 ## 3. 字段支持范围
 
@@ -70,14 +71,15 @@ MCP 工具描述（`mcp_server.py`）与 `docs/mcp-tools.md` §三之九给出�
 | `column` | 46 | P0 物理列（`kline_daily` / `fact_valuation` / `stock_flow` / `sector_member` / `securities` / `zt_pool` / `zb_pool` / `dt_pool`，含 `code`） | ✅ |
 | `materialized` | 30 | P1 物化指标（`fact_indicator_daily`：`ma*`/`ema*`/`vol_*`/`change_pct_*d`/`up_from_low*`/`drawdown_from_high*`/`box_*`） | ✅ |
 | `cross_section` | 12 | P1 截面排名（`rank_*` / `pct_rank_*`，6 个 base：`volume_ratio`/`vol_mult_20`/`change_pct_1d`/`turnover_rate`/`box_amp_20`/`float_cap`） | ✅（按日现算） |
-| `lhb_agg` | 12 | `lhb_*` 龙虎榜聚合 | ❌ `screen.backtest.field_unsupported` |
-| `sector_agg` | 6 | `sector_*` 板块聚合 | ❌ 同上 |
-| `limit_up_history` | 1 | `limit_up_seal_60d` | ❌ 同上 |
+| `lhb_agg` | 12 | `lhb_*` 龙虎榜聚合（T 日及之前已收盘交易日口径） | ✅ 按信号日批量装载 |
+| `sector_agg` | 6 | `sector_*` 板块聚合（默认当日涨幅最高命中板块，可 `sector_kind/name` 锁定） | ✅ 按信号日批量装载 |
+| `limit_up_history` | 1 | `limit_up_seal_60d`（T 日之前最近 60 个已结束交易日三态） | ✅ 按信号日批量评估 |
 
-- 支持字段名清单：`SUPPORTED_FIELD_NAMES`（88）；不支持清单：`UNSUPPORTED_FIELD_NAMES`（19），
+- 支持字段名清单：`SUPPORTED_FIELD_NAMES`（107）；不支持清单：`UNSUPPORTED_FIELD_NAMES`（0），
   请求里 `fact.fields_scope` 也原样列出。字段名、算子、单位以 `screen_fields` 为准
   （`ratio` 一律小数：`0.1` = 10%；`change_pct_1d` 是小数比例不是百分数）。
-- `amp_cap` 覆写（`box_days_*` 非默认振幅上限）不支持 → `screen.backtest.amp_cap_unsupported`。
+- `amp_cap` 覆写（`box_days_*` 非默认振幅上限）按信号日现算：装载回看窗口按 `max(window)+1` 扩展，
+  行内生成 `override_key(field, amp_cap)`，与 `screen_query` 同一口径。
 - 字段源表按需加载：`fact_indicator_daily` 只在用到物化字段或依赖它的截面排名
   （`vol_mult_20`/`box_amp_20`）时才查，且只取用到的那几列（`indicator_columns`）。
 - `codes` 过滤时截面排名**只在池内**计算（池内第 1 名不是全市场第 1 名）；要全市场口径的
@@ -218,7 +220,7 @@ fact:
   limits: {max_calendar_span_days, max_signal_days, max_matched_samples, min_forward_days,
            max_forward_days, max_forward_periods, max_codes, max_limit, max_offset_span,
            max_sample_limit, timeout_seconds}
-  fields_scope: {supported_count:88, unsupported_count:19, supported_source_kinds[],
+  fields_scope: {supported_count:107, unsupported_count:0, supported_source_kinds[],
                  unsupported_fields[19]}
 ```
 
@@ -269,7 +271,6 @@ fact:
 | 错误码 | 触发 |
 |---|---|
 | `screen.backtest.unknown_key` | 顶层出现 §2.2 以外的键 |
-| `screen.backtest.amp_cap_unsupported` | 条件带 `amp_cap` 覆写 |
 | `screen.backtest.field_unsupported` | query field 的 `source_kind` 不在 `column/materialized/cross_section`（detail 列字段名） |
 | `screen.backtest.no_trading_days` | 区间内没有任何交易日（或日历为空） |
 | `screen.backtest.day_unavailable` | 装载层某信号日没返回数据（数据缺口） |

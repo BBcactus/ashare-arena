@@ -11,6 +11,14 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：选股 P2 目录、回测/实时字段边界与节假日修正（2026-12-28）
+
+- **日历**：`backend/app/marketdata/infrastructure/holidays.json` 2026 补入 `2026-09-25` 中秋节（列表与 `_names`），`calendar_get` 该日返回 `is_trading_day=false, holiday=中秋节`，`limit_up_seal_60d` 60 日窗口不再多算该日；`scripts/check_holidays.py` 通过。
+- **P2 目录**：`screen_fields.py` FieldSpec 增 `available/unavailable_reason`；登记 29 个 P2 计划字段（phase=P2、available=false、不可查询/排序），`screen_fields(phase="P2")` 返回目录与原因（fact.available=false），`resolve_field` 对计划字段报 `screen.field_unavailable`；P0/P1 仍为 107 个可查询字段。
+- **回测**：`screen_backtest` 的 `SUPPORTED_SOURCE_KINDS` 扩为 column/materialized/cross_section/lhb_agg/sector_agg/limit_up_history（107 字段）；按信号日批量装载 `lhb_*`（≤T 的 20 个交易日聚合）、`sector_*`（支持 `sector_kind`/`sector_name` 锁定，历史成分快照）、`limit_up_seal_60d`（EvaluateLimitUpHistory，窗口 60 已结束交易日），并支持 `box_days_*` 的 `amp_cap` 覆写按信号日现算；`analysis/api/routes.py` 注入 `SqlLimitUpHistoryMarket`。
+- **实时选股**：`screen_query(live=true)` 解除对 `lhb_*` 与 `limit_up_seal_60d` 的限制（T-1/已结束交易日口径），并允许 `account_id` 账户约束（在排序分页前过滤）；`live_screen_overlay`/`screen_query` 的描述与 `LIVE_SEMANTICS` 同步。
+- **验证**：相关 pytest 444 passed；真实 REST 验证 P2 目录、backtest 的 lhb/sector/limit_up 字段返回正常（如 002199 hit、600519 complete_no_hit）；137 已重启（2026-12-28）。文档 `docs/mcp-tools.md`、`docs/screen-backtest.md`、`docs/api-reference.md` 同步。
+
 ### ✅ 已落地：全量测试静态契约回归修复（item 643，2026-12-25）
 
 - **表注册清单**：`backend/tests/test_schema.py` 的 `EXPECTED_TABLES` 补齐近期 18 张新表（策略规则 12 张、交易日志/复盘 2 张、试验预算 3 张、`agent_capability_upgrade`、`playbook_version`），并全部列入 `MARKETDATA_TABLES` 排除集（策略/日志/预算按业务时间，能力台账按 `observed_at`，均无 `ingested_at`）；未删表、未放宽断言。
