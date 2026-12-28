@@ -2,7 +2,7 @@
 title: 账户级配置（mandate / 板块权限 / 打法从角色移到账户）
 aliases: [account-level-config, 账户级配置, 账户 mandate, 板块权限, 账户打法白名单, item 275]
 status: implemented
-updated: 2026-11-30
+updated: 2026-12-25
 tags: [domain/trading, domain/strategy, domain/competition, domain/agent, doc/design]
 code_anchor: [backend/app/trading/domain/models.py, backend/app/trading/infrastructure/models.py, backend/app/identity/infrastructure/models.py, backend/app/strategy/infrastructure/models.py, backend/app/trading/domain/mandate.py, backend/app/trading/application/orders.py, backend/app/trading/api/routes.py, backend/app/trading/application/capital.py, backend/app/competition/application/contests.py, backend/app/competition/domain/models.py, backend/app/agent/listener/prompt.py, backend/app/identity/api/routes.py, backend/app/shared/kernel/trading_rules.py, backend/app/agent/api/mcp_server.py]
 ---

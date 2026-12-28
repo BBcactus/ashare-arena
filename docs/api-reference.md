@@ -2,7 +2,7 @@
 title: REST API 清单
 aliases: [API Reference, 接口清单]
 status: stable
-updated: 2026-12-25
+updated: 2026-12-26
 tags: [doc/spec, domain/api]
 code_anchor: [backend/app]
 ---
