@@ -2684,6 +2684,162 @@ async def sector_flow_history_get(
 
 
 @server.tool(
+    description="全板块多日趋势矩阵：一次拿到某 kind 全部板块近 N 日的收盘、涨跌、MA5/10/20、"
+    "多日收益、主力资金（当日及 5/10/20 日累计）、涨停家数与最新领涨股。"
+    "何时用：判断板块处在首波/主升/分歧/退潮，找 MA 上方且资金连续流入的板块；"
+    "单板块详情仍用 sector_profile_get / sector_flow_history_get。"
+    "参数：kind=concept（默认，选股找主线优先概念）或 industry；days 默认 20、范围 5–60；"
+    "board_codes 可选逗号分隔 BKxxxx（最多 60 个，只返回这些板块）；include_series=true 附带逐日序列"
+    "（dates 对齐的 close/change_pct/ma5/ma10/ma20/main_net/zt_count）。"
+    "返回：fact.kind/dates[]/provisional/count/boards[]（board_code/board_name/rank/latest_trade_date/"
+    "provisional/close/change_pct/ma5/ma10/ma20/above_ma5/above_ma10/above_ma20/ret_5d/ret_10d/ret_20d/"
+    "main_net/main_net_5d/10d/20d/zt_count/zt_sum_5d/10d/20d/leader{code,name,change_pct}）；"
+    "按最新 change_pct 降序，rank 为该 kind 全板块横截面名次。"
+    "口径：官方日频 `sector_flow_daily`（15:40 入库）+ `zt_pool` 涨停家数；"
+    "若当日官方行覆盖不足（<90%），最后一天为 `sector_flow_tick` 最后一拍的 provisional 聚合"
+    "（fact.provisional 非 null，close 按昨收×平均涨跌估算，ma 使用估算收盘），notes 会说明，"
+    "不是官方终值；15:40 后重查即回到官方值。"
+    "失败：gap 表示本地没有该 kind 的板块日线；缺数据的个股/板块字段为 null，不是 0。"
+)
+async def sector_trend_matrix_get(
+    kind: Annotated[str, Field(description="industry 或 concept，默认 concept")] = "concept",
+    days: Annotated[int, Field(description="回看交易日数，默认 20，范围 5–60", ge=5, le=60)] = 20,
+    board_codes: Annotated[
+        str | None, Field(description="可选逗号分隔板块代码 BKxxxx（最多 60 个）")
+    ] = None,
+    include_series: Annotated[
+        bool, Field(description="是否附带逐日序列，默认 false")
+    ] = False,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {
+        "kind": kind,
+        "days": days,
+        "include_series": include_series,
+    }
+    if board_codes:
+        params["board_codes"] = board_codes
+    try:
+        return await _request("GET", "/api/v1/market/sector-trend-matrix", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="盘中板块轮动序列：全板块横截面涨速、排名变化、资金流变化（本地 sector_flow_tick 聚合）。"
+    "何时用：看板块之间的资金切换/排名跃升，配合 sector_speed_get（单板块单次）与 sector_trend_matrix_get。"
+    "参数：kind=concept（默认）或 industry；trade_date 省略=最新有快照的交易日；"
+    "snapshots 回看最近几拍（默认 60，最多 121，约 2 小时）；window_minutes 涨速窗口（默认 5 分钟，1–60）；"
+    "board_codes 可选过滤；limit 默认 50（最多 600）按最新 change_pct 排名返回前 N；"
+    "include_series=true 附带每拍序列（times/change_pct/speed_pct/rank/main_net）。"
+    "返回：fact.trade_date/captured_at/base_captured_at/snapshots/window_minutes/actual_window_minutes/"
+    "count/returned/boards[]（board_code/board_name/change_pct/speed_pct/speed_per_min_pct/rank/"
+    "rank_prev/rank_change/rank_base/rank_change_window/main_net/main_net_change/member_count）。"
+    "口径：每 2 分钟一拍逐只快照 × 当前 sector_member 聚合；change_pct=成分平均涨跌幅，"
+    "speed_pct=窗口内百分点差（0.005=+0.5pct，与 sector_speed_get 同口径），rank 为同 kind 名次"
+    "（rank_change = 上一拍名次 − 最新名次，正=上升；rank_change_window 对窗口基准拍）。"
+    "sector_flow_tick 仅保留 5 天，更早不可回查；非交易时段取到的是最后一拍，不是实时。"
+    "失败：gap 表示该日无 tick 快照（采集未启动/超出保留期），不是 0。"
+)
+async def sector_rotation_get(
+    kind: Annotated[str, Field(description="industry 或 concept，默认 concept")] = "concept",
+    trade_date: TradeDate = None,
+    snapshots: Annotated[int, Field(description="回看最近几拍，默认 60，最多 121", ge=1, le=121)] = 60,
+    window_minutes: Annotated[
+        int, Field(description="涨速窗口分钟数，默认 5，范围 1–60", ge=1, le=60)
+    ] = 5,
+    board_codes: Annotated[
+        str | None, Field(description="可选逗号分隔板块代码过滤")
+    ] = None,
+    include_series: Annotated[bool, Field(description="是否附带逐拍序列，默认 false")] = False,
+    limit: Annotated[int, Field(description="返回最新排名前 N，默认 50，上限 600", ge=1, le=600)] = 50,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {
+        "kind": kind,
+        "snapshots": snapshots,
+        "window_minutes": window_minutes,
+        "include_series": include_series,
+        "limit": limit,
+    }
+    if trade_date:
+        params["trade_date"] = trade_date.isoformat()
+    if board_codes:
+        params["board_codes"] = board_codes
+    try:
+        return await _request("GET", "/api/v1/market/sector-rotation", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="题材级次日验证：每日题材聚类历史 + 按题材分组的昨日涨停今日溢价、晋级率、炸板率"
+    "（附全市场基线，不再只有全市场均值）。"
+    "何时用：验证题材持续性/接力价值、判断某题材是否一日游，或做题材轮动规则的前向验证。"
+    "参数：days 回看最近几个有 theme_daily 的交易日（默认 5，最多 30）；"
+    "limit 每日返回前几个题材（按涨停家数降序，默认 20，最多 100）；theme 可选题材名子串过滤。"
+    "返回：fact.latest_theme_date/dates[]/days_detail[]：每天 {trade_date, themes_count, "
+    "themes[]（theme/zt_count/max_board/board_sum/stocks[]/sample_n/premium_open_avg/"
+    "premium_close_avg/premium_high_avg/premium_win_rate/promoted_count/promotion_rate/"
+    "broken_count/broken_rate/next_trade_date）, market{zt_count,zb_count,...同口径}}。"
+    "口径：溢价=次日开盘/收盘/最高相对当日收盘（比例，0.05=+5%）；晋级率=当日题材涨停成员"
+    "次日仍在 zt_pool 的比例；炸板率=次日进入 zb_pool 的比例；样本以有次日 K 线的成员计。"
+    "最新交易日尚无次日 K 线时验证字段为 null（不是 0），notes 会说明。"
+    "失败：gap 表示 theme_daily 为空；theme_daily 仅自 2026-11-30 起有历史。"
+)
+async def theme_validation_get(
+    days: Annotated[int, Field(description="回看交易日数，默认 5，范围 1–30", ge=1, le=30)] = 5,
+    limit: Annotated[int, Field(description="每日题材数上限，默认 20，范围 1–100", ge=1, le=100)] = 20,
+    theme: Annotated[str | None, Field(description="可选题材名子串过滤")] = None,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"days": days, "limit": limit}
+    if theme:
+        params["theme"] = theme
+    try:
+        return await _request("GET", "/api/v1/market/theme-validation", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="前向收益导出：给定代码/板块与信号日期区间，导出每个信号日 T+N 交易日收益及汇总统计，"
+    "用于验证轮动/题材/接力规则。"
+    "何时用：要回测一个板块轮动或选股信号的前瞻表现，但不想自己拼 K 线；"
+    "只需要单票 K 线用 kline_get，选股引擎回测用 screen_backtest。"
+    "参数：codes 必填（逗号分隔，最多 50 个）；asset=stock（默认，kline_daily 原始收盘）或 sector"
+    "（sector_flow_daily.close）；start_date/end_date 信号日期范围（YYYY-MM-DD，含；都不传默认最近 days 个"
+    "交易日、截至今天；只传 end_date 则从 end_date 往前 days 个交易日）；"
+    "horizons 逗号分隔前向交易日数，默认 1,3,5（每项 1–20）；days 默认 10（范围 1–60，仅未给 start_date 用）。"
+    "返回：fact.asset/codes/horizons/start_date/end_date/data_end/signal_dates[]/samples/"
+    "summary{1d:{n,mean,median,win_rate,max,min}...}/by_code{code:{samples,1d:{n,mean,win_rate}...}}/"
+    "rows[]（code/trade_date/close/forward{1d,3d,5d}）。forward 为比例（0.05=+5%），"
+    "未来交易日未到或停牌为 null（不是 0）；汇总统计跳过 null。"
+    "口径：stock 用原始不复权收盘（adj_* 为空），sector 用板块收盘；信号日按全市场交易日对齐。"
+    "失败：gap 表示区间内无交易日/无样本；先确认代码和日期。"
+)
+async def forward_return_get(
+    codes: Annotated[str, Field(description="逗号分隔代码，最多 50 个")],
+    asset: Annotated[str, Field(description="stock（默认）或 sector")] = "stock",
+    start_date: Annotated[str | None, Field(description="信号起始日 YYYY-MM-DD")] = None,
+    end_date: Annotated[str | None, Field(description="信号截止日 YYYY-MM-DD")] = None,
+    horizons: Annotated[str, Field(description="前向交易日数，逗号分隔，如 1,3,5")] = "1,3,5",
+    days: Annotated[int, Field(description="未给 start_date 时取最近 N 个交易日，默认 10", ge=1, le=60)] = 10,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {
+        "codes": codes,
+        "asset": asset,
+        "horizons": horizons,
+        "days": days,
+    }
+    if start_date:
+        params["start_date"] = start_date
+    if end_date:
+        params["end_date"] = end_date
+    try:
+        return await _request("GET", "/api/v1/market/forward-returns", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
     description="单票封单时序：某只票最近 N 个交易日、每个采集时点的封单额/封单比/炸板次数/连板数。"
     "何时用：判断封板质量（封单是不是越来越薄、有没有炸板），尤其接力打板前；"
     "当日涨停/连板梯队用 pool_get(kind=zt)、limit_up_ladder_get，实时盘口（含五档）用 quote_get。"
@@ -3039,7 +3195,7 @@ async def plan_update(
 @server.tool(
     description="盯盘：把代码放进自选，条件满足时被唤醒。"
     "与 wake_schedule 分工：盯盘按行情条件触发，wake_schedule 按固定时间触发；别同时排。"
-    "参数：code 个股 6 位代码 / 指数 sh|sz|cyb|kc50|bj50|hs300 / 全市场涨跌家数 market；"
+    "参数：code 个股 6 位代码 / 指数 sh|sz|cyb|kc50|bj50|hs300 / 全市场涨跌家数 market / 板块 BKxxxx（如 BK0475）；"
     "note 为什么盯；source 固定 agent；"
     "conditions 支持两类条件："
     "(1) 阈值 [{metric,op,value}]，op=>=|<=|>|<，多条之间 AND；"
@@ -3051,11 +3207,15 @@ async def plan_update(
     "如 [{'metric':'ret_30s','op':'>=','value':0.01}]；流指标命中按冷却桶去重（不按每日一次）；"
     "指数 metric=price|change_pct（如 [{'metric':'change_pct','op':'>=','value':0.02}]）；"
     "market metric=advancing_count|declining_count|limit_up_count|limit_down_count|broken_board_count（value 是家数）；"
-    "change_pct 用比例（0.05=5%）；指数/广度的 conditions 必填；"
-    "(2) 事件 [{event}]（仅个股，多个事件之间 OR，连续竞价每 30 秒按当时涨停池/炸板池与当日封单快照判定）："
-    "first_seal 封涨停（涨停池内且当日破板次数=0；破板次数未知不判）、re_seal 回封（涨停池内且当日破板次数≥1）、"
+    "板块（BKxxxx）metric=main_net（主力净流入元）|main_pct（主力净占比，比例）|change_pct（成分平均涨跌幅，比例）|speed_pct（相邻两拍涨跌幅差，比例）；"
+    "change_pct 用比例（0.05=5%）；指数/广度/板块的 conditions 必填；"
+    "(2) 事件 [{event}]（多个事件之间 OR，连续竞价每 30 秒按当时行情事实判定）："
+    "个股：first_seal 封涨停（涨停池内且当日破板次数=0；破板次数未知不判）、re_seal 回封（涨停池内且当日破板次数≥1）、"
     "broken_board 单票炸板（炸板池内且当前不在涨停池）、"
-    "seal_ratio_drop 封单比骤降（当日封单快照五拍 10:00/11:00/13:30/14:30/15:00，最近两拍封单比下降≥50%）；"
+    "seal_ratio_drop 封单比骤降（当日封单快照五拍 10:00/11:00/13:30/14:30/15:00，最近两拍封单比下降≥50%）、"
+    "reclaim_ma5 站回 MA5（昨收<昨日 MA5 且现价>今日 MA5=(前4收+现价)/5，可配 volume_ratio>=2 条件）、"
+    "ladder_break 龙头断板（昨日连板高度≥2 且 09:45 后不在今日涨停池）；"
+    "板块：fund_turn_positive 资金转正（板块主力净流入由上一拍≤0 转最新拍>0）；"
     "是状态派生条件，首次满足即命中（不是封板/炸板瞬间）；"
     "混用阈值与事件时阈值须全部满足且至少一个事件成立；事件按命中顺序取第一个作 trigger，跨日重置，每个事件每日最多唤醒一次；"
     "on_trigger=every（每触发日再发）|once（命中一次即自过期）；expires_at 到期时间 ISO，"
@@ -3064,7 +3224,7 @@ async def plan_update(
     "失败：未过期重复添加返回冲突；条件/时间格式非法 400，到期时间已过 422，按提示改参数重试。"
 )
 async def watch_create(
-    code: Annotated[str, Field(description="6 位股票代码 / 指数短键 / market")],
+    code: Annotated[str, Field(description="6 位股票代码 / 指数短键 / market / 板块 BKxxxx")],
     note: Annotated[str, Field(description="为什么盯它")] = "",
     source: Annotated[str, Field(description="来源，agent 固定")] = "agent",
     conditions: Annotated[

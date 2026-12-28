@@ -59,6 +59,7 @@ class BackfillPools:
         apply: bool = False,
         confirmation: str | None = None,
         today: date | None = None,
+        drop_unverified: bool = False,
     ) -> ToolResult:
         normalized_kinds = normalize_kinds(kinds)
         preview = build_backfill_plan(
@@ -116,6 +117,7 @@ class BackfillPools:
             "fetched": [],
             "failures": [],
             "verify_failures": [],
+            "dropped_unverified": [],
             "limit_days_check": {
                 "compared": 0,
                 "mismatched": 0,
@@ -218,14 +220,16 @@ class BackfillPools:
                             listing=listing_maps.get(stock.code),
                         )
                     except DataUnavailable as exc:
-                        verify_failures.append(
-                            {
-                                "trade_date": day.isoformat(),
-                                "kind": "zt",
-                                "code": stock.code,
-                                "error": str(exc),
-                            }
-                        )
+                        record = {
+                            "trade_date": day.isoformat(),
+                            "kind": "zt",
+                            "code": stock.code,
+                            "name": stock.name,
+                            "error": str(exc),
+                        }
+                        verify_failures.append(record)
+                        if drop_unverified:
+                            base_fact["dropped_unverified"].append(record)
                         continue
                     limit_check["compared"] += 1
                     if count != stock.limit_days:
@@ -252,7 +256,7 @@ class BackfillPools:
                 # 已记入 verify_failures 的池：不放回，后续整体中止
                 continue
 
-        if verify_failures:
+        if verify_failures and not drop_unverified:
             reason = "；".join(
                 f"{item['trade_date']} {item['code']}：{item['error']}"
                 for item in verify_failures
@@ -264,6 +268,7 @@ class BackfillPools:
                     for day, kind in targets
                 ],
                 "verify_failures": verify_failures,
+                "dropped_unverified": base_fact["dropped_unverified"],
                 "limit_days_check": limit_check,
                 "aborted": "verify_failed",
                 "note": "zt 连板数自证未全部通过，未写库",

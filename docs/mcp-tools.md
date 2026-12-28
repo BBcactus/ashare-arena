@@ -125,6 +125,10 @@ code_anchor: [backend/app/agent/api/mcp_server.py]
 | 22 | `depth_get` | code | bids[]/asks[]（买五卖五，price/qty 股数）、ts/source；空档是空数组不是 0 |
 | 23 | `speed_get` | code, window_seconds=60 | speed_pct（比例）/speed_per_min_pct/price/base_price/window_seconds（实际跨度）/bar_time；1 分钟线本地算、不落库 |
 | 24 | `sector_speed_get` | code（BKxxxx）, window_seconds=120 | name/change_pct/base_change_pct/speed_pct/window_seconds/captured_at/member_count；成分股涨跌幅均值两拍差、不落库 |
+| 145 | `sector_trend_matrix_get` | kind=concept, days=20（5–60）, board_codes?（逗号分隔 ≤60）, include_series=false | 全板块多日趋势矩阵：fact.kind/dates[]/provisional/count/boards[]（board_code/board_name/rank/latest_trade_date/close/change_pct/ma5/ma10/ma20/above_ma5/above_ma10/above_ma20/ret_5d/ret_10d/ret_20d/main_net/main_net_5d/10d/20d/zt_count/zt_sum_5d/10d/20d/leader{code,name,change_pct}/series?）。官方 `sector_flow_daily` 15:40 才入库；当日覆盖不足时最后一天为 `sector_flow_tick` 最后一拍 provisional（close 按昨收×均涨跌幅估算，fact.provisional 非 null），不是官方终值 |
+| 146 | `sector_rotation_get` | kind=concept, trade_date?, snapshots=60（≤121）, window_minutes=5（1–60）, board_codes?, include_series=false, limit=50（≤600） | 盘中板块轮动序列：fact.trade_date/captured_at/base_captured_at/snapshots/window_minutes/actual_window_minutes/count/returned/boards[]（board_code/board_name/change_pct/speed_pct/speed_per_min_pct/rank/rank_prev/rank_change/rank_base/rank_change_window/main_net/main_net_change/member_count/series?）；本地 `sector_flow_tick` 仅保留 5 天；非交易时段为最后一拍 |
+| 147 | `theme_validation_get` | days=5（1–30）, limit=20（1–100）, theme?（子串） | 题材聚类历史 + 次日验证：fact.latest_theme_date/dates[]/days_detail[]（trade_date/themes_count/themes[]（theme/zt_count/max_board/board_sum/stocks[]/sample_n/premium_open_avg/premium_close_avg/premium_high_avg/premium_win_rate/promoted_count/promotion_rate/broken_count/broken_rate/next_trade_date）/market{zt_count/zb_count/同口径}）；最新交易日无次日 K 线时验证字段为 null |
+| 148 | `forward_return_get` | codes（必填，逗号 ≤50）, asset=stock\|sector, start_date?, end_date?, horizons=1,3,5（1–20）, days=10（1–60） | 前向收益导出：fact.asset/codes/horizons/start_date/end_date/data_end/signal_dates[]/samples/summary{1d:{n,mean,median,win_rate,max,min}}/by_code{code:{samples,1d:{n,mean,win_rate}}}/rows[]（code/trade_date/close/forward{1d,3d,5d}）；未到期/停牌为 null；stock 用不复权原始收盘 |
 | 98 | `auction_process_get` | **code（必填）**, trade_date?, start_time?=09:15, end_time?=09:25, limit=200（1–600） | code/name/trade_date/frame_count/expected_frames/frames[]（t 北京 HH:MM:SS；match_price/match_volume/match_amount/unmatched_volume/unmatched_side/bid1/ask1/prev_close/change_pct）+ summary（first_price/last_price/high/low/jump_at_0920{before,after,delta_pct}/peak_volume/touched_limit_up）。读本地 `auction_frame` 帧序列，summary 现算；缺帧/截断/未匹配量不可得写 gap，NULL 不估算 |
 | 116 | `stream_read` | codes?（逗号分隔 ≤20 只；raw 时 ≤3 只）, scope?=market\|codes\|agent, window_seconds=180（30–1800）, fields?=`tick,book`, raw=false, sample_seconds?（≥3） | 只读最近行情流（M1b 3 秒一拍 tick+五档有界 ring）：fact 含 source/as_of/trade_date/window_start/window_end/window_seconds/seq{ring_last,missing_frames_in_ring}/freshness/ring/market + series[]（每只 code/source/as_of/window_start/window_end/window_seconds/fields/raw/sample_seconds/downsampled_reason/freshness{status,age_seconds,as_of}/seq{first,last,ring_last,missing_frames,expected_frames,frame_count}/points[]/features{price,change_pct,avg_price,high,low,window_return,ret_30s,ret_60s,volume_delta,amount_delta,vwap,vwap_dev,book_imbalance,book_imbalance_change,spread_bps,as_of,version}/gaps[]）+ gaps[]（缺失/陈旧/丢拍/降采样/raw 截断显式列出，不静默丢）+ view_version/feature_version。**入口摘要不是查询上限**：摘要没列到的票、更长窗口、原始短窗都用本工具另查；缺数据给 gap 不补 0 |
 | 117 | `stream_subscribe` | codes（逗号分隔 ≤100 只）, ttl_seconds?（默认 300，30–1800）, fields?, watch_item_id?, signal_kinds? | 订阅/续期行情流租约（M3，按 agent 隔离，进程内重启即失效）：fact.subscriptions[]（subscription_id/code/status/active/expires_at/ttl_seconds/fields/signal_kinds/watch_item_id）/created/updated/count/active_count/limits/gaps + evidence/as_of。配额默认每 agent 50 只（硬顶 100），TTL 越界/非法代码/非交易时段（登记但 `inactive_outside_trading`）/超配额全部显式 gap；订阅只给服务端评估与 `scope=agent` 资格，**不每拍唤醒、不下单**，命中仍走 `market.watch_hit` |
@@ -640,7 +644,7 @@ playbook_key 不存在报 `replay.invalid_request`。
 | 38 | `note_add` | claim, evidence, confidence, subject?（省略取 claim 前 24 字） | append-only，写错只能再写一条更正 |
 | 39 | `plan_create` | plan_id, thesis, triggers, sizing, stop, invalidations, evidence, expiry? | 计划五段式，`plan_id` 自己起且唯一 |
 | 40 | `plan_update` | plan_id, status, reason? | draft→active→triggered→executed，或置 invalidated/expired；`reason` 可选，写进计划状态时间线（owner 在「记忆」tab 能看到） |
-| 41 | `watch_create` | code, note, source=agent, conditions?, on_trigger=every, expires_at? | 盯盘：条件满足时被唤醒，与 wake_schedule 分工；`conditions` 为阈值 `{metric,op,value}`（多条 AND）和/或事件 `{event}`（仅个股，多条 OR，可混用）；`expires_at` 省略默认 30 天后，过去时间回 422 |
+| 41 | `watch_create` | code, note, source=agent, conditions?, on_trigger=every, expires_at? | 盯盘：条件满足时被唤醒，与 wake_schedule 分工；`conditions` 为阈值 `{metric,op,value}`（多条 AND）和/或事件 `{event}`（个股/板块，多条 OR，可混用）；`expires_at` 省略默认 30 天后，过去时间回 422 |
 | 42 | `watch_cancel` | code, source=agent | 按代码取消，幂等 |
 
 参数边界：
@@ -666,8 +670,8 @@ playbook_key 不存在报 `replay.invalid_request`。
 | 108 | `discipline_feedback` | **item_id**, outcome=evidence\|counterexample, summary?, counterexample?, run_id?, evidence_refs? | 记录过程证据/反例：agent 只能追加（反例会让该条暂停生效），不能清除反例、修订或确认晋级；单次盈亏不会自动升级为硬规则；恢复/打回/升级由授权用户在纪律入口操作 |
 
 参数边界：
-- `watch_create.code`：6 位个股 / 指数短键 / `market`；其它 400 不落库，非个股 `conditions` 必填。
-- `watch_create.conditions`：阈值 `{metric,op,value}`（多条 AND；个股另有 `volume_ratio`）与事件 `{event}`（仅个股，多条 OR，可混用）：`first_seal/re_seal/broken_board/seal_ratio_drop`，状态派生、跨日重置、每事件每日一次；详见 glossary watch。
+- `watch_create.code`：6 位个股 / 指数短键 / `market` / 板块 `BKxxxx`（如 `BK0475`）；其它 400 不落库，非个股 `conditions` 必填。
+- `watch_create.conditions`：阈值 `{metric,op,value}`（多条 AND；个股另有 `volume_ratio`，板块指标 `main_net/main_pct/change_pct/speed_pct`，均为比例/元口径）与事件 `{event}`（多条 OR，可混用）：个股 `first_seal/re_seal/broken_board/seal_ratio_drop/reclaim_ma5/ladder_break`，板块 `fund_turn_positive`；状态派生、跨日重置、每事件每日一次；详见 glossary watch。
 - 自省类工具都只作用于**当前 apikey 对应的 agent**，没有 `agent_id` 参数（归属来自凭证，不接受自报）。
 - `memory_search` 只搜 `memory/**/*.md` 主题记忆（不含 `MEMORY.md` 索引、`AGENTS.md` / `SOUL.md` 工作区约定、`*.server.md` 冲突副本）；status 缺省 `active`，传 `archived` / `outdated` / `superseded` 才回看旧结论；空 `items` 表示没记过这件事，不是接口错误。关键词匹配是**确定性**的（子串+轻量归一化/同义短语，不做语义/向量检索），同样查询永远同样结果。会话摘要在 `memory/session/`，默认索引与主题检索都**不**包含它；显式 `source=session` 才查（摘要只是派生材料，原话用 `session_search`）。
 - `session_search` 的服务端作用域先于关键词：私聊只查当前 agent 自己的 `chat_message`，群聊先校验「房间属于该 owner 且 agent 是成员」，缺失/伪造 `room_id` 一律 404；`since`/`until` 是消息时间边界，`role` 只接受 `user`/`agent`，`limit` ≤50、`context` 0–2。
@@ -857,7 +861,7 @@ playbook_key 不存在报 `replay.invalid_request`。
 
 ## 七点五、可见性：全部工具默认可见，边界只靠代码闸门
 
-`tools/list` 不再按角色能力过滤——**144 个注册工具对所有 agent 默认可见、开箱即用**；
+`tools/list` 不再按角色能力过滤——**148 个注册工具对所有 agent 默认可见、开箱即用**；
 角色只决定「能不能做」，不决定「看不看得见」。
 
 真正的边界是两道**代码闸门**（不靠隐藏工具）：
@@ -884,9 +888,9 @@ playbook_key 不存在报 `replay.invalid_request`。
 
 ## 八、工具总数与分组
 
-- 交易9 + 行情23 + 行情补全7 + 打板细节2 + 板块概况2 + 选股6 + 分析10 + 自省11 + 产出3 + 承诺5 + 唤醒8 + 任务板3 + 会话1 + 身份1 + 比赛7 + 策略16 + 资金池1 + 账户打法1 + 交易日志6 + 试验预算8 + 策略规则14 = 144 个。
-- 144 个注册工具对所有 agent 默认可见（§七点五）；角色只影响能否开仓。
-- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get`/`account_rules_update`），共 146。
+- 交易9 + 行情27 + 行情补全7 + 打板细节2 + 板块概况2 + 选股6 + 分析10 + 自省11 + 产出3 + 承诺5 + 唤醒8 + 任务板3 + 会话1 + 身份1 + 比赛7 + 策略16 + 资金池1 + 账户打法1 + 交易日志6 + 试验预算8 + 策略规则14 = 148 个。
+- 148 个注册工具对所有 agent 默认可见（§七点五）；角色只影响能否开仓。
+- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get`/`account_rules_update`），共 150。
 - 实现 `mcp_server.py`（只走 REST，不直连数据库）；远程 `mcp_http.py` 挂 `{base}/mcp`（Streamable HTTP，Bearer apikey），stdio 仅调试。
 - `/mcp` 与 `/mcp/account` 共用 DNS-rebinding Host 白名单（SDK 回环 + `INTERNAL_BASE_URL` + `ARENA_MCP_ALLOWED_HOSTS`）；不在名单回 `421`，见 `docs/deployment.md` §二·补·1。
 - 工具名把 `.` 换成 `_`：`account.query` → `account_query`。

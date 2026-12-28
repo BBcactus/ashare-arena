@@ -588,6 +588,95 @@ async def get_board_history(request: Request, days: int = 30):
     return api_ok(result.to_dict())
 
 
+# ------------------------------------------------------------------ 动态分析（本地库）
+
+KindQuery = Annotated[str, Query(pattern="^(industry|concept)$")]
+
+
+@router.get("/sector-trend-matrix")
+async def get_sector_trend_matrix(
+    request: Request,
+    kind: KindQuery = "concept",
+    days: int = Query(20, ge=5, le=60),
+    board_codes: str | None = Query(
+        None, description="逗号分隔的板块代码（最多 60 个）；不传=该 kind 全板块"
+    ),
+    include_series: bool = Query(False, description="是否附带逐日序列（对齐 dates）"),
+):
+    """全板块多日趋势矩阵：最新快照 + 多日收益/均线/资金/涨停家数 + 领涨股。"""
+    result = await _container(request).get_sector_trend_matrix.execute(
+        kind=kind,
+        days=days,
+        board_codes=board_codes,
+        include_series=include_series,
+    )
+    return api_ok(result.to_dict())
+
+
+@router.get("/sector-rotation")
+async def get_sector_rotation(
+    request: Request,
+    kind: KindQuery = "concept",
+    trade_date: DateQuery = None,
+    snapshots: int = Query(60, ge=1, le=121),
+    window_minutes: int = Query(5, ge=1, le=60),
+    board_codes: str | None = Query(
+        None, description="逗号分隔的板块代码；不传=全部板块"
+    ),
+    include_series: bool = Query(False, description="是否附带逐拍序列"),
+    limit: int = Query(50, ge=1, le=600, description="返回最新横截面排名前 N 个"),
+):
+    """盘中板块轮动序列：全板块横截面涨速/排名变化/资金流变化（本地 tick 聚合）。"""
+    result = await _container(request).get_sector_rotation.execute(
+        kind=kind,
+        trade_date=trade_date,
+        snapshots=snapshots,
+        window_minutes=window_minutes,
+        board_codes=board_codes,
+        include_series=include_series,
+        limit=limit,
+    )
+    return api_ok(result.to_dict())
+
+
+@router.get("/theme-validation")
+async def get_theme_validation(
+    request: Request,
+    days: int = Query(5, ge=1, le=30),
+    limit: int = Query(20, ge=1, le=100),
+    theme: str | None = Query(None, description="题材名子串过滤（大小写不敏感）"),
+):
+    """题材聚类历史 + 次日验证（溢价/晋级率/炸板率 + 全市场基线）。"""
+    result = await _container(request).get_theme_validation.execute(
+        days=days,
+        limit=limit,
+        theme_filter=theme,
+    )
+    return api_ok(result.to_dict())
+
+
+@router.get("/forward-returns")
+async def get_forward_returns(
+    request: Request,
+    codes: str = Query(..., description="逗号分隔的股票代码或板块代码（最多 50 个）"),
+    asset: str = Query("stock", pattern="^(stock|sector)$"),
+    start_date: date | None = Query(None, description="信号起始日（含）"),
+    end_date: date | None = Query(None, description="信号截止日（含，默认今天）"),
+    horizons: str = Query("1,3,5", description="逗号分隔的前向交易日数（1–20）"),
+    days: int = Query(10, ge=1, le=60, description="未给 start_date 时取最近 N 个交易日"),
+):
+    """前向收益导出：给定代码/板块与信号日期区间，导出 T+N 收益与汇总。"""
+    result = await _container(request).get_forward_returns.execute(
+        codes=codes,
+        asset=asset,
+        start_date=start_date,
+        end_date=end_date,
+        horizons=horizons,
+        days=days,
+    )
+    return api_ok(result.to_dict())
+
+
 @router.get("/search")
 async def search_market(
     request: Request,

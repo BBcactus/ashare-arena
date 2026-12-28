@@ -80,6 +80,8 @@ from app.agent.infrastructure.trading_review_repository import (
 from app.agent.infrastructure.watch_events import (
     MarketWatchPoolAdapter,
     MarketWatchSealAdapter,
+    MarketWatchSectorAdapter,
+    MarketWatchStockFactsAdapter,
     MarketWatchVolumeRatioAdapter,
 )
 from app.agent.infrastructure.watch_quotes import MarketWatchQuoteAdapter
@@ -598,6 +600,16 @@ async def lifespan(app: FastAPI):
                         else None
                     ),
                     seals=MarketWatchSealAdapter(marketdata.get_seal_slots),
+                    stock_facts=(
+                        MarketWatchStockFactsAdapter(marketdata.get_watch_stock_facts)
+                        if marketdata.get_watch_stock_facts is not None
+                        else None
+                    ),
+                    sectors=(
+                        MarketWatchSectorAdapter(marketdata.get_watch_sector_facts)
+                        if marketdata.get_watch_sector_facts is not None
+                        else None
+                    ),
                     streams=streams,
                     stream_cooldown_seconds=stream_config.cooldown_seconds,
                 ).execute()

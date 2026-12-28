@@ -65,7 +65,7 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: 2026-12-25 策略规则 S2（item 640）：strategy_rule_run_gate/shadow/activate：135 → 138。
 #: 2026-12-25 策略规则 S3（item 641）：strategy_rule_pause/resume/retire/health：138 → 142。
 #: 2026-12-25 策略规则 S4（item 642）：strategy_rule_signals/stats：142 → 144。
-EXPECTED_TOOL_COUNT = 144
+EXPECTED_TOOL_COUNT = 148
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -104,6 +104,11 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "market_temperature_get": ("GET", "/api/v1/market/market-temperature"),
     "stock_temperature_get": ("GET", "/api/v1/market/market-temperature/stock/{code}"),
     "sector_temperature_get": ("GET", "/api/v1/market/market-temperature/sector/{sector_code}"),
+    # 2026-12-28 动态分析补全：板块趋势矩阵 / 盘中轮动 / 题材次日验证 / 前向收益导出
+    "sector_trend_matrix_get": ("GET", "/api/v1/market/sector-trend-matrix"),
+    "sector_rotation_get": ("GET", "/api/v1/market/sector-rotation"),
+    "theme_validation_get": ("GET", "/api/v1/market/theme-validation"),
+    "forward_return_get": ("GET", "/api/v1/market/forward-returns"),
     "limit_up_ladder_get": ("GET", "/api/v1/market/limit-up-ladder"),
     "auction_get": ("GET", "/api/v1/market/auction"),
     "auction_process_get": ("GET", "/api/v1/market/auction/process"),
@@ -227,6 +232,7 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
     "sector_flow_history_get": {"code": "BK0475"},
     "stock_temperature_get": {"code": "600519"},
     "sector_temperature_get": {"code": "BK0475"},
+    "forward_return_get": {"codes": "600519"},
     "screen_result_submit": {"request_id": "test-request", "status": "parsed"},
     "order_replace": {"order_id": 1, "price": 10.0, "qty": 100},
     "seal_snapshot_get": {"code": "002199"},
@@ -377,7 +383,7 @@ async def test_catalog_read_tools_still_registered() -> None:
     """角色/打法目录读 4 个仍在注册表里（工具全放开后可见性分层下线，注册面不变）。"""
     names = set(await _tool_names())
     assert {"role_list", "role_get", "playbook_list", "playbook_get"} <= names
-    assert EXPECTED_TOOL_COUNT == 144
+    assert EXPECTED_TOOL_COUNT == 148
 
 
 async def test_all_new_tools_registered() -> None:
