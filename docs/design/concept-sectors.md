@@ -2,9 +2,9 @@
 title: 概念板块缺失与龙虎榜游资标签（item 348 调研）
 aliases: [concept-sectors, 概念板块, 个股概念, 候选池板块, 游资标签, 龙虎榜标签]
 status: draft
-updated: 2026-11-30
+updated: 2026-12-02
 tags: [doc/design, domain/marketdata, domain/analysis, domain/agent, domain/frontend]
-code_anchor: [backend/app/marketdata/application/get_profile.py, backend/app/marketdata/domain/ports.py, backend/app/marketdata/domain/models.py, backend/app/marketdata/infrastructure/sync_repository.py, backend/app/marketdata/application/sync.py, backend/app/marketdata/application/sync_extras.py, backend/app/marketdata/infrastructure/eastmoney.py, backend/app/marketdata/infrastructure/container.py, backend/app/marketdata/application/lhb_view.py, backend/app/analysis/infrastructure/repository.py, backend/app/analysis/application/scoring.py, backend/app/analysis/domain/scoring.py, backend/app/analysis/infrastructure/wake_snapshot_repository.py, backend/app/agent/listener/prompt.py, backend/app/agent/api/mcp_server.py, backend/app/system/application/scheduler.py, frontend/src/pages/DragonTigerPage.tsx, frontend/src/components/market/stock-detail.tsx, frontend/src/lib/types.ts]
+code_anchor: [backend/app/marketdata/application/get_profile.py, backend/app/marketdata/application/lhb_alias.py, backend/scripts/lhb_alias_coverage.py, backend/app/marketdata/domain/ports.py, backend/app/marketdata/domain/models.py, backend/app/marketdata/infrastructure/sync_repository.py, backend/app/marketdata/application/sync.py, backend/app/marketdata/application/sync_extras.py, backend/app/marketdata/infrastructure/eastmoney.py, backend/app/marketdata/infrastructure/container.py, backend/app/marketdata/application/lhb_view.py, backend/app/analysis/infrastructure/repository.py, backend/app/analysis/application/scoring.py, backend/app/analysis/domain/scoring.py, backend/app/analysis/infrastructure/wake_snapshot_repository.py, backend/app/agent/listener/prompt.py, backend/app/agent/api/mcp_server.py, backend/app/system/application/scheduler.py, frontend/src/pages/DragonTigerPage.tsx, frontend/src/components/market/stock-detail.tsx, frontend/src/lib/types.ts]
 ---
 
 # 概念板块缺失与龙虎榜游资标签（item 348 调研）
@@ -104,7 +104,7 @@ code_anchor: [backend/app/marketdata/application/get_profile.py, backend/app/mar
 | `sector_member` | 102,913 | 5,662 只股票 / 1,058 个板块 | concept 85,927 行覆盖 5,661 只；industry 16,986 行覆盖 5,662 只 |
 | `sector_daily` | 166,513 | concept 72,862（2026-04-17..11-30，152 天）/ industry 72,416（04-27..11-30） | sw1/sw2 止于 11-19 |
 | `sector_flow_daily` | 135,904 | 2026-05-06..11-30（142 天） | 板块资金流日频 |
-| `sector_flow_tick` | 685,848 | 盘中每 2 分钟逐只快照 | 只保留 5 天 |
+| `sector_flow_tick` | 685,848 | 盘中每 2 分钟逐只快照 | 默认保留 20 天 |
 | `sector_flow_recon` | 10 | 对拍留档 | — |
 
 **已存在的「个股 ↔ 概念板块」映射就是 `sector_member`**（`board_code + code`），不需要新建表。`sector_member` 列：`board_code / code / board_name / weight / ingested_at`——注意 **`board_name` 全表 0 行非空**，取名字必须 join `sector_meta`（或 `sector_daily`），这是一个容易踩的坑（`wake_snapshot_repository.py:108` 也专门注释了）。
@@ -146,12 +146,12 @@ code_anchor: [backend/app/marketdata/application/get_profile.py, backend/app/mar
 
 | 数据 | 接口 | 落库 | 调度 |
 |---|---|---|---|
-| 概念/行业板块列表 + 当日资金流 | `clist/get`，`fs=m:90+t:2`（行业）/ `m:90+t:3`（概念），每页 100、最多 5 页 | `sector_daily` + `sector_meta` | `SyncSectorDaily` 15:25（`scheduler.py:685`），行业/概念各跑一遍（`sync.py:129-160`） |
-| 板块成分股 | `clist/get`，`fs=b:BKxxxx`，每页硬上限 100 | `sector_member`（整板先删后插） | `SyncSectorMembers` 16:00（`scheduler.py:688`），按 `list_sector_codes()` 遍历所有 BK 板块（`sync.py:368-412`） |
-| 个股题材串 f129 + 题材榜 | `stock/get`（f57/f58/f100/f128/f129） | `stock_theme` / `theme_daily` | `SyncStockThemes` 15:21（`scheduler.py:684`），只采当日热股池（`sync_extras.py:189-196`） |
+| 概念/行业板块列表 + 当日资金流 | `clist/get`，`fs=m:90+t:2`（行业）/ `m:90+t:3`（概念），每页 100、最多 5 页 | `sector_daily` + `sector_meta` | `SyncSectorDaily` 15:25（`scheduler.py:896`），行业/概念各跑一遍（`sync.py:130-160`） |
+| 板块成分股 | `clist/get`，`fs=b:BKxxxx`，每页硬上限 100 | `sector_member`（整板先删后插） | `SyncSectorMembers` 16:00 **周更**（`scheduler.py:901`，每个自然周成功一次即可），按 `list_sector_codes()` 遍历所有 BK 板块（`sync.py:372-476`） |
+| 个股题材串 f129 + 题材榜 | `stock/get`（f57/f58/f100/f128/f129） | `stock_theme` / `theme_daily` | `SyncStockThemes` 15:21（`scheduler.py:895`），只采当日热股池（`sync_extras.py:196-246`） |
 | 板块资金流历史 | `push2his` fflow/daykline | `sector_flow_daily` | 15:40 |
 
-结论：**概念板块的列表、成分、日频水位/资金流全都有，且每天更新；唯一没接上的是「个股详情」和「候选池打分」的消费端。**
+结论：**概念板块的列表、当日水位/资金流每日更新；板块成分与证券主数据是周更（本周成功一次后不再跑）。** 唯一没接上的是「个股详情」和「候选池打分」的消费端。
 
 ### 2.4 「概念」与「行业」在现有数据里是混着的吗？
 
@@ -361,13 +361,15 @@ sector_hits = max(industry_hits, max(concept_hits for concept in row.themes if n
 **做法**：
 
 - 在 `backend/app/marketdata/application/lhb_stats.py` 增加 `seat_stats(details, window_days=90)`：按 `lhb_seat` 聚合每席位 90 天 `n_buy/n_sell/net_sum/ret1_mean/ret3_mean/win1/lianban_hit/inst_cooccur/hhi/score`，按分位给 `grade`，按规则打 `tags`（高连板/高溢价/出货型）。
-- 调度：LHB 采集窗口结束后（`scheduler.py:691` 的 `lhb` 最后一次轮询之后，约 19:30–20:00）跑一次 `seat-stats` job；或独立 `Job("seat-stats", time(19, 40), ...)`，仅交易日。
+- 调度：LHB 采集窗口结束后（`scheduler.py:904` 的 `lhb` 最后一次轮询之后，约 19:30–20:00）跑一次 `seat-stats` job；或独立 `Job("seat-stats", time(19, 40), ...)`，仅交易日。
 - 别名/画像：`lhb_seat_alias` / `lhb_alias_seat` 目前是人工维护，新增一个 `refresh_alias_profiles` 从别名表聚合到 `lhb_alias_profile`（`sync_repository.py` 已有 `alias_profiles` 读方法，需补写方法）。
 - 写库用已有的 `upsert_seat_stats`（`sync_repository.py:1410`）；注意 `(seat_code, as_of_date)` 冲突更新。
 
 **改动文件**：`lhb_stats.py`、`scheduler.py`、`sync_repository.py`、可能的 `scripts/` 一次性回填脚本、`docs/data-model.md`（若加列）。
 
 **风险**：① 90 天窗口对 929k 席位聚合需要索引（`lhb_seat(trade_date)` / `(seat_code)`）；② `grade/tags` 的分位阈值是口径决策，需要 owner 确认（S/A/B 占比、tag 规则）；③ 别名表是知识资产，不能自动生成，只能人工维护 + 聚合。
+
+> 2026-12-02 补充：③ 的「不能自动生成」指**游资身份**（alias→章盟主/赵老哥这类名号）不能造。展示别名可以机械派生：`scripts/lhb_alias_coverage.py` 按近 90 天活跃度取头部未映射席位，用 `derive_seat_alias()` 从营业部全名剥出「券商简称 + 地名」，以 `source=auto:seat_name` / `confidence=0.3` 写入 `lhb_seat_alias` + `lhb_alias_seat`，带「待人工确认」note，且**不写** `lhb_alias_profile`。当前 top100 活跃席位的 60 个缺口已按此补进 `lhb_seed.json`（version 2）。
 
 **验证**：跑完后 `as_of_date = 当日`，S/A/B 数量与旧版同量级；抽查章盟主/作手新一/呼家楼的 grade/tags；`active_net` 的席位覆盖率从 46% 提升。
 
@@ -390,7 +392,7 @@ sector_hits = max(industry_hits, max(concept_hits for concept in row.themes if n
 ## 5. 需要 owner 决策的点
 
 1. **概念口径三选一**：
-   - (a) `sector_member` 全量概念 + 过滤动态/宽基（推荐：覆盖 5,661 只，日更）；
+   - (a) `sector_member` 全量概念 + 过滤动态/宽基（推荐：覆盖 5,661 只，按周刷新）；
    - (b) `stock_theme.themes` f129（更贴「炒作题材」，但只覆盖当日热股 365 只 / 累计 1,340 只）；
    - (c) 两者合并去重（字段多、口径复杂，不建议第一版）。
 2. **候选池权重**：
@@ -437,6 +439,6 @@ select as_of_date, count(*),
 - 个股详情：`get_profile.py:33-66`、`ports.py:61-64`、`models.py:138-163`、`container.py:484-491`、`mcp_server.py:1193-1231`。
 - 候选池：`analysis/infrastructure/repository.py:33-111,154-174`、`analysis/application/scoring.py:26-80`、`analysis/domain/scoring.py:25,40-50,96-110,243-266,269-340`。
 - 唤醒：`wake_snapshot_repository.py:45,359-426`、`analysis/domain/wake_snapshot.py`、`prompt.py:783-810,1525-1618`。
-- 龙虎榜：`lhb_view.py:6,50-92`、`models.py:458-482`、`container.py:512-523`、`sync_repository.py:1410,1573-1641`、`scheduler.py:691`。
-- 采集：`eastmoney.py:1429-1478`、`sync.py:128-152,368-412`、`sync_extras.py:189-196`、`scheduler.py:684-688`。
+- 龙虎榜：`lhb_view.py:6,50-92`、`models.py:458-482`、`container.py:512-523`、`sync_repository.py:1410,1573-1641`、`scheduler.py:904`。
+- 采集：`eastmoney.py:1478-1535`、`sync.py:130-160,372-476`、`sync_extras.py:196-246`、`scheduler.py:880-916`。
 - 前端：`DragonTigerPage.tsx:38,131-153,196-199,214-246,269-308`、`stock-detail.tsx:244,251-287,364,568`、`types.ts:482-493,525-538`、`CandidatesPage.tsx:71,338,368`。

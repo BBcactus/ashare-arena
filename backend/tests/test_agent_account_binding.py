@@ -52,6 +52,9 @@ class FakeRepo:
     async def get_account(self, account_id: int, *, for_update: bool = False):
         return self.accounts.get(account_id)
 
+    async def get_account_for_update(self, account_id: int):
+        return self.accounts.get(account_id)
+
     async def add_account(self, account: Account) -> Account:
         acc = Account(
             id=self._next(),
@@ -86,6 +89,10 @@ class FakeRepo:
                 if active_only and b.revoked_at is not None:
                     return None
                 return b
+        return None
+
+    async def agent_owner_user_id(self, agent_id: int) -> int | None:
+        """假仓储不连 identity 表：归属回填的真库口径见 test_binding_owner_backfill。"""
         return None
 
     async def add_binding(self, binding: AccountBinding) -> AccountBinding:

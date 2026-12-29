@@ -1,9 +1,12 @@
 """system prompt 的环境快照（item 273 S1，设计稿 `docs/design/system-prompt-composition.md` §3.3.1）。
 
-listener 拼 system 段需要四类事实：owner/账户/本金池（owner 段）、比赛（competition
-段）、订阅（subscriptions 段）。它们分散在 identity / trading / competition / events
-四个域，这里按**只读投影**查一次（`table()` + 列名，不 import 对方 ORM，与
-`role_catalog.py` 同口径）。
+listener 拼 system 段需要五类事实：owner/账户/本金池（owner 段）、比赛（competition
+段）、订阅（subscriptions 段）、IM 渠道身份（capabilities 段）。它们分散在 identity /
+trading / competition / events / notification 五个域，这里按**只读投影**查一次
+（`table()` + 列名，不 import 对方 ORM，与 `role_catalog.py` 同口径）。
+
+渠道只投影**非密文字段**（provider / app_id / 绑定名 / 回复模式）：secret 与
+verification_token 永不进 agent 上下文。
 
 两条口径：
 
@@ -16,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from typing import Any
 from uuid import UUID
 
@@ -23,6 +27,7 @@ from sqlalchemy import column, func, select, table
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import Settings, settings
 from app.shared.kernel.time import now_cn, to_beijing_iso
 from app.shared.kernel.trading_rules import MARKET_LABELS, Board
 from app.trading.domain.capital import MAX_ACTIVE_ACCOUNTS
@@ -100,6 +105,38 @@ _WAKE_POLICIES = table(
     column("where", JSONB),
     column("priority"),
 )
+
+#: 渠道绑定（notification 域写，这里只读）。`target_kind='agent'` 时 `target_id`
+#: 存的是 agent UUID 的字符串形式，与 `channel_bindings.create_binding` 落库一致。
+CHANNEL_TARGET_KIND_AGENT = "agent"
+
+_CHANNEL_BINDINGS = table(
+    "channel_binding",
+    column("id"),
+    column("channel"),
+    column("external_type"),
+    column("external_name"),
+    column("target_kind"),
+    column("target_id"),
+    column("direction"),
+    column("reply_mode"),
+    column("enabled"),
+)
+_CHANNEL_APPS = table("channel_app", column("provider"), column("app_id"))
+_CHANNEL_IDENTITIES = table(
+    "channel_identity",
+    column("channel"),
+    column("user_id"),
+    column("trusted"),
+)
+
+
+def _env_app_ids(config: Settings) -> dict[str, str]:
+    """库里还没有 `channel_app` 行时，凭据可能只在 env（`resolve` 的 env 分支）。
+
+    当前只有飞书有 env 凭据项（`core/config.py`）；企微没有 env 口径，只认库。
+    """
+    return {"feishu": config.feishu_app_id} if config.feishu_app_id else {}
 
 
 def _money(value: Any) -> float | None:
@@ -404,7 +441,7 @@ async def _contests(session: AsyncSession, *, agent_id: UUID, gaps: list[str]) -
 
 
 async def _watch_count(session: AsyncSession, *, agent_id: UUID) -> int:
-    """盯盘条数（config 段的「盯盘 N 个」）。明细用 `watch_list` 查，这里只给计数。"""
+    """盯盘条数（config 段的「盯盘 N 个」）。明细用 `watchlist_get` 查，这里只给计数。"""
     total = (
         await session.execute(
             select(func.count()).select_from(_WATCH_ITEMS).where(_WATCH_ITEMS.c.agent_id == agent_id)
@@ -430,11 +467,98 @@ async def _subscriptions(session: AsyncSession, *, agent_id: UUID) -> dict:
     }
 
 
+async def _channels(
+    session: AsyncSession,
+    *,
+    agent_id: UUID,
+    owner_user_id: UUID | None,
+    config: Settings | None = None,
+) -> dict[str, Any]:
+    """agent 的 IM 渠道身份（审计缺口 #8）：绑了哪些 provider、哪个应用、哪些会话。
+
+    口径（与 `docs/design/channel-config-surface.md` 一致）：
+
+    - **只给 app_id，不给 secret / verification_token**；app_id 是公开标识，飞书后台可见。
+    - 库里有 `channel_app` 行就以库为准；没有行才回落 env（`resolve` 的 database > env > none）。
+    - 绑定按 `channel` 聚合，停用的绑定也带上（`enabled=False`），由 prompt 决定怎么渲染。
+    - `owner_linked` = owner 在某个已接入渠道里认过身份（`channel_identity.trusted`），
+      决定 prompt 能不能说「owner 可以从 IM 直接指挥你」。
+    """
+    app_ids: dict[str, str] = {
+        row.provider: row.app_id
+        for row in (
+            await session.execute(select(_CHANNEL_APPS.c.provider, _CHANNEL_APPS.c.app_id))
+        ).all()
+        if row.app_id
+    }
+    for provider, app_id in _env_app_ids(config or settings).items():
+        app_ids.setdefault(provider, app_id)
+
+    rows = (
+        await session.execute(
+            select(
+                _CHANNEL_BINDINGS.c.channel,
+                _CHANNEL_BINDINGS.c.external_type,
+                _CHANNEL_BINDINGS.c.external_name,
+                _CHANNEL_BINDINGS.c.direction,
+                _CHANNEL_BINDINGS.c.reply_mode,
+                _CHANNEL_BINDINGS.c.enabled,
+            )
+            .where(
+                _CHANNEL_BINDINGS.c.target_kind == CHANNEL_TARGET_KIND_AGENT,
+                _CHANNEL_BINDINGS.c.target_id == str(agent_id),
+            )
+            .order_by(_CHANNEL_BINDINGS.c.id)
+        )
+    ).all()
+
+    bindings: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        bindings.setdefault(row.channel, []).append(
+            {
+                "external_type": row.external_type,
+                "external_name": row.external_name or "",
+                "direction": row.direction,
+                "reply_mode": row.reply_mode,
+                "enabled": bool(row.enabled),
+            }
+        )
+
+    providers = [
+        {
+            "provider": provider,
+            "app_id": app_ids.get(provider, ""),
+            "bindings": bindings.get(provider, []),
+        }
+        for provider in sorted(set(app_ids) | set(bindings))
+    ]
+
+    owner_linked = False
+    if owner_user_id is not None and providers:
+        owner_linked = bool(
+            (
+                await session.execute(
+                    select(func.count())
+                    .select_from(_CHANNEL_IDENTITIES)
+                    .where(
+                        _CHANNEL_IDENTITIES.c.user_id == owner_user_id,
+                        _CHANNEL_IDENTITIES.c.trusted.is_(True),
+                        _CHANNEL_IDENTITIES.c.channel.in_(
+                            [item["provider"] for item in providers]
+                        ),
+                    )
+                )
+            ).scalar_one()
+        )
+    return {"providers": providers, "owner_linked": owner_linked}
+
+
 async def environment_snapshot(
     session: AsyncSession,
     *,
     agent_id: UUID,
     owner_user_id: UUID | None,
+    config: Settings | None = None,
 ) -> dict[str, Any]:
     """组装一次环境快照（`GET /agent/environment`）。
 
@@ -448,6 +572,9 @@ async def environment_snapshot(
     contests = await _contests(session, agent_id=agent_id, gaps=gaps)
     subscriptions = await _subscriptions(session, agent_id=agent_id)
     watch_count = await _watch_count(session, agent_id=agent_id)
+    channels = await _channels(
+        session, agent_id=agent_id, owner_user_id=owner_user_id, config=config
+    )
     return {
         "as_of": to_beijing_iso(now_cn()),
         "owner": owner,
@@ -461,6 +588,7 @@ async def environment_snapshot(
         "contests": contests,
         "subscriptions": subscriptions,
         "watch_count": watch_count,
+        "channels": channels,
         "gaps": gaps,
     }
 
@@ -502,11 +630,44 @@ async def contest_rows(session: AsyncSession, *, agent_id: UUID) -> list[dict[st
     ]
 
 
-async def prompt_environment_signature(session: AsyncSession, *, agent_id: UUID) -> str:
-    """签署会话静态 prompt 用到的账户规则、账户打法模板与订阅。"""
+async def prompt_environment_signature(
+    session: AsyncSession,
+    *,
+    agent_id: UUID,
+    owner_user_id: UUID | None = None,
+    config: Settings | None = None,
+) -> str:
+    """签署会话静态段里的**硬环境**：账户权限边界 + IM 渠道身份。
+
+    `docs/design/agent-proactive-memory.md` §2.8（D5/D6）：
+    - 进签名（硬）：账户集合与结构、mandate 四项、允许板块、IM 渠道绑定/应用身份；
+      这些变了旧会话的权限口径或渠道身份就是错的，必须重建；
+    - 不进签名（软）：订阅、唤醒预算、盯盘数、账户显示名、账户/角色打法名与模板、
+      `allowed_playbooks` / `forbidden` 文案——它们每轮由 `current_config` 动态段按
+      当前值整份下发，普通变更不重建会话；配置事件丢失也能在下一轮对账。
+    """
+    accounts = []
+    for account in await _accounts(session, agent_id=agent_id):
+        rules = account.get("rules") if isinstance(account.get("rules"), Mapping) else {}
+        accounts.append(
+            {
+                "id": account.get("id"),
+                "contest_id": account.get("contest_id"),
+                "is_default": account.get("is_default"),
+                "rules": {
+                    "max_position_pct": rules.get("max_position_pct"),
+                    "max_gross_pct": rules.get("max_gross_pct"),
+                    "max_daily_loss_pct": rules.get("max_daily_loss_pct"),
+                    "max_trades_per_day": rules.get("max_trades_per_day"),
+                    "allowed_boards": list(rules.get("allowed_boards") or []),
+                },
+            }
+        )
     payload = {
-        "accounts": await _accounts(session, agent_id=agent_id),
-        "subscriptions": await _subscriptions(session, agent_id=agent_id),
+        "accounts": accounts,
+        "channels": await _channels(
+            session, agent_id=agent_id, owner_user_id=owner_user_id, config=config
+        ),
     }
     serialized = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:16]

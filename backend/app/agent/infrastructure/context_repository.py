@@ -8,6 +8,7 @@ CLI 新开会话的首轮快照、以及会话无关的运行都可能没有会�
 跨域（`agent_conversation_events` / `chat_message` / `run_record`）都是本领域内或
 shared 的只读投影，不写任何数据。
 """
+
 from __future__ import annotations
 
 from datetime import datetime
@@ -120,9 +121,7 @@ class SqlContextReader:
         历史数据：CLI 新开会话的首轮快照在 spawn 前上报，那时还拿不到会话号，同样是 NULL。
         `include_ungrouped=True` 只在排查时用，`total` 也跟着包含它。
         """
-        filters = self._filters(
-            agent_id, since=since, until=until, cli=cli, transport=transport
-        )
+        filters = self._filters(agent_id, since=since, until=until, cli=cli, transport=transport)
         if not include_ungrouped:
             filters.append(RunPrompt.context_session_id.is_not(None))
         return await self._session_items(filters, cursor=cursor, limit=limit)
@@ -166,9 +165,7 @@ class SqlContextReader:
                 func.max(RunPrompt.ingested_at).label("last_at"),
                 func.max(_token_expr()).label("token_total"),
                 func.min(_token_expr()).label("token_min"),
-                func.count()
-                .filter(_token_expr().is_not(None))
-                .label("token_samples"),
+                func.count().filter(_token_expr().is_not(None)).label("token_samples"),
                 func.count().filter(_load_failed_expr()).label("load_failed"),
             )
             .where(*filters)
@@ -177,11 +174,7 @@ class SqlContextReader:
         )
         sort_key = func.coalesce(aggregate.c.context_session_id, "")
         total = int(
-            (
-                await self.db.execute(
-                    select(func.count()).select_from(aggregate)
-                )
-            ).scalar_one()
+            (await self.db.execute(select(func.count()).select_from(aggregate))).scalar_one()
         )
         statement = select(aggregate)
         if cursor is not None:
@@ -195,9 +188,7 @@ class SqlContextReader:
                     ),
                 )
             )
-        statement = statement.order_by(
-            aggregate.c.last_at.desc(), sort_key.asc()
-        )
+        statement = statement.order_by(aggregate.c.last_at.desc(), sort_key.asc())
         if limit is not None:
             statement = statement.limit(limit + 1)
         rows = list((await self.db.execute(statement)).mappings())
@@ -208,9 +199,11 @@ class SqlContextReader:
         latest = await self._latest_snapshots(filters, page_sids, used_full=False)
         latest_full = await self._latest_snapshots(filters, page_sids, used_full=True)
         origins = await self._origin_counts(filters, page_sids)
+        usage = await self._usage_totals(filters, page_sids)
         items = [
             {
                 **dict(row),
+                "usage": usage.get(row["context_session_id"]),
                 "latest": latest.get(row["context_session_id"]),
                 "latest_full": latest_full.get(row["context_session_id"]),
                 "origins": origins.get(row["context_session_id"], {}),
@@ -218,6 +211,37 @@ class SqlContextReader:
             for row in page
         ]
         return items, has_more, total
+
+    async def _usage_totals(self, filters: list[Any], sids: list[str | None]) -> dict:
+        """按去重 run 汇总实测用量，备选 prompt 和重试不重复入账。"""
+        if not sids:
+            return {}
+        selected = (
+            select(RunPrompt.context_session_id.label("sid"), RunPrompt.run_id.label("run_id"))
+            .where(*filters, self._sid_condition(sids))
+            .distinct()
+            .subquery()
+        )
+        statement = (
+            select(
+                selected.c.sid,
+                func.count(RunRecord.id).label("measured_runs"),
+                func.sum(RunRecord.token_input).label("input"),
+                func.sum(RunRecord.token_output).label("output"),
+                func.sum(RunRecord.token_cache_read).label("cache_read"),
+                func.sum(RunRecord.token_cache_write).label("cache_write"),
+            )
+            .join(RunRecord, RunRecord.id == selected.c.run_id)
+            .where(RunRecord.token_measured.is_(True))
+            .group_by(selected.c.sid)
+        )
+        return {
+            row["sid"]: {
+                key: int(row[key]) if row[key] is not None else None
+                for key in ("measured_runs", "input", "output", "cache_read", "cache_write")
+            }
+            for row in (await self.db.execute(statement)).mappings()
+        }
 
     async def _latest_snapshots(
         self,
@@ -233,24 +257,21 @@ class SqlContextReader:
         """
         if not sids:
             return {}
-        ranked = (
-            select(
-                RunPrompt.context_session_id.label("sid"),
-                RunPrompt.cli,
-                RunPrompt.transport,
-                RunPrompt.listener_version,
-                RunPrompt.session_info,
-                RunPrompt.ingested_at,
-                RunPrompt.id,
-                func.row_number()
-                .over(
-                    partition_by=RunPrompt.context_session_id,
-                    order_by=(RunPrompt.ingested_at.desc(), RunPrompt.id.desc()),
-                )
-                .label("rn"),
+        ranked = select(
+            RunPrompt.context_session_id.label("sid"),
+            RunPrompt.cli,
+            RunPrompt.transport,
+            RunPrompt.listener_version,
+            RunPrompt.session_info,
+            RunPrompt.ingested_at,
+            RunPrompt.id,
+            func.row_number()
+            .over(
+                partition_by=RunPrompt.context_session_id,
+                order_by=(RunPrompt.ingested_at.desc(), RunPrompt.id.desc()),
             )
-            .where(*filters, self._sid_condition(sids))
-        )
+            .label("rn"),
+        ).where(*filters, self._sid_condition(sids))
         if used_full:
             ranked = ranked.where(RunPrompt.used.is_(True), RunPrompt.variant == "full")
         ranked_sub = ranked.subquery()
@@ -289,9 +310,9 @@ class SqlContextReader:
         )
         out: dict[str | None, dict[str, int]] = {}
         for row in (await self.db.execute(statement)).mappings():
-            out.setdefault(row["context_session_id"], {})[
-                row["origin"] or ""
-            ] = int(row["turns"] or 0)
+            out.setdefault(row["context_session_id"], {})[row["origin"] or ""] = int(
+                row["turns"] or 0
+            )
         return out
 
     # ------------------------------------------------------------ 会话内轮次
@@ -317,14 +338,9 @@ class SqlContextReader:
         if not run_ids:
             return {}
         statement = select(RunRecord).where(RunRecord.id.in_(run_ids))
-        return {
-            int(row.id): row
-            for row in (await self.db.execute(statement)).scalars()
-        }
+        return {int(row.id): row for row in (await self.db.execute(statement)).scalars()}
 
-    async def tool_counts(
-        self, agent_id: UUID, batch_ids: list[str]
-    ) -> dict[str, int]:
+    async def tool_counts(self, agent_id: UUID, batch_ids: list[str]) -> dict[str, int]:
         """每个 batch 的 tool_call 次数（按 call_id 去重，状态推进不重复计数）。"""
         if not batch_ids:
             return {}
@@ -363,9 +379,7 @@ class SqlContextReader:
     async def run(self, run_id: int) -> RunRecord | None:
         return await self.db.get(RunRecord, run_id)
 
-    async def chat_messages(
-        self, agent_id: UUID, batch_ids: list[str]
-    ) -> list[ChatMessage]:
+    async def chat_messages(self, agent_id: UUID, batch_ids: list[str]) -> list[ChatMessage]:
         if not batch_ids:
             return []
         statement = (
@@ -403,9 +417,7 @@ class SqlContextReader:
         )
         return list((await self.db.execute(statement)).scalars())
 
-    async def event_kind_counts(
-        self, agent_id: UUID, batch_ids: list[str]
-    ) -> dict[str, int]:
+    async def event_kind_counts(self, agent_id: UUID, batch_ids: list[str]) -> dict[str, int]:
         if not batch_ids:
             return {}
         statement = (
@@ -453,8 +465,7 @@ class SqlContextReader:
                     .select_from(AgentConversationEvent)
                     .join(
                         AgentConversation,
-                        AgentConversation.id
-                        == AgentConversationEvent.conversation_id,
+                        AgentConversation.id == AgentConversationEvent.conversation_id,
                     )
                     .where(*base)
                 )
@@ -469,9 +480,7 @@ class SqlContextReader:
             .where(*base)
         )
         if after_sequence is not None:
-            statement = statement.where(
-                AgentConversationEvent.sequence > after_sequence
-            )
+            statement = statement.where(AgentConversationEvent.sequence > after_sequence)
         statement = statement.order_by(
             AgentConversationEvent.sequence.asc(),
             AgentConversationEvent.id.asc(),

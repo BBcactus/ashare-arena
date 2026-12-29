@@ -67,7 +67,6 @@ def _ctx(**overrides) -> WakeContext:
         "event_type": "market.limit_up_pool",
         "event_payload": {"batch_id": "turn-run-12", "message_id": 88},
         "mandate": MANDATE,
-        "max_held_orders_per_day": 5,
         "now_text": "2026-11-25 09:40 (Asia/Shanghai)",
     }
     base.update(overrides)
@@ -82,6 +81,26 @@ def _ctx(**overrides) -> WakeContext:
 #: owner 配置面移到 `strategy.read`，默认交易角色的工具清单多这 4 行（其余字节不变）。
 #: item 275 D4 又重生成一次：新增 `agent_config_request`（`strategy.write`），默认交易角色
 #: 工具清单多这 1 行；`resume` 与非交易角色一个字节没变（半稳段不进 resume）。
+#: 2026-12-05 又重生成一次：新增 `memory_search`（`strategy.read`），默认交易角色工具清单
+#: 多这 1 行；`resume` 与非交易角色同样没变。
+#: 片 B（自主进化 Phase 2）再重生成一次：新增 `rule_add` / `rule_list` / `rule_remove`，
+#: 默认交易角色工具清单多这 3 行；`resume` 不变。
+#: 工具全放开 S1/S2 再重生成一次：工具段改为全量（不再按角色能力裁）、非交易角色也能看到
+#: `order_*`，`resume` 里「不在工具清单里」的说法改成「看得见、执行被闸门拒」。
+#: 主动记忆第一片再重生成一次：full 与 resume 都新增「本轮生效配置」动态段（软配置每轮
+#: 按服务端当前值下发，旧会话里的同类文本不再可信）。这是有意的行为变更，不是字节漂移；
+#: 除该段外其余段落未动（可用 `git diff` 对照旧 golden 验证）。
+#: 主动记忆第二片再重生成一次：新增 discipline_list / discipline_propose / memory_scene 工具行，
+#: 本轮生效配置段追加纪律指针；有意行为变更，不是字节漂移。
+#: 成长闭环（#530）再重生成一次：工作区契约补 `memory/disciplines/<id>.md` 服务端权威、
+#: `memory/session|archive` 默认不召回、Skill/AGENTS 是行为契约三段；仍是有意行为变更。
+#: item 621 再重生成一次：`_memory_write_lines` 补「对 owner 答应未来的动作必须当场登记
+#: （commitment_add 写清 required_tools/required_artifacts 或 wake_schedule），不能只在回复
+#: 里说」；`_commitment_task` 无工具提示改为自述收尾/无法证据核验。只动 full 的动态记忆段，
+#: resume 一个字节没变（可用 `git diff` 对照旧 golden 验证）。
+#: item 633 再重生成一次：新增 market_temperature_get / stock_temperature_get /
+#: sector_temperature_get（只读行情工具），全量工具清单多这 3 行；resume 一个字节没变
+#: （半稳段不进 resume）；其余段落未动（可用 `git diff` 对照旧 golden 验证）。
 CASES = {
     "trading_held_full_context": (
         _ctx(),
@@ -111,7 +130,6 @@ CASES = {
                 ]
             },
             mandate={},
-            max_held_orders_per_day=None,
         ),
         {},
         {},
@@ -420,7 +438,7 @@ class _FakeAuth:
     def __call__(self, repo):
         return self
 
-    async def execute(self, token, *, policy=None) -> AdminPrincipal:
+    async def execute(self, token, *, policy=None, slide=None) -> AdminPrincipal:
         return self.principal
 
 

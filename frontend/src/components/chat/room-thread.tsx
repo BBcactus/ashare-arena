@@ -7,6 +7,7 @@ import {
   CornerUpLeft,
   Loader2,
   MinusCircle,
+  RotateCcw,
   Trash2,
 } from "lucide-react";
 
@@ -16,12 +17,40 @@ import { Button } from "@/components/ui/button";
 import { AttachmentList } from "@/components/chat/attachments";
 import { CollapsibleContent } from "@/components/chat/collapsible-content";
 import { AgentMessageContent } from "@/components/chat/agent-message-content";
+import { TurnFailureRow } from "@/components/chat/message-bubble";
+import { resolveLiveWaitFeedback } from "@/lib/chat-process-visibility";
+import {
+  resolveTurnBlocks,
+  TurnLead,
+  TurnTrail,
+  useTurnProcessVisibility,
+} from "@/components/chat/turn-blocks-view";
+import { parseMessageBlocks } from "@/lib/agent-types";
 import { PartialMessageMarker } from "@/components/chat/partial-message-marker";
 import { canRecallMessage } from "@/lib/chat-recall";
+import {
+  failureCategoryLabel,
+  failureRecoveryNotice,
+  isModelOverrideInvalid,
+  originalPromptForFailure,
+  parseMessageFailure,
+  type MessageFailure,
+} from "@/lib/chat-failure";
+import {
+  roomModelResetProps,
+  type RoomModelResetError,
+} from "@/lib/room-model-reset";
 import { formatMessageTime } from "@/lib/conversation-types";
+import {
+  materializedBatchIds,
+  roomTurnPlaceholders,
+  roomTurnSignature,
+} from "@/lib/room-turn-targets";
 import { formatBeijingTime } from "@/lib/time";
+import type { AgentId } from "@/lib/identity-ids";
 import type { ReplySnapshot, RoomMessageItem } from "@/lib/room-types";
 import { ROOM_DIGEST_ACTIVITY, ROOM_NOOP_ACTIVITY } from "@/lib/room-types";
+import type { TurnStreamState } from "@/lib/turn-events";
 import { cn } from "@/lib/utils";
 
 export interface RoomThreadProps {
@@ -36,12 +65,37 @@ export interface RoomThreadProps {
   userId?: UserId | null;
   loading?: boolean;
   error?: string | null;
+  /** 消息列表拉取失败时的真实重试（重新请求，不是整页刷新） */
+  onRetry?: () => void;
   onReply?: (message: RoomMessageItem) => void;
   onRecall?: (message: RoomMessageItem) => void;
   recallingId?: number | null;
   /** 本轮发言被唤醒的 agent（顶部显示「{n} 个 agent 已接收」） */
   woken?: string[];
+  /**
+   * `batch_id → 轮次状态`：agent 回复的思考/工具/用量（进行中的轮次还会画流式占位气泡）。
+   * 与单聊共用 turn 事件流，见 `lib/room-turn-stream.ts`。
+   */
+  turnStates?: ReadonlyMap<string, TurnStreamState>;
+  /** `batch_id → agent_id`：进行中轮次的作者（占位气泡显示头像与名字） */
+  turnAgents?: ReadonlyMap<string, AgentId>;
+  /** 显式恢复持久失败的一轮：父层弹确认（结果不确定）后重发原用户输入 */
+  onRetryFailure?: (target: {
+    content: string;
+    batchId: string | null;
+    failure: MessageFailure;
+  }) => void;
+  retryingFailure?: boolean;
+  /** 覆盖失效时清除指定 agent 的模型覆盖，恢复跟随本地默认（群聊多 agent，按失败行目标传） */
+  onResetModelOverride?: (agentId: AgentId) => void;
+  /** 正在清除覆盖的 agent id；只有该 agent 的失败行显示「清除中…」并禁用 */
+  resettingModelOverrideAgentId?: string | null;
+  /** 清除覆盖失败；只有对应 agent 的失败行用 `role=alert` 显示 */
+  resetModelOverrideError?: RoomModelResetError | null;
 }
+
+const EMPTY_TURN_STATES: ReadonlyMap<string, TurnStreamState> = new Map();
+const EMPTY_TURN_AGENTS: ReadonlyMap<string, AgentId> = new Map();
 
 function initials(label: string): string {
   return (label || "?").slice(0, 1);
@@ -222,6 +276,13 @@ function MessageRow({
   onRecall,
   recalling,
   onJumpTo,
+  turnState,
+  failure = null,
+  onRetryFailure,
+  retryingFailure = false,
+  onResetModelOverride,
+  resettingModelOverrideAgentId = null,
+  resetModelOverrideError = null,
 }: {
   message: RoomMessageItem;
   names: Map<string, string>;
@@ -233,6 +294,14 @@ function MessageRow({
   onRecall?: (message: RoomMessageItem) => void;
   recalling?: boolean;
   onJumpTo: (messageId: number) => void;
+  /** 这一轮的 turn 事件回放（思考 / 工具 / 用量）；没回放完或没有时为 undefined */
+  turnState?: TurnStreamState;
+  failure?: MessageFailure | null;
+  onRetryFailure?: () => void;
+  retryingFailure?: boolean;
+  onResetModelOverride?: (agentId: AgentId) => void;
+  resettingModelOverrideAgentId?: string | null;
+  resetModelOverrideError?: RoomModelResetError | null;
 }) {
   const isUser = message.sender === "user";
   const isSystem = message.sender === "system";
@@ -245,6 +314,23 @@ function MessageRow({
     message.sender === "user"
       ? "我"
       : (message.sender_id && names.get(message.sender_id)) ?? `agent#${message.sender_id}`;
+  // 与单聊同一个解析器：meta.blocks（后端物化）+ turn 事件流回放合并，开关口径一致。
+  // 历史/刷新消息没有 turnState 时，用持久化正文与 partial/timed_out/failure 判成功收尾。
+  const blocks = isUser || recalled ? [] : parseMessageBlocks(message.meta.blocks);
+  const turnView = resolveTurnBlocks(
+    blocks,
+    !isUser && !recalled ? turnState : null,
+    isUser || recalled
+      ? undefined
+      : {
+          text: message.content,
+          partial: message.meta.partial === true,
+          timedOut: message.meta.timed_out === true,
+          failure,
+          // 与单聊同一口径：已落库消息以持久化正文/meta 判完成，不因旧回放状态失准
+          persisted: true,
+        },
+  );
 
   if (isSystem) {
     if (message.meta.kind === ROOM_DIGEST_ACTIVITY) {
@@ -269,6 +355,34 @@ function MessageRow({
         <span className={cn("rounded-full bg-muted text-muted-foreground", chipClass)}>
           {message.content}
         </span>
+      </div>
+    );
+  }
+
+  if (failure) {
+    const reset = roomModelResetProps(
+      typeof message.sender_id === "string" ? message.sender_id : null,
+      onResetModelOverride,
+      resettingModelOverrideAgentId,
+      resetModelOverrideError,
+    );
+    return (
+      <div
+        id={`msg-${message.id}`}
+        data-message-id={message.id}
+        className="rounded-lg px-2 py-1.5"
+      >
+        <TurnFailureRow
+          failure={failure}
+          stream={turnState}
+          blocks={blocks}
+          authorName={author}
+          onRetry={onRetryFailure}
+          retrying={retryingFailure}
+          onResetModelOverride={reset.onResetModelOverride}
+          resettingModelOverride={reset.resettingModelOverride}
+          resetModelOverrideError={reset.resetModelOverrideError}
+        />
       </div>
     );
   }
@@ -333,6 +447,11 @@ function MessageRow({
           </div>
         ) : null}
 
+        <TurnLead
+          view={turnView}
+          className="mt-1 flex w-full min-w-0 flex-col gap-1.5"
+        />
+
         {recalled || showText ? (
           <div
             className={cn(
@@ -364,6 +483,11 @@ function MessageRow({
             className={cn("mt-1", isUser && "justify-end")}
           />
         ) : null}
+
+        <TurnTrail
+          view={turnView}
+          className="mt-1 flex w-full min-w-0 flex-col gap-1"
+        />
 
         {!recalled ? (
           <div
@@ -406,6 +530,152 @@ function MessageRow({
   );
 }
 
+/**
+ * 进行中的轮次：还没物化成消息的思考/工具/流式正文。
+ *
+ * 与 `MessageRow` 同一套视觉（头像 + 作者 + 气泡），但正文走 `AgentMessageContent`
+ * 的流式模式；轮次 `done` 且消息落库后这里退场，改由消息行按同一份可见性规则
+ * 决定直接显示过程（失败/中断/空答）或成功完成后隐藏过程。
+ */
+function RoomTurnBubble({
+  name,
+  agentId,
+  stream,
+  onResetModelOverride,
+  resettingModelOverrideAgentId = null,
+  resetModelOverrideError = null,
+}: {
+  name: string;
+  agentId?: string | null;
+  stream: TurnStreamState;
+  onResetModelOverride?: (agentId: AgentId) => void;
+  resettingModelOverrideAgentId?: string | null;
+  resetModelOverrideError?: RoomModelResetError | null;
+}) {
+  const view = resolveTurnBlocks([], stream);
+  const visibility = useTurnProcessVisibility(view);
+  const running = stream.status === "streaming" || stream.status === "cancelling";
+  const failed = stream.status === "error";
+  const overrideInvalid = isModelOverrideInvalid(stream.failure);
+  const reset = roomModelResetProps(
+    agentId,
+    onResetModelOverride,
+    resettingModelOverrideAgentId,
+    resetModelOverrideError,
+  );
+  const hasText = stream.text.trim().length > 0;
+  // 与单聊 StreamingBubble 同一判定：关掉思考/工具后仍保留等待占位，不能干等
+  const showWait = resolveLiveWaitFeedback({
+    running,
+    failed,
+    hasText,
+    unknownCount: view.unknown.length,
+    visibility,
+  });
+  const statusLabel =
+    stream.status === "cancelling" ? "正在中断…" : (stream.progress ?? "正在处理…");
+
+  return (
+    <div className="flex gap-2.5 rounded-lg px-2 py-1.5" data-turn-live={stream.batchId ?? undefined}>
+      <Avatar className="mt-0.5 size-7 shrink-0">
+        <AvatarFallback className="bg-muted text-[11px] text-muted-foreground">
+          {initials(name)}
+        </AvatarFallback>
+      </Avatar>
+
+      <div className="flex min-w-0 max-w-[min(680px,84%)] flex-col items-start gap-1">
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+          <span className="font-medium text-foreground/80">{name}</span>
+          {running ? (
+            <span
+              className={cn(
+                "flex items-center gap-1",
+                stream.status === "cancelling" ? "text-amber-600" : "text-emerald-600",
+              )}
+            >
+              <span className="size-1.5 animate-pulse rounded-full bg-current" />
+              {statusLabel}
+            </span>
+          ) : null}
+          {failed ? (
+            <span className="text-destructive">
+              {stream.cancelled ? "已中断" : "失败"}
+            </span>
+          ) : null}
+        </div>
+
+        <TurnLead
+          view={view}
+          className="flex w-full min-w-0 flex-col gap-1"
+        />
+
+        {hasText ? (
+          <div className="mt-0.5 w-full rounded-xl bg-muted/70 px-3 py-2 text-sm leading-relaxed text-foreground">
+            <AgentMessageContent
+              content={stream.text}
+              collapse={false}
+              fadeClassName="from-muted/70"
+            />
+            {stream.status === "streaming" ? (
+              <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse bg-emerald-500 align-middle" />
+            ) : null}
+          </div>
+        ) : null}
+        {failed ? (
+          <div className="mt-0.5 flex w-full flex-col gap-1 rounded-xl border border-destructive/40 bg-muted/40 px-3 py-2 text-xs [overflow-wrap:anywhere]">
+            <p className="text-destructive">
+              {stream.error ?? "执行失败"}
+            </p>
+            {stream.failure ? (
+              <p className="text-muted-foreground">
+                错误类别：{failureCategoryLabel(stream.failure.code)}
+              </p>
+            ) : null}
+            {overrideInvalid ? (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {reset.onResetModelOverride ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-6 gap-1 px-2 text-[11px]"
+                    disabled={reset.resettingModelOverride}
+                    onClick={reset.onResetModelOverride}
+                  >
+                    {reset.resettingModelOverride ? (
+                      <Loader2 className="size-3 animate-spin" />
+                    ) : (
+                      <RotateCcw className="size-3" />
+                    )}
+                    {reset.resettingModelOverride ? "清除中…" : "恢复跟随本地默认"}
+                  </Button>
+                ) : null}
+                {reset.resetModelOverrideError ? (
+                  <span role="alert" className="text-[11px] text-destructive">
+                    {reset.resetModelOverrideError}
+                  </span>
+                ) : null}
+              </div>
+            ) : stream.failure ? (
+              <p className="text-amber-700 dark:text-amber-300">
+                {failureRecoveryNotice(stream.failure)}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+        {showWait ? (
+          <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
+            <span className="size-1.5 animate-pulse rounded-full bg-emerald-500" />
+            <span>思考中…</span>
+          </div>
+        ) : null}
+
+        <TurnTrail view={view} className="flex w-full min-w-0 flex-col gap-1" />
+      </div>
+    </div>
+  );
+}
+
 /** 群聊消息流（`docs/chat-ui.md` §3.3）：新消息分隔线、引用块、撤回、悬停操作条。 */
 export function RoomThread({
   messages,
@@ -415,10 +685,18 @@ export function RoomThread({
   userId,
   loading = false,
   error = null,
+  onRetry,
   onReply,
   onRecall,
   recallingId,
   woken = [],
+  turnStates = EMPTY_TURN_STATES,
+  turnAgents = EMPTY_TURN_AGENTS,
+  onRetryFailure,
+  retryingFailure = false,
+  onResetModelOverride,
+  resettingModelOverrideAgentId = null,
+  resetModelOverrideError = null,
 }: RoomThreadProps) {
   const bottomRef = useRef<HTMLDivElement>(null);
   const scrollerRef = useRef<HTMLDivElement>(null);
@@ -433,11 +711,25 @@ export function RoomThread({
     () => new Map(messages.map((message) => [message.id, message])),
     [messages],
   );
+  // 进行中的轮次：还没物化成消息（否则由消息行渲染，避免思考块重复出现）
+  const materialized = useMemo(() => materializedBatchIds(messages), [messages]);
+  const placeholders = useMemo(
+    () => roomTurnPlaceholders(turnStates, materialized, turnAgents),
+    [turnStates, materialized, turnAgents],
+  );
+  const streamSignature = useMemo(() => roomTurnSignature(turnStates), [turnStates]);
+  const atBottomRef = useRef(true);
 
   useEffect(() => {
     const el = bottomRef.current;
     if (el) el.scrollIntoView({ block: "end" });
   }, [messages.length]);
+
+  // 流式内容变化时只在「用户本来就在底部」跟着滚，往回翻历史时不抢滚动位置
+  useEffect(() => {
+    if (!streamSignature || !atBottomRef.current) return;
+    bottomRef.current?.scrollIntoView({ block: "end" });
+  }, [streamSignature]);
 
   const jumpTo = (messageId: number) => {
     const el = document.getElementById(`msg-${messageId}`);
@@ -457,7 +749,7 @@ export function RoomThread({
 
   if (error) {
     return (
-      <ErrorState message={error} />
+      <ErrorState message={error} onRetry={onRetry} />
     );
   }
 
@@ -470,7 +762,15 @@ export function RoomThread({
   }
 
   return (
-    <div ref={scrollerRef} className="flex-1 overflow-y-auto px-2 py-3 sm:px-4" data-chat-scroller>
+    <div
+      ref={scrollerRef}
+      className="flex-1 overflow-y-auto px-2 py-3 sm:px-4"
+      data-chat-scroller
+      onScroll={(event) => {
+        const el = event.currentTarget;
+        atBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+      }}
+    >
       {woken.length > 0 ? (
         <div className="mb-2 flex justify-center">
           <span className={cn("rounded-full bg-primary/10 text-primary", chipClass)}>
@@ -479,7 +779,16 @@ export function RoomThread({
         </div>
       ) : null}
       <div className="space-y-1">
-        {messages.map((message) => (
+        {messages.map((message, index) => {
+          const failure =
+            message.sender === "agent"
+              ? parseMessageFailure(message.meta.failure)
+              : null;
+          const failurePrompt =
+            failure && onRetryFailure
+              ? originalPromptForFailure(messages, index)
+              : null;
+          return (
           <div key={message.id}>
             {message.id === dividerId ? (
               <div className="my-3 flex items-center gap-2 px-2">
@@ -499,8 +808,40 @@ export function RoomThread({
               onRecall={onRecall}
               recalling={recallingId === message.id}
               onJumpTo={jumpTo}
+              turnState={
+                message.sender === "agent" && message.batch_id
+                  ? turnStates.get(message.batch_id)
+                  : undefined
+              }
+              failure={failure}
+              onRetryFailure={
+                failure && failurePrompt && onRetryFailure
+                  ? () =>
+                      onRetryFailure({
+                        content: failurePrompt,
+                        batchId: message.batch_id ?? null,
+                        failure,
+                      })
+                  : undefined
+              }
+              retryingFailure={retryingFailure}
+              onResetModelOverride={onResetModelOverride}
+              resettingModelOverrideAgentId={resettingModelOverrideAgentId}
+              resetModelOverrideError={resetModelOverrideError}
             />
           </div>
+          );
+        })}
+        {placeholders.map(({ batchId, agentId, stream }) => (
+          <RoomTurnBubble
+            key={batchId}
+            name={agentId ? (names.get(agentId) ?? `agent#${agentId}`) : "agent"}
+            agentId={agentId}
+            stream={stream}
+            onResetModelOverride={onResetModelOverride}
+            resettingModelOverrideAgentId={resettingModelOverrideAgentId}
+            resetModelOverrideError={resetModelOverrideError}
+          />
         ))}
       </div>
       <div ref={bottomRef} className="h-1" />

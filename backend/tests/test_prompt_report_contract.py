@@ -53,7 +53,15 @@ PROMPT_REPORT_FIELDS = {
     # item 243 S1b：本轮实际使用的 CLI 会话 id（可空，没有会话/老 listener 不传）
     "context_session_id",
 }
-SELF_TRIGGER_FIELDS = {"subject_type", "subject_id", "payload", "reason"}
+SELF_TRIGGER_FIELDS = {
+    "subject_type",
+    "subject_id",
+    "payload",
+    "reason",
+    # room 群聊定向自触发（room.mention）
+    "room_id",
+    "content",
+}
 
 
 def test_models_do_not_leak_fields_into_each_other() -> None:
@@ -120,7 +128,6 @@ def _wake_context() -> WakeContext:
         event_type="market.limit_up_pool",
         event_payload={"event_id": 98765},
         mandate={"max_position_pct": 0.2},
-        max_held_orders_per_day=5,
         now_text="2026-11-25 09:40 (Asia/Shanghai)",
     )
 

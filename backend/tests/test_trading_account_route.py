@@ -36,6 +36,9 @@ class FakeRepo:
     async def get_account(self, account_id: UUID, *, for_update: bool = False):
         return self.accounts.get(account_id)
 
+    async def list_triggers_by_account(self, account_id, *, statuses=None, limit: int = 100):
+        return []
+
     async def get_account_by_principal(self, principal_id: UUID, *, for_update: bool = False):
         return next(
             (a for a in self.accounts.values() if a.principal_id == principal_id), None
@@ -77,7 +80,10 @@ class FakeContainer:
         yield self.repo
 
 
-IDENTITY = SimpleNamespace(principal=SimpleNamespace(id=principal_uuid(1)), agent=SimpleNamespace(id=agent_uuid(7)))
+IDENTITY = SimpleNamespace(
+    principal=SimpleNamespace(id=principal_uuid(1)),
+    agent=SimpleNamespace(id=agent_uuid(7), owner_user_id=None),
+)
 
 
 def _account(

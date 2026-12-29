@@ -5,7 +5,7 @@ owner 通道（`X-ZT-Key`）管 agent 与凭据；agent 通道（`Authorization:
 """
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -13,7 +13,7 @@ from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
 from app.core.config import settings
-from app.identity.api.deps import AgentIdentityDep, OwnerDep, require_owner
+from app.identity.api.deps import AgentIdentityDep, OwnerDep, UserDep, require_owner
 from app.identity.api.install_docs import (
     ENGINES,
     SLUG_TO_ENGINE,
@@ -29,6 +29,7 @@ from app.identity.application.agents import (
     IssuePairingCode,
     RevokeApiKey,
 )
+from app.identity.application.auth_guard import rate_limited_error
 from app.identity.application.bootstrap import build_bootstrap
 from app.identity.application.config_requests import (
     CreateAgentConfigRequest,
@@ -36,9 +37,14 @@ from app.identity.application.config_requests import (
 )
 from app.identity.application.prompt_identity import prompt_identity
 from app.identity.application.skill_package import (
-    build_skill_manifest,
-    build_skill_zip,
+    build_skill_package,
     render_skill_body,
+)
+from app.identity.application.users import GetMyAgent, ListMyAgents
+from app.identity.domain.throttle import (
+    RateLimitPolicy,
+    opaque_ip,
+    pairing_exchange_ip_key,
 )
 from app.identity.infrastructure.agent_environment import (
     contest_rows,
@@ -50,20 +56,33 @@ from app.identity.infrastructure.config_request_repository import (
 )
 from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
+from app.identity.infrastructure.throttle import SqlAuthThrottle
+from app.shared.audit.context import rate_limit_client_ip
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
-from app.shared.kernel.base_url import public_base
+from app.shared.infra.static_cache import StaticBuildCache
+from app.shared.kernel.base_url import host_dependent_headers, public_base
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.prompt_key import competition_signature
+from app.shared.kernel.proxy_trust import trusts_forwarded_headers
+from app.shared.kernel.public_url import canonical_base_url
 from app.shared.kernel.query import reject_unknown_query_params
-from app.shared.kernel.time import now_cn, to_beijing_iso
+from app.shared.kernel.time import now_cn, now_utc, to_beijing_iso
 
 router = APIRouter(
     prefix="/api/v1", tags=["identity"],
     # 未声明的查询参数直接 422：FastAPI 默认静默忽略，调用方会拿着默认值当查询结果用。
     dependencies=[Depends(reject_unknown_query_params)],
+)
+
+#: 技能包按对外 base_url 缓存：包内容静态，重启进程刷新。`build_skill_package` 一次产出
+#: zip 与清单，`/skill.zip` 与 `/skill/manifest` 必须命中同一条目（字节与 `zip_sha256`
+#: 同源）。键只含 `canonical_base_url` 归一后的 base，maxsize 兜住 Host 变体；
+#: 首次构建在 worker 线程（见 `StaticBuildCache.get`），不阻塞事件循环。
+skill_package_cache: StaticBuildCache[tuple[bytes, dict[str, Any]]] = StaticBuildCache(
+    name="skill-package", maxsize=8, normalize=canonical_base_url
 )
 
 
@@ -74,9 +93,6 @@ class CreateAgentBody(BaseModel):
     max_gross_pct: float | None = Field(None, gt=0, le=1)
     max_daily_loss_pct: float | None = Field(None, gt=0, le=1)
     max_trades_per_day: int | None = Field(None, ge=0)
-    max_held_orders_per_day: int | None = Field(
-        None, ge=0, description="平台唤醒（held）会话每日自主下单上限，0 = 不许自主下单"
-    )
     auto_level: str = Field("L2", pattern="^L[012]$")
     memory_namespace: str | None = Field(None, max_length=64)
 
@@ -122,11 +138,6 @@ async def create_agent(body: CreateAgentBody, actor: OwnerDep):
                 if body.max_trades_per_day is not None
                 else settings.default_max_trades_per_day
             ),
-            max_held_orders_per_day=(
-                body.max_held_orders_per_day
-                if body.max_held_orders_per_day is not None
-                else settings.default_max_held_orders_per_day
-            ),
             auto_level=body.auto_level,
             memory_namespace=body.memory_namespace,
         )
@@ -152,7 +163,6 @@ async def create_agent(body: CreateAgentBody, actor: OwnerDep):
             "status": agent.status.value,
             "auto_level": agent.auto_level.value,
             "memory_namespace": agent.memory_namespace,
-            "max_held_orders_per_day": agent.max_held_orders_per_day,
             "mandate": {
                 "max_position_pct": float(agent.mandate.max_position_pct),
                 "max_gross_pct": float(agent.mandate.max_gross_pct),
@@ -164,9 +174,17 @@ async def create_agent(body: CreateAgentBody, actor: OwnerDep):
 
 
 @router.get("/agents")
-async def list_agents():
+async def list_agents(user: UserDep):
+    """调用者名下的 agent 列表（用户通道）。
+
+    归属过滤在 SQL（`list_agents_by_owner`）：匿名 401，别人的 agent 不会出现在
+    任何一页；软删 agent 默认不列（与 `/my/agents` 同口径）。
+    平台级全量列表走管理端 `/admin/agents`，用户端富字段走 `/my/agents`。
+    """
     async with session_scope() as session:
-        agents = await SqlIdentityRepository(session).list_agents()
+        agents = await ListMyAgents(SqlIdentityRepository(session)).execute(
+            user.user.id, include_deleted=False
+        )
     return api_ok(
         {
             "agents": [
@@ -185,14 +203,13 @@ async def list_agents():
 
 
 @router.get("/agents/{agent_id}")
-async def get_agent(agent_id: UUID):
+async def get_agent(agent_id: UUID, user: UserDep):
+    """调用者名下某个 agent 的详情。别人的 id 与软删 agent 一律 404（不泄露存在性）。"""
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
-        agent = await repo.get_agent(agent_id)
-        if agent is None:
-            from app.shared.kernel.errors import NotFound
-
-            raise NotFound("agent 不存在", detail={"agent_id": agent_id})
+        agent = await GetMyAgent(repo).execute(
+            user.user.id, agent_id, include_deleted=False
+        )
         keys = await repo.list_api_keys(agent.principal_id)
     return api_ok(
         {
@@ -206,7 +223,6 @@ async def get_agent(agent_id: UUID):
             "playbook_id": agent.playbook_id,
             "additional_playbook_ids": list(agent.additional_playbook_ids),
             "memory_namespace": agent.memory_namespace,
-            "max_held_orders_per_day": agent.max_held_orders_per_day,
             "mandate": {
                 "max_position_pct": float(agent.mandate.max_position_pct),
                 "max_gross_pct": float(agent.mandate.max_gross_pct),
@@ -262,8 +278,33 @@ async def issue_pairing_code(
 
 
 @router.post("/pairing/exchange")
-async def exchange_pairing_code(body: ExchangeBody):
-    """配对码换 apikey（agent 侧首次接入用，无需登录）。"""
+async def exchange_pairing_code(request: Request, body: ExchangeBody):
+    """配对码换 apikey（agent 侧首次接入用，无需登录）。
+
+    按来源 IP 做基本限流（VULN-05）：防高速猜码/刷接口；超限 429 `auth.rate_limited`
+    + `Retry-After`。
+    """
+    ip = rate_limit_client_ip(
+        request, trust_proxy_headers=trusts_forwarded_headers(request)
+    ) or "unknown"
+    ip_token = opaque_ip(ip, secret=settings.auth_throttle_ip_secret)
+    async with session_scope() as session:
+        outcome = await SqlAuthThrottle(
+            session,
+            retention_hours=settings.auth_throttle_retention_hours,
+            cleanup_interval_seconds=settings.auth_throttle_cleanup_interval_seconds,
+            cleanup_batch_size=settings.auth_throttle_cleanup_batch_size,
+            cleanup_max_batches=settings.auth_throttle_cleanup_max_batches,
+        ).consume(
+            pairing_exchange_ip_key(ip_token),
+            policy=RateLimitPolicy(
+                limit=settings.pairing_exchange_ip_max_requests,
+                window_minutes=settings.pairing_exchange_window_minutes,
+            ),
+            now=now_utc(),
+        )
+    if not outcome.allowed:
+        raise rate_limited_error("配对码兑换过于频繁，请稍后再试", outcome.retry_after_seconds)
     async with session_scope() as session:
         plain, key, agent = await ExchangePairingCode(SqlIdentityRepository(session)).execute(
             code=body.code, name=body.name
@@ -448,7 +489,9 @@ async def agent_environment_rebuild_key(identity: AgentIdentityDep):
     async with session_scope() as session:
         rows = await contest_rows(session, agent_id=identity.agent.id)
         prompt_signature = await prompt_environment_signature(
-            session, agent_id=identity.agent.id
+            session,
+            agent_id=identity.agent.id,
+            owner_user_id=identity.agent.owner_user_id,
         )
     return api_ok(
         {
@@ -485,6 +528,7 @@ def _base_url(request: Request) -> str:
 @router.get("/install.md", response_class=PlainTextResponse, include_in_schema=False)
 async def install_doc(
     request: Request,
+    response: Response,
     cli: Annotated[
         str | None, Query(description="claude/codex/qwen/dsh/opencode；给了就直接给该引擎版本")
     ] = None,
@@ -494,6 +538,7 @@ async def install_doc(
     默认返回总入口（你是谁 + 客户端表 + 各客户端专属文档地址）；带 `?cli=` 时直接给
     该引擎的完整版本，兼容老链接。
     """
+    response.headers.update(host_dependent_headers())
     base = _base_url(request)
     if cli is not None and cli in ENGINES:
         return render_install_md(base, cli)  # type: ignore[arg-type]
@@ -501,10 +546,11 @@ async def install_doc(
 
 
 @router.get("/install/{engine_slug}.md", response_class=PlainTextResponse, include_in_schema=False)
-async def install_doc_for_engine(request: Request, engine_slug: str):
+async def install_doc_for_engine(request: Request, response: Response, engine_slug: str):
     """按客户端拆的接入文档：只保留该客户端的 MCP 写法，listener 的 `--cli` 钉死。"""
     from app.shared.kernel.errors import NotFound
 
+    response.headers.update(host_dependent_headers())
     engine = SLUG_TO_ENGINE.get(engine_slug)
     if engine is None:
         raise NotFound("未知客户端", detail={"engine_slug": engine_slug})
@@ -523,24 +569,28 @@ async def skill_doc():
 @router.get("/skill.zip", include_in_schema=False)
 async def skill_zip(request: Request) -> Response:
     """Agent Skill 包：解压到 `~/.claude/skills/` 即被客户端当成技能加载。"""
+    blob, _manifest = await skill_package_cache.get(_base_url(request), build_skill_package)
     return Response(
-        content=build_skill_zip(_base_url(request)),
+        content=blob,
         media_type="application/zip",
         headers={
             "content-disposition": 'attachment; filename="ashare-arena-skill.zip"',
+            **host_dependent_headers(),
         },
     )
 
 
 @router.get("/skill/manifest", include_in_schema=False)
-async def skill_manifest(request: Request) -> dict:
+async def skill_manifest(request: Request, response: Response) -> dict:
     """技能包清单：`{version, built_at, files:{路径:sha256}, zip_sha256, size}`。
 
     **无鉴权**：包本身（`/skill.zip`）就是公开安装物，清单里只有哈希与版本，没有任何
     凭据；给它加 key 反而挡住「还没配对就想先看看版本」的场景。listener 下载 zip 后拿
     `zip_sha256` 校验字节、拿 `files` 逐文件校验解压结果。
     """
-    return build_skill_manifest(_base_url(request))
+    response.headers.update(host_dependent_headers())
+    _blob, manifest = await skill_package_cache.get(_base_url(request), build_skill_package)
+    return manifest
 
 
 OwnerKeyDep = Annotated[str, Depends(require_owner)]

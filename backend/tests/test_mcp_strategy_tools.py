@@ -116,3 +116,37 @@ async def test_tool_gap_carries_hint(captured: dict[str, Any], monkeypatch: pyte
     assert result["fact"] is None
     assert result["gap"].startswith("[strategy.role.name_conflict]")
     assert "下一步" in result["gap"]
+
+
+async def test_role_create_passes_brief(captured: dict[str, Any]) -> None:
+    """角色长文本档案必须能通过 MCP 直写：agent 侧不能再退回 REST 手搓。"""
+    brief = {
+        "persona": "前置猎手：等涨停打开后的第一次回封，人狠话不多",
+        "buy_logic": "封板量比 >2 且开板幅度 <3% 时接回封",
+        "sell_logic": "次日高开 >5% 走一半，跌破前收走完",
+        "risk_discipline": "连亏三笔当天停手，不碰 ST",
+        "notes": "只做主线题材",
+    }
+    await mcp_server.role_create(
+        name="特朗普前置猎手", mandate={"max_position_pct": 0.3}, brief=brief
+    )
+    assert captured["json"] == {
+        "name": "特朗普前置猎手",
+        "mandate": {"max_position_pct": 0.3},
+        "brief": brief,
+    }
+
+
+async def test_role_update_passes_brief_and_can_clear(captured: dict[str, Any]) -> None:
+    brief = {"persona": "只改人设，其它不动"}
+    await mcp_server.role_update("我的角色", brief=brief)
+    assert captured["json"] == {"brief": brief}
+
+    await mcp_server.role_update("我的角色", brief={})
+    assert captured["json"] == {"brief": {}}
+
+
+async def test_role_create_omits_brief_when_none(captured: dict[str, Any]) -> None:
+    """省略 brief 时不能塞 null：REST 的 create 会把 None 当"不写"，但少传更干净。"""
+    await mcp_server.role_create(name="不写档案", mandate={})
+    assert "brief" not in captured["json"]

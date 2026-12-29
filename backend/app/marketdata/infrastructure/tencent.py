@@ -8,16 +8,26 @@ from __future__ import annotations
 
 import logging
 import time as _time
-from collections.abc import Callable
-from datetime import date, datetime, time
+from collections.abc import Callable, Sequence
+from dataclasses import replace
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
 import httpx
 
-from app.marketdata.domain.models import Depth, DepthLevel, Kline, Quote
+from app.marketdata.domain import index_catalog
+from app.marketdata.domain.models import DailyBar, Depth, DepthLevel, IndexQuote, Kline, Quote
+from app.marketdata.domain.quote_stream import (
+    GAP_UPSTREAM_FAILED,
+    STREAM_DEFAULT_TIMEOUT_SECONDS,
+    QuoteStreamBatch,
+    StreamGap,
+)
+from app.marketdata.infrastructure.circuit import SourceCoolingDown
+from app.marketdata.infrastructure.ratelimit import UpstreamRateLimited
 from app.shared.infra.cache import TTLCache
 from app.shared.infra.raw_store import RawStore
-from app.shared.kernel.errors import DataUnavailable, InvalidArgument
+from app.shared.kernel.errors import DataUnavailable, InvalidArgument, SourceNotApplicable
 from app.shared.kernel.time import CN_TZ, combine_cn, now_utc
 from app.shared.kernel.trading_rules import normalize_code
 
@@ -65,6 +75,15 @@ def _dec(value: str) -> Decimal | None:
         return None
 
 
+class TencentFetchError(DataUnavailable):
+    """腾讯批量流请求的显式失败（超时/限流/熔断/HTTP 状态/断连），带类别与状态码。"""
+
+    def __init__(self, message: str, *, kind: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.status = status
+
+
 class TencentAdapter:
     """五档盘口实现（`DepthPort`）。"""
 
@@ -75,12 +94,16 @@ class TencentAdapter:
         raw_store: RawStore | None = None,
         cache: TTLCache | None = None,
         timeout: float = 6.0,
+        stream_timeout: float = STREAM_DEFAULT_TIMEOUT_SECONDS,
+        stream_raw_enabled: bool = False,
         clock: Callable[[], float] = _time.monotonic,
     ) -> None:
         self._client = client
         self._raw = raw_store
         self._cache = cache if cache is not None else TTLCache()
         self._timeout = timeout
+        self._stream_timeout = stream_timeout
+        self._stream_raw_enabled = stream_raw_enabled
         self._clock = clock
         # 日线主备 host 的粘滞状态（0 = 主）
         self._kline_host = 0
@@ -131,6 +154,133 @@ class TencentAdapter:
             result[depth.code] = depth
         return result
 
+    async def get_quote_stream(self, codes: list[str]) -> QuoteStreamBatch:
+        """3 秒行情流（M1）：一次 `qt.gtimg.cn` 批量请求同时解析 tick 与买卖五档。
+
+        - 单请求最多 50 只，超出自动分块；同一响应只解析一次，tick/五档口径不分叉；
+        - 单块超时/限流/熔断/非 200/断连作为 `upstream_failed` gap 记下并继续其他块，
+          不抛给调用方（整批失败时返回空 batch + gaps，由用例层落进帧）；
+        - 个股畸形行记 gap 跳过，不影响同批其他代码；缺字段不补 0；
+        - 默认不把每拍完整响应当 raw 追加落盘（3s 拍 × 每日约 4700 拍 ≈ 70–180MB/日），
+          仅当显式 `stream_raw_enabled=true` 时才写 `raw_store`，不影响快照的 raw 行为。
+        """
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for raw in codes:
+            try:
+                code = normalize_code(raw)
+            except InvalidArgument:
+                continue
+            if code not in seen:
+                seen.add(code)
+                normalized.append(code)
+        if not normalized:
+            return QuoteStreamBatch()
+        quotes: dict[str, Quote] = {}
+        depths: dict[str, Depth] = {}
+        gaps: list[StreamGap] = []
+        for start in range(0, len(normalized), 50):
+            chunk = normalized[start : start + 50]
+            try:
+                batch = await self._fetch_quote_stream_chunk(chunk)
+            except TencentFetchError as exc:
+                detail = f"chunk:{start + 1}..{start + len(chunk)}:{exc.kind}"
+                if exc.status is not None:
+                    detail = f"{detail}:{exc.status}"
+                gaps.append(StreamGap(None, GAP_UPSTREAM_FAILED, detail))
+                logger.warning("腾讯行情流分块失败 %s: %s", detail, exc)
+                continue
+            quotes.update(batch.quotes)
+            depths.update(batch.depths)
+            gaps.extend(batch.gaps)
+        return QuoteStreamBatch(quotes=quotes, depths=depths, gaps=tuple(gaps))
+
+    async def _fetch_quote_stream_chunk(self, codes: list[str]) -> QuoteStreamBatch:
+        symbols = ",".join(tencent_symbol(c) for c in codes)
+        text = await self._fetch_stream_text(symbols)
+        if self._stream_raw_enabled:
+            await self._save_raw(symbols, text)
+        return self._parse_stream_text(text)
+
+    async def _fetch_stream_text(self, symbols: str) -> str:
+        """批量流行情取文：2s 超时 + 显式失败分类（不吞 429/非 200/超时）。"""
+        url = f"{TENCENT_BASE}{symbols}"
+        try:
+            resp = await self._client.get(
+                url,
+                headers={"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"},
+                timeout=self._stream_timeout,
+            )
+        except UpstreamRateLimited as exc:
+            raise TencentFetchError(
+                f"腾讯行情流被限速: {symbols}", kind="rate_limited"
+            ) from exc
+        except SourceCoolingDown as exc:
+            raise TencentFetchError(
+                f"腾讯行情流熔断冷却中: {symbols}", kind="cooling_down"
+            ) from exc
+        except httpx.TimeoutException as exc:
+            raise TencentFetchError(f"腾讯行情流请求超时: {symbols}", kind="timeout") from exc
+        except httpx.HTTPError as exc:
+            raise TencentFetchError(
+                f"腾讯行情流请求失败: {symbols}（{exc}）", kind="network"
+            ) from exc
+        status = resp.status_code
+        if status == 429:
+            raise TencentFetchError(
+                f"腾讯行情流限流 HTTP 429: {symbols}", kind="http_429", status=status
+            )
+        if status != 200:
+            raise TencentFetchError(
+                f"腾讯行情流 HTTP {status}: {symbols}", kind="http_status", status=status
+            )
+        return resp.content.decode("gbk", errors="replace")
+
+    def _parse_stream_text(self, text: str) -> QuoteStreamBatch:
+        """同一响应解析 tick + 五档；按代码各自保留上游 `as_of`（parts[30]）。"""
+        ingested = now_utc()
+        quotes: dict[str, Quote] = {}
+        depths: dict[str, Depth] = {}
+        gaps: list[StreamGap] = []
+        for line in text.split(";"):
+            if '="' not in line:
+                continue
+            body = line.split('="', 1)[1].rstrip('";\r\n')
+            parts = body.split("~")
+            code: str | None = None
+            if len(parts) > 2:
+                try:
+                    code = normalize_code(parts[2])
+                except InvalidArgument:
+                    code = None
+            if code is None:
+                gaps.append(StreamGap(None, GAP_UPSTREAM_FAILED, "malformed_line"))
+                continue
+            ts = self._parse_ts(parts[30]) if len(parts) > 30 else None
+            if ts is None:
+                gaps.append(StreamGap(code, GAP_UPSTREAM_FAILED, "malformed_ts"))
+                continue
+            quote: Quote | None
+            try:
+                quote = self.parse_quote(f'v_{code}="{body}"', ingested_at=ingested)
+            except (DataUnavailable, InvalidArgument):
+                quote = None
+            if quote is not None:
+                if quote.as_of != ts:
+                    quote = replace(quote, as_of=ts)
+                quotes[code] = quote
+            depth: Depth | None
+            try:
+                depth = self.parse_depth(f'v_{code}="{body}"', code=code)
+            except (DataUnavailable, InvalidArgument):
+                depth = None
+            if depth is not None:
+                depth = replace(depth, ts=ts, ingested_at=ingested)
+                depths[code] = depth
+            if quote is None and depth is None:
+                gaps.append(StreamGap(code, GAP_UPSTREAM_FAILED, "malformed_quote_and_depth"))
+        return QuoteStreamBatch(quotes=quotes, depths=depths, gaps=tuple(gaps))
+
     async def _fetch_text(self, symbols: str, *, what: str) -> str:
         """腾讯行情接口共用的取文逻辑（GBK 解码）。"""
         try:
@@ -151,7 +301,7 @@ class TencentAdapter:
         key = index.strip().lower()
         symbol = INDEX_SYMBOLS.get(key)
         if symbol is None:
-            raise DataUnavailable(f"腾讯不支持的指数 {index}，仅支持 {sorted(INDEX_SYMBOLS)}")
+            raise SourceNotApplicable(f"腾讯不支持的指数 {index}，仅支持 {sorted(INDEX_SYMBOLS)}")
         if period != "1d":
             raise DataUnavailable(f"腾讯兜底只提供日线，收到 period={period}")
         rows = await self._fetch_kline_rows(symbol, end=None, count=min(count, 640))
@@ -162,7 +312,7 @@ class TencentAdapter:
         key = index.strip().lower()
         symbol = INDEX_SYMBOLS.get(key)
         if symbol is None:
-            raise DataUnavailable(f"腾讯不支持的指数 {index}，仅支持 {sorted(INDEX_SYMBOLS)}")
+            raise SourceNotApplicable(f"腾讯不支持的指数 {index}，仅支持 {sorted(INDEX_SYMBOLS)}")
         seen: dict[str, list] = {}
         end: str | None = None
         for _ in range(40):
@@ -197,6 +347,41 @@ class TencentAdapter:
             self.parse_kline_row(row, code=normalize_code(code), ingested_at=ingested)
             for row in rows
         ][-count:]
+
+    async def get_daily_kline(
+        self, code: str, beg: date, end: date
+    ) -> Sequence[DailyBar]:
+        """个股日线区间回补（`DailyKlinePort`）：**不复权原价**，无成交额。
+
+        腾讯单页最多约 640 根，按 `end` 向前翻页直到覆盖 `beg`（封顶 40 页）；
+        `fq=""` 显式取不复权，主列口径与 `kline_daily` 一致。上游不返回成交额，
+        `amount` 一律 `None`（缺数据不当 0，见设计稿 D5）。
+        """
+        if beg > end:
+            raise InvalidArgument("beg 不能晚于 end")
+        symbol = tencent_symbol(code)
+        # 上游 `end` 的边界口径（含/不含当日）未在文档中约定：统一多要一天再按
+        # [beg, end] 过滤，避免漏掉 end 当天，也避免多写的行落库。
+        cursor = (end + timedelta(days=1)).isoformat()
+        seen: dict[str, list] = {}
+        for _ in range(40):
+            rows = await self._fetch_kline_rows(symbol, end=cursor, count=640, fq="")
+            new = [row for row in rows if row[0] not in seen]
+            if not new:
+                break
+            for row in new:
+                seen[row[0]] = row
+            earliest = min(date.fromisoformat(str(row[0])) for row in rows)
+            if earliest <= beg or len(rows) < 640:
+                break
+            cursor = earliest.isoformat()
+        ingested = now_utc()
+        result = [
+            self.parse_daily_bar(seen[day], code=normalize_code(code), ingested_at=ingested)
+            for day in sorted(seen)
+            if beg <= date.fromisoformat(day) <= end
+        ]
+        return result
 
     async def _fetch_kline_rows(
         self, symbol: str, *, end: str | None, count: int, fq: str = ""
@@ -271,6 +456,27 @@ class TencentAdapter:
             source="tencent",
         )
 
+    @staticmethod
+    def parse_daily_bar(row: list, *, code: str, ingested_at: datetime) -> DailyBar:
+        """腾讯一行 → `DailyBar`：不复权原价，成交额固定 `None`。"""
+        if len(row) < 6:
+            raise DataUnavailable(f"腾讯日线字段不足: {row!r}")
+        trade_date = date.fromisoformat(str(row[0]))
+        return DailyBar(
+            code=code,
+            trade_date=trade_date,
+            open=_dec(str(row[1])) or Decimal(0),
+            close=_dec(str(row[2])) or Decimal(0),
+            high=_dec(str(row[3])) or Decimal(0),
+            low=_dec(str(row[4])) or Decimal(0),
+            volume=int(_dec(str(row[5])) or 0) * 100,
+            amount=None,  # 腾讯日线不返回成交额：缺数据不当 0
+            change_pct=None,  # 上游不给涨跌幅，不从相邻收盘价反推（D5）
+            as_of=combine_cn(trade_date, time(15, 0)),
+            ingested_at=ingested_at,
+            source="tencent",
+        )
+
     async def index_quotes(self) -> list[dict]:
         """指数使用带市场前缀的专用符号，避免 000001 被当作深市个股。"""
         text = await self._fetch_text(",".join(INDEX_SYMBOLS.values()), what="指数快照")
@@ -289,6 +495,62 @@ class TencentAdapter:
                              "change_pct": float(pct / 100) if pct is not None else None,
                              "as_of": ts.isoformat(), "source": "tencent"})
         return rows
+
+    async def get_index_quotes(self, secids: list[str]) -> dict[str, IndexQuote]:
+        """按东财 secid 取指数实时报价（`INDEX_QUOTE` 能力，routed 模式用）。
+
+        腾讯只覆盖 `INDEX_SYMBOLS` 里的 6 个指数；其余 secid 抛
+        `SourceNotApplicable` 而不是失败，路由会跳过且不冷却这个源。
+        成交额/昨收等字段腾讯快照不提供，按「拿不到」返回 None，不填 0。
+        """
+        wanted = [s.strip() for s in secids if s and s.strip()]
+        if not wanted:
+            return {}
+        supported: dict[str, str] = {}
+        for secid in dict.fromkeys(wanted):
+            defn = index_catalog.find_index(secid)
+            if defn is not None and defn.key in INDEX_SYMBOLS:
+                supported[defn.key] = secid
+        if not supported:
+            raise SourceNotApplicable(
+                f"腾讯不支持这些指数：{wanted}，仅支持 {sorted(INDEX_SYMBOLS)}"
+            )
+        rows = {row["key"]: row for row in await self.index_quotes()}
+        ingested = now_utc()
+        result: dict[str, IndexQuote] = {}
+        for key, secid in supported.items():
+            row = rows.get(key)
+            if row is None:
+                continue
+            result[secid] = IndexQuote(
+                secid=secid,
+                code=key,
+                name=row["name"],
+                price=Decimal(str(row["price"])),
+                change_pct=(
+                    Decimal(str(row["change_pct"]))
+                    if row.get("change_pct") is not None
+                    else None
+                ),
+                prev_close=None,
+                high=None,
+                low=None,
+                amount=None,
+                as_of=datetime.fromisoformat(row["as_of"]),
+                ingested_at=ingested,
+                source="tencent",
+            )
+        if not result:
+            raise DataUnavailable("腾讯指数快照返回空")
+        return result
+
+    async def fetch_index_quotes(self, secids: list[str]) -> dict[str, IndexQuote]:
+        """直取上游、不读本适配器缓存：语义同 `get_index_quotes`。
+
+        给 `infrastructure/index_quotes.py` 的进程级缓存用（10s TTL 只由那一层
+        拥有）；腾讯这条链路本来就不做本地缓存，所以直接委托。
+        """
+        return await self.get_index_quotes(secids)
 
     async def get_quote(self, code: str) -> Quote:
         """单只实时行情（东财不可用时的兜底源）。"""
@@ -395,17 +657,39 @@ class TencentAdapter:
         if len(parts) < 35:
             raise DataUnavailable(f"腾讯盘口字段不足（{len(parts)}）: {code}")
 
+        # 价与量必须同时 > 0：买卖一量 0 视为该侧为空（M0 观测到 0.6% 的 688 单边空），
+        # 不把 0 价/0 量当成有效档位，也不补零；某侧首档缺失后该侧截断（保持连续档位）。
+        # 量单位：腾讯五档原始单位是「手」，所有代码（含 688）统一 ×100 换算成股
+        #（2026-12-24 与新浪对拍：sh688002 ask1=29 手 ↔ 2905 股，sh688012 bid1=24 手 ↔ 2414 股）。
         bids: list[DepthLevel] = []
         asks: list[DepthLevel] = []
+        bids_done = False
+        asks_done = False
         for i in range(5):
-            bid_price = _dec(parts[9 + i * 2])
-            bid_qty = _dec(parts[10 + i * 2])
-            if bid_price is not None and bid_qty is not None:
-                bids.append(DepthLevel(price=bid_price, qty=int(bid_qty) * 100))
-            ask_price = _dec(parts[19 + i * 2])
-            ask_qty = _dec(parts[20 + i * 2])
-            if ask_price is not None and ask_qty is not None:
-                asks.append(DepthLevel(price=ask_price, qty=int(ask_qty) * 100))
+            if not bids_done:
+                bid_price = _dec(parts[9 + i * 2])
+                bid_qty = _dec(parts[10 + i * 2])
+                if (
+                    bid_price is not None
+                    and bid_qty is not None
+                    and bid_price > 0
+                    and bid_qty > 0
+                ):
+                    bids.append(DepthLevel(price=bid_price, qty=int(bid_qty) * 100))
+                else:
+                    bids_done = True
+            if not asks_done:
+                ask_price = _dec(parts[19 + i * 2])
+                ask_qty = _dec(parts[20 + i * 2])
+                if (
+                    ask_price is not None
+                    and ask_qty is not None
+                    and ask_price > 0
+                    and ask_qty > 0
+                ):
+                    asks.append(DepthLevel(price=ask_price, qty=int(ask_qty) * 100))
+                else:
+                    asks_done = True
         if not bids and not asks:
             raise DataUnavailable(f"腾讯盘口五档为空: {code}")
 

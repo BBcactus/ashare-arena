@@ -1,7 +1,7 @@
 import { PageHeader } from "@/components/layout/page-header";
 import { useEffect, useMemo, useState } from "react";
 import { Menu, PartyPopper, PlugZap } from "lucide-react";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 
 import { CreateAgentDialog } from "@/components/agent-create-dialog";
 import { AgentConnectDialog } from "@/components/agents/agent-connect-dialog";
@@ -24,7 +24,6 @@ import {
 } from "@/components/ui/card";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { TooltipProvider } from "@/components/ui/tooltip";
 import { useMediaQuery } from "@/lib/use-media-query";
 import { useAgentActivity } from "@/lib/agent-queries";
 import {
@@ -228,9 +227,8 @@ export function ChatPage() {
   );
 
   return (
-    <TooltipProvider delayDuration={200}>
-      <ChatDisplayProvider>
-        <div className="flex h-[calc(100dvh-8.5rem-env(safe-area-inset-bottom))] min-h-0 flex-col gap-2 min-[900px]:h-[calc(100dvh-5.5rem)]">
+    <ChatDisplayProvider>
+        <div className="flex h-[var(--app-content-h)] min-h-0 flex-col gap-2">
           <div className="shrink-0"><PageHeader title="对话" /></div>
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border bg-background">
           <ListenerAlertBanner alerts={listenerAlerts} />
@@ -344,7 +342,6 @@ export function ChatPage() {
           </div>
         </div>
       </ChatDisplayProvider>
-    </TooltipProvider>
   );
 }
 

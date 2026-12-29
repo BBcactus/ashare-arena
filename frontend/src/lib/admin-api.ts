@@ -6,13 +6,55 @@ import {
   type ContextSessionListParams,
 } from "@/lib/context-audit";
 import { promptListSearch, type AdminPromptListParams } from "@/lib/prompt-audit";
+import type { AccountRules } from "@/lib/account-types";
+import type { CommitmentListFact } from "@/lib/commitment-api";
+import type { TradeRulesPayload } from "@/lib/trade-rule-format";
+import type { DisciplinesPayload } from "@/lib/disciplines";
 import type {
   Contest,
   ContestDuration,
   ContestEligibility,
   ContestStatus,
 } from "@/lib/competition-types";
-import type { PaginationMeta } from "@/lib/types";
+import type { AgentMemoryGraph, MemoryStatus } from "@/lib/memory-graph";
+import type {
+  AgentOutputDetail,
+  AgentOutputsFact,
+  OutputKind,
+} from "@/lib/agent-types";
+import type { SessionPolicyResult } from "@/lib/agent-types";
+import type { AgentTaskItem } from "@/lib/user-queries";
+import type {
+  OrderItem,
+  PaginationMeta,
+  PositionItem,
+  TradeItem,
+  TriggerItem,
+} from "@/lib/types";
+import type { AgentCapabilityUpgrade, AgentMemoryFileDetail, AgentSessionDigests } from "@/lib/user-auth";
+import type {
+  JournalDetailFact,
+  JournalListFact,
+  JournalStatsFact,
+} from "@/lib/journal-types";
+import type {
+  TrialBudgetDetailFact,
+  TrialBudgetListFact,
+  TrialBudgetListParams,
+} from "@/lib/trial-budget-types";
+import type {
+  AccountSwitchListFact,
+  PauseFact,
+  ReplayGateFact,
+  RetireFact,
+  RuleStatsFact,
+  ShadowFact,
+  SignalDetailFact,
+  SignalListFact,
+  StrategyHealthFact,
+  StrategyRuleDetailFact,
+  StrategyRuleListFact,
+} from "@/lib/strategy-rule-types";
 
 export class AdminApiError extends Error {
   status: number;
@@ -181,6 +223,8 @@ export interface AdminAccount {
   bound_agent_ids: AgentId[];
   contest_id: number | null;
   owner_agent_id: AgentId | null;
+  /** 账户硬约束（板块 / 仓位 / 打法 / 禁买），后端列表已返回。 */
+  rules: AccountRules;
 }
 
 export interface AdminPrincipalOption {
@@ -215,6 +259,41 @@ export function renameAdminAccount(accountId: AccountId, name: string) {
   return adminRequest<AdminAccount>("PATCH", `/admin/accounts/${accountId}`, {
     name,
   });
+}
+
+/** 账户硬约束的补丁：只传要改的字段，`[]` 是显式清空。 */
+export interface AdminAccountRulesInput {
+  max_position_pct?: number;
+  max_gross_pct?: number;
+  max_daily_loss_pct?: number;
+  max_trades_per_day?: number;
+  allowed_boards?: string[];
+  allowed_playbooks?: string[];
+  forbidden?: string[];
+}
+
+export function updateAdminAccountRules(
+  accountId: AccountId,
+  input: AdminAccountRulesInput
+) {
+  return adminRequest<AdminAccount>(
+    "PATCH",
+    `/admin/accounts/${accountId}/rules`,
+    input
+  );
+}
+
+/** agent 自设交易规则（后台只读）：后台解释「为什么被 agent 自己的纪律拒了」。 */
+export function listAdminAgentRules(agentId: AgentId) {
+  return adminRequest<TradeRulesPayload>("GET", `/admin/agents/${agentId}/rules`);
+}
+
+/** 纪律与习惯诊断（后台只读）：作用域、出处、引用规则与最近复核结果。 */
+export function listAdminAgentDisciplines(agentId: AgentId) {
+  return adminRequest<DisciplinesPayload>(
+    "GET",
+    `/admin/agents/${agentId}/disciplines`,
+  );
 }
 
 export function archiveAdminAccount(accountId: AccountId) {
@@ -265,6 +344,118 @@ export function deleteAdminAccount(accountId: AccountId) {
   );
 }
 
+/* ---------------- 账户交易明细（只读，/admin/accounts/{id}/*） ---------------- */
+
+/** 读接口的统一四段外壳；`fact.items` 是列表，其余是账户回显。 */
+export interface AdminTradeFact<T> {
+  fact: {
+    items: T[];
+    count: number;
+    account_id: AccountId;
+    account_name: string;
+    source?: string;
+    contest_id?: number | null;
+  };
+  gap: string | null;
+  evidence: string | null;
+  as_of: string | null;
+}
+
+export interface AdminLedgerEntry {
+  id: number;
+  trade_date: string;
+  type: string;
+  delta_cash: string;
+  delta_qty: number;
+  balance_after: string;
+  ref_id: number | null;
+  note: string;
+}
+
+export function listAdminAccountPositions(accountId: AccountId) {
+  return adminRequest<AdminTradeFact<PositionItem>>(
+    "GET",
+    `/admin/accounts/${accountId}/positions`
+  );
+}
+
+export function listAdminAccountOrders(
+  accountId: AccountId,
+  options: { status?: string[]; limit?: number } = {}
+) {
+  const params = new URLSearchParams();
+  for (const status of options.status ?? []) params.append("status", status);
+  params.set("limit", String(options.limit ?? 100));
+  return adminRequest<AdminTradeFact<OrderItem>>(
+    "GET",
+    `/admin/accounts/${accountId}/orders?${params.toString()}`
+  );
+}
+
+/** 任一账户的条件单/保护单（只读；撤销走 agent 通道，后台不做代撤）。 */
+export function listAdminAccountTriggers(
+  accountId: AccountId,
+  options: { status?: string[]; limit?: number } = {}
+) {
+  const params = new URLSearchParams();
+  for (const status of options.status ?? []) params.append("status", status);
+  params.set("limit", String(options.limit ?? 100));
+  return adminRequest<AdminTradeFact<TriggerItem>>(
+    "GET",
+    `/admin/accounts/${accountId}/triggers?${params.toString()}`
+  );
+}
+
+export function listAdminAccountTrades(accountId: AccountId, limit = 100) {
+  return adminRequest<AdminTradeFact<TradeItem>>(
+    "GET",
+    `/admin/accounts/${accountId}/trades?limit=${limit}`
+  );
+}
+
+export function listAdminAccountLedger(accountId: AccountId, limit = 100) {
+  return adminRequest<{
+    entries: AdminLedgerEntry[];
+    account_id: AccountId;
+    account_name: string;
+  }>("GET", `/admin/accounts/${accountId}/ledger?limit=${limit}`);
+}
+
+/* ---------------- 用户本金池（/admin/capital） ---------------- */
+
+export interface AdminCapitalRow {
+  principal_id: PrincipalId;
+  display_name: string;
+  total_capital: number;
+  available_capital: number;
+  allocated_capital: number;
+  active_accounts: number;
+}
+
+export function listAdminCapital(q = "") {
+  const query = q ? `?q=${encodeURIComponent(q)}` : "";
+  return adminRequest<{ items: AdminCapitalRow[]; count: number }>(
+    "GET",
+    `/admin/capital${query}`
+  );
+}
+
+export function grantAdminCapital(input: {
+  principal_id: PrincipalId;
+  amount: number;
+  note: string;
+}) {
+  return adminRequest<{
+    principal_id: PrincipalId;
+    total_capital: number;
+    available_capital: number;
+    transfer_id: number;
+  }>("POST", `/admin/capital/${input.principal_id}/grant`, {
+    amount: input.amount,
+    note: input.note,
+  });
+}
+
 /* ---------------- 用户管理（/admin/users） ---------------- */
 
 /** 平台用户（注册/登录者），与后台管理员 `AdminUser` 不是一回事。 */
@@ -305,13 +496,23 @@ export function createPlatformUser(input: {
   );
 }
 
-/** 不传 password 时后端生成临时口令，明文只在这次响应里出现。 */
-export function resetPlatformUserPassword(userId: UserId, password?: string) {
+/** 不传 password 时后端生成临时口令，明文只在这次响应里出现。
+ * `revokeAgentCredentials` 默认 true：该用户名下所有 apikey 与未兑换配对码一并失效；
+ * 传 false 只让用户登录会话失效，agent 凭据继续可用。 */
+export function resetPlatformUserPassword(
+  userId: UserId,
+  password?: string,
+  revokeAgentCredentials = true
+) {
   return adminRequest<{
     user: PlatformUser;
     password: string;
     generated: boolean;
-  }>("POST", `/admin/users/${userId}/password`, { password: password || null });
+    agent_credentials_revoked: boolean;
+  }>("POST", `/admin/users/${userId}/password`, {
+    password: password || null,
+    revoke_agent_credentials: revokeAgentCredentials,
+  });
 }
 
 export function updatePlatformUser(
@@ -319,6 +520,11 @@ export function updatePlatformUser(
   input: { display_name?: string; status?: string }
 ) {
   return adminRequest<PlatformUser>("PATCH", `/admin/users/${userId}`, input);
+}
+
+/** 解除用户因连续登录失败触发的临时锁定（清账号维度登录节流，来源 IP 维度自然到期）。 */
+export function unlockPlatformUser(userId: UserId) {
+  return adminRequest<PlatformUser>("POST", `/admin/users/${userId}/unlock`);
 }
 
 /** 真删：连同名下 agent / 空账户 / 会话一起清掉，confirm 必须回传用户名。 */
@@ -470,6 +676,13 @@ export interface AdminAgentContestRef {
   status: string;
 }
 
+/** listener 心跳上报的本机 `tools/` 自建工具（只读清单，不含内容、不执行）。 */
+export interface AdminLocalToolInfo {
+  name: string;
+  size: number;
+  updated_at: string | null;
+}
+
 export interface AdminAgentRow {
   id: AgentId;
   agent_id: AgentId;
@@ -486,6 +699,13 @@ export interface AdminAgentRow {
   liveness: string;
   /** 最近一次 listener 心跳；为空时该 agent 没有 listener 通道记录。 */
   listener_last_seen_at?: string | null;
+  /** item 621：listener 自报的本机只读状态（未上报 → 空/ null）。 */
+  memory_conflicts?: string[];
+  local_tools?: AdminLocalToolInfo[];
+  local_state_reported_at?: string | null;
+  /** 近 1 小时检测到多个 listener 同时认领该 agent（只提示，不做互斥）。 */
+  listener_conflict_at?: string | null;
+  listener_conflict_peers?: string[];
   auto_level: string;
   autoexec_enabled: boolean;
   engine: string | null;
@@ -500,7 +720,22 @@ export interface AdminAgentRow {
   created_at: string | null;
 }
 
+export interface AdminAgentPermissionMode {
+  supported: boolean;
+  provider: string;
+  options: { value: string; label: string; description: string; risk: string }[];
+  default_mode?: string | null;
+  status?: "supported" | "partial" | "unsupported" | "default" | "configured";
+  reason: string;
+  value: string | null;
+  configured: boolean;
+  source?: "agent" | "default" | "unsupported";
+  enforced_by: string;
+  enforcement?: string;
+}
+
 export interface AdminAgentDetail extends AdminAgentRow {
+  permission_mode?: AdminAgentPermissionMode;
   memory_namespace: string;
   mandate: AdminAgentMandate;
   wake_policy: {
@@ -519,6 +754,10 @@ export interface AdminAgentDetail extends AdminAgentRow {
 }
 
 export interface AdminAgentRun {
+  /**
+   * 资讯批逐项回执聚合：acted/noop/blocked/partial 与 expired；
+   * 未确认成员在唤醒仍在重试时是 pending，唤醒终态后是 unconfirmed。
+   */
   batch_outcomes?: Record<string, number> | null;
   id: number;
   session_id: string;
@@ -542,8 +781,20 @@ export interface AdminAgentRun {
   token_billed: number;
   /** 口径来源标记：claude-result / codex-turn / cutoff:* / unmeasured。 */
   usage_source: string;
+  /** ACP 实报的上下文窗口快照；null = 未提供（显示「未提供」，绝不补 0）。 */
+  context_used?: number | null;
+  context_size?: number | null;
+  context_source?: string | null;
+  context_updated_at?: string | null;
   /** 群聊唤醒所属房间；私聊与平台事件为 null。 */
   room_id: number | null;
+  /** 静默期未读普通事件补看账：附带的事件 id 与结算时刻（成功收尾才标记已读）。 */
+  quiet_backlog?: {
+    event_ids?: number[];
+    claimed_at?: string;
+    settled_at?: string;
+    marked_count?: number;
+  } | null;
   started_at: string | null;
   ended_at: string | null;
 }
@@ -686,12 +937,28 @@ export function getAdminAgent(agentId: AgentId) {
   return adminRequest<AdminAgentDetail>("GET", `/admin/agents/${agentId}`);
 }
 
+/** 承诺与履约证据：和用户端同一份 domain verdict，后台只读。 */
+export function listAdminAgentCommitments(agentId: AgentId, limit = 50) {
+  return adminRequest<CommitmentListFact>(
+    "GET",
+    `/admin/agents/${agentId}/commitments?limit=${limit}`
+  );
+}
+
 export function listAdminAgentRuns(agentId: AgentId, page = 1, pageSize = 20) {
   return adminRequest<{
     items: AdminAgentRun[];
     count: number;
     pagination: PaginationMeta;
   }>("GET", `/admin/agents/${agentId}/runs?page=${page}&page_size=${pageSize}`);
+}
+
+export function getAdminAgentCapabilityUpgrades(agentId: AgentId) {
+  return adminRequest<{
+    agent_id: AgentId;
+    items: AgentCapabilityUpgrade[];
+    count: number;
+  }>("GET", `/admin/agents/${agentId}/capability-upgrades`);
 }
 
 export function getAdminAgentCost(agentId: AgentId, days = 7) {
@@ -712,12 +979,159 @@ export function getAdminAgentMemory(agentId: AgentId) {
   return adminRequest<AdminAgentMemory>("GET", `/admin/agents/${agentId}/memory`);
 }
 
+/**
+ * 记忆图谱（只读聚合）：`memory/**\/*.md` 的 frontmatter 与正文 `[[link]]` 由服务端
+ * 解析成节点 + 互引边 + 标签聚合，前端不再重复解析 markdown。
+ */
+export function getAdminAgentMemoryGraph(agentId: AgentId, status?: MemoryStatus) {
+  const query = status ? `?status=${encodeURIComponent(status)}` : "";
+  return adminRequest<AgentMemoryGraph>(
+    "GET",
+    `/admin/agents/${agentId}/memory/graph${query}`,
+  );
+}
+
+/** 单个记忆主题的正文：详情 tab 的渲染源，正文可能很大，不随图谱一次返回。 */
+export function getAdminAgentMemoryFile(agentId: AgentId, path: string) {
+  return adminRequest<AgentMemoryFileDetail>(
+    "GET",
+    `/admin/agents/${agentId}/memory/file?path=${encodeURIComponent(path)}`,
+  );
+}
+
+/** 会话摘要任务健康：只回水位/状态/计数，**不含摘要正文与私聊消息**。 */
+export function getAdminAgentSessionDigests(agentId: AgentId, line?: string | null) {
+  const query = line ? `?line=${encodeURIComponent(line)}` : "";
+  return adminRequest<AgentSessionDigests>(
+    "GET",
+    `/admin/agents/${agentId}/memory/digests${query}`,
+  );
+}
+
+/** 手动重试一条会话线：清退避与租约，下一轮 worker 捡起来，不直接生成。 */
+export function retryAdminAgentSessionDigest(agentId: AgentId, line: string) {
+  return adminRequest<{ line: string; retried: boolean }>(
+    "POST",
+    `/admin/agents/${agentId}/memory/digests/retry`,
+    { line },
+  );
+}
+
 export function listAdminAgentAudit(agentId: AgentId, page = 1, pageSize = 20) {
   return adminRequest<{
     items: AdminAuditRow[];
     count: number;
     pagination: PaginationMeta;
   }>("GET", `/admin/agents/${agentId}/audit?page=${page}&page_size=${pageSize}`);
+}
+
+/**
+ * 自主活动（agent 自己写下的东西）——记忆 / 计划 / 复盘 / 联网检索 / 协作 / 配置申请。
+ *
+ * 时间线由后端合并**两个已有信号源**（`audit_log` 的 agent 写操作 + 节律事件），
+ * 前端不做二次归类：分类口径、摘要文案、禁用开关全在
+ * `backend/app/agent/application/autonomy.py`，改口径只改一处。
+ */
+export type AdminAutonomyCategory =
+  | "memory"
+  | "plan"
+  | "rule"
+  | "review"
+  | "web"
+  | "task"
+  | "config";
+
+export interface AdminAutonomyItem {
+  /** `audit:<id>` / `event:<id>`——两个源的 id 会撞，必须带前缀。 */
+  id: string;
+  source: "audit" | "event";
+  at: string | null;
+  category: AdminAutonomyCategory | "";
+  action: string;
+  action_label: string;
+  summary: string;
+  result: string;
+  trace_id: string;
+  detail: Record<string, unknown>;
+}
+
+/** 一个禁用开关。`enabled` 是**当前真正生效**的值（角色能力 + 覆盖合并后的）。 */
+export interface AdminAutonomySwitch {
+  key: "web_access" | "strategy_write";
+  label: string;
+  scope: string;
+  description: string;
+  /** 这个开关管住哪些分类——记忆/计划/协作共用一个能力位，要能看出来。 */
+  categories: AdminAutonomyCategory[];
+  enabled: boolean;
+}
+
+export interface AdminAutonomyPage {
+  agent_id: AgentId;
+  items: AdminAutonomyItem[];
+  category: string | null;
+  /** **全量**分类计数（不是本页）；筛选器角标用它。 */
+  counts: Record<AdminAutonomyCategory, number>;
+  categories: AdminAutonomyCategoryRow[];
+  switches: AdminAutonomySwitch[];
+  /** 这条时间线覆盖不到的自主活动——「没有」和「没记」要能分清。 */
+  gaps: string[];
+  pagination: PaginationMeta;
+}
+
+export interface AdminAutonomyCategoryRow {
+  value: AdminAutonomyCategory;
+  label: string;
+  /** 这一类的禁用口径（怎么关、关不掉哪一半）。 */
+  note: string;
+  /** 管住它的开关；`null` = 没有可禁用项。 */
+  switch_key: AdminAutonomySwitch["key"] | null;
+  count: number;
+}
+
+export function getAdminAgentAutonomy(
+  agentId: AgentId,
+  params: { category?: string | null; page?: number; pageSize?: number } = {}
+) {
+  const search = new URLSearchParams();
+  if (params.category) search.set("category", params.category);
+  search.set("page", String(params.page ?? 1));
+  search.set("page_size", String(params.pageSize ?? 20));
+  return adminRequest<AdminAutonomyPage>(
+    "GET",
+    `/admin/agents/${agentId}/autonomy?${search.toString()}`
+  );
+}
+
+export interface AdminAutonomySwitchResult {
+  agent_id: AgentId;
+  key: AdminAutonomySwitch["key"];
+  enabled: boolean;
+  capabilities_override: string[] | null;
+  changed?: boolean;
+  allow_web?: boolean;
+}
+
+/** 禁用 / 恢复一类自主活动（复用 `agent.allow_web` 与 `strategy.write`）。 */
+export function setAdminAgentAutonomySwitch(
+  agentId: AgentId,
+  key: AdminAutonomySwitch["key"],
+  enabled: boolean
+) {
+  return adminRequest<AdminAutonomySwitchResult>(
+    "PATCH",
+    `/admin/agents/${agentId}/autonomy/switch`,
+    { key, enabled }
+  );
+}
+
+/** 管理端开关逐 agent 出网（与 owner 端同一条配置 `agent.allow_web`）。 */
+export function setAdminAgentWebAccess(agentId: AgentId, allowWeb: boolean) {
+  return adminRequest<{ agent_id: AgentId; allow_web: boolean }>(
+    "PUT",
+    `/admin/agents/${agentId}/web-access`,
+    { allow_web: allowWeb }
+  );
 }
 
 /**
@@ -813,11 +1227,15 @@ export function revokeAdminAgentApiKey(agentId: AgentId, keyId: number) {
 
 /* ---------------- Agent 能力可见性（工具 / 订阅） ---------------- */
 
-/** 工具项：`capability` 是这条工具要求的闸门（如 `strategy.config`），不是当前权限。 */
+/**
+ * 工具项（工具全放开 · S5）：只有名称与说明。
+ *
+ * 后端 `tool_item` 仍回 `capability` 空串（兼容旧前端），但「工具 → 能力 → 可见性」
+ * 这层映射已下线，本类型不再接它——所有工具都可见，别在前端重建分栏。
+ */
 export interface AdminAgentTool {
   name: string;
   description: string;
-  capability: string;
 }
 
 export interface AdminAgentTools {
@@ -829,19 +1247,12 @@ export interface AdminAgentTools {
   capabilities: string[];
   capabilities_source: "agent" | "role";
   capabilities_override: string[] | null;
-  strategy_config_enabled: boolean;
-  counts: {
-    registered: number;
-    visible: number;
-    locked: number;
-    hidden: number;
-  };
-  /** MCP `tools/list` 会返回的。 */
-  visible: AdminAgentTool[];
-  /** 只差 `strategy.config`，开通即进 visible——工具页开关作用在这一栏。 */
-  locked: AdminAgentTool[];
-  /** 其它不可见（下单工具对非交易角色、策略工具缺 capability），页面上只做计数/折叠展示。 */
-  hidden: AdminAgentTool[];
+  counts: { registered: number };
+  /** 全部已注册工具（`tools/list` 会返回的全量）。 */
+  tools: AdminAgentTool[];
+  /** item 621：listener 心跳上报的本机自建工具清单（只读，来自本机 `tools/`）。 */
+  local_tools?: AdminLocalToolInfo[];
+  local_tools_reported_at?: string | null;
 }
 
 export function getAdminAgentTools(agentId: AgentId) {
@@ -1265,6 +1676,8 @@ export interface AdminDatasourceItem {
   /** `daily` / `interval` / `on_demand`。 */
   schedule: string;
   schedule_label: string;
+  /** 每周成功一次即可（本周未成功时按交易日补跑）。 */
+  weekly: boolean;
   at: string | null;
   job_names: string[];
   /** 配置表里的覆盖值，未覆盖为 null。 */
@@ -1374,6 +1787,104 @@ export function probeAdminDatasource(id: string) {
   );
 }
 
+/* ---------------- 数据源路由（切换源 / 自动转移） ---------------- */
+
+export type AdminRoutingMode = "legacy" | "routed";
+
+export interface AdminRoutingInfo {
+  mode: AdminRoutingMode;
+  stored_mode: AdminRoutingMode | null;
+  router_ready: boolean;
+  capabilities: string[];
+  modes: AdminRoutingMode[];
+  note: string;
+}
+
+export interface AdminSourceCapabilityView {
+  capability: string;
+  enabled: boolean;
+  priority: number;
+  equivalence: string;
+  limitations: string[];
+  min_rows: number | null;
+  allow_empty: boolean;
+}
+
+export interface AdminSourceHealthRow {
+  capability: string;
+  status: string;
+  consecutive_failures: number;
+  consecutive_successes: number;
+  latency_ms_ewma: number | null;
+  last_ok_at: string | null;
+  last_error_at: string | null;
+  last_error_kind: string | null;
+  cooldown_until: string | null;
+  switches_24h: number;
+}
+
+export interface AdminSourceItem {
+  name: string;
+  label: string;
+  enabled: boolean;
+  priority: number;
+  capabilities: AdminSourceCapabilityView[];
+  health: AdminSourceHealthRow[] | null;
+  health_note: string;
+}
+
+export interface AdminSourceRoute {
+  capability: string;
+  sources: string[];
+  enabled_sources: string[];
+}
+
+export interface AdminSourceList {
+  items: AdminSourceItem[];
+  routes: AdminSourceRoute[];
+  as_of: string;
+  health_baseline: string;
+}
+
+export function getAdminRouting() {
+  return adminRequest<AdminRoutingInfo>("GET", "/admin/datasources/routing");
+}
+
+export function setAdminRouting(mode: AdminRoutingMode, reason?: string) {
+  return adminRequest<{ mode: AdminRoutingMode; capabilities: string[]; as_of: string }>(
+    "PUT",
+    "/admin/datasources/routing",
+    { mode, ...(reason ? { reason } : {}) }
+  );
+}
+
+export function listAdminSources() {
+  return adminRequest<AdminSourceList>("GET", "/admin/datasources/sources");
+}
+
+export function updateAdminSource(
+  source: string,
+  input: { enabled?: boolean; notes?: string | null }
+) {
+  return adminRequest<AdminSourceItem>(
+    "PATCH",
+    `/admin/datasources/sources/${encodeURIComponent(source)}`,
+    input
+  );
+}
+
+export function updateAdminSourceCapability(
+  source: string,
+  capability: string,
+  input: { enabled?: boolean; priority?: number }
+) {
+  return adminRequest<AdminSourceCapabilityView>(
+    "PATCH",
+    `/admin/datasources/sources/${encodeURIComponent(source)}/capabilities/${encodeURIComponent(capability)}`,
+    input
+  );
+}
+
 export function runAdminDatasource(id: string) {
   return adminRequest<AdminDatasourceRunResult>(
     "POST",
@@ -1383,10 +1894,11 @@ export function runAdminDatasource(id: string) {
 
 /* ---------------- 事件管理（/admin/events，admin-console.md §3.6） ---------------- */
 
-/** 投递三档：pending=queued/claimed/running、delivered=done/coalesced、failed=dead。 */
+/** 投递分布：pending=queued/claimed/running、delivered=done/coalesced（已收尾）、skipped=认领时被预算拦下、failed=dead。 */
 export interface AdminEventDelivery {
   pending: number;
   delivered: number;
+  skipped: number;
   failed: number;
   /** 被人工丢弃的死信（dead → discarded），不计入 failed。 */
   discarded: number;
@@ -1434,6 +1946,69 @@ export interface AdminEventDetail {
   delivery: AdminEventDelivery;
 }
 
+/** 闭环矩阵的一行：这条事件对某个 agent 的「命中 → 闸门 → 投递 → 处理」。 */
+export interface AdminEventDeliveryRow {
+  agent: {
+    id: AgentId;
+    /** 目录里查不到时为空（孤儿 policy 或 agent 已删）。 */
+    name: string | null;
+    status: string | null;
+    owner_username: string | null;
+  };
+  matched: {
+    covered: boolean;
+    /** 命中的订阅 pattern，例如 `market.*`；未命中为 null。 */
+    pattern: string | null;
+    /** P0 只有一种口径：按**当前**订阅重算，不是发布当时的历史真相。 */
+    source: "current_policy";
+  };
+  gate: {
+    reason: string | null;
+    detail: Record<string, unknown> | null;
+  };
+  delivery: {
+    /** 唤醒项被合并掉后仍可能有账本行，此时按账本的 `wake_id` 展示。 */
+    wake_id: number | null;
+    /** 唤醒状态词汇（`done` / `dead` / `skipped` …），账本行已换算成同一套。 */
+    status: string;
+    queued_at: string | null;
+    claimed_at: string | null;
+    attempts: number;
+    /** `subscription` = 有唤醒项（执行真相）；`ledger` = 只剩投递账本行。 */
+    via: "subscription" | "ledger";
+    /** 仅 `via="ledger"`：账本原值（`delivered` / `acked` …）。 */
+    ledger_status?: string;
+    /** 仅 `via="ledger"`：agent 回执时刻。 */
+    acknowledged_at?: string | null;
+  } | null;
+  run: {
+    run_id: number;
+    state: string;
+    outcome: string | null;
+    started_at: string;
+    ended_at: string | null;
+    duration_ms: number | null;
+    token_used: number;
+    /** 这一轮时间窗内落库的 note / plan / agenda（近似归属）。 */
+    outputs: { kind: string; id: string; title: string; at: string }[];
+  } | null;
+  /** 事件级回执，仅资讯批成员有（`news_batch_event`）。 */
+  receipt: { outcome: string; summary: string } | null;
+}
+
+export interface AdminEventDeliveryDetail {
+  event: AdminEventRow;
+  rows: AdminEventDeliveryRow[];
+  summary: {
+    candidates: number;
+    delivered: number;
+    skipped: number;
+    failed: number;
+    /** 当前订阅命中、却既没有唤醒项也没有闸门记录的历史缺口。 */
+    no_wake: number;
+  };
+}
+
 export interface AdminEventPage {
   total: number;
   items: AdminEventRow[];
@@ -1474,6 +2049,14 @@ export function listAdminEvents(query: AdminEventQuery = {}) {
 
 export function getAdminEvent(id: number) {
   return adminRequest<AdminEventDetail>("GET", `/admin/events/${id}`);
+}
+
+/** 事件闭环矩阵：这条事件投给了谁、谁被叫醒、醒来干了啥、为什么没投。 */
+export function getAdminEventDelivery(id: number, limit = 50) {
+  return adminRequest<AdminEventDeliveryDetail>(
+    "GET",
+    `/admin/events/${id}/delivery?limit=${limit}`
+  );
 }
 
 export interface AdminReplayResult {
@@ -1664,6 +2247,10 @@ export interface AdminTask {
   enabled: boolean;
   running: boolean;
   next_run: string | null;
+  /** 周更任务：启动恢复完成前为 false（attempts/next_run 不可信）；非周更任务为 null。 */
+  weekly_history_ready?: boolean | null;
+  /** false = 不跟 A 股交易日历（外盘）；next_run 已按它算好，不要再按 A 股日历推。 */
+  trading_day_only?: boolean;
   last: AdminTaskLastRun | null;
 }
 
@@ -1925,7 +2512,7 @@ export interface StrategyPlaybookUpdateInput {
 }
 
 /** strategy 路由同样走 `{fact,gap,evidence,as_of}` 四段（缺数据是 gap 不是错误）。 */
-interface StrategyEnvelope<T> {
+export interface StrategyEnvelope<T> {
   fact: T | null;
   gap: string | null;
   evidence: string | null;
@@ -1997,6 +2584,217 @@ export function updateAdminPlaybook(
     "PUT",
     `/strategy/playbooks/${encodeURIComponent(key)}`,
     input
+  );
+}
+
+/* ---------------- 交易日志（只读，docs/trade-journal.md） ---------------- */
+
+export interface AdminJournalListParams {
+  agent_id?: string;
+  decision?: string;
+  code?: string;
+  playbook_key?: string;
+  setup?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export function listAdminJournals(params?: AdminJournalListParams) {
+  const search = new URLSearchParams();
+  if (params?.agent_id) search.set("agent_id", params.agent_id);
+  if (params?.decision) search.set("decision", params.decision);
+  if (params?.code) search.set("code", params.code);
+  if (params?.playbook_key) search.set("playbook_key", params.playbook_key);
+  if (params?.setup) search.set("setup", params.setup);
+  if (params?.limit != null) search.set("limit", String(params.limit));
+  if (params?.offset != null) search.set("offset", String(params.offset));
+  const query = search.toString();
+  return adminRequest<StrategyEnvelope<JournalListFact>>(
+    "GET",
+    `/strategy/journal${query ? `?${query}` : ""}`
+  );
+}
+
+export function getAdminJournal(journalId: number) {
+  return adminRequest<StrategyEnvelope<JournalDetailFact>>(
+    "GET",
+    `/strategy/journal/${journalId}`
+  );
+}
+
+export function getAdminJournalStats(params?: {
+  by?: string;
+  min_sample?: number;
+  agent_id?: string;
+  code?: string;
+  playbook_key?: string;
+}) {
+  const search = new URLSearchParams();
+  if (params?.by) search.set("by", params.by);
+  if (params?.min_sample != null) {
+    search.set("min_sample", String(params.min_sample));
+  }
+  if (params?.agent_id) search.set("agent_id", params.agent_id);
+  if (params?.code) search.set("code", params.code);
+  if (params?.playbook_key) search.set("playbook_key", params.playbook_key);
+  const query = search.toString();
+  return adminRequest<StrategyEnvelope<JournalStatsFact>>(
+    "GET",
+    `/strategy/journal/stats${query ? `?${query}` : ""}`
+  );
+}
+
+/* ---------------- 策略试验预算（只读，docs/trial-budget.md） ---------------- */
+
+export function listAdminTrialBudgets(params?: TrialBudgetListParams) {
+  const search = new URLSearchParams();
+  if (params?.account_id) search.set("account_id", params.account_id);
+  if (params?.agent_id) search.set("agent_id", params.agent_id);
+  if (params?.playbook_key) search.set("playbook_key", params.playbook_key);
+  if (params?.status) search.set("status", params.status);
+  if (params?.limit != null) search.set("limit", String(params.limit));
+  if (params?.offset != null) search.set("offset", String(params.offset));
+  const query = search.toString();
+  return adminRequest<StrategyEnvelope<TrialBudgetListFact>>(
+    "GET",
+    `/strategy/trial-budgets${query ? `?${query}` : ""}`
+  );
+}
+
+export function getAdminTrialBudget(budgetId: number) {
+  return adminRequest<StrategyEnvelope<TrialBudgetDetailFact>>(
+    "GET",
+    `/strategy/trial-budgets/${budgetId}`
+  );
+}
+
+/* ---------------- 声明式盘中策略规则（S4 只读 + 紧急操作，REST #1–#20） ---------------- */
+
+function queryString(params: Record<string, string | number | undefined>): string {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== "") search.set(key, String(value));
+  }
+  const query = search.toString();
+  return query ? `?${query}` : "";
+}
+
+export function listAdminStrategyRules(params?: {
+  account_id?: string;
+  status?: string;
+  limit?: number;
+  offset?: number;
+}) {
+  return adminRequest<StrategyEnvelope<StrategyRuleListFact>>(
+    "GET",
+    `/strategy/rules${queryString({ ...params })}`
+  );
+}
+
+export function getAdminStrategyRule(ruleId: number) {
+  return adminRequest<StrategyEnvelope<StrategyRuleDetailFact>>(
+    "GET",
+    `/strategy/rules/${ruleId}`
+  );
+}
+
+export function getAdminStrategyHealth() {
+  return adminRequest<StrategyEnvelope<StrategyHealthFact>>(
+    "GET",
+    "/strategy/strategy-health"
+  );
+}
+
+export function listAdminStrategyAccountSwitches() {
+  return adminRequest<StrategyEnvelope<AccountSwitchListFact>>(
+    "GET",
+    "/strategy/account-switches"
+  );
+}
+
+export function setAdminStrategyAccountSwitch(
+  accountId: string,
+  input: { enabled: boolean; reason?: string }
+) {
+  return adminRequest<
+    StrategyEnvelope<{ account_switch: unknown; changed: boolean; cancelled_orders?: unknown }>
+  >("PUT", `/strategy/account-switches/${accountId}`, input);
+}
+
+export function pauseAdminStrategyRule(
+  ruleId: number,
+  version: number,
+  input: { cancel_open_buys?: boolean; reason?: string }
+) {
+  return adminRequest<StrategyEnvelope<PauseFact>>(
+    "POST",
+    `/strategy/rules/${ruleId}/versions/${version}/pause`,
+    input
+  );
+}
+
+export function retireAdminStrategyRule(
+  ruleId: number,
+  input: { version?: number; confirm: boolean; reason?: string }
+) {
+  return adminRequest<StrategyEnvelope<RetireFact>>(
+    "POST",
+    `/strategy/rules/${ruleId}/retire`,
+    input
+  );
+}
+
+export function getAdminStrategyRuleGate(ruleId: number, version: number) {
+  return adminRequest<StrategyEnvelope<ReplayGateFact>>(
+    "GET",
+    `/strategy/rules/${ruleId}/versions/${version}/replay-gate`
+  );
+}
+
+export function getAdminStrategyRuleShadow(ruleId: number, version: number) {
+  return adminRequest<StrategyEnvelope<ShadowFact>>(
+    "GET",
+    `/strategy/rules/${ruleId}/versions/${version}/shadow`
+  );
+}
+
+export function listAdminStrategyRuleSignals(
+  ruleId: number,
+  version: number,
+  params?: {
+    status?: string;
+    mode?: string;
+    code?: string;
+    trade_date?: string;
+    limit?: number;
+    offset?: number;
+  }
+) {
+  return adminRequest<StrategyEnvelope<SignalListFact>>(
+    "GET",
+    `/strategy/rules/${ruleId}/versions/${version}/signals${queryString({ ...params })}`
+  );
+}
+
+export function getAdminStrategyRuleSignal(
+  ruleId: number,
+  version: number,
+  signalId: number
+) {
+  return adminRequest<StrategyEnvelope<SignalDetailFact>>(
+    "GET",
+    `/strategy/rules/${ruleId}/versions/${version}/signals/${signalId}`
+  );
+}
+
+export function getAdminStrategyRuleStats(
+  ruleId: number,
+  version: number,
+  params?: { start_date?: string; end_date?: string }
+) {
+  return adminRequest<StrategyEnvelope<RuleStatsFact>>(
+    "GET",
+    `/strategy/rules/${ruleId}/versions/${version}/stats${queryString({ ...params })}`
   );
 }
 
@@ -2159,6 +2957,8 @@ export interface AdminRepairSpec {
 
 export interface AdminDataHealthTable {
   table: string;
+  /** 表的中文说明（来自后端 `TABLE_LABELS`，与 docs/data-model.md 对齐）。 */
+  label: string | null;
   date_column: string;
   /** 该表总行数（不是最新一天的行数）。 */
   rows: number;
@@ -2471,6 +3271,16 @@ export function getAdminPromptDiff(left: number, right: number) {
  * `total` / `delta` 是**最新一轮**的上下文总量与本会话增量，不是求和；`samples` 是
  * 有多少轮报了 token。任何一项为 `null` 都表示没上报，页面显示 `—` 而不是 0。
  */
+/** 实测 Token 分项；input 不含缓存，未上报显示空值。 */
+export interface ContextTokenUsage {
+  input?: number | null;
+  output?: number | null;
+  cache_read?: number | null;
+  cache_write?: number | null;
+  measured?: boolean | null;
+  measured_runs?: number;
+}
+
 export interface AdminContextTokenSummary {
   total: number | null;
   delta: number | null;
@@ -2499,11 +3309,18 @@ export interface AdminContextSessionItem {
   last_at: string | null;
   duration_seconds: number | null;
   tokens: AdminContextTokenSummary;
+  usage?: ContextTokenUsage;
   /** 唤醒来源 → 轮数（键是原始 `origin`）。 */
   origins: Record<string, number>;
   load_failed: number;
   /** 最近一次「新会话」的判定原文；本会话全是续用时为 `null`。 */
   last_verdict: string | null;
+  /** 最近一轮实际会话动作：`new` / `resumed`；旧记录未上报为 `null`。 */
+  last_session_action?: "new" | "resumed" | null;
+  /** 最近一轮传输层握手声明的恢复能力；未上报为 `null`（未知）。 */
+  resume_supported?: boolean | null;
+  /** 最近一轮实际恢复方式；未知为空串/`null`。 */
+  resume_method?: string | null;
 }
 
 export interface AdminContextSessionPage {
@@ -2546,12 +3363,24 @@ export interface AdminContextTurn {
   unused_full: number;
   verdict: string | null;
   total_tokens: number | null;
+  usage?: ContextTokenUsage | null;
   load_failed: boolean;
+  /** 本轮软配置指纹（brief/style/订阅等变一次换一个版本，不触发重建）。 */
+  config_version?: string;
+  /** 本轮续用/重建判定：reason 非空 = 换会话原因；rotate_reason = 轮换原因。 */
+  session_decision?: { reason?: string; rotate_reason?: string; reuse_hit?: boolean };
+  /** 本轮实际会话动作（new/resumed）；未上报为 `null`。 */
+  session_action?: "new" | "resumed" | null;
+  /** 本轮传输层握手声明的恢复能力与方式；未上报为 `null`/空串。 */
+  resume_supported?: boolean | null;
+  resume_method?: string | null;
   tool_calls: number | null;
 }
 
 export interface AdminContextSessionDetail {
   session: AdminContextSessionItem;
+  /** 有效会话策略与最近一次换会话原因（listener 上报，不含私聊正文）。 */
+  session_policy?: SessionPolicyResult | null;
   turns: AdminContextTurn[];
   turns_total: number;
 }
@@ -2647,7 +3476,7 @@ export interface AdminContextRunInfo {
   access: string | null;
   started_at: string | null;
   ended_at: string | null;
-  tokens: Record<string, number | string | null>;
+  tokens: ContextTokenUsage & Record<string, number | string | boolean | null>;
 }
 
 export interface AdminContextRunContext {
@@ -2755,4 +3584,577 @@ export function listAdminRunEvents(
     "GET",
     `/admin/runs/${runId}/events${query ? `?${query}` : ""}`
   );
+}
+
+export function getAdminContextSection(runId: number, promptId: number, sectionIndex: number) {
+  return adminRequest<AdminContextSection>("GET", `/admin/runs/${runId}/prompts/${promptId}/sections/${sectionIndex}`);
+}
+
+/* ---------------- 渠道连接（/admin/channels，见 docs/design/channel-config-surface.md §9 S1） ---------------- */
+
+export type ChannelAppSource = "env" | "database" | "none";
+export type ChannelAppState = "unconfigured" | "configured" | "enabled";
+
+export interface ChannelCredentialField {
+  name: string;
+  label: string;
+  secret: boolean;
+  required: boolean;
+  present: boolean;
+}
+
+/**
+ * 一个 provider 的应用状态。**没有明文凭据**：`app_id` 已掩码，`secret_hint`
+ * 只是末 4 位；`has_*` 是后端按 credential_fields 生成的布尔位。
+ */
+export interface AdminChannelApp {
+  provider: string;
+  label: string;
+  app_id: string | null;
+  secret_hint: string | null;
+  source: ChannelAppSource;
+  state: ChannelAppState;
+  enabled: boolean;
+  configured: boolean;
+  missing: string[];
+  callback_path: string;
+  callback_url: string;
+  /** true = 当前 base URL 是内网地址，填到 IM 后台回调永远不来。 */
+  callback_url_is_internal: boolean;
+  capabilities: string[];
+  credential_fields: ChannelCredentialField[];
+  [presenceKey: `has_${string}`]: boolean;
+}
+
+export interface AdminChannelAppList {
+  items: AdminChannelApp[];
+  count: number;
+  callback_base: string;
+  callback_base_is_internal: boolean;
+}
+
+/**
+ * `PUT /admin/channels/apps/{provider}` 的写体（设计 §4.2）。只传要改的字段：
+ * 非密文字段缺省=保留、空串=清空；密文字段缺省或空串=保留旧密文，清空走 `clear_secrets`。
+ */
+export interface AdminChannelAppWriteBody {
+  app_id?: string;
+  corp_id?: string;
+  agent_id?: string;
+  app_secret?: string;
+  secret?: string;
+  verification_token?: string;
+  encrypt_key?: string;
+  encoding_aes_key?: string;
+  token?: string;
+  enabled?: boolean;
+  callback_override?: string;
+  clear_secrets?: string[];
+}
+
+/** `POST /admin/channels/apps/{provider}/test` 的结果：只换 token，不写库。 */
+export interface AdminChannelAppTestResult {
+  provider: string;
+  ok: boolean;
+  error_code: string | null;
+  message: string;
+  latency_ms: number | null;
+}
+
+export interface AdminChannelBinding {
+  id: number;
+  provider: string;
+  owner_user_id: string;
+  owner_username: string | null;
+  external_type: string;
+  external_id: string;
+  external_name: string | null;
+  target_kind: string;
+  target_id: string;
+  direction: string;
+  reply_mode: string;
+  notify: boolean;
+  enabled: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface AdminChannelIdentity {
+  id: number;
+  provider: string;
+  external_user_id: string;
+  external_name: string | null;
+  user_id: string;
+  username: string | null;
+  trusted: boolean;
+  source: string;
+  created_at: string | null;
+}
+
+export interface AdminChannelBindingQuery {
+  provider?: string;
+  target_kind?: string;
+  target_id?: string;
+  user_id?: string;
+  enabled?: boolean;
+  page?: number;
+  page_size?: number;
+}
+
+export interface AdminChannelIdentityQuery {
+  provider?: string;
+  user_id?: string;
+  trusted?: boolean;
+  page?: number;
+  page_size?: number;
+}
+
+interface ChannelPage<T> {
+  items: T[];
+  pagination: { page: number; page_size: number; total: number; total_pages: number };
+  count: number;
+  truncated: boolean;
+}
+
+export interface AdminChannelStatus {
+  providers: AdminChannelApp[];
+  dispatch: {
+    consumer: string;
+    mounted: boolean;
+    interval_seconds: number;
+    batch_size: number;
+  };
+  counts: { bindings: number; identities: number };
+  last_inbound_at: string | null;
+  last_delivery_at: string | null;
+  gap: string;
+  as_of: string | null;
+}
+
+export function fetchAdminChannelApps() {
+  return adminRequest<AdminChannelAppList>("GET", "/admin/channels/apps");
+}
+
+/** 写凭据 / 启停（只传改动字段；secret 留空=保留，不回显明文）。 */
+export function updateAdminChannelApp(provider: string, body: AdminChannelAppWriteBody) {
+  return adminRequest<AdminChannelApp>("PUT", `/admin/channels/apps/${provider}`, body);
+}
+
+/** 把 .env 里的凭据一次性加密入库（幂等）；之后以库为准。 */
+export function importAdminChannelAppEnv(provider: string) {
+  return adminRequest<AdminChannelApp>("POST", `/admin/channels/apps/${provider}/import-env`);
+}
+
+/** 拿凭据去换一次 token，验证配置是否可用（不写库）。 */
+export function testAdminChannelApp(provider: string) {
+  return adminRequest<AdminChannelAppTestResult>(
+    "POST",
+    `/admin/channels/apps/${provider}/test`
+  );
+}
+
+export function fetchAdminChannelBindings(query: AdminChannelBindingQuery = {}) {
+  const search = new URLSearchParams();
+  if (query.provider) search.set("provider", query.provider);
+  if (query.target_kind) search.set("target_kind", query.target_kind);
+  if (query.target_id) search.set("target_id", query.target_id);
+  if (query.user_id) search.set("user_id", query.user_id);
+  if (query.enabled !== undefined) search.set("enabled", String(query.enabled));
+  if (query.page != null) search.set("page", String(query.page));
+  if (query.page_size != null) search.set("page_size", String(query.page_size));
+  const suffix = search.toString();
+  return adminRequest<ChannelPage<AdminChannelBinding>>(
+    "GET",
+    `/admin/channels/bindings${suffix ? `?${suffix}` : ""}`
+  );
+}
+
+export function fetchAdminChannelIdentities(query: AdminChannelIdentityQuery = {}) {
+  const search = new URLSearchParams();
+  if (query.provider) search.set("provider", query.provider);
+  if (query.user_id) search.set("user_id", query.user_id);
+  if (query.trusted !== undefined) search.set("trusted", String(query.trusted));
+  if (query.page != null) search.set("page", String(query.page));
+  if (query.page_size != null) search.set("page_size", String(query.page_size));
+  const suffix = search.toString();
+  return adminRequest<ChannelPage<AdminChannelIdentity>>(
+    "GET",
+    `/admin/channels/identities${suffix ? `?${suffix}` : ""}`
+  );
+}
+
+export function fetchAdminChannelStatus() {
+  return adminRequest<AdminChannelStatus>("GET", "/admin/channels/status");
+}
+
+/** 身份写回显（后端 S5 `identity_write_item`）：外部 id 只有掩码。 */
+export interface AdminChannelIdentityWrite {
+  id: number;
+  provider: string;
+  external_user_id_masked: string;
+  display_name: string | null;
+  trusted: boolean;
+  source: string;
+  user_id: string;
+  username: string | null;
+  created_at: string | null;
+}
+
+export function updateAdminChannelIdentity(
+  id: number,
+  patch: { trusted?: boolean; display_name?: string | null }
+) {
+  return adminRequest<{ identity: AdminChannelIdentityWrite }>(
+    "PATCH",
+    `/admin/channels/identities/${id}`,
+    patch
+  );
+}
+
+export function deleteAdminChannelIdentity(id: number) {
+  return adminRequest<{ deleted: number }>("DELETE", `/admin/channels/identities/${id}`);
+}
+
+// -- 投递账本（S6a）--------------------------------------------------------
+
+export type ChannelDeliveryStatus =
+  | "produced"
+  | "delivered"
+  | "claimed"
+  | "consumed"
+  | "acked"
+  | "skipped"
+  | "failed";
+
+/**
+ * `event_delivery` 一行。`consumer_id` 对飞书是掩码后的 open_id/chat_id，
+ * 平台内部消费者（user/room/notification）原样返回。`payload` 不下发。
+ */
+export interface AdminChannelDelivery {
+  id: number;
+  event_id: number;
+  event_type: string | null;
+  subject_type: string | null;
+  subject_id: string | null;
+  provider: string;
+  consumer_kind: string;
+  consumer_id: string;
+  mode: string;
+  status: ChannelDeliveryStatus;
+  gate: string | null;
+  outcome: string | null;
+  attempts: number;
+  max_attempts: number;
+  next_attempt_at: string | null;
+  external_ref: string | null;
+  last_error: string | null;
+  delivered_at: string | null;
+  claimed_at: string | null;
+  consumed_at: string | null;
+  acked_at: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  /** 只有 failed / skipped 可重投。 */
+  retryable: boolean;
+}
+
+export interface AdminChannelDeliveryQuery {
+  provider?: string;
+  status?: string;
+  event_id?: number;
+  page?: number;
+  page_size?: number;
+}
+
+export function fetchAdminChannelDeliveries(query: AdminChannelDeliveryQuery = {}) {
+  const search = new URLSearchParams();
+  if (query.provider) search.set("provider", query.provider);
+  if (query.status) search.set("status", query.status);
+  if (query.event_id != null) search.set("event_id", String(query.event_id));
+  if (query.page != null) search.set("page", String(query.page));
+  if (query.page_size != null) search.set("page_size", String(query.page_size));
+  const suffix = search.toString();
+  return adminRequest<ChannelPage<AdminChannelDelivery>>(
+    "GET",
+    `/admin/channels/deliveries${suffix ? `?${suffix}` : ""}`
+  );
+}
+
+/** 重投回显：只重置账本行，实际发送由 dispatcher 下一轮捡起。 */
+export interface AdminChannelDeliveryRetry {
+  id: number;
+  event_id: number;
+  provider: string;
+  status: ChannelDeliveryStatus;
+  attempts: number;
+  retryable: boolean;
+}
+
+export function retryAdminChannelDelivery(id: number) {
+  return adminRequest<AdminChannelDeliveryRetry>(
+    "POST",
+    `/admin/channels/deliveries/${id}/retry`
+  );
+}
+
+/* ---------------- agent 渠道绑定写面（/admin/agents/{id}/channels，S3） ---------------- */
+
+export type ChannelTargetType = "user" | "group";
+export type ChannelReplyMode = "mirror" | "mention_only" | "off";
+
+/**
+ * per-agent 绑定。**外部 id 只有掩码**（`ou_1…cdef`）：后端 detail/列表都不回原文，
+ * 页面不需要整段 open_id 也能确认绑的是谁。
+ */
+export interface AdminAgentChannelBinding {
+  id: number;
+  provider: string;
+  target_type: ChannelTargetType;
+  external_type: string;
+  external_id_masked: string;
+  external_name: string | null;
+  target_kind: string;
+  target_id: string;
+  direction: string;
+  reply_mode: string;
+  notify: boolean;
+  enabled: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface AdminAgentChannelProvider {
+  provider: string;
+  label: string;
+  state: ChannelAppState;
+  configured: boolean;
+  enabled: boolean;
+  source: ChannelAppSource;
+  missing: string[];
+  capabilities: string[];
+}
+
+export interface AdminAgentChannelIdentity {
+  provider: string;
+  external_user_id_masked: string;
+  display_name: string | null;
+  trusted: boolean;
+}
+
+export interface AdminAgentChannels {
+  agent_id: string;
+  bindings: AdminAgentChannelBinding[];
+  /** S4 起与 owner 面同源（只读；写入口在配对码 S5）。 */
+  identities: AdminAgentChannelIdentity[];
+  providers: AdminAgentChannelProvider[];
+  reply_modes: ChannelReplyMode[];
+  target_types: ChannelTargetType[];
+  as_of: string | null;
+}
+
+export interface AdminAgentChannelBindingInput {
+  provider: string;
+  target_type: ChannelTargetType;
+  target_id: string;
+  reply_mode: ChannelReplyMode;
+  enabled: boolean;
+  external_name?: string | null;
+}
+
+export interface AdminAgentChannelBindingPatch {
+  reply_mode?: ChannelReplyMode;
+  notify?: boolean;
+  enabled?: boolean;
+  external_name?: string | null;
+}
+
+export function fetchAdminAgentChannels(agentId: string) {
+  return adminRequest<AdminAgentChannels>("GET", `/admin/agents/${agentId}/channels`);
+}
+
+export function createAdminAgentChannelBinding(
+  agentId: string,
+  input: AdminAgentChannelBindingInput
+) {
+  return adminRequest<{ binding: AdminAgentChannelBinding; deactivated_bindings: number }>(
+    "POST",
+    `/admin/agents/${agentId}/channels/bindings`,
+    input
+  );
+}
+
+export function updateAdminAgentChannelBinding(
+  agentId: string,
+  bindingId: number,
+  patch: AdminAgentChannelBindingPatch
+) {
+  return adminRequest<{ binding: AdminAgentChannelBinding }>(
+    "PATCH",
+    `/admin/agents/${agentId}/channels/bindings/${bindingId}`,
+    patch
+  );
+}
+
+export function deleteAdminAgentChannelBinding(agentId: string, bindingId: number) {
+  return adminRequest<{ binding: AdminAgentChannelBinding }>(
+    "DELETE",
+    `/admin/agents/${agentId}/channels/bindings/${bindingId}`
+  );
+}
+
+// ------------------------------------------------------------ agent 产出 / 任务板（只读）
+//
+// 后台这两个视角是「看别人干了什么」，不做归属校验、不带写入口；数据源与用户侧
+// 同一套用例，只是换了 admin 鉴权与 `/admin` 前缀。类型直接复用领域 payload，
+// 避免 admin 再维护一份会漂移的影子接口。
+
+/** 任一 agent 的产出索引（不含正文，带 160 字摘要）。 */
+export function fetchAdminAgentOutputs(
+  agentId: string,
+  query: { kind?: OutputKind; q?: string; limit?: number } = {}
+) {
+  const search = new URLSearchParams();
+  if (query.kind) search.set("kind", query.kind);
+  if (query.q) search.set("q", query.q);
+  if (query.limit != null) search.set("limit", String(query.limit));
+  const suffix = search.toString();
+  return adminRequest<{ fact: AgentOutputsFact | null; gap: string | null }>(
+    "GET",
+    `/admin/agents/${agentId}/outputs${suffix ? `?${suffix}` : ""}`
+  );
+}
+
+/** 产出详情（带正文）。纯数字 slug 由后端按 id 取。 */
+export function fetchAdminAgentOutput(agentId: string, slug: string) {
+  return adminRequest<{ fact: AgentOutputDetail | null; gap: string | null }>(
+    "GET",
+    `/admin/agents/${agentId}/outputs/${encodeURIComponent(slug)}`
+  );
+}
+
+export interface AdminAgentTaskBoard {
+  items: AgentTaskItem[];
+  count: number;
+  total: number;
+  status: string | null;
+  pagination?: PaginationMeta;
+}
+
+/** 跨 agent 派活与回执（全平台一张板，按创建时间倒序）。 */
+export function listAdminAgentTasks(query: {
+  status?: string;
+  q?: string;
+  page?: number;
+  page_size?: number;
+} = {}) {
+  const search = new URLSearchParams();
+  if (query.status) search.set("status", query.status);
+  if (query.q) search.set("q", query.q);
+  if (query.page != null) search.set("page", String(query.page));
+  if (query.page_size != null) search.set("page_size", String(query.page_size));
+  const suffix = search.toString();
+  return adminRequest<{ fact: AdminAgentTaskBoard | null; gap: string | null }>(
+    "GET",
+    `/admin/agent-tasks${suffix ? `?${suffix}` : ""}`
+  );
+}
+
+/* ---------------- 采集缺口（/admin/datasources/gaps） ---------------- */
+
+/**
+ * 一条未解决的采集缺口（`market_data_gap` 一行）。
+ * 时间字段后端已转北京时间 ISO；`source` 为空表示所有候选源都失败。
+ */
+export interface AdminSourceGap {
+  trade_date: string;
+  data_point: string;
+  code: string;
+  source: string;
+  error_type: string;
+  attempts: number;
+  first_seen_at: string;
+  last_seen_at: string;
+}
+
+export interface AdminSourceGapReport {
+  /** 统计窗口的截止日（今天）。 */
+  trade_date: string;
+  count: number;
+  as_of: string;
+  gaps: AdminSourceGap[];
+}
+
+/** 近 7 个自然日内未解决的采集缺口；成功采集后由后端 resolve，这里自然消失。 */
+export function getAdminDatasourceGaps(dataPoint?: string) {
+  const suffix = dataPoint
+    ? `?data_point=${encodeURIComponent(dataPoint)}`
+    : "";
+  return adminRequest<AdminSourceGapReport>(
+    "GET",
+    `/admin/datasources/gaps${suffix}`
+  );
+}
+
+/* ---------------- 提示词注入（按会话，/admin/agents/{id}/prompt-sessions） ---------------- */
+
+/** 这一轮上报的快照事实；`reported=false` 表示老 listener 没上报，不是「没发提示词」。 */
+export interface AdminPromptSessionPrompt {
+  reported: boolean;
+  count: number;
+  variants: string[];
+  /** 没有快照时后端给空串（不是 null）。 */
+  used_variant: string;
+  prompt_id: number | null;
+  has_sections: boolean;
+  truncated: boolean;
+  listener_version: string;
+}
+
+/** 会话期间的 `/new` `/resume` 记录（来自审计，command 是原始命令行）。 */
+export interface AdminPromptSessionCommand {
+  action: string;
+  command: string;
+  arg: string;
+  at: string;
+}
+
+/** 一行 = 一次 CLI 唤起（run），不是一轮对话。 */
+export interface AdminPromptSessionRow {
+  run_id: number;
+  session_id: string;
+  origin: string;
+  access: string;
+  state: string;
+  outcome: string | null;
+  failure_reason: string | null;
+  started_at: string;
+  ended_at: string | null;
+  prompt: AdminPromptSessionPrompt;
+  /** 老 listener 没上报会话前缀时为 null，不猜。 */
+  reuse_hit: boolean | null;
+  new_session: boolean | null;
+  commands: AdminPromptSessionCommand[];
+}
+
+export interface AdminPromptSessionListParams {
+  page?: number;
+  page_size?: number;
+  from?: string;
+  to?: string;
+}
+
+export function listAdminPromptSessions(
+  agentId: AgentId,
+  params: AdminPromptSessionListParams = {}
+) {
+  const search = new URLSearchParams();
+  search.set("page", String(params.page ?? 1));
+  search.set("page_size", String(params.page_size ?? 20));
+  if (params.from) search.set("from", params.from);
+  if (params.to) search.set("to", params.to);
+  return adminRequest<{
+    items: AdminPromptSessionRow[];
+    listener: AdminPromptListener;
+    pagination: PaginationMeta;
+  }>("GET", `/admin/agents/${agentId}/prompt-sessions?${search.toString()}`);
 }

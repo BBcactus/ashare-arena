@@ -1,14 +1,15 @@
 import type { AgentId } from "@/lib/identity-ids";
-import { useEffect, useMemo, useState, type ChangeEvent, type KeyboardEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useState,
+  type ChangeEvent,
+  type KeyboardEvent,
+} from "react";
 
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -132,12 +133,14 @@ function BudgetFields({
             <Input
               id="budget-wakes"
               type="number"
-              min={1}
+              min={0}
               inputMode="numeric"
               className="h-8 w-24 text-right tabular-nums"
               {...field("wakes")}
             />
-            <span className="text-[11px] text-muted-foreground">次/天</span>
+            <span className="text-[11px] text-muted-foreground">
+              次/天（0 不限制）
+            </span>
           </div>
         </div>
 
@@ -149,13 +152,15 @@ function BudgetFields({
             <Input
               id="budget-tokens"
               type="number"
-              min={1}
+              min={0}
               inputMode="numeric"
               placeholder="平台默认"
               className="h-8 w-24 text-right tabular-nums"
               {...field("tokens")}
             />
-            <span className="text-[11px] text-muted-foreground">token/天</span>
+            <span className="text-[11px] text-muted-foreground">
+              token/天（0 不限制）
+            </span>
           </div>
         </div>
 

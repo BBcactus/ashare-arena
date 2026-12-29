@@ -362,6 +362,52 @@ def _render_rejected(payload: dict[str, Any]) -> tuple[str, str]:
     return title, clip(reason, SUMMARY_MAX)
 
 
+_TRIGGER_KIND_LABELS: dict[str, str] = {
+    "stop_loss": "止损",
+    "take_profit": "止盈",
+    "oco_stop": "OCO 止损",
+    "oco_profit": "OCO 止盈",
+    "conditional": "条件单",
+}
+_TRIGGER_CHILD_LABELS: dict[str, str] = {
+    "submitted": "已提交",
+    "rejected": "被拒",
+}
+
+
+def _render_triggered(payload: dict[str, Any]) -> tuple[str, str]:
+    """条件触发：`600000 条件触发（OCO 止损，卖出 1000 股）` + 触发价/子单结果。"""
+    code = _text(payload, "code")
+    side = _SIDE_LABELS.get(_text(payload, "side"), _text(payload, "side"))
+    kind = _TRIGGER_KIND_LABELS.get(_text(payload, "kind"), _text(payload, "kind"))
+    qty = _int(payload.get("qty"))
+    detail = [part for part in (kind, f"{side} {qty} 股" if side and qty else side) if part]
+    title = _head("", code, "条件触发", detail)
+
+    snapshot = payload.get("trigger_snapshot")
+    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    change = _text(snapshot, "change_pct")
+    condition = _join(
+        f"触发价 {_price(snapshot.get('price'))} 元"
+        if snapshot.get("price") is not None
+        else "",
+        f"{change}%" if change else "",
+    )
+
+    child_status = _text(payload, "child_status")
+    child_id = _text(payload, "child_order_id")
+    if child_status == "rejected":
+        rejection = payload.get("rejection")
+        rejection = rejection if isinstance(rejection, dict) else {}
+        reason = _text(rejection, "message", "code")
+        outcome = f"子单被拒 {reason}" if reason else "子单被拒"
+    elif child_id:
+        outcome = f"子单 {child_id} {_TRIGGER_CHILD_LABELS.get(child_status, child_status)}"
+    else:
+        outcome = _TRIGGER_CHILD_LABELS.get(child_status, child_status)
+    return title, clip(_join(condition, outcome), SUMMARY_MAX)
+
+
 def _render_agenda_due(payload: dict[str, Any]) -> tuple[str, str]:
     question = _text(payload, "question")
     # owner 在日历上留的事项（`from_owner` 由派发器写进 payload）：标题要说清是「人留的」，
@@ -388,6 +434,45 @@ def _render_directive(payload: dict[str, Any]) -> tuple[str, str]:
     text = _text(payload, "text", "message", "question", "directive")
     title = clip(f"人工指令 · {first_sentence(text, TITLE_MAX - 6)}" if text else "人工指令", TITLE_MAX)
     return title, clip(text, SUMMARY_MAX)
+
+
+_SCREEN_STATUS_LABELS: dict[str, str] = {
+    "pending": "待解析",
+    "parsed": "已解析",
+    "rejected": "未识别",
+    "failed": "解析失败",
+    "expired": "已超时",
+}
+
+
+def _render_screen_request(payload: dict[str, Any]) -> tuple[str, str]:
+    """选股请求：标题带用户原话，摘要写「等 agent 解析」——和聊天指令分开。"""
+    question = _text(payload, "question")
+    title = clip(
+        f"选股请求 · {first_sentence(question, TITLE_MAX - 6)}"
+        if question
+        else "选股请求",
+        TITLE_MAX,
+    )
+    return title, clip(question or "等待 agent 解析成选股条件", SUMMARY_MAX)
+
+
+def _render_screen_result(payload: dict[str, Any]) -> tuple[str, str]:
+    """选股结果：状态 + 条件数/未识别片段数，不展示 DSL 细节。"""
+    status = _text(payload, "status") or "pending"
+    label = _SCREEN_STATUS_LABELS.get(status, status)
+    conditions = payload.get("conditions")
+    unparsed = payload.get("unparsed")
+    detail: list[str] = []
+    if isinstance(conditions, list) and conditions:
+        detail.append(f"{len(conditions)} 条条件")
+    if isinstance(unparsed, list) and unparsed:
+        detail.append(f"未识别 {len(unparsed)} 段")
+    if not detail:
+        note = _text(payload, "note")
+        if note:
+            detail.append(first_sentence(note, SUMMARY_MAX // 2))
+    return clip(f"选股结果 · {label}", TITLE_MAX), clip(_join(*detail) or "—", SUMMARY_MAX)
 
 
 def _render_wake_done(payload: dict[str, Any]) -> tuple[str, str]:
@@ -417,6 +502,27 @@ def _render_switch(payload: dict[str, Any]) -> tuple[str, str]:
     state = _text(payload, "action", "state", "status")
     title = clip(f"熔断开关 · {state}" if state else "熔断开关", TITLE_MAX)
     return title, clip(_text(payload, "reason", "message"), SUMMARY_MAX)
+
+
+def _render_auction_settled(payload: dict[str, Any]) -> tuple[str, str]:
+    """竞价结算：标题带代码与开盘价；摘要带竞价量额与成交结果。"""
+    code = _text(payload, "code")
+    open_price = _text(payload, "open_price")
+    status = _text(payload, "status")
+    title = f"竞价结算 · {code}" + (f" 开盘 {open_price}" if open_price else "")
+    if status == "gap":
+        return clip(title, TITLE_MAX), "开盘价缺失，竞价单转 09:30 连续竞价"
+    volume = _text(payload, "auction_volume")
+    amount = _text(payload, "auction_amount")
+    filled = _text(payload, "filled_qty")
+    return clip(title, TITLE_MAX), clip(
+        _join(
+            f"竞价量 {volume} 股" if volume else "",
+            f"竞价额 {amount} 元" if amount else "",
+            f"成交 {filled} 股" if filled else "",
+        ),
+        SUMMARY_MAX,
+    )
 
 
 def _render_agent_lifecycle(
@@ -456,9 +562,13 @@ _RENDERERS: dict[str, Renderer] = {
     "trading.order_cancelled": lambda p: _render_order(p, "撤单成功"),
     "trading.order_expired": lambda p: _render_order(p, "收盘废单"),
     "trading.order_rejected": _render_rejected,
+    "trading.order_triggered": _render_triggered,
+    "trading.auction_settled": _render_auction_settled,
     "agent.agenda_due": _render_agenda_due,
     "agent.self_trigger": _render_self_trigger,
     "human.directive": _render_directive,
+    "human.screen_request": _render_screen_request,
+    "agent.screen_result": _render_screen_result,
     "system.kill_switch": _render_switch,
     "agent.status_changed": lambda p: _render_agent_lifecycle("agent.status_changed", p),
     "agent.unbound": lambda p: _render_agent_lifecycle("agent.unbound", p),

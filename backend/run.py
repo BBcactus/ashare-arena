@@ -30,21 +30,64 @@ from pathlib import Path
 
 from watchfiles import watch
 
+from app.core.config import Settings
+
 ROOT = Path(__file__).resolve().parent
-CMD = [
-    sys.executable,
-    "-m",
-    "uvicorn",
-    "app.main:app",
-    "--host",
-    # 0.0.0.0 = 监听所有网卡，局域网内其他设备可达 http://<本机IPv4>:8700/docs
-    "0.0.0.0",
-    "--port",
-    "8700",
-    # 优雅关闭时等在途请求的上限；SSE 长连接到点被强关，reload 才不会卡住
-    "--timeout-graceful-shutdown",
-    "3",
-]
+
+
+def uvicorn_proxy_header_args() -> list[str]:
+    """无条件关闭 uvicorn 的代理头层（评审 P2-1 + 生产硬化）。
+
+    uvicorn 默认 `proxy_headers=True`、`forwarded_allow_ips=127.0.0.1,::1`：来自
+    本机反代的 `X-Forwarded-Proto` / `X-Forwarded-For` 会直接改写
+    `scope["scheme"]` 和 `scope["client"]`。应用层现在按
+    `TRUSTED_PROXY_CIDRS` 校验 TCP 对端后才采信转发头
+    （`shared/kernel/proxy_trust.py`）；如果 uvicorn 先把 `client` 改写成
+    X-Forwarded-For，应用层就再也拿不到真实对端、CIDR 校验会失效。所以这里
+    固定 `--no-proxy-headers`，scheme/client/转发头信任只在应用层一处决定。
+    """
+    return ["--no-proxy-headers"]
+
+
+def _settings() -> Settings:
+    """读 `backend/.env` + 环境变量的配置（与 app 启动用的是同一套字段）。"""
+    env_file = ROOT / ".env"
+    return Settings(_env_file=str(env_file) if env_file.exists() else None)
+
+
+def uvicorn_args(config: Settings) -> list[str]:
+    """uvicorn 启动参数。
+
+    `HOST` / `PORT` 从配置读（默认 `0.0.0.0:8700`，本地开发行为不变）。生产**不要**跑
+    `run.py`（它带 watchfiles 热重启），用 systemd 直接起 uvicorn 并显式
+    `--host 127.0.0.1`（见 `deploy/systemd/ashare-arena.service`），监听面交给 nginx。
+    """
+    return [
+        sys.executable,
+        "-m",
+        "uvicorn",
+        "app.main:app",
+        "--host",
+        config.host,
+        "--port",
+        str(config.port),
+        # 优雅关闭时等在途请求的上限；SSE 长连接到点被强关，reload 才不会卡住
+        "--timeout-graceful-shutdown",
+        "3",
+        # 不让 uvicorn 注入默认的 `server: uvicorn` 头（安全整改 D：VULN-09）。
+        # 应用层中间件也会删响应里的 Server 头，但 uvicorn 的默认头在 ASGI 之外拼接，
+        # 只能靠启动参数去掉。
+        "--no-server-header",
+        # item 153：自定义 HTTP 协议类——读请求头超时 + Settings 驱动的并发/keep-alive
+        # 上限（见 app/core/http_protocols.py）。只在开发期热重启器里传；生产 systemd
+        # 单元同样必须带这个 `--http`（或等价 runner），否则读头超时不生效。
+        "--http",
+        "app.core.http_protocols:HeaderTimeoutProtocol",
+        *uvicorn_proxy_header_args(),
+    ]
+
+
+CMD = uvicorn_args(_settings())
 # 优雅关闭等 worker 自己退出的上限。要大于 CMD 里的 --timeout-graceful-shutdown，
 # 否则会在 uvicorn 已经开始收尾时被我们抢先硬杀。
 GRACEFUL_WAIT = 5.0

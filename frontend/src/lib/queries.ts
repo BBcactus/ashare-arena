@@ -32,6 +32,7 @@ import type {
   LhbProfilesFact,
   LhbSeatsFact,
   AuctionBoardFact,
+  AuctionProcessFact,
   PoolFact,
   SealFact,
   SectorBoardFact,
@@ -41,10 +42,14 @@ import type {
   Quote,
   RankingFact,
   RankingSort,
+  RelativeStrengthBenchmark,
+  RelativeStrengthFact,
+  RelativeStrengthRankingFact,
   SectorFlowFact,
   ToolResult,
   ZtPoolFact,
 } from "@/lib/types";
+import type { QuotesResult } from "@/lib/agent-types";
 
 /** 指数条：6 个 A 股指数（与后端 INDEX_LABELS 一致）。 */
 export const INDEX_ITEMS = [
@@ -59,19 +64,77 @@ export const INDEX_ITEMS = [
 export type IndexKey = (typeof INDEX_ITEMS)[number]["key"];
 
 /** 个股排行：3s 刷新。 */
-export function useRanking(sort: RankingSort, page = 1, pageSize = 20) {
+export function useRanking(sort: RankingSort, page = 1, pageSize = 20, direction: "asc" | "desc" = "desc") {
   const live = useMarketLive();
   return useQuery({
-    queryKey: ["market", "ranking", sort, page, pageSize],
+    queryKey: ["market", "ranking", sort, page, pageSize, direction],
     queryFn: () =>
       apiGet<ToolResult<RankingFact>>("/market/ranking", {
         sort,
+        direction,
         page,
         page_size: pageSize,
       }),
     refetchInterval: live ? 3000 : false,
     // 领涨卡与个股表用同一个 key，2s 内重挂载不再重复拉
     staleTime: live ? 2000 : 60_000,
+    placeholderData: keepPreviousData,
+  });
+}
+
+/**
+ * 单只个股相对强度：RS 由日线收盘算出，收盘后才变，盘中 60s 一轮足够。
+ * 停牌股后端用自己最后一根日线，`stale=true` 时 rank/rs_percentile 为 null。
+ */
+export function useRelativeStrength(
+  code: string | null,
+  window = 20,
+  benchmark: RelativeStrengthBenchmark = "hs300"
+) {
+  const live = useMarketLive();
+  return useQuery({
+    queryKey: ["market", "relative-strength", code, window, benchmark],
+    queryFn: () => {
+      if (!code) throw new Error("缺少股票代码");
+      return apiGet<ToolResult<RelativeStrengthFact>>(
+        `/market/relative-strength/${code}`,
+        { window, benchmark }
+      );
+    },
+    enabled: Boolean(code),
+    refetchInterval: live ? 60_000 : false,
+    staleTime: 30_000,
+    placeholderData: (previous, query) =>
+      query?.queryKey[2] === code ? previous : undefined,
+  });
+}
+
+/** 相对强度榜：全市场按 RS 排序，服务端分页。 */
+export function useRelativeStrengthRanking(
+  window = 20,
+  benchmark: RelativeStrengthBenchmark = "hs300",
+  direction: "asc" | "desc" = "desc",
+  page = 1,
+  pageSize = 50
+) {
+  const live = useMarketLive();
+  return useQuery({
+    queryKey: [
+      "market",
+      "relative-strength-ranking",
+      window,
+      benchmark,
+      direction,
+      page,
+      pageSize,
+    ],
+    queryFn: () =>
+      apiGet<ToolResult<RelativeStrengthRankingFact>>(
+        "/market/relative-strength-ranking",
+        { window, benchmark, direction, page, page_size: pageSize }
+      ),
+    refetchInterval: live ? 60_000 : false,
+    staleTime: 30_000,
     placeholderData: keepPreviousData,
   });
 }
@@ -117,15 +180,17 @@ export function useIndexKline(index: IndexKey) {
   });
 }
 
-/** 指数日线历史（详情页）：60s 刷新，默认近一年。 */
-export function useIndexHistory(index: IndexKey, count = 250) {
+/** 指数日线历史（详情页）：按窗口加载，60s 刷新。 */
+export function useIndexHistory(index: IndexKey, count = 250, fullHistory = false) {
   const live = useMarketLive();
   return useQuery({
-    queryKey: ["market", "index", index, "history", count],
+    queryKey: ["market", "index", index, "history", count, fullHistory],
+    placeholderData: (previous, query) => query?.queryKey[2] === index ? previous : undefined,
     queryFn: () =>
       apiGet<ToolResult<IndexKlineFact>>(`/market/index/${index}/kline`, {
         period: "1d",
         count,
+        full_history: fullHistory || undefined,
       }),
     refetchInterval: live ? 60000 : false,
   });
@@ -214,6 +279,26 @@ export function useAuctionBoard(
       }),
     refetchInterval: live ? 30000 : false,
     staleTime: 15_000,
+  });
+}
+
+/**
+ * 单票竞价过程帧（09:15–09:25）：盘中 15s 刷新，盘后/历史日只取一次。
+ * `tradeDate` 省略 = 最新交易日；`code` 为空时不发请求。
+ */
+export function useAuctionProcess(code: string | null, tradeDate?: string | null) {
+  const live = useMarketLive();
+  return useQuery({
+    queryKey: ["market", "auction-process", code ?? "", tradeDate ?? "latest"],
+    queryFn: () =>
+      apiGet<ToolResult<AuctionProcessFact>>("/market/auction/process", {
+        code: code ?? "",
+        trade_date: tradeDate || undefined,
+        limit: 200,
+      }),
+    enabled: Boolean(code),
+    refetchInterval: live ? 15000 : false,
+    staleTime: live ? 10_000 : 60_000,
   });
 }
 
@@ -407,20 +492,25 @@ export function useDepth(code: string | null) {
 export function useStockKline(
   code: string | null,
   period: "1d" | "1w" | "1m" = "1d",
-  count = 120
+  count = 120,
+  fullHistory = false,
 ) {
+  const live = useMarketLive();
   return useQuery({
-    queryKey: ["market", "kline", code, period, "qfq"],
+    queryKey: ["market", "kline", code, period, "qfq", count, fullHistory],
     queryFn: () => {
       if (!code) throw new Error("缺少股票代码");
       return apiGet<ToolResult<KlineFact>>(`/market/kline/${code}`, {
         period,
         count,
+        full_history: fullHistory || undefined,
         adjust: "qfq",
       });
     },
+    placeholderData: (previous, query) => query?.queryKey[2] === code && query?.queryKey[3] === period ? previous : undefined,
     enabled: Boolean(code),
-    refetchInterval: false,
+    refetchInterval: live ? 30_000 : false,
+    staleTime: 30_000,
   });
 }
 
@@ -435,7 +525,7 @@ export function useStockMinute(code: string | null, tradeDate?: string | null) {
     queryFn: () => {
       if (!code) throw new Error("缺少股票代码");
       return apiGet<ToolResult<MinuteFact>>(`/market/minute/${code}`, {
-        date: tradeDate ?? undefined,
+        trade_date: tradeDate ?? undefined,
       });
     },
     enabled: Boolean(code),
@@ -522,6 +612,20 @@ export function useSectorPool(kind = "industry", limit = 6) {
 }
 
 /** 板块详情：概况 + 近 N 日占比曲线 + 资金曲线 + 成分股。 */
+/** 成分股批量行情（最多 50 只，交易时段 5s）。详情打开才拉，盘后直接读库里的日线字段。 */
+export function useSectorMemberQuotes(codes: string[]) {
+  const live = useMarketLive();
+  const batch = codes.slice(0, 50);
+  return useQuery({
+    queryKey: ["market", "sector-member-quotes", batch.join(",")],
+    queryFn: () =>
+      apiGet<QuotesResult>("/market/quotes", { codes: batch.join(",") }),
+    enabled: live && batch.length > 0,
+    refetchInterval: 5000,
+    staleTime: 3000,
+  });
+}
+
 export function useSectorProfile(code: string | null, days = 60) {
   const live = useMarketLive();
   return useQuery({
@@ -653,4 +757,15 @@ export function useCandidateDetail(code: string | null, tradeDate?: string) {
     enabled: Boolean(code),
     staleTime: 30_000,
   });
+}
+
+
+export function useStockFiveDayMinute(code: string | null, dates: string[]) {
+  const live = useMarketLive();
+  return useQuery({ queryKey: ["market", "minute-five-days", code, dates], enabled: !!code && dates.length > 0, refetchInterval: live ? 30_000 : false, queryFn: async () => {
+    const responses = await Promise.all(dates.map((day) => apiGet<ToolResult<MinuteFact>>(`/market/minute/${code}`, { trade_date: day })));
+    const facts = responses.flatMap((response) => response.fact ? [response.fact] : []);
+    const bars = facts.flatMap((fact) => fact.bars).sort((a, b) => a.bar_time.localeCompare(b.bar_time));
+    return { ...responses[responses.length - 1], fact: facts.length ? { ...facts[facts.length - 1], prev_close: facts[0].prev_close, bars } : null, gap: responses.some((response) => !response.fact?.bars.length) ? "部分交易日暂无分时数据" : null };
+  } });
 }

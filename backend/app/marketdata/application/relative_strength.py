@@ -36,7 +36,7 @@ from app.marketdata.domain.relative_strength import (
 )
 from app.shared.kernel.errors import InvalidArgument, NotFound
 from app.shared.kernel.result import ToolResult, missing, ok
-from app.shared.kernel.time import MARKET_CLOSE, combine_cn
+from app.shared.kernel.time import MARKET_CLOSE, combine_cn, to_cn
 
 #: 指数基准代码 → 展示名（`index_meta` 有名字就用库里的）。
 INDEX_BENCHMARKS: dict[str, str] = {
@@ -55,7 +55,9 @@ RANKING_DIRECTIONS = ("asc", "desc")
 
 _EVIDENCE = (
     "本地库 kline_daily 不复权收盘 + sector_member/sector_meta 行业归属 + index_kline 指数收盘；"
-    "区间收益 close_T/close_anchor-1，板块基准为成分等权，RS=个股收益-基准收益"
+    "连续竞价且实时源新鲜时 close_T 与指数基准改用实时价（东财 clist 全市场批量 + 指数实时报价），"
+    "锚点仍取历史日线，盘后/实时源不可用回退日线；区间收益 close_T/close_anchor-1，"
+    "板块基准为成分等权，RS=个股收益-基准收益"
 )
 
 
@@ -95,6 +97,7 @@ class _Scored:
     benchmark_missing: int | None
     rs: RATIO | None
     stale: bool = False
+    realtime: bool = False
     rs_percentile: RATIO | None = None
     rank: int | None = None
 
@@ -149,8 +152,9 @@ class GetRelativeStrength:
             # 锚点以它自己的交易日起算，不能用全市场的锚点冒充
             anchor_date = fallback.anchors.get(window, anchor_date)
         else:
+            stale = item.stale
             item.rs_percentile = _percentiles(scored).get(code)
-            item.rank = rank_positions({s.code: s.rs for s in scored}).get(code)
+            item.rank = _ranks(scored).get(code)
 
         fact = {
             "code": item.code,
@@ -171,18 +175,23 @@ class GetRelativeStrength:
             "rs": item.rs,
             "rs_percentile": item.rs_percentile,
             "rank": item.rank,
-            "population": sum(1 for s in scored if s.rs is not None),
+            "population": sum(1 for s in scored if s.rs is not None and not s.stale),
             "stale": stale,
+            "realtime": item.realtime,
         }
         if plan.index_snapshot is not None:
             fact["benchmark_trade_date"] = plan.index_snapshot.trade_date
             fact["benchmark_anchor_date"] = plan.index_snapshot.anchors.get(window)
         return ToolResult(
             fact=fact,
-            gap=_gap_of(item, stale, benchmark),
+            gap=_gap_of(item, stale, benchmark, realtime=item.realtime),
             evidence=_EVIDENCE,
-            as_of=_as_of(item.trade_date, [item.ingested_at]),
-            extra={"notes": _notes(benchmark, plan, stale=stale)},
+            as_of=(
+                to_cn(item.ingested_at)
+                if item.realtime
+                else _as_of(item.trade_date, [item.ingested_at])
+            ),
+            extra={"notes": _notes(benchmark, plan, stale=stale, realtime=item.realtime)},
         )
 
 
@@ -221,12 +230,12 @@ class GetRelativeStrengthRanking:
         if plan.explicit_members is not None:
             scored = [item for item in scored if item.code in plan.explicit_members]
         percentiles = _percentiles(scored)
-        ranks = rank_positions({item.code: item.rs for item in scored})
+        ranks = _ranks(scored)
         for item in scored:
             item.rs_percentile = percentiles.get(item.code)
             item.rank = ranks.get(item.code)
 
-        valid = [item for item in scored if item.rs is not None]
+        valid = [item for item in scored if item.rs is not None and not item.stale]
         if not valid:
             return missing(
                 "relative_strength.empty: 该口径下没有可比的 RS（窗口内日线不足或板块无成分）",
@@ -236,7 +245,7 @@ class GetRelativeStrengthRanking:
         ordered = sorted(
             scored,
             key=lambda item: (
-                item.rs is None,
+                item.stale or item.rs is None,
                 -(item.rs or Decimal(0)) if reverse else (item.rs or Decimal(0)),
                 item.code,
             ),
@@ -254,6 +263,7 @@ class GetRelativeStrengthRanking:
             "missing_count": len(scored) - len(valid),
             "population": len(valid),
             "direction": direction,
+            "realtime": snapshot.realtime,
             "items": [_item_payload(item) for item in ordered],
         }
         if plan.index_snapshot is not None:
@@ -262,8 +272,12 @@ class GetRelativeStrengthRanking:
         return ok(
             fact,
             evidence=_EVIDENCE,
-            as_of=_as_of(snapshot.trade_date, [row.ingested_at for row in snapshot.rows]),
-            notes=_notes(benchmark, plan, stale=False),
+            as_of=(
+                snapshot.as_of
+                if snapshot.realtime and snapshot.as_of is not None
+                else _as_of(snapshot.trade_date, [row.ingested_at for row in snapshot.rows])
+            ),
+            notes=_notes(benchmark, plan, stale=False, realtime=snapshot.realtime),
         )
 
 
@@ -328,10 +342,17 @@ def _score(snapshot: WindowClosesSnapshot, window: int, plan: _BenchmarkPlan) ->
     returns = {
         row.code: period_return(row.close_now, row.closes.get(window)) for row in snapshot.rows
     }
+    # 实时截面里没有实时价的停牌股不参与板块等权（它自己的 close_T 还是上一交易日），
+    # 否则一个停牌 10% 的样本会把行业基准带偏。
+    if snapshot.realtime:
+        stale_codes = {row.code for row in snapshot.rows if row.stale}
+        board_returns = {code: ret for code, ret in returns.items() if code not in stale_codes}
+    else:
+        board_returns = returns
     if plan.kind == BENCHMARK_SECTOR:
         if plan.explicit_board is not None:
             members = plan.explicit_members or frozenset()
-            boards: dict[str, Sequence[str]] = {plan.explicit_board: sorted(members)}
+            boards: Mapping[str, Sequence[str]] = {plan.explicit_board: sorted(members)}
         else:
             grouped: dict[str, list[str]] = {}
             for code, codes in plan.boards_by_code.items():
@@ -339,12 +360,21 @@ def _score(snapshot: WindowClosesSnapshot, window: int, plan: _BenchmarkPlan) ->
                     grouped.setdefault(board, []).append(code)
             boards = grouped
         plan.board_returns = {
-            board: _board_return(returns, codes) for board, codes in boards.items()
+            board: _board_return(board_returns, codes) for board, codes in boards.items()
         }
 
     scored: list[_Scored] = []
     for row in snapshot.rows:
-        scored.append(_row_score(row, window, plan, returns[row.code]))
+        scored.append(
+            _row_score(
+                row,
+                window,
+                plan,
+                returns[row.code],
+                stale=row.stale,
+                realtime=snapshot.realtime and not row.stale,
+            )
+        )
     return scored
 
 
@@ -364,6 +394,7 @@ def _row_score(
     stock_return: RATIO | None,
     *,
     stale: bool = False,
+    realtime: bool = False,
 ) -> _Scored:
     board, board_name = _board_of(row.code, plan)
     if plan.kind == BENCHMARK_SECTOR:
@@ -387,6 +418,7 @@ def _row_score(
         benchmark_missing=missing_count,
         rs=excess_return(stock_return, bench),
         stale=stale,
+        realtime=realtime,
     )
 
 
@@ -403,7 +435,12 @@ def _score_outside(row: WindowCloses, window: int, plan: _BenchmarkPlan) -> _Sco
 
 
 def _percentiles(scored: Sequence[_Scored]) -> dict[str, RATIO]:
-    return percentile_ranks({item.code: item.rs for item in scored})
+    """分位只在可比的票上算：实时截面里的 stale（无实时价）不进分母。"""
+    return percentile_ranks({item.code: item.rs for item in scored if not item.stale})
+
+
+def _ranks(scored: Sequence[_Scored]) -> dict[str, int]:
+    return rank_positions({item.code: item.rs for item in scored if not item.stale})
 
 
 def _item_payload(item: _Scored) -> dict[str, object]:
@@ -419,6 +456,7 @@ def _item_payload(item: _Scored) -> dict[str, object]:
         "rs": item.rs,
         "rs_percentile": item.rs_percentile,
         "rank": item.rank,
+        "stale": item.stale,
     }
 
 
@@ -428,7 +466,7 @@ def _benchmark_label(benchmark: str, plan: _BenchmarkPlan) -> str:
     return plan.index_name or INDEX_BENCHMARKS.get(benchmark, benchmark)
 
 
-def _gap_of(item: _Scored, stale: bool, benchmark: str) -> str | None:
+def _gap_of(item: _Scored, stale: bool, benchmark: str, *, realtime: bool) -> str | None:
     if item.stock_return is None:
         return "relative_strength.insufficient_history: 窗口锚点日前没有日线（新股/长期停牌）"
     if item.rs is None:
@@ -436,6 +474,11 @@ def _gap_of(item: _Scored, stale: bool, benchmark: str) -> str | None:
             return "relative_strength.no_benchmark: 该股没有行业板块归属或板块成分无有效收益"
         return "relative_strength.no_benchmark: 指数在该窗口没有日线"
     if stale:
+        if realtime:
+            return (
+                "relative_strength.stale: 该股无可用实时价（停牌/上游未返回），"
+                "收益按最后一根日线算，不参与分位/位次"
+            )
         return (
             "relative_strength.stale: 该股当日无成交（停牌），收益按最后一个交易日算，"
             "不参与分位/位次"
@@ -443,12 +486,21 @@ def _gap_of(item: _Scored, stale: bool, benchmark: str) -> str | None:
     return None
 
 
-def _notes(benchmark: str, plan: _BenchmarkPlan, *, stale: bool) -> list[str]:
+def _notes(benchmark: str, plan: _BenchmarkPlan, *, stale: bool, realtime: bool) -> list[str]:
     notes = [
         "窗口按交易日数（kline_daily 的 distinct 交易日历），不是自然日",
         "锚点收盘取 ≤ 锚点日的最后一根日线，停牌股前向填充",
         "RS = 个股区间收益 − 基准区间收益，单位是百分点差（0.05 = 跑赢 5 个百分点）",
     ]
+    if realtime:
+        notes.append(
+            "盘中实时口径：close_T 取连续竞价内的实时价，指数基准取实时点位；锚点仍是历史"
+            "日线。无实时价的停牌股按最后一根日线算并标 stale，不参与板块等权、分位与位次"
+        )
+    else:
+        notes.append(
+            "日线口径：close_T 是本地库最新交易日收盘（盘中 kline 尚未落库时即上一交易日收盘）"
+        )
     if benchmark == BENCHMARK_SECTOR:
         notes.append(
             "所属板块按行业板块成分数最多的一级行业判定（最细行业可能只有 1 只股票，"
@@ -457,7 +509,11 @@ def _notes(benchmark: str, plan: _BenchmarkPlan, *, stale: bool) -> list[str]:
     else:
         notes.append(f"指数基准 {plan.index_code}：来自 index_kline 自身的区间收益")
     if stale:
-        notes.append("该股当日没有日线（停牌/退市），rs_percentile 与 rank 为空")
+        notes.append(
+            "该股当前没有可用实时价（停牌/上游未返回），rs_percentile 与 rank 为空"
+            if realtime
+            else "该股当日没有日线（停牌/退市），rs_percentile 与 rank 为空"
+        )
     return notes
 
 

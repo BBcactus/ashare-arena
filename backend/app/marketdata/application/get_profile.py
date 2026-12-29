@@ -50,9 +50,15 @@ class GetStockProfile:
             except Exception as exc:  # noqa: BLE001 - 附加字段缺失不影响主行情
                 notes.append(f"估值/资金字段缺失：{exc}")
 
-        zt_info = await self._find(self._zt_pool, normalized, now=now, notes=notes)
-        lhb_info = await self._find(self._lhb_detail, normalized, now=now, notes=notes)
-        reason_info = await self._find(self._reasons, normalized, now=now, notes=notes)
+        zt_info = await self._find(
+            self._zt_pool, normalized, label="涨停池", now=now, notes=notes
+        )
+        lhb_info = await self._find(
+            self._lhb_detail, normalized, label="龙虎榜", now=now, notes=notes
+        )
+        reason_info = await self._find(
+            self._reasons, normalized, label="涨停原因", now=now, notes=notes
+        )
         concepts = await self._concepts(normalized, notes)
 
         # 行业口径不变：东财 ulist 为主，缺了才用涨停池的板块名兜底（概念不混进行业）
@@ -112,7 +118,9 @@ class GetStockProfile:
 
 
     @staticmethod
-    async def _find(usecase, code: str, *, now: datetime | None, notes: list[str]):
+    async def _find(
+        usecase, code: str, *, label: str, now: datetime | None, notes: list[str]
+    ):
         if usecase is None:
             return None
         try:
@@ -122,7 +130,32 @@ class GetStockProfile:
             return None
         fact = result.fact or {}
         rows = fact.get("stocks") or []
-        for row in rows:
-            if row.get("code") == code:
-                return {**row, "trade_date": fact.get("trade_date")}
-        return None
+        matches = [row for row in rows if row.get("code") == code]
+        if not matches:
+            return None
+        # 命中才并入该 usecase 自己的 notes（如龙虎榜「席位画像装饰失败」、涨停池的
+        # 交易日历提示）：带区段前缀，免得读者不知道是哪块数据的说明；未命中的
+        # usecase 不污染 profile 的 notes。resolve_trade_date 的提示自带 label
+        # （如「涨停池盘中数据…」），已有前缀就不再叠一层「涨停池：涨停池…」。
+        for note in fact.get("notes") or []:
+            prefix = "" if str(note).startswith(label) else f"{label}："
+            notes.append(f"{prefix}{note}")
+        chosen = matches[0]
+        # 龙虎榜一个 code-day 可以有多条记录（主榜 + 其他上榜原因），要展示主榜；
+        # 涨停池 / 涨停原因的 payload 没有 is_primary 字段，保持「首条」语义不受影响。
+        if any("is_primary" in row for row in matches):
+            primaries = [row for row in matches if row.get("is_primary")]
+            if len(primaries) == 1:
+                chosen = primaries[0]
+            elif len(primaries) > 1:
+                # ≥2 条 primary 是异常数据（上游前提是每票恰好一条）：按 trade_id
+                # 升序取行，保证同一份数据在任意 DB 行序 / 多次调用下展示一致，并点名。
+                chosen = min(primaries, key=lambda row: str(row.get("trade_id") or ""))
+                notes.append(
+                    f"{code} 同 code 多条 primary（数据异常），按 trade_id 升序取 "
+                    f"{chosen.get('trade_id') or '（无 trade_id）'}"
+                )
+            elif len(matches) > 1:
+                # 多行但没有 primary 也是异常：回退首条并在 notes 点名，不静默。
+                notes.append(f"{code} {label}无 primary 记录，展示首条（数据异常）")
+        return {**chosen, "trade_date": fact.get("trade_date")}

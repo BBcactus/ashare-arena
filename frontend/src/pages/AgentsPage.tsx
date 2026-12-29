@@ -1,9 +1,11 @@
+import { accountDailyPnlTotal } from "@/lib/account-status";
+import { accountDisplayName } from "@/lib/account-name";
 import type { AccountId } from "@/lib/identity-ids";
 import { PageHeader } from "@/components/layout/page-header";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useMemo, useState } from "react";
 import { Bot, ChevronRight, Clock, Pause, Play, Wallet } from "lucide-react";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 
 import { CreateAgentDialog } from "@/components/agent-create-dialog";
 import { Badge } from "@/components/ui/badge";
@@ -12,15 +14,16 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Pagination } from "@/components/ui/pagination";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useMyAccounts } from "@/lib/account-queries";
-import { formatDate, formatTime } from "@/lib/format";
+import {
+  changeClass,
+  formatSignedAmount,
+  formatDate,
+  formatTime,
+} from "@/lib/format";
 import { AGENT_DELETED_LABEL, AGENT_STATUS_LABEL, labelOf } from "@/lib/labels";
 import { cn } from "@/lib/utils";
 import { useMyAgents, useSetAgentStatus } from "@/lib/user-queries";
-import {
-  engineLabel,
-  type MyAgent,
-  type MyAgentFilter,
-} from "@/lib/user-auth";
+import { engineLabel, type MyAgent, type MyAgentFilter } from "@/lib/user-auth";
 
 const STATUS_FILTERS: { value: MyAgentFilter; label: string }[] = [
   { value: "all", label: "全部" },
@@ -30,11 +33,13 @@ const STATUS_FILTERS: { value: MyAgentFilter; label: string }[] = [
   { value: "deleted", label: "已删除" },
 ];
 
-const AUTO_LEVEL_LABEL: Record<string, string> = {
-  L0: "L0 只读",
-  L1: "L1 半自动",
-  L2: "L2 全自动",
-};
+/**
+ * 自动档位自 item 480 起已退役：L0/L1/L2 仍随账户返回，但只作历史展示，
+ * 不再约束下单（真实闸门是账户 mandate 与自动执行开关）。徽章带这句 title，
+ * 避免被读成「还能靠档位限制交易」。
+ */
+const AUTO_LEVEL_RETIRED_HINT =
+  "自 item 480 起该档位仅展示，不再约束下单；真实闸门是账户 mandate 与自动执行开关";
 
 /** 列表页的状态开关：乐观切换，失败自动回滚（图标按钮，卡上不多一行字）。 */
 function StatusToggle({ agent }: { agent: MyAgent }) {
@@ -69,9 +74,15 @@ function AgentRow({
   accounts,
 }: {
   agent: MyAgent;
-  accounts: { account_id: AccountId; name: string; equity?: number }[];
+  accounts: {
+    account_id: AccountId;
+    name: string;
+    equity?: number;
+    today_pnl?: number | null;
+    position_count?: number;
+  }[];
 }) {
-  const equity = accounts.reduce((sum, a) => sum + (a.equity ?? 0), 0);
+  const pnl = accountDailyPnlTotal(accounts);
   return (
     <Link to={`/me/agents/${agent.agent_id}`} className="group block">
       <Card className="transition-colors hover:bg-accent/40">
@@ -86,7 +97,7 @@ function AgentRow({
                 variant={agent.status === "active" ? "secondary" : "outline"}
                 className={cn(
                   "text-[10px] font-normal",
-                  agent.status === "disabled" && "text-muted-foreground"
+                  agent.status === "disabled" && "text-muted-foreground",
                 )}
               >
                 {labelOf(AGENT_STATUS_LABEL, agent.status)}
@@ -100,8 +111,12 @@ function AgentRow({
                   {AGENT_DELETED_LABEL}
                 </Badge>
               ) : null}
-              <Badge variant="outline" className="text-[10px] font-normal">
-                {AUTO_LEVEL_LABEL[agent.auto_level] ?? agent.auto_level}
+              <Badge
+                variant="outline"
+                className="text-[10px] font-normal"
+                title={AUTO_LEVEL_RETIRED_HINT}
+              >
+                {agent.auto_level}·已退役
               </Badge>
               <Badge variant="outline" className="text-[10px] font-normal">
                 {engineLabel(agent.engine)}
@@ -132,7 +147,7 @@ function AgentRow({
               ) : (
                 <span className="flex items-center gap-1">
                   <Wallet className="size-3" />
-                  {accounts.map((a) => a.name).join("、")}
+                  {accounts.map((a) => accountDisplayName(a)).join("、")}
                 </span>
               )}
               <span className="flex items-center gap-1" title="最近一次心跳">
@@ -145,10 +160,13 @@ function AgentRow({
           </div>
           <div
             className="hidden text-right tabular-nums sm:block"
-            title="绑定账户合计权益"
+            title="绑定账户当日盈亏合计"
           >
             <div className="text-sm font-medium tabular-nums">
-              ¥{equity.toLocaleString("zh-CN", { maximumFractionDigits: 2 })}
+              <span className={changeClass(pnl)}>
+                {pnl == null ? "—" : `¥${formatSignedAmount(pnl)}`}
+              </span>
+              <div className="text-[10px] text-muted-foreground">当日盈亏</div>
             </div>
           </div>
           <StatusToggle agent={agent} />
@@ -228,12 +246,18 @@ export function AgentsPage() {
         <Card>
           <CardContent>
             <EmptyState
-              message={status === "all" ? "还没有 agent" : "没有符合条件的 agent"}
+              message={
+                status === "all" ? "还没有 agent" : "没有符合条件的 agent"
+              }
               action={
                 status === "all" ? (
                   <CreateAgentDialog />
                 ) : (
-                  <Button variant="outline" size="sm" onClick={() => setStatus("all")}>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setStatus("all")}
+                  >
                     清除筛选
                   </Button>
                 )

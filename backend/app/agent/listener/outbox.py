@@ -428,9 +428,11 @@ class OutboxFlusher:
     def _defer(self, rows: Sequence[OutboxRow], error: str) -> None:
         """记一次失败，并按指数退避推迟同批后续行。"""
         self.outbox.record_failure([row.id for row in rows], error)
-        delay = min(
-            BACKOFF_MAX_SECONDS, BACKOFF_BASE_SECONDS * (2 ** rows[0].attempts)
-        )
+        # 退避只存在内存里，进程重启后同一批会立刻重试并再次累加 attempts：老批次能把
+        # attempts 累到几万（2026-12-05 实测 68958）。直接 2 ** attempts 会在转 float 时
+        # OverflowError，而且抛在 except 分支里——整轮补发每轮都死在这一行，退避永远设不上，
+        # 其余批次也发不出去。指数夹到 16 已经远超 BACKOFF_MAX_SECONDS，结果不变。
+        delay = min(BACKOFF_MAX_SECONDS, BACKOFF_BASE_SECONDS * (2 ** min(rows[0].attempts, 16)))
         self._next_try[rows[0].id] = time.monotonic() + delay
 
     async def _notice(self, batch_id: str, sent: int) -> None:

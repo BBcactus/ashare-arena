@@ -8,8 +8,10 @@ from decimal import Decimal
 from uuid import UUID
 
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.identity.domain.agent_name import AGENT_NAME_INDEX, DuplicateAgentNameError
 from app.identity.domain.models import (
     AccessLevel,
     Agent,
@@ -26,6 +28,7 @@ from app.identity.domain.models import (
     SessionKind,
     UserAccount,
 )
+from app.identity.domain.registration import DuplicateUserAccountError
 from app.identity.infrastructure.models import (
     Agent as AgentRow,
 )
@@ -50,6 +53,29 @@ from app.identity.infrastructure.models import (
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.models import NewEvent
 from app.shared.events.infrastructure.sql_store import SqlEventStore
+
+
+def _is_agent_name_conflict(exc: IntegrityError) -> bool:
+    """这次 `IntegrityError` 是不是撞了 `uq_agent_name_active`。
+
+    只认这个约束：其它唯一约束（`principal_id`、apikey hash…）照常抛，不能被
+    重名口径吞掉。注意 asyncpg 方言的 `exc.orig` 是 SQLAlchemy 自己的包装层
+    （只有 `sqlstate`，没有约束名），真正的 asyncpg 异常在它的 `.orig` 上——
+    必须往里走一层才拿得到 `constraint_name`（2026-12 实测链路：
+    `IntegrityError.orig` → `AsyncAdapt_asyncpg_dbapi.UniqueViolationError`
+    → `asyncpg.exceptions.UniqueViolationError`）。
+    """
+    error = exc.orig
+    unique_violation = False
+    for _ in range(3):
+        if error is None:
+            break
+        if getattr(error, "sqlstate", None) == "23505":
+            unique_violation = True
+        if getattr(error, "constraint_name", None) == AGENT_NAME_INDEX:
+            return unique_violation
+        error = getattr(error, "orig", None)
+    return False
 
 
 def _principal(row: PrincipalRow) -> Principal:
@@ -77,7 +103,6 @@ def _agent(row: AgentRow) -> Agent:
         auto_level=AutoLevel(row.auto_level),
         autoexec_enabled=bool(row.autoexec_enabled),
         memory_namespace=row.memory_namespace,
-        max_held_orders_per_day=int(row.max_held_orders_per_day),
         engine=AgentEngine.parse(row.engine),
         engine_bound_at=row.engine_bound_at,
         owner_user_id=row.owner_user_id,
@@ -100,6 +125,8 @@ def _user_account(row: UserAccountRow) -> UserAccount:
         username=row.username,
         display_name=row.display_name,
         status=row.status,
+        token_version=row.token_version,
+        credential_version=row.credential_version,
         last_login_at=row.last_login_at,
         created_at=row.created_at,
     )
@@ -115,6 +142,7 @@ def _api_key(row: ApiKeyRow) -> ApiKey:
         last_used_at=row.last_used_at,
         created_at=row.created_at,
         revoked_at=row.revoked_at,
+        user_credential_version=row.user_credential_version,
     )
 
 
@@ -128,6 +156,7 @@ def _pairing(row: PairingCodeRow) -> PairingCode:
         used_at=row.used_at,
         engine=AgentEngine.parse(row.engine),
         created_at=row.created_at,
+        user_credential_version=row.user_credential_version,
     )
 
 
@@ -161,6 +190,7 @@ class SqlIdentityRepository:
         version: str = "",
         capabilities=None,
         skill_version: str = "",
+        local_state: dict | None = None,
     ) -> None:
         from sqlalchemy.dialects.postgresql import insert as pg_insert
 
@@ -176,6 +206,7 @@ class SqlIdentityRepository:
             listener_version=version or None,
             capabilities=list(capabilities) if capabilities else None,
             skill_version=skill_version or None,
+            local_state=local_state,
         )
         # 一个 agent 一种 kind 只留一行；按 (agent_id, kind) 冲突时更新活跃时间
         existing = (
@@ -209,6 +240,10 @@ class SqlIdentityRepository:
             # 不能把上一次的已知值洗成 None，否则「落后」提示会时有时无。
             if skill_version:
                 existing.skill_version = skill_version
+            # 本机只读状态同属新 listener 才上报：不带这个字段就保留旧值；
+            # 新 listener 报空 dict（`{}`）是明确的「冲突已清 / 本机没自建工具」。
+            if local_state is not None:
+                existing.local_state = local_state
         await self.session.flush()
 
     async def get_channel(self, agent_id: UUID, *, kind: str):
@@ -224,7 +259,7 @@ class SqlIdentityRepository:
         ).scalar_one_or_none()
         return {"last_seen_at": row.last_seen_at, "status": row.status} if row else None
 
-    async def list_channels(self, agent_ids, *, kind: str) -> dict[int, object]:
+    async def list_channels(self, agent_ids, *, kind: str) -> dict[UUID, object]:
         from app.identity.infrastructure.models import BridgeChannel
 
         ids = list(agent_ids)
@@ -247,11 +282,12 @@ class SqlIdentityRepository:
                 listener_version=r.listener_version,
                 capabilities=r.capabilities,
                 skill_version=r.skill_version,
+                local_state=r.local_state,
             )
             for r in rows
         }
 
-    async def list_channels_by_kind(self, *, kind: str) -> dict[int, object]:
+    async def list_channels_by_kind(self, *, kind: str) -> dict[UUID, object]:
         """取某种通道的**全部**行（巡检用：不存在 agent 列表可传）。
 
         与 `list_channels` 同一份返回形状；一个 agent 并发首心跳留下的重复行按 id 升序
@@ -274,10 +310,51 @@ class SqlIdentityRepository:
                 listener_version=r.listener_version,
                 capabilities=r.capabilities,
                 skill_version=r.skill_version,
+                local_state=r.local_state,
                 status=r.status,
             )
             for r in rows
         }
+
+    async def latest_listener_conflicts(
+        self, agent_ids: Sequence[UUID], *, since: datetime
+    ) -> dict[UUID, dict[str, object]]:
+        """最近一次「多个 listener 同时认领」审计（`agent.listener_conflict`），按 agent 取最新。
+
+        认领时 `note_claim_listener` 只在进程内看得到；落一条审计后用户端/Admin 才能看到
+        「这个 agent 近 1 小时有双跑」的提示（只做提示，不做互斥）。
+        """
+        from app.shared.infra.models import AuditLog
+
+        ids = [str(item) for item in agent_ids if item is not None]
+        if not ids:
+            return {}
+        rows = (
+            await self.session.execute(
+                select(AuditLog.subject_id, AuditLog.created_at, AuditLog.detail)
+                .where(
+                    AuditLog.action == "agent.listener_conflict",
+                    AuditLog.subject_type == "agent",
+                    AuditLog.subject_id.in_(ids),
+                    AuditLog.created_at >= since,
+                )
+                .order_by(AuditLog.id.desc())
+            )
+        ).all()
+        by_id = {str(item): item for item in agent_ids if item is not None}
+        out: dict[UUID, dict[str, object]] = {}
+        for subject_id, created_at, detail in rows:
+            agent_id = by_id.get(str(subject_id))
+            if agent_id is None or agent_id in out:
+                continue
+            data = detail if isinstance(detail, dict) else {}
+            peers = data.get("peers")
+            out[agent_id] = {
+                "at": created_at,
+                "listener": str(data.get("listener") or ""),
+                "peers": [str(item) for item in peers] if isinstance(peers, list) else [],
+            }
+        return out
 
     async def commit(self) -> None:
         await self.session.commit()
@@ -377,7 +454,6 @@ class SqlIdentityRepository:
         max_trades_per_day: int,
         auto_level: str,
         memory_namespace: str,
-        max_held_orders_per_day: int = 10,
         playbook_id: int | None = None,
         owner_user_id: UUID | None = None,
     ) -> Agent:
@@ -389,7 +465,6 @@ class SqlIdentityRepository:
             max_gross_pct=max_gross_pct,
             max_daily_loss_pct=max_daily_loss_pct,
             max_trades_per_day=max_trades_per_day,
-            max_held_orders_per_day=max_held_orders_per_day,
             auto_level=auto_level,
             memory_namespace=memory_namespace,
             playbook_id=playbook_id,
@@ -397,11 +472,40 @@ class SqlIdentityRepository:
             status=AgentStatus.ACTIVE.value,
         )
         self.session.add(row)
-        await self.session.flush()
+        try:
+            await self.session.flush()
+        except IntegrityError as exc:
+            if not _is_agent_name_conflict(exc):
+                raise
+            # 并发同名：预检与 INSERT 之间的窗口。回滚掉同一事务里刚建的 principal
+            # （不能不留孤儿），再用 domain 信号交给 application 映射成同一个 409。
+            await self.session.rollback()
+            raise DuplicateAgentNameError from None
         return _agent(row)
 
     async def get_agent(self, agent_id: UUID) -> Agent | None:
         row = await self.session.get(AgentRow, agent_id)
+        if row is None:
+            return None
+        return (await self._with_links([_agent(row)]))[0]
+
+    async def get_agent_for_update(self, agent_id: UUID) -> Agent | None:
+        """`SELECT ... FOR UPDATE` 锁 agent 行：删除/签发凭据串行化，停启用也共用。
+
+        两个用途共用一把锁，文档见 `IdentityRepositoryPort.get_agent_for_update`：
+        删除 vs 兑换配对码/发 apikey 要串行，`SetAgentStatus` 的「读现状 → 写目标
+        状态」也要在同一行锁内（PR #344 复评 P3），否则并发停用会被 owner 恢复覆盖。
+
+        `populate_existing=True` 是必需的：等锁期间对方可能已提交软删，SQLAlchemy 默认
+        会把 identity map 里的旧对象原样返回，那就读不到刚提交的 `deleted_at`。
+        """
+        stmt = (
+            select(AgentRow)
+            .where(AgentRow.id == agent_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        row = (await self.session.execute(stmt)).scalars().first()
         if row is None:
             return None
         return (await self._with_links([_agent(row)]))[0]
@@ -428,6 +532,15 @@ class SqlIdentityRepository:
             return None
         return (await self._with_links([_agent(row)]))[0]
 
+    async def is_agent_name_taken(self, name: str) -> bool:
+        """全库存活行里是否已有这个名字（软删让出名字，见 `uq_agent_name_active`）。"""
+        stmt = (
+            select(AgentRow.id)
+            .where(AgentRow.name == name, AgentRow.deleted_at.is_(None))
+            .limit(1)
+        )
+        return (await self.session.execute(stmt)).first() is not None
+
     async def list_agents(self) -> list[Agent]:
         rows = (await self.session.execute(select(AgentRow).order_by(AgentRow.created_at, AgentRow.id))).scalars()
         return await self._with_links([_agent(r) for r in rows])
@@ -446,11 +559,17 @@ class SqlIdentityRepository:
         )
         return [(row.id, str(row.name)) for row in rows]
 
-    async def list_agents_by_owner(self, owner_user_id: UUID) -> list[Agent]:
+    async def list_agents_by_owner(
+        self, owner_user_id: UUID, *, include_deleted: bool = False
+    ) -> list[Agent]:
+        """归属过滤在 SQL；`include_deleted=False` 与 `/my/agents` 默认口径一致。"""
+        where_owner = AgentRow.owner_user_id == owner_user_id
+        if not include_deleted:
+            where_owner = where_owner & AgentRow.deleted_at.is_(None)
         rows = (
             await self.session.execute(
                 select(AgentRow)
-                .where(AgentRow.owner_user_id == owner_user_id)
+                .where(where_owner)
                 .order_by(AgentRow.created_at, AgentRow.id)
             )
         ).scalars()
@@ -502,14 +621,15 @@ class SqlIdentityRepository:
         ).scalars()
         return await self._with_links([_agent(r) for r in rows]), total
 
-    async def get_agent_by_owner(self, owner_user_id: UUID, agent_id: UUID) -> Agent | None:
-        row = (
-            await self.session.execute(
-                select(AgentRow).where(
-                    AgentRow.id == agent_id, AgentRow.owner_user_id == owner_user_id
-                )
-            )
-        ).scalars().first()
+    async def get_agent_by_owner(
+        self, owner_user_id: UUID, agent_id: UUID, *, include_deleted: bool = False
+    ) -> Agent | None:
+        stmt = select(AgentRow).where(
+            AgentRow.id == agent_id, AgentRow.owner_user_id == owner_user_id
+        )
+        if not include_deleted:
+            stmt = stmt.where(AgentRow.deleted_at.is_(None))
+        row = (await self.session.execute(stmt)).scalars().first()
         if row is None:
             return None
         return (await self._with_links([_agent(row)]))[0]
@@ -537,7 +657,6 @@ class SqlIdentityRepository:
         playbook_id: int | None = None,
         clear_playbook: bool = False,
         autoexec_enabled: bool | None = None,
-        max_held_orders_per_day: int | None = None,
     ) -> Agent | None:
         values: dict[str, object] = {}
         if name is not None:
@@ -546,8 +665,6 @@ class SqlIdentityRepository:
             values["role"] = role
         if autoexec_enabled is not None:
             values["autoexec_enabled"] = bool(autoexec_enabled)
-        if max_held_orders_per_day is not None:
-            values["max_held_orders_per_day"] = int(max_held_orders_per_day)
         if playbook_id is not None:
             values["playbook_id"] = playbook_id
         elif clear_playbook:
@@ -568,7 +685,15 @@ class SqlIdentityRepository:
                 max_daily_loss_pct=float(mandate.max_daily_loss_pct),
                 max_trades_per_day=mandate.max_trades_per_day,
             )
-        return await self._update_agent_row(agent_id, values)
+        try:
+            return await self._update_agent_row(agent_id, values)
+        except IntegrityError as exc:
+            if not _is_agent_name_conflict(exc):
+                raise
+            # 改重名与创建走同一个约束：串行改名也由 DB 兜底（没有预检也没关系），
+            # 这里回滚后抛 domain 信号，由 application 映射成 409 `agent.name_taken`。
+            await self.session.rollback()
+            raise DuplicateAgentNameError from None
 
     async def set_agent_engine(
         self, agent_id: UUID, engine: str | None, bound_at: datetime | None
@@ -602,7 +727,16 @@ class SqlIdentityRepository:
             display_name=display_name,
         )
         self.session.add(row)
-        await self.session.flush()
+        try:
+            await self.session.flush()
+        except IntegrityError as exc:
+            # 并发同名注册：检查存在性与 INSERT 之间有窗口，唯一约束是最后一道闸。
+            # 先回滚当前事务（连同同一事务里刚创建的 principal），保证不留孤儿。
+            sqlstate = getattr(exc.orig, "sqlstate", None)
+            await self.session.rollback()
+            if sqlstate == "23505":
+                raise DuplicateUserAccountError from None
+            raise
         return _user_account(row)
 
     async def get_user_by_username(self, username: str) -> UserAccount | None:
@@ -646,6 +780,31 @@ class SqlIdentityRepository:
             .values(password_hash=password_hash)
         )
         await self.session.flush()
+
+    async def bump_user_token_version(self, user_account_id: UUID) -> int | None:
+        # 用 `token_version = token_version + 1` 而不是「读出来 +1 再写」：
+        # 并发改口令/重置时由数据库行级串行化，不会丢更新、也不会把一次重置算两次。
+        result = await self.session.execute(
+            update(UserAccountRow)
+            .where(UserAccountRow.id == user_account_id)
+            .values(token_version=UserAccountRow.token_version + 1)
+            .returning(UserAccountRow.token_version)
+        )
+        await self.session.flush()
+        new_version = result.scalar_one_or_none()
+        return int(new_version) if new_version is not None else None
+
+    async def bump_user_credential_version(self, user_account_id: UUID) -> int | None:
+        # 与 bump_user_token_version 同一写法：数据库原子自增，并发重置不丢更新。
+        result = await self.session.execute(
+            update(UserAccountRow)
+            .where(UserAccountRow.id == user_account_id)
+            .values(credential_version=UserAccountRow.credential_version + 1)
+            .returning(UserAccountRow.credential_version)
+        )
+        await self.session.flush()
+        new_version = result.scalar_one_or_none()
+        return int(new_version) if new_version is not None else None
 
     async def update_user_status(
         self, user_account_id: UUID, *, status: str
@@ -692,6 +851,7 @@ class SqlIdentityRepository:
         key_hash: str,
         name: str,
         expires_at: datetime | None,
+        user_credential_version: int = 0,
     ) -> ApiKey:
         row = ApiKeyRow(
             principal_id=principal_id,
@@ -699,6 +859,7 @@ class SqlIdentityRepository:
             name=name,
             expires_at=expires_at,
             status=ApiKeyStatus.ACTIVE.value,
+            user_credential_version=user_credential_version,
         )
         self.session.add(row)
         await self.session.flush()
@@ -744,6 +905,7 @@ class SqlIdentityRepository:
         code_hash: str,
         expires_at: datetime,
         engine: str | None = None,
+        user_credential_version: int = 0,
     ) -> PairingCode:
         row = PairingCodeRow(
             principal_id=principal_id,
@@ -751,6 +913,7 @@ class SqlIdentityRepository:
             code_hash=code_hash,
             engine=engine,
             expires_at=expires_at,
+            user_credential_version=user_credential_version,
         )
         self.session.add(row)
         await self.session.flush()
@@ -761,10 +924,24 @@ class SqlIdentityRepository:
         row = (await self.session.execute(stmt)).scalars().first()
         return _pairing(row) if row is not None else None
 
-    async def mark_pairing_used(self, pairing_id: int, at: datetime) -> None:
-        await self.session.execute(
-            update(PairingCodeRow).where(PairingCodeRow.id == pairing_id).values(used_at=at)
+    async def claim_pairing_code(self, pairing_id: int, at: datetime) -> bool:
+        """原子占用：`used_at IS NULL` 才更新，靠行锁把并发兑换挡在门外。"""
+        result = await self.session.execute(
+            update(PairingCodeRow)
+            .where(PairingCodeRow.id == pairing_id, PairingCodeRow.used_at.is_(None))
+            .values(used_at=at)
+            .returning(PairingCodeRow.id)
         )
+        return result.scalar_one_or_none() is not None
+
+    async def invalidate_pairing_codes(self, agent_id: UUID, at: datetime) -> int:
+        result = await self.session.execute(
+            update(PairingCodeRow)
+            .where(PairingCodeRow.agent_id == agent_id, PairingCodeRow.used_at.is_(None))
+            .values(used_at=at)
+            .returning(PairingCodeRow.id)
+        )
+        return len(result.scalars().all())
 
     # -- session ----------------------------------------------------------
 

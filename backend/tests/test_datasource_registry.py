@@ -8,22 +8,36 @@
 from __future__ import annotations
 
 import inspect
-from datetime import date
+from datetime import date, datetime
 
 import pytest
 
 from app.core.config import Settings
+from app.marketdata.domain.source_catalog import BUILTIN_SOURCES, SourceCapabilitySpec
 from app.marketdata.infrastructure import registry
 from app.marketdata.infrastructure.container import MarketDataContainer
 from app.marketdata.infrastructure.db_snapshot import LockedFirstKline, LockedFirstQuote
 from app.marketdata.infrastructure.eastmoney import EastmoneyAdapter
-from app.marketdata.infrastructure.fallback import FallbackKlinePort, FallbackQuotePort
+from app.marketdata.infrastructure.legacy_failover import (
+    LegacyKlineFailover,
+    LegacyQuoteFailover,
+)
 from app.marketdata.infrastructure.listing import ListingAwareQuotePort
 from app.marketdata.infrastructure.news_source import (
     ClsNewsAdapter,
     ThsNewsAdapter,
     WscnNewsAdapter,
 )
+from app.marketdata.infrastructure.routed_ports import (
+    RoutedAuctionPort,
+    RoutedDailySnapshotPort,
+    RoutedKlinePort,
+    RoutedNewsSource,
+    RoutedQuotePort,
+    RoutedSectorFlowPort,
+    RoutedSnapshotPort,
+)
+from app.marketdata.infrastructure.routing_switch import SwitchablePort
 from app.marketdata.infrastructure.sina import SinaKlineAdapter
 from app.marketdata.infrastructure.template import PROTOCOLS, TemplateAdapter
 from app.marketdata.infrastructure.tencent import TencentAdapter
@@ -40,20 +54,23 @@ def _protocol_methods(proto: type) -> list[str]:
 
 
 @pytest.mark.parametrize(
-    ("name", "spec"), sorted(registry.SOURCE_FACTORIES.items()), ids=lambda v: str(v)
+    "source", BUILTIN_SOURCES, ids=lambda spec: spec.name
 )
-def test_resolve_builtin_source(name: str, spec: str) -> None:
-    cls = registry.resolve(spec)
-    assert isinstance(cls, type), f"{name} 的 spec 没解析成类：{spec}"
+def test_resolve_builtin_source(source) -> None:
+    cls = registry.resolve(source.adapter)
+    assert isinstance(cls, type), f"{source.name} 的 spec 没解析成类：{source.adapter}"
 
 
 @pytest.mark.parametrize(
-    ("capability", "spec"),
-    sorted(registry.CAPABILITY_FACTORIES.items()),
-    ids=lambda v: str(v),
+    "source", BUILTIN_SOURCES, ids=lambda spec: spec.name
 )
-def test_resolve_capability_source(capability: tuple[str, str], spec: str) -> None:
-    assert isinstance(registry.resolve(spec), type), capability
+def test_resolve_capability_source(source) -> None:
+    """每个能力的 adapter（含能力级覆盖）都能解析成类。"""
+    capabilities: list[SourceCapabilitySpec] = list(source.capabilities)
+    assert capabilities, f"{source.name} 没有任何能力声明"
+    for declared in capabilities:
+        spec = declared.adapter or source.adapter
+        assert isinstance(registry.resolve(spec), type), (source.name, declared.capability)
 
 
 def test_unknown_source_lists_available_sources() -> None:
@@ -87,11 +104,18 @@ def test_every_endpoint_source_is_registered() -> None:
     assert not missing, f"ENDPOINTS 用了未登记的源：{missing}"
 
 
-def test_endpoint_degradation_options_are_registered() -> None:
+def test_endpoint_capabilities_have_registered_sources() -> None:
+    """端点能力都由目录里的源声明，降级选项不再静态写在端点上。"""
     available = set(registry.available_sources())
     for spec in ENDPOINTS:
-        unknown = sorted(set(spec.degradation_options) - available)
-        assert not unknown, f"{spec.id} 的降级源未登记：{unknown}"
+        capabilities = (
+            (() if spec.capability is None else (spec.capability,))
+            + spec.extra_capabilities
+        )
+        for capability in capabilities:
+            sources = registry.sources_for(capability)
+            assert sources, f"{spec.id} 的 {capability.value} 没有任何源"
+            assert set(sources) <= available
 
 
 def test_template_covers_every_port_method() -> None:
@@ -112,6 +136,70 @@ def test_template_satisfies_runtime_protocols() -> None:
     template = TemplateAdapter()
     for proto in PROTOCOLS:
         assert isinstance(template, proto), f"TemplateAdapter 不是 {proto.__name__}"
+
+
+def test_sync_repository_declares_replace_lhb_derived_and_template_stubs_it() -> None:
+    """`SyncLhb` 调用的 `replace_lhb_derived` 必须在 Protocol 里声明、模板里有 stub。
+
+    P9 复审登记的缺口：`SyncRepository` 只声明了 `replace_lhb`，实现类多出的方法
+    让 `isinstance` 契约失真（`test_template_satisfies_runtime_protocols` 覆盖不到）。
+    这里锁三件事：Protocol 的方法面包含它、`TemplateAdapter` 通过 runtime_checkable
+    的 `isinstance`、stub 以 `NotImplementedError` 占位而不是静默返回空。**签名**
+    一致性由下一条用例锁（`isinstance` 只查方法名存在，不查参数）。
+    """
+    import asyncio
+
+    from app.marketdata.domain.ports import SyncRepository
+
+    assert "replace_lhb_derived" in _protocol_methods(SyncRepository)
+    template = TemplateAdapter()
+    assert isinstance(template, SyncRepository)  # runtime_checkable：方法齐备才算
+    with pytest.raises(NotImplementedError, match="replace_lhb_derived"):
+        asyncio.run(
+            template.replace_lhb_derived(
+                date(2026, 11, 25),
+                stock_stats=[],
+                market_stat=None,
+                orgs=[],
+                ingested_at=datetime(2026, 11, 25, 17, 0),
+            )
+        )
+
+
+def test_sync_repository_replace_lhb_derived_signatures_stay_in_sync() -> None:
+    """Protocol / 实现 / stub 的 `replace_lhb_derived` 签名必须一致。
+
+    runtime_checkable 的 `isinstance` 只查方法名存在，不查参数名、参数种类与默认值；
+    任一方的关键字参数改名/改序/去掉 KEYWORD_ONLY 都在这里红。比较 `self` 之后的
+    参数名序列、`inspect.Parameter.kind` 与默认值（三方都无默认值）。
+    """
+    from app.marketdata.domain.ports import SyncRepository
+    from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
+
+    def shape(method) -> list[tuple[str, object, object]]:
+        return [
+            (param.name, param.kind, param.default)
+            for param in inspect.signature(method).parameters.values()
+            if param.name != "self"
+        ]
+
+    protocol = shape(SyncRepository.replace_lhb_derived)
+    implementation = shape(SqlSyncRepository.replace_lhb_derived)
+    stub = shape(TemplateAdapter.replace_lhb_derived)
+    assert protocol == implementation == stub
+    assert [name for name, _, _ in protocol] == [
+        "trade_date",
+        "stock_stats",
+        "market_stat",
+        "orgs",
+        "ingested_at",
+    ]
+    assert {
+        name
+        for name, kind, _ in protocol
+        if kind is inspect.Parameter.KEYWORD_ONLY
+    } == {"stock_stats", "market_stat", "orgs", "ingested_at"}
+    assert all(default is inspect.Parameter.empty for _, _, default in protocol)
 
 
 @pytest.mark.asyncio
@@ -168,7 +256,7 @@ async def test_depth_source_is_configurable_via_plugin() -> None:
     container = MarketDataContainer(settings)
     await container.start()
     try:
-        assert isinstance(container.depth_port, TencentAdapter)
+        assert isinstance(container.depth_port._port, TencentAdapter)
         # 该源实现了 get_depths，快照可以复用同一个对象
         assert container.depth_batch_port is container.depth_port
     finally:
@@ -177,33 +265,40 @@ async def test_depth_source_is_configurable_via_plugin() -> None:
 
 @pytest.mark.asyncio
 async def test_default_wiring_matches_previous_types() -> None:
-    settings = Settings(em_edge_enabled=False)  # 测试进程不装全局 DNS 补丁
+    # 钉死 legacy：本机 `.env` 可能把 SOURCE_ROUTING_MODE 设成 routed（开发用），
+    # 但这条断言守的是「代码默认装配与 P1 一致」，不能被运行环境改写。
+    settings = Settings(source_routing_mode="legacy", em_edge_enabled=False)  # 测试进程不装全局 DNS 补丁
     container = MarketDataContainer(settings)
     await container.start()
     try:
         # 主源 / 五档源（默认仍是腾讯，行为不变）
         assert isinstance(container.eastmoney, EastmoneyAdapter)
-        assert isinstance(container.depth_port, TencentAdapter)
+        assert isinstance(container.depth_port._port, TencentAdapter)
         assert container.depth_batch_port is container.depth_port
-        # 行情链：ListingAwareQuotePort(LockedFirstQuote(db, FallbackQuotePort(东财, 腾讯)))
+        # 行情链：ListingAwareQuotePort(LockedFirstQuote(db, LegacyQuoteFailover(东财, 腾讯)))
         # item 190：最外层按上市位置重算涨跌停价（拿不到上市日时结果与原来一致）
         assert isinstance(container.quote_port, ListingAwareQuotePort)
         assert container.quote_port._listing is container.listing
         locked = container.quote_port._inner
         assert isinstance(locked, LockedFirstQuote)
-        quote_chain = locked._live
-        assert isinstance(quote_chain, FallbackQuotePort)
+        # 读路径统一套 SwitchablePort：legacy 侧保持 P1 逐项一致，routed 侧可即时切入
+        assert isinstance(locked._live, SwitchablePort)
+        quote_chain = locked._live._legacy
+        assert isinstance(quote_chain, LegacyQuoteFailover)
         assert isinstance(quote_chain._primary, EastmoneyAdapter)
         assert isinstance(quote_chain._secondary, TencentAdapter)
-        # K 线链：LockedFirstKline(db, FallbackKlinePort(东财, 腾讯, 新浪))
+        # K 线链：LockedFirstKline(db, LegacyKlineFailover(东财, 腾讯, 新浪))
         assert isinstance(container.kline_port, LockedFirstKline)
-        kline_chain = container.kline_port._live
-        assert isinstance(kline_chain, FallbackKlinePort)
+        kline_chain = container.kline_port._live._legacy
+        assert isinstance(kline_chain, LegacyKlineFailover)
         assert [type(port) for port in kline_chain._ports] == [
             EastmoneyAdapter,
             TencentAdapter,
             SinaKlineAdapter,
         ]
+        # P5.2：日历接的是回退链，不是裸主源（东财指数日线被封时日历仍可用）
+        assert container.calendar is not None
+        assert container.calendar._kline is container.source_kline_port
         # 资讯：顺序即归并优先级
         assert [type(source) for source in container.news_sources] == [
             ClsNewsAdapter,
@@ -239,6 +334,7 @@ async def test_primary_source_is_configurable_via_plugin() -> None:
         marketdata_source="em_alt",
         marketdata_fallback_sources="sina",
         marketdata_source_plugins=f"em_alt={spec}",
+        source_routing_mode="legacy",
         em_edge_enabled=False,
     )
     container = MarketDataContainer(settings)
@@ -249,12 +345,70 @@ async def test_primary_source_is_configurable_via_plugin() -> None:
         assert isinstance(container.quote_port, ListingAwareQuotePort)
         locked = container.quote_port._inner
         assert isinstance(locked, LockedFirstQuote)
-        assert isinstance(locked._live, EastmoneyAdapter)
+        assert locked._live._legacy is container.primary
         # 新浪按 capability 换成 SinaKlineAdapter 参与 K 线降级
-        kline_chain = container.kline_port._live
+        kline_chain = container.kline_port._live._legacy
         assert [type(port) for port in kline_chain._ports] == [
             EastmoneyAdapter,
             SinaKlineAdapter,
         ]
+    finally:
+        await container.stop()
+
+
+@pytest.mark.asyncio
+async def test_legacy_mode_keeps_p1_fallback_chain() -> None:
+    """默认 legacy：容器装配与 P1 逐项一致——合并 P2 不能顺手改变线上路由。
+
+    这是 §5.7「SOURCE_ROUTING_MODE=legacy 时四条链路与改造前一致」的对拍断言：
+    行情走 LegacyQuoteFailover、K 线走 LegacyKlineFailover、快照仍是主源本身、
+    板块兜底仍是新浪、资讯源是裸 adapter（没有健康代理）。
+    """
+    container = MarketDataContainer(
+        Settings(source_routing_mode="legacy", em_edge_enabled=False)
+    )
+    await container.start()
+    try:
+        assert container.routed is False
+        assert container.routing_mode == "legacy"
+        assert isinstance(container.source_quote_port, SwitchablePort)
+        assert isinstance(container.source_quote_port._legacy, LegacyQuoteFailover)
+        assert isinstance(container.source_kline_port._legacy, LegacyKlineFailover)
+        assert container.source_snapshot_port._legacy is container.primary
+        assert container.source_sector_flow_port._legacy._port is container.sina
+        assert not any(
+            isinstance(source, RoutedNewsSource) for source in container.news_sources
+        )
+    finally:
+        await container.stop()
+
+
+@pytest.mark.asyncio
+async def test_routed_mode_swaps_in_capability_routers() -> None:
+    """`SOURCE_ROUTING_MODE=routed` 时，各条链路换成按能力选路的端口。"""
+    container = MarketDataContainer(
+        Settings(source_routing_mode="routed", em_edge_enabled=False)
+    )
+    await container.start()
+    try:
+        assert container.routed is True
+        assert container.routing_mode == "routed"
+        assert container.source_router is not None
+        assert isinstance(container.source_quote_port._routed, RoutedQuotePort)
+        assert isinstance(container.source_kline_port._routed, RoutedKlinePort)
+        # P5.2：routed 模式日历接 RoutedKlinePort，KLINE_INDEX 挂掉自动切备源
+        assert container.calendar is not None
+        assert container.calendar._kline is container.source_kline_port
+        assert isinstance(container.source_snapshot_port._routed, RoutedSnapshotPort)
+        assert isinstance(
+            container.source_sector_flow_port._routed, RoutedSectorFlowPort
+        )
+        assert isinstance(container.auction_source._routed, RoutedAuctionPort)
+        assert isinstance(container.daily_snapshot_source._routed, RoutedDailySnapshotPort)
+        # 资讯是 fanout 能力：每个源各套一层健康代理，而不是合成一个路由器
+        assert container.news_sources
+        assert all(
+            isinstance(source, RoutedNewsSource) for source in container.news_sources
+        )
     finally:
         await container.stop()

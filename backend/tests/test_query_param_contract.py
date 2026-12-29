@@ -15,14 +15,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from datetime import date
 from pathlib import Path
 from typing import Any
 
+import asyncpg
 import pytest
 from fastapi.routing import APIRoute
 
+from app.core.config import settings
 from app.main import app
 from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.query import resolve_trade_date
@@ -78,13 +81,25 @@ def _query_aliases(dependant: Any) -> set[str]:
     return aliases
 
 
+#: 行情/分析域之外显式纳入交易日别名契约的最小路由白名单。
+#: 策略信号列表按交易日过滤（`strategy_signal.trade_date` 即交易日 YYYY-MM-DD），
+#: 语义与行情/分析一致，因此同样必须同时接收 `trade_date` 与 `date`；只放这一条，
+#: 不把整个 `/api/v1/strategy` 域纳入（其它策略接口的日期参数不一定是交易日口径）。
+STRATEGY_TRADE_DATE_ROUTES = frozenset(
+    {"/api/v1/strategy/rules/{rule_id}/versions/{version}/signals"}
+)
+
+
 def _trade_date_routes() -> list[tuple[str, set[str]]]:
     rows: list[tuple[str, set[str]]] = []
     for route in _walk_api_routes(app.routes):
         aliases = _query_aliases(route.dependant)
         if not (aliases & {"date", "trade_date"}):
             continue
-        assert route.path.startswith(("/api/v1/market", "/api/v1/analysis")), (
+        in_market_or_analysis = route.path.startswith(
+            ("/api/v1/market", "/api/v1/analysis")
+        )
+        assert in_market_or_analysis or route.path in STRATEGY_TRADE_DATE_ROUTES, (
             f"{route.path} 用了交易日参数，但不在行情/分析域——别在别处自造日期参数"
         )
         rows.append((route.path, aliases))
@@ -370,8 +385,43 @@ def _as_number(value: Any) -> float | None:
     return None
 
 
+def _is_new_listing(row: dict[str, Any], codes: frozenset[str] = frozenset()) -> bool:
+    """上市首日 `N` / 创业·科创板第 2–5 日 `C`：当日无涨跌幅限制，涨幅可以远超 100%。
+
+    这类行的 `change_pct` 是 ratio 也可能 >1（如 +285.04% → 2.8504），不能用 [-1,1]
+    当单位判据；跌幅仍受「价格不为负」约束，所以下界仍然成立。
+
+    名称前缀只在交易所原始行情里可靠；`securities` 主数据存的是基础名（「泰禾科技」，
+    没有 N/C），所以还要用 `codes`（最近上市日窗口内的代码）兜住。
+    """
+    if str(row.get("code") or "") in codes:
+        return True
+    name = row.get("name")
+    return isinstance(name, str) and name.strip()[:1] in {"N", "C"}
+
+
+async def _new_listing_codes() -> frozenset[str]:
+    """最新交易日往前 7 个自然日内上市的代码（最多跨 5 个交易日，正好覆盖无涨跌幅期）。"""
+    url = settings.database_url.replace("postgresql+asyncpg://", "postgresql://")
+    try:
+        conn = await asyncio.wait_for(asyncpg.connect(url), timeout=5)
+    except (TimeoutError, OSError):
+        return frozenset()
+    try:
+        rows = await conn.fetch(
+            "select code from securities where listed_date is not null "
+            "and listed_date >= (select max(trade_date) from kline_daily) - interval '6 days'"
+        )
+    finally:
+        await conn.close()
+    return frozenset(row["code"] for row in rows)
+
+
 def _ratio_violations(
-    value: Any, path: str, exempt: dict[str, str]
+    value: Any,
+    path: str,
+    exempt: dict[str, str],
+    new_listing_codes: frozenset[str] = frozenset(),
 ) -> tuple[list[str], int]:
     """递归找 `*_pct` / `*_rate` 字段，值必须是 ratio；返回（越界清单, 实际校验值个数）。
 
@@ -382,6 +432,7 @@ def _ratio_violations(
     hits: list[str] = []
     checked = 0
     if isinstance(value, dict):
+        unbounded_upper = _is_new_listing(value, new_listing_codes)
         for key, item in value.items():
             field = f"{path}.{key}" if path else key
             if key.endswith(("_pct", "_rate")) and (
@@ -396,18 +447,27 @@ def _ratio_violations(
                     )
                     continue
                 checked += 1
-                if abs(number) > 1:
+                # 新股首日/前五日的 change_pct 上界不适用（无涨跌幅限制），只守下界。
+                if unbounded_upper and key == "change_pct":
+                    out_of_range = number < -1
+                else:
+                    out_of_range = abs(number) > 1
+                if out_of_range:
                     hits.append(
                         f"{field} = {item!r} 超出 [-1,1]：ratio 字段存 0.2 不是 20"
                         "（docs/standards/api-contract.md §5.1）"
                     )
             else:
-                sub_hits, sub_checked = _ratio_violations(item, field, exempt)
+                sub_hits, sub_checked = _ratio_violations(
+                    item, field, exempt, new_listing_codes
+                )
                 hits.extend(sub_hits)
                 checked += sub_checked
     elif isinstance(value, list):
         for index, item in enumerate(value):
-            sub_hits, sub_checked = _ratio_violations(item, f"{path}[{index}]", exempt)
+            sub_hits, sub_checked = _ratio_violations(
+                item, f"{path}[{index}]", exempt, new_listing_codes
+            )
             hits.extend(sub_hits)
             checked += sub_checked
     return hits, checked
@@ -418,6 +478,7 @@ def _ratio_violations(
 async def test_ratio_fields_stay_within_unit_range(api_client: Any) -> None:
     problems: list[str] = []
     checked = 0
+    new_listing_codes = await _new_listing_codes()
     for path, list_keys, exempt, params in RATIO_ENDPOINTS:
         response = await api_client.get(path, params=params)
         assert response.status_code == 200, f"{path} → {response.status_code}: {response.text}"
@@ -428,7 +489,9 @@ async def test_ratio_fields_stay_within_unit_range(api_client: Any) -> None:
                 rows.extend(fact[key])
         if not rows:
             continue  # 真库这天没数据：不是契约错，跳过
-        endpoint_problems, endpoint_checked = _ratio_violations(rows, path, exempt)
+        endpoint_problems, endpoint_checked = _ratio_violations(
+            rows, path, exempt, new_listing_codes
+        )
         problems.extend(endpoint_problems)
         checked += endpoint_checked
     if checked == 0 and not problems:
@@ -455,6 +518,15 @@ def test_ratio_checker_ignores_missing_values_but_still_catches_percent() -> Non
     hits, checked = _ratio_violations(percent, "/api/v1/market/ranking", {})
     assert checked == 1
     assert hits and "超出 [-1,1]" in hits[0]
+
+    # 上市首日（N）/ 第 2–5 日（C）无涨跌幅限制：+285.04% → ratio 2.8504 是合法值，
+    # 不能当单位错；但跌不可能低于 -100%，-2 仍要报。
+    new_listing = [{"code": "688845", "name": "N某某", "change_pct": 2.8504}]
+    hits, checked = _ratio_violations(new_listing, "/api/v1/market/ranking", {})
+    assert hits == [] and checked == 1
+    broken = [{"code": "688845", "name": "C某某", "change_pct": -2.0}]
+    hits, checked = _ratio_violations(broken, "/api/v1/market/ranking", {})
+    assert hits and checked == 1
 
 
 # -- 枚举标签覆盖：后端每个 StrEnum 成员，前端都要有中文名 -------------------------

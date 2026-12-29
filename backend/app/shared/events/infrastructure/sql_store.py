@@ -10,13 +10,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import (
     ColumnElement,
     and_,
+    case,
     column,
     delete,
     exists,
@@ -37,23 +38,41 @@ from app.shared.events.domain.budget import billed
 from app.shared.events.domain.catalog import severity_of
 from app.shared.events.domain.liveness import RUN_LIVENESS_CAPABILITY
 from app.shared.events.domain.models import (
+    DeliveryItem,
+    DeliveryRecord,
     EventRecord,
+    NewDelivery,
     NewEvent,
     RunRecord,
     RunState,
     WakeItem,
     WakePolicyRecord,
 )
+from app.shared.events.domain.quiet_backlog import (
+    QUIET_BACKLOG_EXCLUDED_TYPES,
+    QuietBacklog,
+    QuietBacklogItem,
+    backlog_item,
+)
 from app.shared.events.domain.quiet_news import (
     QUIET_HOURS_SKIP_REASON,
     QuietNewsDigest,
     QuietNewsItem,
 )
+from app.shared.events.domain.render import first_sentence
 from app.shared.events.domain.usage import TokenUsage, UsageSummary
 from app.shared.events.domain.visibility import visible_to_agent
-from app.shared.events.infrastructure.batch_delivery import expire_quotes, freeze_members
+from app.shared.events.infrastructure.batch_delivery import (
+    MAX_BATCH_MEMBERS,
+    MAX_BATCH_PAYLOAD_CHARS,
+    batch_usage,
+    expire_quotes,
+    freeze_members,
+    payload_chars,
+)
 from app.shared.events.infrastructure.models import (
     Event,
+    EventDelivery,
     NewsBatchEvent,
     SubscriptionSkip,
     WakePolicy,
@@ -61,6 +80,10 @@ from app.shared.events.infrastructure.models import (
 )
 from app.shared.events.infrastructure.models import (
     RunRecord as RunRecordRow,
+)
+from app.shared.events.infrastructure.wake_delivery import (
+    record_wake_delivery,
+    sync_wake_status,
 )
 from app.shared.kernel.time import now_utc
 from app.shared.kernel.trace import ensure_trace_id
@@ -132,6 +155,28 @@ def _wake(row: WakeQueue) -> WakeItem:
     )
 
 
+def _delivery(row: EventDelivery) -> DeliveryRecord:
+    return DeliveryRecord(
+        id=row.id,
+        event_id=row.event_id,
+        consumer_kind=row.consumer_kind,
+        consumer_id=row.consumer_id,
+        mode=row.mode,
+        status=row.status,
+        payload=dict(row.payload or {}),
+        attempts=int(row.attempts),
+        gate=row.gate,
+        external_ref=row.external_ref,
+        last_error=row.last_error,
+        wake_id=row.wake_id,
+        run_id=row.run_id,
+        delivered_at=row.delivered_at,
+        claimed_at=row.claimed_at,
+        consumed_at=row.consumed_at,
+        acked_at=row.acked_at,
+    )
+
+
 def _run(row: RunRecordRow) -> RunRecord:
     return RunRecord(
         id=row.id,
@@ -154,13 +199,53 @@ def _run(row: RunRecordRow) -> RunRecord:
         token_billed=int(row.token_billed or 0),
         token_live=int(row.token_live or 0),
         usage_source=row.usage_source or "",
+        context_used=row.context_used,
+        context_size=row.context_size,
+        context_source=row.context_source,
+        context_updated_at=row.context_updated_at,
         room_id=row.room_id,
+        trigger_event_id=row.trigger_event_id,
     )
 
 
 # `agent` 表归 identity 域：跨域刻意不加 FK，也不 import 对方的 ORM，
 # 只按表名引用 id 列——孤儿判据的 SQL 留在事件中枢这一处。
 _AGENT_IDS = table("agent", column("id"))
+
+# 产出（笔记 / 计划 / 议程）归 agent 域：后台闭环视图要「这一轮时间窗内落了什么」，
+# 同样只按表名只读，不把 agent 的 ORM 拖进 shared。列名与 `agent` 域的写入侧一致。
+_AGENT_NOTES = table(
+    "note",
+    column("id"),
+    column("agent_id"),
+    column("subject"),
+    column("claim"),
+    column("created_at"),
+)
+_AGENT_PLANS = table(
+    "plan",
+    column("plan_id"),
+    column("agent_id"),
+    column("thesis"),
+    column("created_at"),
+)
+_AGENT_AGENDA = table(
+    "agenda_item",
+    column("id"),
+    column("agent_id"),
+    column("question"),
+    column("created_at"),
+)
+
+#: 产出标题里正文的截断长度（与 agent 域动态流同一口径，一行放得下）
+_OUTPUT_TITLE_CHARS = 40
+
+
+def _output_title(kind: str, value: str) -> str:
+    text = " ".join((value or "").split())
+    if len(text) > _OUTPUT_TITLE_CHARS:
+        text = text[:_OUTPUT_TITLE_CHARS] + "…"
+    return f"{kind} · {text}" if text else kind
 
 # `bridge_channel` 同样归 identity 域：不 import 对方 ORM，只按表名引用。
 # `(agent_id, kind)` **没有唯一约束**（`docs/agent-listener.md` §15.1 记过并发首次心跳
@@ -215,6 +300,28 @@ _ORPHAN_TABLES: tuple[tuple[str, Any, Any], ...] = (
     ("wake_policy", WakePolicy, WakePolicy.agent_id),
     ("run_record", RunRecordRow, RunRecordRow.agent_id),
 )
+
+
+def _batch_member_count() -> ColumnElement[int]:
+    """批次里**实际**成员数的 SQL 版（含根事件，根事件不一定已在成员表里）。
+
+    只用于「挑一只有空位的批次」这一层预筛；权威判定在 `batch_usage()`
+    （同一口径：成员表 + 根事件，按事件 ID 去重），两者对同一行给出同一个数，
+    不会出现「SQL 说还有空位、冻结时才发现超限」的分叉。
+    """
+    member_count = (
+        select(func.count(NewsBatchEvent.event_id))
+        .where(NewsBatchEvent.wake_id == WakeQueue.id)
+        .correlate(WakeQueue)
+        .scalar_subquery()
+    )
+    root_member = exists(
+        select(NewsBatchEvent.event_id).where(
+            NewsBatchEvent.wake_id == WakeQueue.id,
+            NewsBatchEvent.event_id == WakeQueue.event_id,
+        )
+    )
+    return member_count + case((root_member, 0), else_=1)
 
 
 def _purge_agent_wakes_stmt(agent_id: UUID):
@@ -362,6 +469,192 @@ class SqlEventStore:
         row = await self.session.get(Event, event_id)
         return _event(row) if row is not None else None
 
+    async def add_deliveries(self, items: Sequence[NewDelivery]) -> int:
+        """写投递账本；唯一键冲突静默跳过（重放 / hook 重入都不产生重复行）。"""
+        if not items:
+            return 0
+        now = now_utc()
+        values = []
+        for item in items:
+            # 内部通道在规划时就走完生命周期：直接写终态 acked，不留给 dispatcher 再推。
+            terminal = item.status == "acked"
+            values.append(
+                {
+                    "event_id": item.event_id,
+                    "consumer_kind": item.consumer_kind,
+                    "consumer_id": item.consumer_id,
+                    "mode": item.mode,
+                    "pattern": item.pattern,
+                    "gate": item.gate,
+                    "status": item.status,
+                    "outcome": item.outcome,
+                    "payload": uuid_strings(item.payload),
+                    "attempts": item.attempts,
+                    "max_attempts": item.max_attempts,
+                    "external_ref": item.external_ref,
+                    "wake_id": item.wake_id,
+                    "run_id": item.run_id,
+                    "delivered_at": now,
+                    "consumed_at": now if terminal else None,
+                    "acked_at": now if terminal else None,
+                }
+            )
+        stmt = (
+            pg_insert(EventDelivery)
+            .values(values)
+            .on_conflict_do_nothing(
+                index_elements=[
+                    EventDelivery.event_id,
+                    EventDelivery.consumer_kind,
+                    EventDelivery.consumer_id,
+                    EventDelivery.mode,
+                ]
+            )
+            .returning(EventDelivery.id)
+        )
+        result = await self.session.execute(stmt)
+        return len(result.all())
+
+    async def claim_deliveries(
+        self,
+        *,
+        kinds: Sequence[str],
+        now: datetime,
+        limit: int = 50,
+        lease_seconds: int = 60,
+    ) -> list[DeliveryItem]:
+        """认领待投递行：同一条 UPDATE 里置 claimed + 续租 + attempts+1。
+
+        可认领的三种行与设计 §4.5 一致：
+        - `delivered`（刚规划，还没发过）；
+        - `failed` 且退避到点（`next_attempt_at` 非空且 <= now；终态行为空，永不重试）；
+        - `claimed` 且租约过期（dispatcher 发到一半崩了，不能永远占着）。
+        """
+        if not kinds or limit <= 0:
+            return []
+        due = or_(
+            and_(
+                EventDelivery.status == "delivered",
+                or_(
+                    EventDelivery.next_attempt_at.is_(None),
+                    EventDelivery.next_attempt_at <= now,
+                ),
+            ),
+            and_(
+                EventDelivery.status == "failed",
+                EventDelivery.next_attempt_at.is_not(None),
+                EventDelivery.next_attempt_at <= now,
+            ),
+            and_(
+                EventDelivery.status == "claimed",
+                or_(EventDelivery.lease_until.is_(None), EventDelivery.lease_until < now),
+            ),
+        )
+        pick = (
+            select(EventDelivery.id)
+            .where(EventDelivery.consumer_kind.in_(list(kinds)), due)
+            .order_by(EventDelivery.id)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        ids = list((await self.session.execute(pick)).scalars())
+        if not ids:
+            return []
+        claim = (
+            update(EventDelivery)
+            .where(EventDelivery.id.in_(ids))
+            .values(
+                status="claimed",
+                claimed_at=now,
+                lease_until=now + timedelta(seconds=lease_seconds),
+                attempts=EventDelivery.attempts + 1,
+                updated_at=now,
+            )
+            .returning(
+                EventDelivery.id,
+                EventDelivery.event_id,
+                EventDelivery.consumer_kind,
+                EventDelivery.consumer_id,
+                EventDelivery.mode,
+                EventDelivery.payload,
+                EventDelivery.attempts,
+                EventDelivery.max_attempts,
+            )
+        )
+        rows = (await self.session.execute(claim)).all()
+        return sorted(
+            (
+                DeliveryItem(
+                    id=row.id,
+                    event_id=row.event_id,
+                    consumer_kind=row.consumer_kind,
+                    consumer_id=row.consumer_id,
+                    mode=row.mode,
+                    payload=dict(row.payload or {}),
+                    attempts=row.attempts,
+                    max_attempts=row.max_attempts,
+                )
+                for row in rows
+            ),
+            key=lambda item: item.id,
+        )
+
+    async def finish_delivery(
+        self,
+        delivery_id: int,
+        *,
+        status: str,
+        now: datetime,
+        external_ref: str | None = None,
+        last_error: str | None = None,
+        next_attempt_at: datetime | None = None,
+        outcome: str | None = None,
+    ) -> bool:
+        """推进回执；`WHERE status='claimed'` 是租约栅栏，避免覆盖别人已写的结果。"""
+        values: dict[str, Any] = {
+            "status": status,
+            "updated_at": now,
+            "lease_until": None,
+            "last_error": last_error,
+            "next_attempt_at": next_attempt_at,
+            "outcome": outcome,
+        }
+        if status == "acked":
+            values["consumed_at"] = now
+            values["acked_at"] = now
+            values["external_ref"] = external_ref
+        elif external_ref is not None:
+            values["external_ref"] = external_ref
+        stmt = (
+            update(EventDelivery)
+            .where(EventDelivery.id == delivery_id, EventDelivery.status == "claimed")
+            .values(**values)
+            .returning(EventDelivery.id)
+        )
+        return len((await self.session.execute(stmt)).all()) == 1
+
+    async def delete_terminal_deliveries_before(
+        self, cutoff: datetime, *, limit: int
+    ) -> int:
+        """删一批终态的过期投递账本行（`ctid` 定向删，同 throttle 清扫的批删写法）。
+
+        终态谓词与 `PurgeEventDeliveries` 的 evidence 一致：可重试的 `failed`
+        （`next_attempt_at` 非空）不算终态，不能被清掉。
+        """
+        if limit <= 0:
+            return 0
+        stmt = text(
+            "DELETE FROM event_delivery WHERE ctid IN ("
+            "  SELECT ctid FROM event_delivery"
+            "   WHERE updated_at < :cutoff"
+            "     AND (status IN ('acked', 'consumed', 'skipped')"
+            "          OR (status = 'failed' AND next_attempt_at IS NULL))"
+            "   LIMIT :limit"
+            ")"
+        )
+        result = await self.session.execute(stmt, {"cutoff": cutoff, "limit": limit})
+        return int(getattr(result, "rowcount", 0) or 0)
+
     async def list_events(
         self,
         *,
@@ -371,7 +664,9 @@ class SqlEventStore:
         since: datetime | None = None,
         until: datetime | None = None,
         after_id: int | None = None,
+        ids: Sequence[int] | None = None,
         viewer_agent_id: UUID | None = None,
+        viewer_room_ids: Sequence[int] | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> list[EventRecord]:
@@ -388,15 +683,27 @@ class SqlEventStore:
             stmt = stmt.where(Event.created_at <= until)
         if after_id is not None:
             stmt = stmt.where(Event.id > after_id)
+        if ids is not None:
+            stmt = stmt.where(Event.id.in_(list(ids)))
         if viewer_agent_id is not None:
             # agent 只该看到「与自己有关」的事件（`docs/agent-bridge.md` §4）：
             # subject 是别的 agent、或 payload.agent_id 是别人的，都不返回。
             # `payload->>'agent_id'` 对 int / 数字字符串都返回同一个文本，两边都覆盖到。
+            # 房间事件（subject_type='room'）带聊天全文：只放行读者所在房间
+            # （item 92 P2-2），成员集为空时不返回任何房间事件。
             mine = str(viewer_agent_id)
+            room_ids = [str(room_id) for room_id in (viewer_room_ids or ())]
             stmt = stmt.where(
                 or_(
-                    Event.subject_type != "agent",
-                    Event.subject_id == mine,
+                    and_(Event.subject_type == "agent", Event.subject_id == mine),
+                    and_(
+                        Event.subject_type == "room",
+                        Event.subject_id.in_(room_ids),
+                    ),
+                    and_(
+                        Event.subject_type != "agent",
+                        Event.subject_type != "room",
+                    ),
                 ),
                 or_(
                     Event.payload["agent_id"].astext.is_(None),
@@ -409,7 +716,12 @@ class SqlEventStore:
             return records
         # SQL 已在库里过滤（分页不能被别人的事件占满），这里再按领域口径过一遍：
         # 规则只有 `visible_to_agent` 一份，SQL 是它的索引化实现，漏写条件时也不会串号。
-        return [record for record in records if visible_to_agent(record, viewer_agent_id)]
+        room_ids = frozenset(viewer_room_ids or ())
+        return [
+            record
+            for record in records
+            if visible_to_agent(record, viewer_agent_id, room_ids=room_ids)
+        ]
 
     async def list_events_by_ids(self, ids: Sequence[int]) -> list[EventRecord]:
         if not ids:
@@ -418,17 +730,10 @@ class SqlEventStore:
         rows = (await self.session.execute(stmt)).scalars()
         return [_event(r) for r in rows]
 
-    async def list_events_by_trace(
-        self, trace_id: str, limit: int = 100
-    ) -> list[EventRecord]:
+    async def list_events_by_trace(self, trace_id: str, limit: int = 100) -> list[EventRecord]:
         if not trace_id:
             return []
-        stmt = (
-            select(Event)
-            .where(Event.trace_id == trace_id)
-            .order_by(Event.id.asc())
-            .limit(limit)
-        )
+        stmt = select(Event).where(Event.trace_id == trace_id).order_by(Event.id.asc()).limit(limit)
         rows = (await self.session.execute(stmt)).scalars()
         return [_event(r) for r in rows]
 
@@ -438,6 +743,7 @@ class SqlEventStore:
         types: Sequence[str] | None = None,
         origin: str | None = None,
         since: datetime | None = None,
+        room_id: int | None = None,
     ) -> int:
         stmt = select(func.count()).select_from(Event)
         if types:
@@ -446,6 +752,9 @@ class SqlEventStore:
             stmt = stmt.where(Event.origin == origin)
         if since:
             stmt = stmt.where(Event.created_at >= since)
+        if room_id is not None:
+            # payload 里的 room_id 既有 int 也有历史遗留的字符串，按文本比一次收口
+            stmt = stmt.where(Event.payload["room_id"].astext == str(room_id))
         return int((await self.session.execute(stmt)).scalar_one())
 
     async def find_events(
@@ -484,6 +793,16 @@ class SqlEventStore:
         return total, [_event(r) for r in rows]
 
     # ------------------------------------------------------------------ 订阅
+    async def lock_publish_quota(self, *, key: str) -> None:
+        """发布配额/限流的「计数 → 插入」串行化（item 92 P2-1）。
+
+        事务级 advisory lock：锁持有到本次事务提交，并发请求的计数一定能看到前一个
+        请求已提交的事件行；多进程/多 worker 共享同一把 DB 锁。
+        """
+        await self.session.execute(select(func.pg_advisory_xact_lock(
+            func.hashtextextended(key, 0)
+        )))
+
     async def lock_subscription_edit(self, agent_id: UUID) -> None:
         # 首次订阅还没有行可以 FOR UPDATE。所有订阅编辑入口共用同一事务锁。
         await self.session.execute(select(func.pg_advisory_xact_lock(
@@ -543,12 +862,29 @@ class SqlEventStore:
             Event.origin.in_(("scheduler", "rule")), Event.severity > 0, Event.payload["room_id"].astext.is_(None),
             func.split_part(Event.type, ".", 1).in_(("market", "trading", "risk")),
             scope.is_(None) if account is None else scope == str(account),
+            # 已满员的批次不再接收新成员：事件落新队列，下一轮续批（不吞成员）。
+            # 成员数与正文预算都走 `batch_usage`（含根事件、按事件 ID 去重），
+            # 与认领时的冻结口径同一份，不再这里另算一份。
+            _batch_member_count() + 1 <= MAX_BATCH_MEMBERS,
         ).order_by(WakeQueue.priority.desc(), WakeQueue.id).limit(1).with_for_update(of=WakeQueue))
         if wake is None:
+            return True, False
+        usage = await batch_usage(self.session, wake_id=wake.id, root_event_id=wake.event_id)
+        cost = payload_chars(event.payload)
+        if usage.payload_chars + cost > MAX_BATCH_PAYLOAD_CHARS:
+            # 既有批次已经装不下：这条落新队列，下一轮独立成批（续批）。
             return True, False
         await self.session.execute(pg_insert(NewsBatchEvent).values(
             wake_id=wake.id, agent_id=agent_id, event_id=wake.event_id).on_conflict_do_nothing())
         await self._add_news_member(wake.id, agent_id, event.id)
+        # 事件并入既有唤醒批次：账本行挂到同一个 wake 上（item 425）。
+        await record_wake_delivery(
+            self.session,
+            event_id=event.id,
+            agent_ids=[agent_id],
+            wake_id=wake.id,
+            now=now_utc(),
+        )
         # 队列刻度越大越急：合并取两者中更急的那个（旧刻度是 P 级，才用 min）
         wake.priority = max(priority, wake.priority)
         wake.item_receipts = True
@@ -567,17 +903,37 @@ class SqlEventStore:
         due_match = WakeQueue.run_after <= due if merge_pending else WakeQueue.run_after == due
         wake_id = await self.session.scalar(
             select(WakeQueue.id)
-            .join(NewsBatchEvent, and_(
-                NewsBatchEvent.wake_id == WakeQueue.id, NewsBatchEvent.event_id == WakeQueue.event_id,
-            ))
+            .join(
+                NewsBatchEvent,
+                and_(
+                    NewsBatchEvent.wake_id == WakeQueue.id,
+                    NewsBatchEvent.event_id == WakeQueue.event_id,
+                ),
+            )
             .join(Event, Event.id == WakeQueue.event_id)
-            .where(Event.type == "market.news_flash", WakeQueue.agent_id == agent_id, due_match,
-                   WakeQueue.status == "queued", WakeQueue.claimed_at.is_(None), WakeQueue.attempts == 0)
-            .order_by(WakeQueue.run_after, WakeQueue.id).limit(1).with_for_update(of=WakeQueue)
+            .where(
+                Event.type == "market.news_flash",
+                WakeQueue.agent_id == agent_id,
+                due_match,
+                WakeQueue.status == "queued",
+                WakeQueue.claimed_at.is_(None),
+                WakeQueue.attempts == 0,
+            )
+            .order_by(WakeQueue.run_after, WakeQueue.id)
+            .limit(1)
+            .with_for_update(of=WakeQueue)
         )
         if wake_id is None:
             return 0
         await self._add_news_member(wake_id, agent_id, event_id)
+        # 事件并入静默期资讯批：账本行记到批次根唤醒上（item 425）。
+        await record_wake_delivery(
+            self.session,
+            event_id=event_id,
+            agent_ids=[agent_id],
+            wake_id=wake_id,
+            now=now_utc(),
+        )
         # 返回并入后的成员数：静默期累计用它记「这一批攒了几条」。
         return int(await self.session.scalar(
             select(func.count()).select_from(NewsBatchEvent).where(NewsBatchEvent.wake_id == wake_id)
@@ -647,59 +1003,411 @@ class SqlEventStore:
             items=tuple(_quiet_news_item(row) for row in rows),
         )
 
+    async def scan_quiet_backlog(
+        self, agent_id: UUID, *, limit: int, scan_limit: int
+    ) -> QuietBacklog | None:
+        """静默期普通事件补看：只读扫描，不写任何状态（认领/结算见下面两个方法）。"""
+        if limit <= 0 or scan_limit <= 0:
+            return None
+        # 同一 agent 已有一轮 running 的 run 带着未结算的补看账：别把同一批未读再挂给
+        # 另一轮。等它收尾（成功标已读 / 失败清空）后下一轮再判断。
+        in_flight = await self.session.scalar(
+            select(RunRecordRow.id)
+            .where(
+                RunRecordRow.agent_id == agent_id,
+                RunRecordRow.state == RunState.RUNNING.value,
+                RunRecordRow.quiet_backlog.is_not(None),
+            )
+            .limit(1)
+        )
+        if in_flight is not None:
+            return None
+        pending = and_(
+            SubscriptionSkip.agent_id == agent_id,
+            SubscriptionSkip.reason == QUIET_HOURS_SKIP_REASON,
+            SubscriptionSkip.digest_delivered_at.is_(None),
+            Event.type.not_in(list(QUIET_BACKLOG_EXCLUDED_TYPES)),
+            Event.severity > 0,
+            Event.payload["room_id"].astext.is_(None),
+            # 已被管理员重放 / 重新入队的事件回到正常投递链，不再算「静默暂缓未读」。
+            ~exists(
+                select(WakeQueue.id).where(
+                    WakeQueue.event_id == SubscriptionSkip.event_id,
+                    WakeQueue.agent_id == agent_id,
+                )
+            ),
+        )
+        total, range_start, range_end, retrieve_since, retrieve_until = (
+            await self.session.execute(
+                select(
+                    func.count(),
+                    func.min(Event.as_of),
+                    func.max(Event.as_of),
+                    func.min(Event.created_at),
+                    func.max(Event.created_at),
+                )
+                .select_from(SubscriptionSkip)
+                .join(Event, Event.id == SubscriptionSkip.event_id)
+                .where(pending)
+            )
+        ).one()
+        if not total:
+            return None
+        rows = (
+            await self.session.scalars(
+                select(Event)
+                .join(SubscriptionSkip, SubscriptionSkip.event_id == Event.id)
+                .where(pending)
+                .order_by(Event.severity, Event.as_of, Event.id)
+                .limit(scan_limit)
+            )
+        ).all()
+        if not rows:
+            return None
+        items: tuple[QuietBacklogItem, ...] = tuple(
+            backlog_item(
+                row.id, row.type, row.payload or {},
+                as_of=row.as_of, severity=int(row.severity),
+            )
+            for row in rows[:limit]
+        )
+        return QuietBacklog(
+            range_start=range_start,
+            range_end=range_end,
+            total=int(total),
+            items=items,
+            # 只有 prompt 里真正逐条给出的前 `limit` 条才算送达；扫描窗口里的
+            # 其余行保持未读，下一次唤醒继续补看（不能没展示就标已读）。
+            pending_event_ids=tuple(row.id for row in rows[:limit]),
+            retrieve_since=retrieve_since,
+            retrieve_until=retrieve_until,
+        )
+
+    async def claim_quiet_backlog_for_run(
+        self,
+        run_id: int,
+        *,
+        agent_id: UUID,
+        event_ids: Sequence[int],
+        now: datetime,
+    ) -> None:
+        ids = [int(event_id) for event_id in event_ids]
+        if not ids:
+            return
+        payload = {
+            "event_ids": ids,
+            "claimed_at": now.isoformat(),
+        }
+        await self.session.execute(
+            update(RunRecordRow)
+            .where(
+                RunRecordRow.id == run_id,
+                RunRecordRow.agent_id == agent_id,
+                RunRecordRow.state == RunState.RUNNING.value,
+            )
+            .values(quiet_backlog=payload)
+        )
+
+    async def settle_quiet_backlog(self, run_id: int, *, now: datetime) -> int:
+        row = (
+            await self.session.execute(
+                select(
+                    RunRecordRow.quiet_backlog,
+                    RunRecordRow.agent_id,
+                    RunRecordRow.state,
+                )
+                .where(RunRecordRow.id == run_id)
+                .with_for_update()
+            )
+        ).one_or_none()
+        if row is None:
+            return 0
+        payload, agent_id, state = row
+        if state != RunState.OK.value or not isinstance(payload, dict):
+            await self.session.execute(
+                update(RunRecordRow)
+                .where(RunRecordRow.id == run_id)
+                .values(quiet_backlog=None)
+            )
+            return 0
+        if payload.get("settled_at"):
+            return 0
+        raw_ids = payload.get("event_ids") or []
+        ids = [int(item) for item in raw_ids if isinstance(item, int) and not isinstance(item, bool)]
+        marked = 0
+        if ids:
+            result = await self.session.execute(
+                update(SubscriptionSkip)
+                .where(
+                    SubscriptionSkip.agent_id == agent_id,
+                    SubscriptionSkip.reason == QUIET_HOURS_SKIP_REASON,
+                    SubscriptionSkip.digest_delivered_at.is_(None),
+                    SubscriptionSkip.event_id.in_(ids),
+                )
+                .values(digest_delivered_at=now)
+            )
+            marked = int(getattr(result, "rowcount", 0) or 0)
+        # 保留运行账（这次到底给了模型哪些未读 + 何时入账），供管理端 / 运行记录追溯。
+        await self.session.execute(
+            update(RunRecordRow)
+            .where(RunRecordRow.id == run_id)
+            .values(
+                quiet_backlog={
+                    **payload,
+                    "settled_at": now.isoformat(),
+                    "marked_count": marked,
+                }
+            )
+        )
+        return marked
+
+    async def discard_quiet_backlog(self, run_id: int) -> None:
+        await self.session.execute(
+            update(RunRecordRow)
+            .where(RunRecordRow.id == run_id)
+            .values(quiet_backlog=None)
+        )
+
+    async def list_skips_for_event(self, event_id: int) -> dict[UUID, str]:
+        """这条事件发布时「有资格但没单独唤醒」的 agent → 跳过原因。
+
+        `subscription_skip` 只记落表的七种原因；未订阅 / 定向排除 / 级别上限 /
+        主角收敛**从来没有行**，所以这里返回空不代表「没人被跳过」。
+        """
+        rows = await self.session.execute(
+            select(SubscriptionSkip.agent_id, SubscriptionSkip.reason).where(
+                SubscriptionSkip.event_id == event_id
+            )
+        )
+        return {agent_id: reason for agent_id, reason in rows}
+
+    async def list_runs_by_session_ids(
+        self, session_ids: Sequence[str]
+    ) -> list[RunRecord]:
+        """一次取完多个会话的运行账（`wake:{id}` → run），不逐行 `get_run_by_session`。
+
+        同一会话可能攒了多条 run（超时重投），全给出来由调用方按 `ended_at` 组时间窗。
+        """
+        ids = list(dict.fromkeys(session_ids))
+        if not ids:
+            return []
+        rows = (
+            await self.session.execute(
+                select(RunRecordRow)
+                .where(RunRecordRow.session_id.in_(ids))
+                .order_by(RunRecordRow.id)
+            )
+        ).scalars()
+        return [_run(row) for row in rows]
+
+    async def list_agent_outputs(
+        self, agent_ids: Sequence[UUID], *, since: datetime, until: datetime
+    ) -> list[dict[str, Any]]:
+        """窗口内这些 agent 落库的记忆产出（笔记 / 计划 / 议程）。
+
+        产出没有事件外键，只能按时间窗近似归属到某一次运行；`agent_id` 原样带回，
+        由上层按每个 run 自己的窗口再切。
+        """
+        ids = list(dict.fromkeys(agent_ids))
+        if not ids:
+            return []
+        items: list[dict[str, Any]] = []
+
+        notes = (
+            await self.session.execute(
+                select(
+                    _AGENT_NOTES.c.agent_id,
+                    _AGENT_NOTES.c.id,
+                    _AGENT_NOTES.c.subject,
+                    _AGENT_NOTES.c.claim,
+                    _AGENT_NOTES.c.created_at,
+                ).where(
+                    _AGENT_NOTES.c.agent_id.in_(ids),
+                    _AGENT_NOTES.c.created_at >= since,
+                    _AGENT_NOTES.c.created_at <= until,
+                )
+            )
+        ).all()
+        items.extend(
+            {
+                "agent_id": row.agent_id,
+                "kind": "note",
+                "id": row.id,
+                # 判断在 claim 里（subject 只是标题）：一行要能直接读出结论
+                "title": _output_title("笔记", first_sentence(row.claim or row.subject)),
+                "at": row.created_at,
+            }
+            for row in notes
+        )
+
+        plans = (
+            await self.session.execute(
+                select(
+                    _AGENT_PLANS.c.agent_id,
+                    _AGENT_PLANS.c.plan_id,
+                    _AGENT_PLANS.c.thesis,
+                    _AGENT_PLANS.c.created_at,
+                ).where(
+                    _AGENT_PLANS.c.agent_id.in_(ids),
+                    _AGENT_PLANS.c.created_at >= since,
+                    _AGENT_PLANS.c.created_at <= until,
+                )
+            )
+        ).all()
+        items.extend(
+            {
+                "agent_id": row.agent_id,
+                "kind": "plan",
+                "id": row.plan_id,
+                "title": _output_title("计划", row.thesis),
+                "at": row.created_at,
+            }
+            for row in plans
+        )
+
+        agenda = (
+            await self.session.execute(
+                select(
+                    _AGENT_AGENDA.c.agent_id,
+                    _AGENT_AGENDA.c.id,
+                    _AGENT_AGENDA.c.question,
+                    _AGENT_AGENDA.c.created_at,
+                ).where(
+                    _AGENT_AGENDA.c.agent_id.in_(ids),
+                    _AGENT_AGENDA.c.created_at >= since,
+                    _AGENT_AGENDA.c.created_at <= until,
+                )
+            )
+        ).all()
+        items.extend(
+            {
+                "agent_id": row.agent_id,
+                "kind": "agenda",
+                "id": row.id,
+                "title": _output_title("议程", row.question),
+                "at": row.created_at,
+            }
+            for row in agenda
+        )
+        return sorted(items, key=lambda item: item["at"])
+
+    async def receipts_for_event(self, event_id: int) -> dict[UUID, dict]:
+        """这条事件在资讯批里的**事件级结果**（`news_batch_event` 全库唯一的回执）。
+
+        只返回已落 outcome 的行：NULL 代表这一批还没收尾，不是「没做」。
+        """
+        rows = await self.session.execute(
+            select(
+                NewsBatchEvent.agent_id, NewsBatchEvent.outcome, NewsBatchEvent.summary
+            ).where(
+                NewsBatchEvent.event_id == event_id,
+                NewsBatchEvent.outcome.is_not(None),
+            )
+        )
+        return {
+            agent_id: {"outcome": outcome, "summary": summary}
+            for agent_id, outcome, summary in rows
+        }
+
     async def event_receipts_for(self, agent_id: UUID, events: Sequence[int]) -> dict[int, dict]:
-        rows = await self.session.execute(select(NewsBatchEvent.event_id, NewsBatchEvent.outcome,
-            NewsBatchEvent.summary).where(NewsBatchEvent.agent_id == agent_id, NewsBatchEvent.event_id.in_(events)))
-        return {eid: {"outcome": outcome, "summary": summary} for eid, outcome, summary in rows if outcome}
+        rows = await self.session.execute(
+            select(NewsBatchEvent.event_id, NewsBatchEvent.outcome, NewsBatchEvent.summary).where(
+                NewsBatchEvent.agent_id == agent_id, NewsBatchEvent.event_id.in_(events)
+            )
+        )
+        return {
+            eid: {"outcome": outcome, "summary": summary}
+            for eid, outcome, summary in rows
+            if outcome
+        }
 
     async def completed_news_ids(self, session_id: str, agent_id: UUID) -> list[int]:
         prefix, _, value = session_id.partition(":")
         if prefix != "wake" or not value.isascii() or not value.isdecimal():
             return []
         ids = await self.session.scalars(
-            select(NewsBatchEvent.event_id).join(WakeQueue, WakeQueue.id == NewsBatchEvent.wake_id)
-            .where(NewsBatchEvent.wake_id == int(value), NewsBatchEvent.agent_id == agent_id,
-                   WakeQueue.status == "done", NewsBatchEvent.outcome.is_distinct_from("expired"))
+            select(NewsBatchEvent.event_id)
+            .join(WakeQueue, WakeQueue.id == NewsBatchEvent.wake_id)
+            .where(
+                NewsBatchEvent.wake_id == int(value),
+                NewsBatchEvent.agent_id == agent_id,
+                WakeQueue.status == "done",
+                NewsBatchEvent.outcome.is_distinct_from("expired"),
+            )
             .order_by(NewsBatchEvent.event_id)
         )
         return list(ids)
 
     async def record_subscription_skips(self, event_id: int, reasons: Mapping[UUID, str]) -> None:
         await self.session.execute(
-            pg_insert(SubscriptionSkip).values([
-                {"agent_id": agent_id, "event_id": event_id, "reason": reason}
-                for agent_id, reason in reasons.items()
-            ]).on_conflict_do_nothing()
+            pg_insert(SubscriptionSkip)
+            .values(
+                [
+                    {"agent_id": agent_id, "event_id": event_id, "reason": reason}
+                    for agent_id, reason in reasons.items()
+                ]
+            )
+            .on_conflict_do_nothing()
         )
 
     async def has_recent_wake(self, agent_id: UUID, event_type: str, since: datetime) -> bool:
         await self.session.execute(
             select(WakePolicy.agent_id).where(WakePolicy.agent_id == agent_id).with_for_update()
         )
-        stmt = select(WakeQueue.id).join(Event, Event.id == WakeQueue.event_id).where(
-            WakeQueue.agent_id == agent_id, WakeQueue.created_at > since, Event.type == event_type
-        ).limit(1)
+        stmt = (
+            select(WakeQueue.id)
+            .join(Event, Event.id == WakeQueue.event_id)
+            .where(
+                WakeQueue.agent_id == agent_id,
+                WakeQueue.created_at > since,
+                Event.type == event_type,
+            )
+            .limit(1)
+        )
         return (await self.session.scalar(stmt)) is not None
 
     async def subscription_history(
-        self, agent_id: UUID, event_type: str, *, before_id: int | None, limit: int,
+        self,
+        agent_id: UUID,
+        event_type: str,
+        *,
+        before_id: int | None,
+        limit: int,
         delivery: str = "all",
-    ) -> list[tuple[EventRecord, WakeItem | None, str | None, int]]:
+    ) -> list[tuple[EventRecord, WakeItem | None, str | None, int, datetime | None]]:
         # 只读实际的匹配凭据。旧唤醒、人工重放也可回查；重放后的队列状态优先于跳过记录。
         stmt = (
-            select(Event, WakeQueue, SubscriptionSkip.reason, NewsBatchEvent.wake_id)
-            .outerjoin(NewsBatchEvent, and_(
-                NewsBatchEvent.event_id == Event.id, NewsBatchEvent.agent_id == agent_id,
-            ))
-            .outerjoin(WakeQueue, and_(
-                WakeQueue.agent_id == agent_id,
-                or_(WakeQueue.id == NewsBatchEvent.wake_id, WakeQueue.event_id == Event.id),
-            ))
-            .outerjoin(SubscriptionSkip, and_(
-                SubscriptionSkip.event_id == Event.id, SubscriptionSkip.agent_id == agent_id
-            ))
-            .where(Event.type == event_type, or_(WakeQueue.id.is_not(None), SubscriptionSkip.reason.is_not(None)))
-            .order_by(Event.id.desc()).limit(limit)
+            select(
+                Event,
+                WakeQueue,
+                SubscriptionSkip.reason,
+                SubscriptionSkip.digest_delivered_at,
+                NewsBatchEvent.wake_id,
+            )
+            .outerjoin(
+                NewsBatchEvent,
+                and_(
+                    NewsBatchEvent.event_id == Event.id,
+                    NewsBatchEvent.agent_id == agent_id,
+                ),
+            )
+            .outerjoin(
+                WakeQueue,
+                and_(
+                    WakeQueue.agent_id == agent_id,
+                    or_(WakeQueue.id == NewsBatchEvent.wake_id, WakeQueue.event_id == Event.id),
+                ),
+            )
+            .outerjoin(
+                SubscriptionSkip,
+                and_(SubscriptionSkip.event_id == Event.id, SubscriptionSkip.agent_id == agent_id),
+            )
+            .where(
+                Event.type == event_type,
+                or_(WakeQueue.id.is_not(None), SubscriptionSkip.reason.is_not(None)),
+            )
+            .order_by(Event.id.desc())
+            .limit(limit)
         )
         if before_id is not None:
             stmt = stmt.where(Event.id < before_id)
@@ -708,7 +1416,7 @@ class SqlEventStore:
         elif delivery == "skipped":
             stmt = stmt.where(WakeQueue.id.is_(None))
         rows = (await self.session.execute(stmt)).all()
-        batch_ids = {batch_id for _, _, _, batch_id in rows if batch_id is not None}
+        batch_ids = {batch_id for _, _, _, _, batch_id in rows if batch_id is not None}
         sizes = {}
         if batch_ids:
             counts = await self.session.execute(
@@ -717,8 +1425,14 @@ class SqlEventStore:
             )
             sizes = {wake_id: count for wake_id, count in counts}
         return [
-            (_event(event), _wake(wake) if wake else None, reason, sizes.get(batch_id, 0))
-            for event, wake, reason, batch_id in rows
+            (
+                _event(event),
+                _wake(wake) if wake else None,
+                reason,
+                sizes.get(batch_id, 0),
+                digest_delivered_at,
+            )
+            for event, wake, reason, digest_delivered_at, batch_id in rows
         ]
 
     async def has_pending_wake(self, agent_id: UUID, event_type: str) -> bool:
@@ -770,7 +1484,17 @@ class SqlEventStore:
             .on_conflict_do_nothing(index_elements=[WakeQueue.event_id, WakeQueue.agent_id])
             .returning(WakeQueue.id)
         )
-        return await self.session.scalar(stmt)
+        wake_id = await self.session.scalar(stmt)
+        if wake_id is not None:
+            # 投递账本镜像（item 425）：与入队同事务，失败只告警不阻塞唤醒。
+            await record_wake_delivery(
+                self.session,
+                event_id=event_id,
+                agent_ids=[agent_id],
+                wake_id=wake_id,
+                now=now_utc(),
+            )
+        return wake_id
 
     async def enqueue_wake(
         self, *, event_id: int, agent_id: UUID, priority: int, run_after: datetime | None = None,
@@ -795,6 +1519,22 @@ class SqlEventStore:
             select(func.count())
             .select_from(WakeQueue)
             .where(WakeQueue.agent_id == agent_id, WakeQueue.created_at >= since)
+        )
+        return int((await self.session.execute(stmt)).scalar_one())
+
+    async def count_subscription_skips_since(
+        self, agent_id: UUID, since: datetime, *, reason: str
+    ) -> int:
+        # 按事件落库时间划自然日：同一条事件被跳过只记一行（PK agent_id+event_id）。
+        stmt = (
+            select(func.count())
+            .select_from(SubscriptionSkip)
+            .join(Event, Event.id == SubscriptionSkip.event_id)
+            .where(
+                SubscriptionSkip.agent_id == agent_id,
+                SubscriptionSkip.reason == reason,
+                Event.created_at >= since,
+            )
         )
         return int((await self.session.execute(stmt)).scalar_one())
 
@@ -890,7 +1630,11 @@ class SqlEventStore:
             .values(status="claimed", claimed_at=now, attempts=WakeQueue.attempts + 1)
             .returning(WakeQueue)
         )
-        rows = (await self.session.execute(stmt)).scalars()
+        rows = list((await self.session.execute(stmt)).scalars())
+        # 认领即账本「已认领」（item 425）：listener 取走唤醒后事件详情能立刻看到。
+        await sync_wake_status(
+            self.session, wake_ids=[row.id for row in rows], status="claimed", now=now
+        )
         return [_wake(r) for r in rows]
 
     async def update_wake(
@@ -911,6 +1655,10 @@ class SqlEventStore:
             values["priority"] = priority
         await self.session.execute(
             update(WakeQueue).where(WakeQueue.id == wake_id).values(**values)
+        )
+        # 状态迁移同步到投递账本（item 425）：done→acked / dead→failed / 回退→delivered。
+        await sync_wake_status(
+            self.session, wake_ids=[wake_id], status=status, now=now_utc()
         )
 
     async def list_wakes(
@@ -946,13 +1694,34 @@ class SqlEventStore:
         if not event_ids:
             return []
         stmt = (
-            select(WakeQueue, Event.id).select_from(Event)
+            select(WakeQueue, Event.id)
+            .select_from(Event)
             .outerjoin(NewsBatchEvent, NewsBatchEvent.event_id == Event.id)
-            .join(WakeQueue, or_(WakeQueue.event_id == Event.id, WakeQueue.id == NewsBatchEvent.wake_id))
-            .where(Event.id.in_(event_ids)).distinct()
+            .join(
+                WakeQueue,
+                or_(WakeQueue.event_id == Event.id, WakeQueue.id == NewsBatchEvent.wake_id),
+            )
+            .where(Event.id.in_(event_ids))
+            .distinct()
             .order_by(WakeQueue.priority.desc(), WakeQueue.id)
         )
-        return [replace(_wake(row), event_id=event_id) for row, event_id in await self.session.execute(stmt)]
+        return [
+            replace(_wake(row), event_id=event_id)
+            for row, event_id in await self.session.execute(stmt)
+        ]
+
+    async def list_deliveries_for_event(
+        self, event_id: int, *, kinds: Sequence[str] = ("agent",)
+    ) -> list[DeliveryRecord]:
+        rows = await self.session.scalars(
+            select(EventDelivery)
+            .where(
+                EventDelivery.event_id == event_id,
+                EventDelivery.consumer_kind.in_(list(kinds)),
+            )
+            .order_by(EventDelivery.id)
+        )
+        return [_delivery(row) for row in rows]
 
     async def list_dead_letters(
         self, *, limit: int = 50, offset: int = 0
@@ -1045,6 +1814,7 @@ class SqlEventStore:
         origin: str = "",
         access: str = "held",
         room_id: int | None = None,
+        trigger_event_id: int | None = None,
     ) -> RunRecord:
         row = RunRecordRow(
             agent_id=agent_id,
@@ -1053,6 +1823,7 @@ class SqlEventStore:
             origin=origin,
             access=access,
             room_id=room_id,
+            trigger_event_id=trigger_event_id,
         )
         self.session.add(row)
         await self.session.flush()
@@ -1104,6 +1875,10 @@ class SqlEventStore:
                 token_cache_write=usage.cache_write,
                 token_billed=charge,
                 usage_source=usage.source,
+                context_used=usage.context_used,
+                context_size=usage.context_size,
+                context_source=usage.context_source or None,
+                context_updated_at=usage.context_updated_at,
                 ended_at=ended_at or now_utc(),
             )
         )
@@ -1130,17 +1905,13 @@ class SqlEventStore:
 
         返回是否真的写入了一行（用于路由层回执与排查）。
         """
-        if not usage.measured:
+        has_context = usage.context_used is not None and usage.context_size is not None
+        if not usage.measured and not has_context:
             return False
-        result = await self.session.execute(
-            update(RunRecordRow)
-            .where(
-                RunRecordRow.id == run_id,
-                RunRecordRow.state != RunState.RUNNING.value,
-                RunRecordRow.token_measured.is_(False),
-            )
-            .values(
-                # 实测用量按实际值入账：`charge()` 对 measured 就是总量
+        values: dict[str, object] = {}
+        if usage.measured:
+            # 实测用量按实际值入账：`charge()` 对 measured 就是总量
+            values.update(
                 token_used=usage.total,
                 token_measured=True,
                 token_input=usage.input,
@@ -1150,7 +1921,22 @@ class SqlEventStore:
                 token_billed=usage.total,
                 usage_source=usage.source,
             )
-        )
+        if has_context:
+            values.update(
+                context_used=usage.context_used,
+                context_size=usage.context_size,
+                context_source=usage.context_source or None,
+                context_updated_at=usage.context_updated_at,
+            )
+        where = [
+            RunRecordRow.id == run_id,
+            RunRecordRow.state != RunState.RUNNING.value,
+        ]
+        if usage.measured:
+            where.append(RunRecordRow.token_measured.is_(False))
+        else:
+            where.append(RunRecordRow.context_used.is_(None))
+        result = await self.session.execute(update(RunRecordRow).where(*where).values(**values))
         return bool(result.rowcount)
 
     async def list_reapable_runs(

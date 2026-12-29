@@ -190,7 +190,7 @@ class ResolveCode:
 class GetIndexSnapshot:
     """6 个 A 股指数的最新点位与开高低 + 10 个外盘指数（供顶栏指数带与首页卡片）。
 
-    盘中补实时只打**一次**批量 `ulist`（`infrastructure/index_quotes.py` 的 10s 进程级
+    盘中补实时只打**一次**批量报价（`infrastructure/index_quotes.py` 的 10s 进程级
     缓存），不再逐指数拉 `kline/get count=2`：2026-11-30 东财封禁时，那条路径单浏览器
     一分钟能打 100+ 次上游 k 线（6 指数 × 3 重试 × 6 拍），是请求风暴的主源。
     """
@@ -207,11 +207,8 @@ class GetIndexSnapshot:
             overseas = await repo.latest_overseas()  # type: ignore[attr-defined]
 
         notes: list[str] = []
-        live_needed = [
-            key
-            for key in INDEX_LABELS
-            if not bars.get(key) or bars[key][-1]["trade_date"] < today
-        ]
+        # 当日日线可能只是盘中半截；已有当日行也要更新，同时可作为缺失 OHLC 的同日回退。
+        live_needed = list(INDEX_LABELS)
         if live_needed and self._live is not None and _in_session_window(moment):
             quotes = await self._live_quotes(live_needed)
             replaced = 0
@@ -221,10 +218,30 @@ class GetIndexSnapshot:
                 row = _live_row(key, quote)
                 if row is None:
                     continue
-                bars[key] = [*bars.get(key, []), row]
+                # 宽限缓存可能仍是昨天：不能把它叠成今天的实时行。
+                if row["trade_date"] != today:
+                    continue
+                same_day = next(
+                    (
+                        bar
+                        for bar in reversed(bars.get(key, []))
+                        if bar["trade_date"] == row["trade_date"]
+                    ),
+                    None,
+                )
+                if same_day is not None:
+                    for field in ("open", "high", "low"):
+                        if row.get(field) is None:
+                            row[field] = same_day.get(field)
+                if row.get("open") is not None and (
+                    (row.get("low") is not None and row["open"] < row["low"])
+                    or (row.get("high") is not None and row["open"] > row["high"])
+                ):
+                    row["open"] = None
+                bars[key] = [bar for bar in bars.get(key, []) if bar["trade_date"] != today] + [row]
                 replaced += 1
             if replaced:
-                notes.append(f"盘中实时价：{'、'.join(sorted(quotes))}（东财 ulist，10s 缓存）")
+                notes.append(f"盘中实时报价已更新 {replaced} 个指数（批量报价，10s 缓存）")
 
         indexes = []
         for key, name in INDEX_LABELS.items():
@@ -325,7 +342,7 @@ class GetIndexSnapshot:
         return ToolResult.ok_result(
             fact,
             as_of=now_cn(),
-            evidence="index_kline 最新一根 + overseas_kline（盘中缺当日时一次批量 ulist 补实时，"
+            evidence="index_kline 最新一根 + overseas_kline（盘中一次批量报价补实时，"
             "10s 进程内缓存；stale=true 表示展示的不是当日数据）",
             notes=notes,
         )

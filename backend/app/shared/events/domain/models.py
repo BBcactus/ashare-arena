@@ -69,15 +69,20 @@ class WakeOutcome(StrEnum):
 class AccessLevel(StrEnum):
     """一次唤醒的授权级别（`docs/agent-listener.md` §6）。
 
-    来源是当次授权，`auto_level` 是常设授权，两者取交集；held 来源即使 L2 也不能开仓。
+    来源是当次授权：`held` = 平台唤醒，`full` = owner 指令。item 478/480 起两者下单同权，
+    区别只在 `held` 要过 `autoexec_enabled` 总开关（见 `trading/application/autoexec_gate.py`）。
     """
 
     FULL = "full"
     HELD = "held"
 
 
-#: owner 直连（人工对话、owner 通道）——当次即 full
-_FULL_ORIGIN_PREFIXES = ("human:", "owner", "chat:")
+#: owner 直连（人工对话、owner 通道）——当次即 full。
+#: `feishu:` 是同一性质的「人发起的指令」，只是经入站适配器进来（S2）；
+#: 它作为 FULL 前缀是一条**安全边界**：全仓只有
+#: `app/notification/domain/channels.py::feishu_origin()` 允许构造这个字符串，
+#: `backend/tests/test_feishu_inbound.py` 用字面量扫描兜住（设计 §3.3）。
+_FULL_ORIGIN_PREFIXES = ("human:", "owner", "chat:", "feishu:")
 
 
 def access_for_origin(origin: str) -> AccessLevel:
@@ -120,6 +125,77 @@ class EventRecord:
     trace_id: str
     as_of: datetime
     created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class NewDelivery:
+    """待写入投递账本的一行（`event_delivery`，设计 §4.4）。
+
+    只描述「这条事件该给谁」；`id` / `delivered_at` / `updated_at` 由库补。
+    内部通道（user/room/notification）规划时就是终态 `acked`，SQL 层会补
+    `consumed_at=acked_at=now`；外部通道（feishu/webhook）由 dispatcher 推进状态机。
+    """
+
+    event_id: int
+    consumer_kind: str
+    consumer_id: str
+    mode: str
+    status: str
+    payload: dict[str, Any] = field(default_factory=dict)
+    pattern: str | None = None
+    gate: str | None = None
+    outcome: str | None = None
+    external_ref: str | None = None
+    attempts: int = 0
+    max_attempts: int = 5
+    wake_id: int | None = None
+    run_id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DeliveryItem:
+    """dispatcher 认领到的一行待投递账本（`event_delivery`，设计 §4.5）。
+
+    `attempts` 是**本次认领之后**的值（认领时原子 +1），退避曲线按它取档。
+    `payload` 是规划时冻结的快照，dispatcher 不再回查事件表。
+    """
+
+    id: int
+    event_id: int
+    consumer_kind: str
+    consumer_id: str
+    mode: str
+    payload: dict[str, Any]
+    attempts: int
+    max_attempts: int
+
+
+@dataclass(frozen=True, slots=True)
+class DeliveryRecord:
+    """投递账本的一行事实（`event_delivery`，设计 §4.4）。
+
+    与 `NewDelivery`（待写入）相对：这里带 `id` 与各时点，读接口直接用。
+    `consumer_kind=agent` 行由 `wake_queue` 镜像而来（item 425），`wake_id` 是两表
+    的 join key；`status` 走 delivered → claimed → acked 五态。
+    """
+
+    id: int
+    event_id: int
+    consumer_kind: str
+    consumer_id: str
+    mode: str
+    status: str
+    payload: dict[str, Any]
+    attempts: int
+    gate: str | None = None
+    external_ref: str | None = None
+    last_error: str | None = None
+    wake_id: int | None = None
+    run_id: int | None = None
+    delivered_at: datetime | None = None
+    claimed_at: datetime | None = None
+    consumed_at: datetime | None = None
+    acked_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,8 +255,15 @@ class RunRecord:
     #: 心跳自报的进行中累计 token（进度展示；收尾后以 token_* 为准，不参与预算）
     token_live: int = 0
     usage_source: str = ""
+    #: ACP 实报的上下文窗口（used/size）与来源/观测时间；None = 未提供
+    context_used: int | None = None
+    context_size: int | None = None
+    context_source: str | None = None
+    context_updated_at: datetime | None = None
     #: 群聊轮次的房间号（从 `human.directive` 载荷带下来，单 room 日限额靠它汇总）
     room_id: int | None = None
+    #: 认领时对应的事件 id；承诺履约靠它把 run 钉到「这一次」触发，旧行为 None。
+    trigger_event_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -406,3 +406,91 @@ def test_auth_does_not_fall_back_to_cli() -> None:
             exit_code=1, stdout="", stderr="", duration_s=0, error_code=code
         )
         assert auto.fallback_after_failure(auto.transport, result) is not None
+
+
+def test_prompt_phase_failure_does_not_fall_back_to_cli() -> None:
+    """`session/prompt` 已经发出后的错误（如 Prompt is too long）不再是 adapter 起不来。
+
+    握手成功、模型回合已开始，再降级 cli 只会用同一份 prompt 重跑一遍，还会把
+    「上下文过长」误报成「adapter 协议不兼容」；这类错误必须保留在 ACP 结果里。
+    """
+    auto = select_transport(
+        "claude",
+        PRESETS["claude"],
+        configured="auto",
+        detect=_detect(available=True),
+    )
+    too_long = RunResult(
+        exit_code=1,
+        stdout="",
+        stderr="session/prompt 失败：Prompt is too long",
+        duration_s=0.1,
+        error_code="protocol",
+        prompt_started=True,
+    )
+    assert auto.fallback_after_failure(auto.transport, too_long) is None
+
+
+def test_select_transport_dsh_auto_is_official_acp_only() -> None:
+    """DSH：auto 探测到即走 `dsh --profile acp`；曝光缺失/失败都不降级 dsh -p。"""
+    selected = select_transport(
+        "dsh",
+        PRESETS["dsh"],
+        configured="auto",
+        detect=lambda cli, *, configured="": {
+            "available": True,
+            "path": "/fake/dsh",
+            "kind": "dsh",
+            "version": "",
+            "reason": "找到了",
+            "source": "PATH",
+        },
+        dsh_overlay_resolver=lambda: None,
+    )
+    assert isinstance(selected.transport, AcpTransport)
+    assert selected.acp_command == "/fake/dsh --profile acp"
+    assert selected.error == "" and selected.fallback_reason == ""
+    # auto + ACP 崩溃也不给 cli fallback（dsh -p 不是聊天 CLI）
+    crash = RunResult(
+        exit_code=1,
+        stdout="",
+        stderr="adapter 崩了",
+        duration_s=0.1,
+        error_code="crash",
+    )
+    assert selected.fallback_after_failure(selected.transport, crash) is None
+
+    missing = select_transport(
+        "dsh",
+        PRESETS["dsh"],
+        configured="auto",
+        detect=_detect(available=False, reason="找不到 dsh 可执行文件"),
+        dsh_overlay_resolver=lambda: None,
+    )
+    assert isinstance(missing.transport, FailedTransport)
+    assert missing.error == "找不到 dsh 可执行文件"
+    assert missing.fallback_reason == ""
+    assert missing._cli_fallback is None
+
+
+def test_select_transport_dsh_rejects_cli_and_explicit_missing() -> None:
+    rejected = select_transport(
+        "dsh",
+        PRESETS["dsh"],
+        configured="cli",
+        detect=_explode,
+        dsh_overlay_resolver=lambda: None,
+    )
+    assert isinstance(rejected.transport, FailedTransport)
+    assert "没有聊天 CLI 降级" in rejected.error
+
+    explicit = select_transport(
+        "dsh",
+        PRESETS["dsh"],
+        configured="acp",
+        detect=_detect(available=False, reason="找不到 dsh 可执行文件"),
+        dsh_overlay_resolver=lambda: None,
+    )
+    assert isinstance(explicit.transport, FailedTransport)
+    assert explicit.error == "找不到 dsh 可执行文件"
+    assert explicit.fallback_reason == ""

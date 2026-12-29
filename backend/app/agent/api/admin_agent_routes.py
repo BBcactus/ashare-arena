@@ -18,8 +18,9 @@ from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from pydantic import BaseModel, Field, StrictBool
+from sqlalchemy import and_, func, select
+from sqlalchemy.orm import undefer
 
 from app.agent.application.admin_agent_ops import (
     CapabilitiesChange,
@@ -29,29 +30,74 @@ from app.agent.application.admin_agent_ops import (
     UpdateAgentStatus,
 )
 from app.agent.application.admin_binding import KEEP, UpdateAgentBinding
-from app.agent.domain.tool_capabilities import split_tools
+from app.agent.application.autonomy import (
+    AUDIT_ACTION_CATEGORY,
+    CATEGORY_LABELS,
+    CATEGORY_NOTES,
+    CATEGORY_SWITCH,
+    GAPS,
+    SCHEDULE_EVENT_CATEGORY,
+    SWITCHES,
+    SwitchKey,
+    category_of_action,
+    category_of_event,
+    normalize_category,
+    plan_strategy_write,
+    summarize_audit,
+    summarize_event,
+)
+from app.agent.application.commitments import ListCommitments
+from app.agent.application.disciplines import ListDisciplines, diagnose_disciplines
+from app.agent.application.memory_files import ReadMemoryFile
+from app.agent.application.memory_graph import GetMemoryGraph
+from app.agent.application.outputs import ListOutputs, ReadOutput
+from app.agent.application.tasks import ListAllTasks
+from app.agent.domain.outputs import OUTPUT_KINDS
+from app.agent.domain.permission_mode import permission_mode_state, validate_permission_mode
 from app.agent.domain.tool_capabilities import tool_item as _tool_item
 from app.agent.infrastructure.admin_agent_repository import SqlAdminAgentRepository
 from app.agent.infrastructure.admin_binding_repository import SqlAgentBindingRepository
+from app.agent.infrastructure.commitment_repository import (
+    SqlCommitmentEvidenceRepository,
+)
 from app.agent.infrastructure.models import AgendaItem, Desk, Note, Plan
+from app.agent.infrastructure.output_store import OutputFileStore
+from app.agent.infrastructure.permission_mode import (
+    get_permission_mode,
+    set_permission_mode,
+)
+from app.agent.infrastructure.sql_repository import SqlAgentRepository
+from app.agent.infrastructure.task_repository import SqlAgentTaskRepository
+from app.agent.infrastructure.web_gate import is_web_allowed, set_web_allowed
 from app.competition.infrastructure.models import Contest, ContestEntry
 from app.core.config import settings
 from app.identity.api.admin_deps import require_admin
 from app.identity.application.agents import DEFAULT_SUBSCRIPTIONS
-from app.identity.application.presence import ONLINE_TTL_SECONDS, is_online
+from app.identity.application.capability_upgrade import ListCapabilityUpgrades
+from app.identity.application.presence import (
+    LISTENER_CONFLICT_VISIBLE_SECONDS,
+    ONLINE_TTL_SECONDS,
+    is_online,
+    local_state_summary,
+)
 from app.identity.application.preset_subscriptions import DescribeAgentPresets
 from app.identity.domain.admin import AdminPrincipal
 from app.identity.domain.models import ApiKey, Mandate
+from app.identity.infrastructure.capability_upgrade_repository import (
+    SqlCapabilityUpgradeRepository,
+)
 from app.identity.infrastructure.models import Agent as AgentRow
 from app.identity.infrastructure.models import AgentPlaybookLink as AgentPlaybookLinkRow
 from app.identity.infrastructure.models import UserAccount as UserAccountRow
 from app.identity.infrastructure.role_catalog import SqlRoleCatalog
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
+from app.shared.audit.actions import action_label
 from app.shared.audit.records import AuditRecord
-from app.shared.audit.store import audit_where
+from app.shared.audit.store import audit_where, list_audit
 from app.shared.audit.store import record as audit_record
 from app.shared.events.application.subscription import available_event_types, with_covered_by
 from app.shared.events.domain.budget import BudgetLimits, day_start
+from app.shared.events.domain.catalog import EVENT_LABELS
 from app.shared.events.domain.usage import UsageSummary
 from app.shared.events.infrastructure.models import (
     Event,
@@ -64,20 +110,23 @@ from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.infra.models import AuditLog
 from app.shared.kernel.capabilities import (
-    CAP_STRATEGY_CONFIG,
+    CAP_STRATEGY_WRITE,
     effective_capabilities,
-    has_explicit_capability,
+    has_capability,
 )
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import InvalidArgument, NotFound
-from app.shared.kernel.pagination import attach_pagination, page_fact
+from app.shared.kernel.pagination import attach_pagination, clamp, page_fact
 from app.shared.kernel.query import reject_unknown_query_params
+from app.shared.kernel.result import ok as _tool_ok
 from app.shared.kernel.time import now_utc, to_beijing_iso
+from app.trading.application import rules as rules_uc
 from app.trading.infrastructure.models import (
     AgentAccountBinding,
     CapitalAccount,
     OmsPosition,
 )
+from app.trading.infrastructure.sql_repository import trading_repo_scope
 
 router = APIRouter(
     prefix="/api/v1/admin", tags=["admin-agent"],
@@ -163,7 +212,12 @@ async def _agent_core(session, agents: list[AgentRow]) -> dict[UUID, dict[str, A
         core[agent.id]["owner_username"] = owners.get(agent.owner_user_id)
 
     # listener 心跳才代表执行端在线；最近唤醒只是旧 agent / 未安装 listener 时的降级信号。
-    listener_channels = await SqlIdentityRepository(session).list_channels(ids, kind="listener")
+    identity_repo = SqlIdentityRepository(session)
+    listener_channels = await identity_repo.list_channels(ids, kind="listener")
+    # item 621：近 1 小时「多 listener 同时认领」的审计（只做可见提示，不是互斥锁）
+    listener_conflicts = await identity_repo.latest_listener_conflicts(
+        ids, since=now - timedelta(seconds=LISTENER_CONFLICT_VISIBLE_SECONDS)
+    )
 
     # 附加打法（item 122）：一次查完，避免逐 agent 查询
     additional: dict[int, list[int]] = {}
@@ -299,6 +353,10 @@ async def _agent_core(session, agents: list[AgentRow]) -> dict[UUID, dict[str, A
         account_id, is_default = bindings.get(agent.id, (None, False))
         listener = listener_channels.get(agent.id)
         listener_seen_at = getattr(listener, "last_seen_at", None)
+        local = local_state_summary(getattr(listener, "local_state", None))
+        conflict = listener_conflicts.get(agent.id) or {}
+        conflict_at = conflict.get("at")
+        conflict_peers = conflict.get("peers")
         liveness = _agent_liveness(
             last_runs.get(agent.id),
             running=agent.id in running,
@@ -310,6 +368,16 @@ async def _agent_core(session, agents: list[AgentRow]) -> dict[UUID, dict[str, A
             {
                 "liveness": liveness,
                 "listener_last_seen_at": _iso(listener_seen_at),
+                # item 621：listener 自报的本机只读状态（老 listener 不报 → 空列表）
+                "memory_conflicts": local["memory_conflicts"],
+                "local_tools": local["local_tools"],
+                "local_state_reported_at": local["local_state_reported_at"],
+                "listener_conflict_at": _iso(conflict_at)
+                if isinstance(conflict_at, datetime)
+                else None,
+                "listener_conflict_peers": [str(item) for item in conflict_peers]
+                if isinstance(conflict_peers, list)
+                else [],
                 "last_wake_at": _iso(last_runs.get(agent.id)),
                 "pending_events": int(pending.get(agent.id, 0)),
                 "dead_events": int(dead.get(agent.id, 0)),
@@ -354,6 +422,12 @@ def _agent_payload(agent: AgentRow, core: dict[str, Any]) -> dict[str, Any]:
         "deleted_at": _iso(agent.deleted_at),
         "liveness": core.get("liveness", "offline"),
         "listener_last_seen_at": core.get("listener_last_seen_at"),
+        # item 621：本机冲突/自建工具/多 listener 提示（只读；没有上报过就是空）
+        "memory_conflicts": core.get("memory_conflicts", []),
+        "local_tools": core.get("local_tools", []),
+        "local_state_reported_at": core.get("local_state_reported_at"),
+        "listener_conflict_at": core.get("listener_conflict_at"),
+        "listener_conflict_peers": core.get("listener_conflict_peers", []),
         "auto_level": agent.auto_level,
         "autoexec_enabled": agent.autoexec_enabled,
         "engine": agent.engine,
@@ -430,8 +504,10 @@ async def admin_agent_detail(admin: _AdminDep, agent_id: UUID):
             )
         )
         desk = await session.get(Desk, agent_id)
+        permission_mode = await get_permission_mode(session, agent_id)
 
     payload = _agent_payload(agent, core)
+    payload["permission_mode"] = permission_mode_state(agent.engine, permission_mode)
     payload.update(
         {
             "principal_id": agent.principal_id,
@@ -460,6 +536,63 @@ async def admin_agent_detail(admin: _AdminDep, agent_id: UUID):
         }
     )
     return api_ok(payload)
+
+
+@router.get("/agents/{agent_id}/capability-upgrades")
+async def admin_agent_capability_upgrades(admin: _AdminDep, agent_id: UUID):
+    """该 agent 的平台能力升级记录（skill / listener 版本变化，只读；不含首次基线）。
+
+    只读、权限点 `agent:agent:read`；agent 不存在 404 `agent.not_found`，不泄露存在性。
+    """
+    async with session_scope() as session:
+        agent = await session.get(AgentRow, agent_id)
+        if agent is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        items = await ListCapabilityUpgrades(
+            SqlCapabilityUpgradeRepository(session)
+        ).execute(agent_id=agent.id)
+    return api_ok({"agent_id": str(agent.id), "items": items, "count": len(items)})
+
+
+@router.get("/agents/{agent_id}/rules")
+async def admin_agent_rules(admin: _AdminDep, agent_id: UUID):
+    """agent 的交易规则（只读）。
+
+    规则分 `source=agent`（agent 经 `rule_add` 自设）与 `source=owner`（owner 在用户端
+    设置、可改可撤）；后台不提供改/删，只做感知：账户被拒单（`rule.*`）时能看到
+    撞了哪条规则。
+    """
+    async with session_scope() as session:
+        agent = await session.get(AgentRow, agent_id)
+        if agent is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        agent_uuid = agent.id
+    async with trading_repo_scope() as repo:
+        rules = await rules_uc.list_rules(repo, agent_id=agent_uuid)
+    return api_ok({"agent_id": agent_uuid, **rules_uc.rules_payload(rules)})
+
+
+@router.get("/agents/{agent_id}/disciplines")
+async def admin_agent_disciplines(admin: _AdminDep, agent_id: UUID):
+    """纪律/习惯只读诊断：作用范围、出处、引用规则状态与最近复核结果。
+
+    与记忆图谱同口径，只展示结构化纪律记录与审计聚合，不返回聊天转储，也不提供
+    改/撤操作——纪律归 agent 与 owner，后台只做诊断感知。
+    """
+    async with session_scope() as session:
+        if await session.get(AgentRow, agent_id) is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        fact = await ListDisciplines(SqlAgentRepository(session)).execute(agent_id)
+        logs: list[dict[str, Any]] = []
+        for action in ("memory.scene_prepare", "memory.prepare_check"):
+            logs.extend(
+                await list_audit(session, action=action, detail_agent_id=str(agent_id), limit=200)
+            )
+    logs = [log for log in logs if str((log.get("detail") or {}).get("agent_id")) == str(agent_id)]
+    async with trading_repo_scope() as repo:
+        rules = await rules_uc.list_rules(repo, agent_id=agent_id)
+    fact = diagnose_disciplines(fact, rules=rules, audit_logs=logs)
+    return api_ok({"agent_id": agent_id, **fact})
 
 
 class AdminAgentBindingBody(BaseModel):
@@ -517,14 +650,12 @@ async def admin_update_agent_binding(
 
 @router.get("/agents/{agent_id}/tools")
 async def admin_agent_tools(admin: _AdminDep, agent_id: UUID):
-    """这个 agent 的可见工具清单（item 274 片5）。
+    """这个 agent 的工具清单（工具全放开 · S1）。
 
-    口径与 MCP `tools/list` 完全一致（`visible_tool_names` + 同一份有效能力），只是
-    这里把「没看见的」也列出来，并按原因分成两类给后台两栏展示：
-
-    - `locked`：owner 配置面（`strategy.config`）没开——后台的开关就是给这一栏用的；
-    - `hidden`：其它不可见（非交易角色的下单工具、缺 `strategy.*` 的策略工具），
-      属于角色配置问题，不在本页改。
+    口径与 MCP `tools/list` 一致：**全部已注册工具都可见**，不再按角色能力过滤。
+    `counts.hidden`/`locked` 恒为 0、`strategy_config_enabled` 恒为 true——字段保留只为
+    前端旧版本照常渲染（S5 再删）。「看得见」不等于「放得开」：非交易角色开仓仍被
+    `role.trading_disabled` 拒、账户归属仍在 trading 用例里判。
 
     不调 MCP 的 `/agent/me`：后台要的是「按库里当前状态算」，不是「按某个 apikey 算」。
     """
@@ -538,20 +669,16 @@ async def admin_agent_tools(admin: _AdminDep, agent_id: UUID):
         gate = await SqlRoleCatalog(session).role_gate(agent.role)
         role = agent.role
         raw_override = agent.capabilities_override
-        override = (
-            [str(item) for item in raw_override]
-            if isinstance(raw_override, list)
-            else None
+        override = [str(item) for item in raw_override] if isinstance(raw_override, list) else None
+        channels = await SqlIdentityRepository(session).list_channels(
+            [agent_id], kind="listener"
         )
 
+    local = local_state_summary(getattr(channels.get(agent_id), "local_state", None))
     role_capabilities = list(gate.capabilities) if gate is not None else ["*"]
     trading_enabled = gate.trading_enabled if gate is not None else True
     capabilities = effective_capabilities(tuple(role_capabilities), override)
-    tools = [_tool_item(tool) for tool in registered_tools()]
-    groups = split_tools(tools, list(capabilities), trading_enabled)
-    visible = groups["visible"]
-    locked = groups["locked"]
-    hidden = groups["hidden"]
+    tools = [{**_tool_item(tool), "visible": True} for tool in registered_tools()]
     return api_ok(
         {
             "agent_id": agent_id,
@@ -561,18 +688,21 @@ async def admin_agent_tools(admin: _AdminDep, agent_id: UUID):
             "capabilities": list(capabilities),
             "capabilities_source": "agent" if override is not None else "role",
             "capabilities_override": override,
-            "strategy_config_enabled": has_explicit_capability(
-                list(capabilities), CAP_STRATEGY_CONFIG
-            ),
+            "strategy_config_enabled": True,
             "counts": {
                 "registered": len(tools),
-                "visible": len(visible),
-                "locked": len(locked),
-                "hidden": len(hidden),
+                "visible": len(tools),
+                "locked": 0,
+                "hidden": 0,
             },
-            "visible": visible,
-            "locked": locked,
-            "hidden": hidden,
+            "tools": tools,
+            "visible": tools,
+            "locked": [],
+            "hidden": [],
+            # item 621：本机 `tools/` 自建工具（listener 心跳只报文件名/大小/时间；
+            # 后台只读展示，不下载、不执行）；老 listener 未上报时为空 + null。
+            "local_tools": local["local_tools"],
+            "local_tools_reported_at": local["local_state_reported_at"],
         }
     )
 
@@ -718,6 +848,10 @@ async def admin_agent_status(
                     detail={"before": change.before, "after": change.after},
                 ),
             )
+    if change.changed and change.after == "active":
+        from app.agent.application.chat_queue import advance_chat_queue_after_lifecycle
+
+        await advance_chat_queue_after_lifecycle(agent_id)
     return api_ok(
         {"agent_id": change.agent_id, "status": change.after, "changed": change.changed}
     )
@@ -843,6 +977,12 @@ async def admin_revoke_agent_apikey(
     )
 
 
+#: 唤醒终态：未写 outcome 的批次成员已不可能再被确认（区别于仍在排队/重试的 pending）。
+_BATCH_TERMINAL_WAKE_STATUSES = frozenset(
+    {"done", "dead", "discarded", "coalesced", "skipped"}
+)
+
+
 @router.get("/agents/{agent_id}/runs")
 async def admin_agent_runs(
     admin: _AdminDep,
@@ -861,6 +1001,7 @@ async def admin_agent_runs(
             (
                 await session.execute(
                     select(RunRecord)
+                    .options(undefer(RunRecord.quiet_backlog))
                     .where(RunRecord.agent_id == agent_id)
                     .order_by(RunRecord.started_at.desc(), RunRecord.id.desc())
                     .offset((page - 1) * page_size)
@@ -871,18 +1012,38 @@ async def admin_agent_runs(
         wake_ids = [
             int(run.session_id.removeprefix("wake:"))
             for run in rows
-            if run.session_id.startswith("wake:")
-            and run.session_id.removeprefix("wake:").isdigit()
+            if run.session_id.startswith("wake:") and run.session_id.removeprefix("wake:").isdigit()
         ]
         wake_event_types = {}
         batch_counts: dict[str, dict[str, int]] = {}
         if wake_ids:
-            counts = await session.execute(select(NewsBatchEvent.wake_id, NewsBatchEvent.outcome, func.count())
+            counts = await session.execute(
+                select(
+                    NewsBatchEvent.wake_id,
+                    NewsBatchEvent.outcome,
+                    func.count(),
+                    WakeQueue.status,
+                )
                 .join(WakeQueue, WakeQueue.id == NewsBatchEvent.wake_id)
-                .where(WakeQueue.agent_id == agent_id, WakeQueue.item_receipts.is_(True), WakeQueue.id.in_(wake_ids))
-                .group_by(NewsBatchEvent.wake_id, NewsBatchEvent.outcome))
-            for wake_id, outcome, count in counts:
-                batch_counts.setdefault(f"wake:{wake_id}", {})[outcome or "pending"] = count
+                .where(
+                    WakeQueue.agent_id == agent_id,
+                    WakeQueue.item_receipts.is_(True),
+                    WakeQueue.id.in_(wake_ids),
+                )
+                .group_by(
+                    NewsBatchEvent.wake_id, NewsBatchEvent.outcome, WakeQueue.status
+                )
+            )
+            for wake_id, outcome, count, status in counts:
+                if outcome is not None:
+                    key = outcome
+                elif status in _BATCH_TERMINAL_WAKE_STATUSES:
+                    # 死信/丢弃/已收尾等终态不会再重试：未确认成员不能永远显示「待确认」
+                    key = "unconfirmed"
+                else:
+                    key = "pending"
+                bucket = batch_counts.setdefault(f"wake:{wake_id}", {})
+                bucket[key] = bucket.get(key, 0) + count
             wake_event_types = dict(
                 (
                     await session.execute(
@@ -919,7 +1080,14 @@ async def admin_agent_runs(
             "token_cache_write": int(r.token_cache_write),
             "token_billed": int(r.token_billed),
             "usage_source": r.usage_source or "",
+            # ACP 实报的上下文快照：None = 未提供（前端显示「未提供」，绝不显示 0）
+            "context_used": r.context_used,
+            "context_size": r.context_size,
+            "context_source": r.context_source,
+            "context_updated_at": _iso(r.context_updated_at),
             "room_id": r.room_id,
+            # 静默期未读普通事件补看账：这一轮附带了哪些 event_id、何时标记已读。
+            "quiet_backlog": r.quiet_backlog,
             "started_at": _iso(r.started_at),
             "ended_at": _iso(r.ended_at),
             "last_heartbeat_at": _iso(r.last_heartbeat_at),
@@ -976,11 +1144,16 @@ async def admin_agent_cost(
                         func.coalesce(func.sum(RunRecord.token_billed), 0).label("tokens"),
                         *[
                             func.coalesce(
-                                func.sum(getattr(RunRecord, field))
-                                .filter(RunRecord.token_measured.is_(True)), 0,
+                                func.sum(getattr(RunRecord, field)).filter(
+                                    RunRecord.token_measured.is_(True)
+                                ),
+                                0,
                             ).label(field)
                             for field in (
-                                "token_input", "token_output", "token_cache_read", "token_cache_write"
+                                "token_input",
+                                "token_output",
+                                "token_cache_read",
+                                "token_cache_write",
                             )
                         ],
                     )
@@ -1097,12 +1270,16 @@ async def admin_cost_overview(
                 )
             ).all()
             usage = {r.agent_id: r for r in rows}
-        policies = {
-            p.agent_id: dict(p.budget)
-            for p in (
-                await session.execute(select(WakePolicy).where(WakePolicy.agent_id.in_(ids)))
-            ).scalars()
-        } if ids else {}
+        policies = (
+            {
+                p.agent_id: dict(p.budget)
+                for p in (
+                    await session.execute(select(WakePolicy).where(WakePolicy.agent_id.in_(ids)))
+                ).scalars()
+            }
+            if ids
+            else {}
+        )
 
     base = BudgetLimits.from_settings(settings)
     items = []
@@ -1229,6 +1406,63 @@ async def admin_agent_memory(
     )
 
 
+@router.get("/agents/{agent_id}/memory/graph")
+async def admin_agent_memory_graph(
+    admin: _AdminDep,
+    agent_id: UUID,
+    status: Literal["active", "archived", "outdated", "superseded"] | None = Query(
+        None, description="按状态过滤；缺省全部"
+    ),
+):
+    """记忆图谱只读：`memory/<topic>.md` 主题节点 + `[[link]]`/related 互引边 + 标签聚合。
+
+    解析走 `agent.domain.memory_graph`（与 `memory/search` 同一份 frontmatter 解析），
+    前端不重复实现；正文不在节点里，点详情按 `path` 走 `/memory/file` 另取。
+    """
+    async with session_scope() as session:
+        if await session.get(AgentRow, agent_id) is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        fact = await GetMemoryGraph(SqlAgentRepository(session)).execute(
+            agent_id, status=status
+        )
+    return api_ok(fact)
+
+
+@router.get("/agents/{agent_id}/memory/file")
+async def admin_agent_memory_file(
+    admin: _AdminDep,
+    agent_id: UUID,
+    path: str = Query(..., min_length=1, description="memory/**/*.md 等允许路径"),
+):
+    """记忆文件全文（图谱详情面板）；路径由 domain 归一，越界抛 `memory.invalid_path`。"""
+    async with session_scope() as session:
+        if await session.get(AgentRow, agent_id) is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        file = await ReadMemoryFile(SqlAgentRepository(session)).execute(agent_id, path)
+    return api_ok({**file, "source": "server"})
+
+
+@router.get("/agents/{agent_id}/commitments")
+async def admin_agent_commitments(
+    admin: _AdminDep,
+    agent_id: UUID,
+    limit: int = Query(20, ge=1, le=100),
+):
+    """该 agent 的跨轮承诺与每次履约证据（只读）。
+
+    判定全部由 `ListCommitments` 复用用户端同一份 domain verdict；后台不另算一套，
+    否则同一时刻用户看到「已完成」、后台看到「未证实」。
+    """
+    async with session_scope() as session:
+        if await session.get(AgentRow, agent_id) is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        agents = SqlAgentRepository(session)
+        fact = await ListCommitments(
+            agents, SqlCommitmentEvidenceRepository(session)
+        ).execute(agent_id=agent_id, owner_user_id=None, limit=limit)
+    return api_ok(fact)
+
+
 @router.get("/agents/{agent_id}/audit")
 async def admin_agent_audit(
     admin: _AuditDep,
@@ -1269,6 +1503,478 @@ async def admin_agent_audit(
     fact = {"items": items, "count": len(items)}
     return api_ok(
         attach_pagination(fact, key="items", page=page, page_size=page_size, total=total or 0)
+    )
+
+
+# ------------------------------------------------------------ 自主活动时间线
+
+
+def _agent_audit_where(agent_id: UUID) -> Any:
+    """agent 身份维度的审计过滤条件。
+
+    `audit_where` 一个维度都没给时返回 `None`（全表）；这里 `actor_type` 和
+    `actor_id` 都给了，`None` 分支不可达——但类型上要收口，否则每个调用点都得
+    再判一次空。
+    """
+    where = audit_where(actor_type="agent", actor_id=str(agent_id))
+    assert where is not None  # 上面两个维度齐全，不可达
+    return where
+
+
+def _autonomy_audit_item(row: AuditLog) -> dict[str, Any]:
+    detail = dict(row.detail or {})
+    return {
+        "id": f"audit:{row.id}",
+        "source": "audit",
+        "at": _iso(row.created_at),
+        "category": category_of_action(row.action) or "",
+        "action": row.action,
+        "action_label": action_label(row.action),
+        "summary": summarize_audit(row.action, detail),
+        "result": row.result,
+        "trace_id": row.trace_id or "",
+        "detail": detail,
+    }
+
+
+def _autonomy_event_item(row: Event) -> dict[str, Any]:
+    payload = dict(row.payload or {})
+    label = EVENT_LABELS.get(row.type)
+    return {
+        "id": f"event:{row.id}",
+        "source": "event",
+        "at": _iso(row.created_at),
+        "category": category_of_event(row.type) or "",
+        "action": row.type,
+        "action_label": label.name if label is not None else row.type,
+        "summary": summarize_event(row.type, payload),
+        "result": "success",
+        "trace_id": row.trace_id or "",
+        "detail": payload,
+    }
+
+
+async def _autonomy_switches(session: Any, agent: AgentRow) -> list[dict[str, Any]]:
+    """每个禁用开关当前是开还是关（值来自真正生效的那份配置）。"""
+    gate = await SqlRoleCatalog(session).role_gate(agent.role)
+    role_capabilities = list(gate.capabilities) if gate is not None else ["*"]
+    raw_override = agent.capabilities_override
+    override = [str(item) for item in raw_override] if isinstance(raw_override, list) else None
+    capabilities = list(effective_capabilities(tuple(role_capabilities), override))
+    web_allowed = await is_web_allowed(session, agent.id)
+    enabled = {
+        SwitchKey.WEB_ACCESS.value: web_allowed,
+        SwitchKey.STRATEGY_WRITE.value: has_capability(capabilities, CAP_STRATEGY_WRITE),
+    }
+    return [
+        {
+            "key": spec.key,
+            "label": spec.label,
+            "scope": spec.scope,
+            "description": spec.description,
+            "categories": list(spec.categories),
+            "enabled": enabled[spec.key],
+        }
+        for spec in SWITCHES
+    ]
+
+
+@router.get("/agents/{agent_id}/autonomy")
+async def admin_agent_autonomy(
+    admin: _AuditDep,
+    agent_id: UUID,
+    category: str | None = Query(
+        None, description="memory / plan / rule / review / web / task / config；空=全部"
+    ),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=200),
+):
+    """agent 的自主活动时间线：它自己写了什么、排了什么、查了什么。
+
+    **两个已有信号源合并，不新造上报通道**（`application/autonomy.py` 的模块文档
+    写了为什么）：
+
+    - `audit_log` 里 `actor_type="agent"` + `actor_id=<agent>` 的写操作
+      （记忆 / 笔记 / 产出 / 计划 / 交易台 / 议程 / 自选 / 节律 / 规则 / 派活 / 出网 /
+      配置申请）；
+    - 事件表里 `subject_type="agent"` + `subject_id=<agent>` 的节律事件
+      （`schedule.trading_review` 复盘 / `schedule.housekeeping` 整理记忆）。
+
+    `counts` 是全量分类计数（不是本页），筛选器的角标用它；`gaps` 是这条时间线
+    **覆盖不到**的自主活动——「没有」和「没记」必须能分清。
+    """
+    wanted = normalize_category(category)
+    if wanted is not None and wanted not in CATEGORY_LABELS:
+        raise InvalidArgument(
+            f"未知的活动分类 {category!r}；可选：{'/'.join(CATEGORY_LABELS)}",
+            code="autonomy.invalid_category",
+            detail={"categories": list(CATEGORY_LABELS)},
+        )
+    actions = [
+        action
+        for action, cat in AUDIT_ACTION_CATEGORY.items()
+        if wanted is None or cat == wanted
+    ]
+    event_types = [
+        event_type
+        for event_type, cat in SCHEDULE_EVENT_CATEGORY.items()
+        if wanted is None or cat == wanted
+    ]
+    safe_page, safe_size = clamp(page, page_size)
+    offset = (safe_page - 1) * safe_size
+    # 两个源各取前 offset+page_size 条再合并——只取一页会漏掉另一源更早的行。
+    window = offset + safe_size
+
+    async with session_scope() as session:
+        agent = await session.get(AgentRow, agent_id)
+        if agent is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        items: list[dict[str, Any]] = []
+        counts: dict[str, int] = {value: 0 for value in CATEGORY_LABELS}
+        if actions:
+            where = and_(
+                _agent_audit_where(agent_id),
+                AuditLog.action.in_(actions),
+            )
+            for action, count in (
+                await session.execute(
+                    select(AuditLog.action, func.count())
+                    .where(where)
+                    .group_by(AuditLog.action)
+                )
+            ).all():
+                cat = category_of_action(action)
+                if cat is not None:
+                    counts[cat] += int(count)
+            items.extend(
+                _autonomy_audit_item(row)
+                for row in (
+                    await session.execute(
+                        select(AuditLog).where(where).order_by(AuditLog.id.desc()).limit(window)
+                    )
+                ).scalars()
+            )
+        if event_types:
+            event_where = and_(
+                Event.subject_type == "agent",
+                Event.subject_id == str(agent_id),
+                Event.type.in_(event_types),
+            )
+            for event_type, count in (
+                await session.execute(
+                    select(Event.type, func.count())
+                    .where(event_where)
+                    .group_by(Event.type)
+                )
+            ).all():
+                cat = category_of_event(event_type)
+                if cat is not None:
+                    counts[cat] += int(count)
+            items.extend(
+                _autonomy_event_item(row)
+                for row in (
+                    await session.execute(
+                        select(Event).where(event_where).order_by(Event.id.desc()).limit(window)
+                    )
+                ).scalars()
+            )
+        switches = await _autonomy_switches(session, agent)
+
+    # 两个源按时间倒序合并；`at` 缺失的历史行排最后（不静默丢）。
+    items.sort(key=lambda item: item["at"] or "", reverse=True)
+    total = sum(counts.values())
+    fact: dict[str, Any] = {
+        "agent_id": str(agent_id),
+        "items": items[offset : offset + safe_size],
+        "category": wanted,
+        "counts": counts,
+        "categories": [
+            {
+                "value": value,
+                "label": label,
+                "note": CATEGORY_NOTES[value],
+                "switch_key": CATEGORY_SWITCH.get(value),
+                "count": counts[value],
+            }
+            for value, label in CATEGORY_LABELS.items()
+        ],
+        "switches": switches,
+        "gaps": list(GAPS),
+    }
+    return api_ok(
+        attach_pagination(
+            fact, key="items", page=safe_page, page_size=safe_size, total=total
+        )
+    )
+
+
+class AdminAutonomySwitchBody(BaseModel):
+    """禁用/恢复一个自主活动开关。
+
+    `enabled` 必须显式传：漏传当默认值会把一个 agent 的写能力静默关掉（或打开），
+    这类事故比多一个 422 难查得多。
+    """
+
+    key: Literal["web_access", "strategy_write"] = Field(
+        description="web_access=联网检索 / strategy_write=自主写操作"
+    )
+    enabled: bool = Field(description="true=恢复，false=禁用")
+
+
+class AdminAgentWebAccessBody(BaseModel):
+    """联网开关（与 owner 端 `PUT /my/agents/{id}/web-access` 同一份配置）。
+
+    `StrictBool`：不接受 `"true"` / `1` —— 开关猜错方向比多一次 422 代价大。
+    """
+
+    allow_web: StrictBool
+
+
+@router.put("/agents/{agent_id}/web-access")
+async def admin_agent_web_access(
+    agent_id: UUID, body: AdminAgentWebAccessBody, admin: _AdminWriteDep
+):
+    """管理端开关逐 agent 出网（`agent.allow_web`，默认开）。
+
+    与 owner 端同一个配置行、同一份校验；管理端多出来的只是**审计口径**
+    （`admin.agent.web_access`，能看出是管理员关的）。
+    """
+    async with session_scope() as session:
+        agent = await session.get(AgentRow, agent_id)
+        if agent is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        before = await is_web_allowed(session, agent.id)
+        await set_web_allowed(
+            session,
+            agent.id,
+            body.allow_web,
+            updated_by=f"admin:{admin.user.id}",
+        )
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="admin",
+                actor_id=admin.user.id,
+                action="admin.agent.web_access",
+                subject_type="agent",
+                subject_id=str(agent.id),
+                result="success",
+                detail={"before": before, "after": body.allow_web},
+            ),
+        )
+        await session.commit()
+    return api_ok({"agent_id": str(agent_id), "allow_web": body.allow_web})
+
+
+class AdminAgentPermissionModeBody(BaseModel):
+    """逐 agent ACP 权限档位（与 owner 端同一配置与校验）；`mode=null` 清除。"""
+
+    mode: str | None = Field(default=None, max_length=64)
+
+
+@router.put("/agents/{agent_id}/permission-mode")
+async def admin_agent_permission_mode(
+    agent_id: UUID, body: AdminAgentPermissionModeBody, admin: _AdminWriteDep
+):
+    """管理端设置逐 agent 权限档位，provider-aware 校验并落审计。
+
+    不支持的 provider（DSH 不广告权限模式）返回 422；不写 prompt、不放开交易硬闸。
+    """
+    async with session_scope() as session:
+        agent = await session.get(AgentRow, agent_id)
+        if agent is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        try:
+            mode = validate_permission_mode(agent.engine, body.mode)
+        except ValueError as exc:
+            raise InvalidArgument(str(exc), code="agent.permission_mode.unsupported") from exc
+        before = await get_permission_mode(session, agent.id)
+        await set_permission_mode(session, agent.id, mode, updated_by=f"admin:{admin.user.id}")
+        state = permission_mode_state(agent.engine, mode)
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="admin",
+                actor_id=admin.user.id,
+                action="admin.agent.permission_mode",
+                subject_type="agent",
+                subject_id=str(agent.id),
+                result="success",
+                detail={"before": before, "after": mode, "provider": agent.engine},
+            ),
+        )
+        await session.commit()
+    return api_ok({"agent_id": str(agent_id), "permission_mode": state})
+
+
+@router.patch("/agents/{agent_id}/autonomy/switch")
+async def admin_agent_autonomy_switch(
+    agent_id: UUID, body: AdminAutonomySwitchBody, admin: _AdminWriteDep
+):
+    """禁用 / 恢复一类自主活动（复用已有配置项，不新造权限模型）。
+
+    - `web_access` 走 `agent.allow_web`（配置中心，per-agent）；
+    - `strategy_write` 走角色能力覆盖（`capabilities_override`，per-agent）。
+
+    记忆 / 计划 / 协作三类**共用一个能力位**：关一个等于关三类，这是配置项本身的
+    粒度，不在这里假装能拆。
+    """
+    async with session_scope() as session:
+        agent = await session.get(AgentRow, agent_id)
+        if agent is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        if body.key == SwitchKey.WEB_ACCESS.value:
+            before = await is_web_allowed(session, agent.id)
+            await set_web_allowed(
+                session,
+                agent.id,
+                body.enabled,
+                updated_by=f"admin:{admin.user.id}",
+            )
+            await audit_record(
+                session,
+                AuditRecord(
+                    actor_type="admin",
+                    actor_id=admin.user.id,
+                    action="admin.agent.web_access",
+                    subject_type="agent",
+                    subject_id=str(agent.id),
+                    result="success",
+                    detail={"before": before, "after": body.enabled},
+                ),
+            )
+            await session.commit()
+            return api_ok(
+                {
+                    "agent_id": str(agent_id),
+                    "key": body.key,
+                    "enabled": body.enabled,
+                    "capabilities_override": (
+                        [str(item) for item in agent.capabilities_override]
+                        if isinstance(agent.capabilities_override, list)
+                        else None
+                    ),
+                }
+            )
+
+        gate = await SqlRoleCatalog(session).role_gate(agent.role)
+        role_capabilities = list(gate.capabilities) if gate is not None else ["*"]
+        raw_override = agent.capabilities_override
+        override = [str(item) for item in raw_override] if isinstance(raw_override, list) else None
+        planned = plan_strategy_write(
+            capabilities=effective_capabilities(tuple(role_capabilities), override),
+            role_capabilities=role_capabilities,
+            enabled=body.enabled,
+        )
+        change: CapabilitiesChange = await UpdateAgentCapabilities(
+            SqlAdminAgentRepository(session), SqlEventStore(session)
+        ).execute(agent_id, planned)
+        await audit_record(
+            session,
+            AuditRecord(
+                actor_type="admin",
+                actor_id=admin.user.id,
+                action="admin.agent.autonomy_switch",
+                subject_type="agent",
+                subject_id=str(agent_id),
+                result="success",
+                detail={
+                    "key": body.key,
+                    "enabled": body.enabled,
+                    "before": change.before,
+                    "after": change.after,
+                },
+            ),
+        )
+    return api_ok(
+        {
+            "agent_id": str(agent_id),
+            "key": body.key,
+            "enabled": body.enabled,
+            "capabilities_override": change.after,
+            "changed": change.changed,
+        }
+    )
+
+
+# ------------------------------------------------------------ 产出（只读）
+
+
+@router.get("/agents/{agent_id}/outputs")
+async def admin_agent_outputs(
+    admin: _AdminDep,
+    agent_id: UUID,
+    kind: str | None = Query(None, description="按产出类型过滤"),
+    q: str | None = Query(None, description="标题/行内正文关键词"),
+    limit: int = Query(50, ge=1, le=200),
+):
+    """任一 agent 的产出索引（日记/复盘/研报），只读；不含正文，带摘要。"""
+    if kind is not None and kind not in OUTPUT_KINDS:
+        raise InvalidArgument(
+            f"kind 只能是 {'/'.join(OUTPUT_KINDS)}", code="output.invalid_kind"
+        )
+    async with session_scope() as session:
+        if await session.get(AgentRow, agent_id) is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        fact = await ListOutputs(SqlAgentRepository(session)).execute(
+            agent_id=agent_id, kind=kind, q=q, limit=limit
+        )
+    return api_ok(
+        _tool_ok(
+            fact,
+            gap="q 只搜标题与行内正文；>256KB 的产出只按标题命中" if q else None,
+            evidence="agent_output 表（按 as_of 倒序；软删除的不返回）",
+        ).to_dict()
+    )
+
+
+@router.get("/agents/{agent_id}/outputs/{slug}")
+async def admin_agent_output(admin: _AdminDep, agent_id: UUID, slug: str):
+    """任一 agent 的产出详情（带正文）。`slug` 是纯数字时按 id 取。"""
+    async with session_scope() as session:
+        if await session.get(AgentRow, agent_id) is None:
+            raise NotFound("agent 不存在", code="agent.not_found")
+        fact = await ReadOutput(
+            SqlAgentRepository(session), OutputFileStore()
+        ).execute(agent_id=agent_id, ref=slug)
+    return api_ok(
+        _tool_ok(fact, evidence="agent_output 表 + 盘上大正文（>256KB）").to_dict()
+    )
+
+
+# ------------------------------------------------------------ 任务板（跨 agent）
+
+
+@router.get("/agent-tasks")
+async def admin_agent_tasks(
+    admin: _AdminDep,
+    status: str | None = Query(
+        None, description="pending / accepted / declined / done / failed"
+    ),
+    q: str | None = Query(None, description="标题/简报关键词"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=200),
+):
+    """跨 agent 派活与回执：谁派给谁、状态、拒绝理由与完成结果，只读。"""
+    async with session_scope() as session:
+        fact = await ListAllTasks(SqlAgentTaskRepository(session)).execute(
+            status=status,
+            q=q,
+            limit=page_size,
+            offset=(page - 1) * page_size,
+        )
+    fact = attach_pagination(
+        fact,
+        key="items",
+        page=page,
+        page_size=page_size,
+        total=int(fact.get("total") or 0),
+    )
+    return api_ok(
+        _tool_ok(
+            fact,
+            evidence="agent_task 表（按 created_at 倒序；agent 任务板，非调度任务）",
+        ).to_dict()
     )
 
 

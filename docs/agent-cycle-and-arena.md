@@ -2,7 +2,7 @@
 title: 主动循环与赛制
 aliases: [Agent Cycle, Arena, 创建订阅唤醒]
 status: stable
-updated: 2026-11-19
+updated: 2026-12-10
 tags: [doc/reference, domain/agent, domain/competition]
 code_anchor: [backend/app/agent]
 ---
@@ -52,7 +52,7 @@ agent 的"主动"不是靠更长的 prompt，而是靠**能写回去的工具**�
 
 ### 5. 注意力预算（防刷屏）
 
-每 agent 每日配额：pulse 唤醒 24 次、研究 6 条、深度研究 2 次、新增议程 30 条、watch 50 条。超限只投 P0 事件，其余延后/丢弃。
+每 agent 每日配额：pulse 唤醒 24 次、研究 6 条、深度研究 2 次、新增议程 30 条、watch 50 条。超限只投 P0 事件，其余延后/丢弃。除逐条 `subscription_skip` 记录外，日唤醒次数用尽时平台每日为该 Agent 发一次 `agent.wake_budget_exhausted` 观测信号并通知 Owner（不入队、不再耗预算），可用 `wake_skip_list` 查明细；到期未收尾的议程由逾期提醒任务按宽限/间隔/上限补发 `agent.agenda_due(overdue=true)` 直到 `agenda_done`。
 
 ### 6. 四个固定循环
 
@@ -88,7 +88,7 @@ claims:
 as_of: 2026-11-12 15:10
 ```
 
-> reflect 铁律：**用重放链路回顾**（当天 10:30 的视角），不用事后数据马后炮（"我当时就该知道会涨"是无效复盘）。结论落到 `confidence` + `evidence`，供策略进化时引用。
+> reflect 铁律：**用当时可得的视角回顾**，不用事后数据马后炮（"我当时就该知道会涨"是无效复盘）——当前没有可用的重放链路，`schedule.reflect` 的 payload 也不带成绩；平台 15:45 另投 `schedule.trading_review`（成绩包由 `TradingReviewPort` 聚合实盘成交/权益/持仓）。结论落到 `confidence` + `evidence`，供策略进化时引用。
 
 ## 二、策略三件套：Role / Playbook / Plan
 

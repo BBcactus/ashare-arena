@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import httpcore
 import httpx
 
 from app.marketdata.infrastructure.circuit import (
@@ -23,6 +24,32 @@ from app.marketdata.infrastructure.circuit import (
     SourceCircuitBreaker,
 )
 from app.marketdata.infrastructure.ratelimit import HostRateLimiter, RateLimitTransport
+
+
+def _with_network_backend(
+    transport: httpx.AsyncHTTPTransport,
+    limits: httpx.Limits,
+    network_backend: httpcore.AsyncNetworkBackend,
+) -> httpx.AsyncHTTPTransport:
+    """把 httpx 自带 transport 的连接池换成带自定义网络后端的池。
+
+    httpx 0.29 的 `AsyncHTTPTransport` 没有暴露 `network_backend` 参数，但它内部就是建
+    一个 `httpcore.AsyncConnectionPool`；这里用同一个池类重建一次，SSL 上下文沿用原件
+    （`verify=` / 系统 CA / `trust_env` 的行为不变）。用途见 `pinned_backend.py`。
+    """
+    pool = httpcore.AsyncConnectionPool(
+        ssl_context=getattr(transport._pool, "_ssl_context", None),
+        max_connections=limits.max_connections,
+        max_keepalive_connections=limits.max_keepalive_connections,
+        keepalive_expiry=limits.keepalive_expiry,
+        http1=True,
+        http2=False,
+        retries=1,
+        network_backend=network_backend,
+    )
+    transport._pool = pool
+    return transport
+
 
 DEFAULT_MAX_CONNECTIONS = 20
 DEFAULT_MAX_KEEPALIVE_CONNECTIONS = 10
@@ -38,6 +65,7 @@ def build_client(
     keepalive_expiry: float = DEFAULT_KEEPALIVE_EXPIRY,
     breaker: SourceCircuitBreaker | None = None,
     limiter: HostRateLimiter | None = None,
+    network_backend: httpcore.AsyncNetworkBackend | None = None,
 ) -> httpx.AsyncClient:
     """建一个共享 `httpx.AsyncClient`。
 
@@ -45,6 +73,8 @@ def build_client(
     - `timeout`：请求未显式指定 timeout 时的兜底值（现有适配器都会显式传）。
     - `breaker`：源级熔断器；所有走这个 client 的适配器共用一份计数。
     - `limiter`：源级限速器；按目标 host 取令牌，所有调用方共用一份桶。
+    - `network_backend`：连接层后端；传 `PinnedNetworkBackend` 才会钉东财边缘 IP
+      （与事件循环无关，uvloop 下同样生效）。
     """
     limits = httpx.Limits(
         max_connections=max_connections,
@@ -54,6 +84,8 @@ def build_client(
     transport: httpx.AsyncBaseTransport = httpx.AsyncHTTPTransport(
         retries=1, limits=limits
     )
+    if network_backend is not None:
+        transport = _with_network_backend(transport, limits, network_backend)
     if limiter is not None:
         transport = RateLimitTransport(transport, limiter)
     if breaker is not None:

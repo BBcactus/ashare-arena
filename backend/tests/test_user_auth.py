@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
@@ -15,6 +17,7 @@ from uuid import UUID
 import jwt
 import pytest
 
+from app.identity.application.admin_users import UnlockUser
 from app.identity.application.onboarding import (
     APIKEY_PLACEHOLDER,
     connect_info,
@@ -26,7 +29,9 @@ from app.identity.application.users import (
     RegisterUser,
     load_user,
     pick_owned_agent,
+    token_version_matches,
 )
+from app.identity.domain import password as password_module
 from app.identity.domain.models import (
     Agent,
     AgentStatus,
@@ -37,12 +42,34 @@ from app.identity.domain.models import (
     UserAccount,
 )
 from app.identity.domain.password import hash_password, verify_password
-from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
+from app.shared.kernel.errors import (
+    Conflict,
+    Forbidden,
+    InvalidArgument,
+    NotFound,
+    RateLimited,
+)
 from app.shared.kernel.jwt import ALGORITHM, TokenError, decode_token, encode_token
+from tests.auth_throttle_fakes import InMemoryAuthThrottle, login_policy
 from tests.identity_fixtures import agent_uuid, principal_uuid, user_uuid
 
 SECRET = "test-secret-0123456789abcdef0123456789"
 NOW = datetime(2026, 11, 20, 10, 0, tzinfo=UTC)
+
+
+def _login(
+    repo,
+    *,
+    throttle: InMemoryAuthThrottle | None = None,
+    policy=None,
+) -> LoginUser:
+    return LoginUser(
+        repo,
+        jwt_secret=SECRET,
+        ttl_hours=1,
+        throttle=throttle if throttle is not None else InMemoryAuthThrottle(),
+        policy=policy if policy is not None else login_policy(),
+    )
 
 
 class FakeRepo:
@@ -97,6 +124,24 @@ class FakeRepo:
     ) -> None:
         self.hashes[user_account_id] = password_hash
 
+    async def bump_user_token_version(self, user_account_id: int) -> int | None:
+        user = self.users.get(user_account_id)
+        if user is None:
+            return None
+        new_version = user.token_version + 1
+        self.users[user_account_id] = replace(user, token_version=new_version)
+        return new_version
+
+    async def bump_user_credential_version(self, user_account_id: int) -> int | None:
+        user = self.users.get(user_account_id)
+        if user is None:
+            return None
+        new_version = user.credential_version + 1
+        self.users[user_account_id] = replace(
+            user, credential_version=new_version
+        )
+        return new_version
+
     async def update_user_status(
         self, user_account_id: int, *, status: str
     ) -> UserAccount | None:
@@ -118,8 +163,15 @@ class FakeRepo:
     async def touch_user_login(self, user_account_id: int, *, at: datetime) -> None:
         self.logins.append((user_account_id, at))
 
-    async def list_agents_by_owner(self, owner_user_id: int) -> list[Agent]:
-        return [a for a in self.agents if a.owner_user_id == owner_user_id]
+    async def list_agents_by_owner(
+        self, owner_user_id: int, *, include_deleted: bool = False
+    ) -> list[Agent]:
+        return [
+            a
+            for a in self.agents
+            if a.owner_user_id == owner_user_id
+            and (include_deleted or a.deleted_at is None)
+        ]
 
     async def commit(self) -> None:
         self.commits += 1
@@ -237,17 +289,52 @@ async def test_register_rejects_weak_password_and_duplicates():
     with pytest.raises(InvalidArgument):
         await RegisterUser(repo).execute(username="awu", password="short")
     await RegisterUser(repo).execute(username="awu", password="12345678")
-    with pytest.raises(Conflict):
+    with pytest.raises(Conflict) as duplicate:
         await RegisterUser(repo).execute(username="awu", password="12345678")
+    # VULN-05：不再回显用户名、不说「已被占用」
+    assert duplicate.value.code == "user.registration_failed"
+    assert "awu" not in duplicate.value.message
+    assert duplicate.value.message == "注册失败，请检查填写信息"
+
+
+@pytest.mark.asyncio
+async def test_register_requires_matching_invite_code_when_configured():
+    repo = FakeRepo()
+    uc = RegisterUser(repo, required_invite_code="invite-secret-123")
+    with pytest.raises(Conflict) as missing:
+        await uc.execute(username="awu", password="12345678")
+    with pytest.raises(Conflict) as wrong:
+        await uc.execute(username="awu", password="12345678", invite_code="nope")
+    # 错码与重名必须是同一个响应，不泄露账号是否存在
+    assert missing.value.code == wrong.value.code == "user.registration_failed"
+    assert missing.value.message == wrong.value.message
+    user = await uc.execute(
+        username="awu", password="12345678", invite_code="invite-secret-123"
+    )
+    assert user.username == "awu"
+
+
+@pytest.mark.asyncio
+async def test_register_failure_does_not_echo_username_for_duplicate_with_invite():
+    """邀请码正确但用户名已存在：仍走统一文案，不回显用户名（枚举收敛）。"""
+    repo = FakeRepo()
+    await RegisterUser(repo).execute(username="awu", password="12345678")
+    uc = RegisterUser(repo, required_invite_code="invite-secret-123")
+    with pytest.raises(Conflict) as exc:
+        await uc.execute(
+            username="awu", password="12345678", invite_code="invite-secret-123"
+        )
+    assert "awu" not in str(exc.value)
+    assert exc.value.code == "user.registration_failed"
 
 
 @pytest.mark.asyncio
 async def test_login_issues_token_and_touches_last_login():
     repo = FakeRepo()
     await RegisterUser(repo).execute(username="awu", password="12345678")
-    token, expires_at, user = await LoginUser(
-        repo, jwt_secret=SECRET, ttl_hours=168
-    ).execute(username="AWU", password="12345678")
+    token, expires_at, user = await _login(repo).execute(
+        username="AWU", password="12345678"
+    )
     payload = decode_token(token, secret=SECRET)
     assert payload["subject"] == user.principal_id
     assert payload["uid"] == user.id
@@ -256,15 +343,235 @@ async def test_login_issues_token_and_touches_last_login():
 
 
 @pytest.mark.asyncio
+async def test_login_token_carries_current_token_version():
+    repo = FakeRepo()
+    await RegisterUser(repo).execute(username="awu", password="12345678")
+    token, _, user = await _login(repo).execute(username="awu", password="12345678")
+    payload = decode_token(token, secret=SECRET)
+    assert payload["ver"] == 0 == user.token_version
+
+
+def test_token_version_matches_legacy_tokens_and_bump():
+    user = UserAccount(
+        id=user_uuid(7),
+        principal_id=principal_uuid(7),
+        username="awu",
+        display_name="awu",
+    )
+    # 加列前签发的 token 没有 ver：账号没改过口令时按 0 兼容。
+    assert token_version_matches({"uid": str(user.id)}, user) is True
+    assert token_version_matches({"ver": 0}, user) is True
+
+    bumped = replace(user, token_version=1)
+    assert token_version_matches({"ver": 0}, bumped) is False
+    assert token_version_matches({}, bumped) is False
+    assert token_version_matches({"ver": 1}, bumped) is True
+    # 畸形声明不当作 0（bool 是 int 子类，必须单独挡）。
+    assert token_version_matches({"ver": "0"}, user) is False
+    assert token_version_matches({"ver": True}, user) is False
+
+
+@pytest.mark.asyncio
 async def test_login_failures_are_indistinguishable():
     repo = FakeRepo()
     await RegisterUser(repo).execute(username="awu", password="12345678")
-    uc = LoginUser(repo, jwt_secret=SECRET, ttl_hours=1)
+    uc = _login(repo)
     with pytest.raises(Forbidden) as wrong_pwd:
         await uc.execute(username="awu", password="bad-password")
     with pytest.raises(Forbidden) as no_user:
         await uc.execute(username="nobody", password="12345678")
     assert wrong_pwd.value.message == no_user.value.message
+
+
+def test_verify_password_constant_work_burns_cost_for_missing_user(monkeypatch):
+    calls: list[int] = []
+    real = password_module.hashlib.pbkdf2_hmac
+
+    def spy(name, password, salt, iterations, *args, **kwargs):
+        calls.append(iterations)
+        return real(name, password, salt, iterations, *args, **kwargs)
+
+    monkeypatch.setattr(password_module.hashlib, "pbkdf2_hmac", spy)
+    assert password_module.verify_password_constant_work("12345678", None) is False
+    # 不存在的账号也按默认迭代数跑一次 PBKDF2，而不是直接返回 False
+    assert calls == [password_module.DEFAULT_ITERATIONS]
+
+
+@pytest.mark.asyncio
+async def test_login_unknown_user_takes_the_constant_work_path(monkeypatch):
+    from app.identity.application import users as users_module
+
+    seen: list[str | None] = []
+    real = users_module.verify_password_constant_work
+
+    def spy(password: str, stored: str | None) -> bool:
+        seen.append(stored)
+        return real(password, stored)
+
+    monkeypatch.setattr(users_module, "verify_password_constant_work", spy)
+    with pytest.raises(Forbidden):
+        await _login(FakeRepo()).execute(username="nobody", password="12345678")
+    assert seen == [None]
+
+
+@pytest.mark.asyncio
+async def test_login_constant_cost_hash_runs_off_event_loop(monkeypatch):
+    """PBKDF2 校验必须在线程池：hash 阻塞期间事件循环仍能跑别的协程。"""
+    from app.identity.application import users as users_module
+
+    started = threading.Event()
+    loop_tick = threading.Event()
+    seen: dict[str, bool] = {}
+
+    def slow_verify(password: str, stored: str | None) -> bool:
+        started.set()
+        seen["loop_ran"] = loop_tick.wait(1.0)
+        return False
+
+    async def ticker() -> None:
+        while not started.is_set():
+            await asyncio.sleep(0.001)
+        await asyncio.sleep(0)
+        loop_tick.set()
+
+    monkeypatch.setattr(users_module, "verify_password_constant_work", slow_verify)
+    tick = asyncio.create_task(ticker())
+    login = asyncio.create_task(
+        _login(FakeRepo()).execute(username="nobody", password="12345678")
+    )
+    with pytest.raises(Forbidden):
+        await login
+    await tick
+    assert seen["loop_ran"] is True
+
+
+@pytest.mark.asyncio
+async def test_login_lockout_then_auto_recovery_with_retry_after():
+    repo = FakeRepo()
+    await RegisterUser(repo).execute(username="awu", password="12345678")
+    throttle = InMemoryAuthThrottle()
+    uc = _login(
+        repo, throttle=throttle, policy=login_policy(account_max=3, ip_max=100)
+    )
+    for _ in range(3):
+        with pytest.raises(Forbidden) as failure:
+            await uc.execute(
+                username="awu", password="bad-password", ip="10.0.0.1", now=NOW
+            )
+        assert failure.value.code == "auth.bad_credentials"
+    # 锁定期内口令正确也拒，429 + Retry-After
+    with pytest.raises(RateLimited) as locked:
+        await uc.execute(
+            username="awu", password="12345678", ip="10.0.0.1", now=NOW
+        )
+    assert locked.value.code == "auth.rate_limited"
+    assert locked.value.retry_after == 900.0
+    assert locked.value.response_headers()["Retry-After"] == "900"
+    # 到期自动恢复
+    later = NOW + timedelta(minutes=15, seconds=1)
+    token, _, _ = await uc.execute(
+        username="awu", password="12345678", ip="10.0.0.1", now=later
+    )
+    assert token
+
+
+@pytest.mark.asyncio
+async def test_admin_unlock_clears_username_lockout():
+    """P2-5：账号维度锁定可被恶意触发，管理员解锁是合法用户的恢复通道。"""
+    repo = FakeRepo()
+    user = await RegisterUser(repo).execute(username="awu", password="12345678")
+    throttle = InMemoryAuthThrottle()
+    uc = _login(
+        repo, throttle=throttle, policy=login_policy(account_max=2, ip_max=100)
+    )
+    for _ in range(2):
+        with pytest.raises(Forbidden):
+            await uc.execute(username="awu", password="bad-password", now=NOW)
+    with pytest.raises(RateLimited):
+        await uc.execute(username="awu", password="12345678", now=NOW)
+
+    unlocked = await UnlockUser(repo, throttle).execute(user.id)
+    assert unlocked.id == user.id
+    token, _, _ = await uc.execute(username="awu", password="12345678", now=NOW)
+    assert token
+
+
+@pytest.mark.asyncio
+async def test_login_success_clears_account_failure_count():
+    repo = FakeRepo()
+    await RegisterUser(repo).execute(username="awu", password="12345678")
+    throttle = InMemoryAuthThrottle()
+    uc = _login(
+        repo, throttle=throttle, policy=login_policy(account_max=3, ip_max=100)
+    )
+    for _ in range(2):
+        with pytest.raises(Forbidden):
+            await uc.execute(username="awu", password="bad-password", now=NOW)
+    await uc.execute(username="awu", password="12345678", now=NOW)
+    # 成功登录清零后，再错 2 次仍是普通 403；第 3 次触发锁（本次仍 403）
+    for _ in range(2):
+        with pytest.raises(Forbidden):
+            await uc.execute(username="awu", password="bad-password", now=NOW)
+    with pytest.raises(Forbidden):
+        await uc.execute(username="awu", password="bad-password", now=NOW)
+    with pytest.raises(RateLimited):
+        await uc.execute(username="awu", password="12345678", now=NOW)
+
+
+@pytest.mark.asyncio
+async def test_login_success_does_not_clear_ip_failure_counter():
+    """安全口径：成功只清账号计数，IP 维度按窗口滚动（文档写明的取舍）。"""
+    repo = FakeRepo()
+    await RegisterUser(repo).execute(username="awu", password="12345678")
+    throttle = InMemoryAuthThrottle()
+    uc = _login(
+        repo, throttle=throttle, policy=login_policy(account_max=100, ip_max=2)
+    )
+    with pytest.raises(Forbidden):
+        await uc.execute(
+            username="awu", password="bad-password", ip="10.0.0.8", now=NOW
+        )
+    await uc.execute(
+        username="awu", password="12345678", ip="10.0.0.8", now=NOW
+    )
+    with pytest.raises(Forbidden):
+        await uc.execute(
+            username="awu", password="bad-password", ip="10.0.0.8", now=NOW
+        )
+    # IP 计数已到 2：下一次请求在 hash 前就被 429
+    with pytest.raises(RateLimited):
+        await uc.execute(
+            username="awu", password="12345678", ip="10.0.0.8", now=NOW
+        )
+
+
+@pytest.mark.asyncio
+async def test_unknown_username_is_rate_limited_by_ip():
+    repo = FakeRepo()
+    uc = _login(repo, policy=login_policy(account_max=100, ip_max=2))
+    for name in ("ghost1", "ghost2"):
+        with pytest.raises(Forbidden):
+            await uc.execute(username=name, password="12345678", ip="10.0.0.2", now=NOW)
+    with pytest.raises(RateLimited) as exc:
+        await uc.execute(username="ghost3", password="12345678", ip="10.0.0.2", now=NOW)
+    assert exc.value.code == "auth.rate_limited"
+
+
+@pytest.mark.asyncio
+async def test_unknown_username_locks_like_an_existing_account():
+    repo = FakeRepo()
+    await RegisterUser(repo).execute(username="awu", password="12345678")
+    uc = _login(repo, policy=login_policy(account_max=2, ip_max=100))
+    for _ in range(2):
+        with pytest.raises(Forbidden):
+            await uc.execute(
+                username="nobody", password="12345678", ip="10.0.0.3", now=NOW
+            )
+    # 换 IP 仍然被账号维度锁住：未知用户名与存在账号同口径
+    with pytest.raises(RateLimited):
+        await uc.execute(
+            username="nobody", password="12345678", ip="10.0.0.4", now=NOW
+        )
 
 
 @pytest.mark.asyncio
@@ -279,10 +586,10 @@ async def test_disabled_user_cannot_login_or_load():
         status="disabled",
     )
     with pytest.raises(Forbidden) as login:
-        await LoginUser(repo, jwt_secret=SECRET, ttl_hours=1).execute(
-            username="awu", password="12345678"
-        )
-    assert login.value.code == "auth.user_disabled"
+        await _login(repo).execute(username="awu", password="12345678")
+    # BF2：停用账号口令正确也统一回 bad_credentials（与未知用户/错口令同码同文案）
+    assert login.value.code == "auth.bad_credentials"
+    assert login.value.message == "用户名或口令不对"
     with pytest.raises(Forbidden):
         await load_user(repo, user.principal_id)
 
@@ -326,6 +633,38 @@ def test_pick_owned_agent_rejects_foreign_and_bad_ids():
         pick_owned_agent(agents, "abc")
     with pytest.raises(NotFound):
         pick_owned_agent([], None)  # 账号下没 agent
+
+
+def test_pick_owned_agent_rejects_disabled_unless_read_only_history():
+    """用户 JWT 写路径与 apikey 同闸（F2）：停用/软删是 403（不是 401，前端 401 会登出）；
+    只读历史入口（`allow_blocked=True`）仍可选。"""
+    disabled = replace(_agent(4, user_uuid(1)), status=AgentStatus.DISABLED)
+    deleted = replace(disabled, deleted_at=NOW)
+
+    with pytest.raises(Forbidden) as disabled_exc:
+        pick_owned_agent([disabled], None)
+    assert disabled_exc.value.code == "agent.disabled"
+    assert disabled_exc.value.http_status == 403
+
+    with pytest.raises(Forbidden) as deleted_exc:
+        pick_owned_agent([deleted], str(agent_uuid(4)))
+    assert deleted_exc.value.code == "agent.deleted"  # 软删优先于停用
+
+    # 只读历史入口例外（`require_read_agent`），否则已删 agent 的聊天历史看不到。
+    assert pick_owned_agent([deleted], str(agent_uuid(4)), allow_blocked=True).id == agent_uuid(4)
+
+
+def test_pick_owned_agent_default_prefers_active_then_paused_never_disabled():
+    """默认身份顺序 active > paused；paused 与 disabled 并存时选 paused，绝不选 disabled。"""
+    disabled = replace(_agent(5, user_uuid(1)), status=AgentStatus.DISABLED)
+    paused = replace(_agent(6, user_uuid(1)), status=AgentStatus.PAUSED)
+    active = _agent(7, user_uuid(1))
+
+    assert pick_owned_agent([disabled, paused], None).id == agent_uuid(6)
+    assert pick_owned_agent([disabled, paused, active], None).id == agent_uuid(7)
+    # 显式指定 disabled 仍报阻断，而不是“看起来选到了”。
+    with pytest.raises(Forbidden):
+        pick_owned_agent([disabled, paused], str(agent_uuid(5)))
 
 
 # -- 接入配置（切片 Q） ------------------------------------------------------------
@@ -441,6 +780,42 @@ async def test_admin_reset_accepts_explicit_password_and_checks_length():
     assert exc.value.code == "user.weak_password"
 
 
+async def test_admin_reset_bumps_token_version_once_per_reset():
+    from app.identity.application.admin_users import ResetUserPassword
+
+    repo, user = await _registered()
+    assert user.token_version == 0
+
+    await ResetUserPassword(repo).execute(user.id, password="brand-new-pass")
+    assert repo.users[user.id].token_version == 1
+    assert repo.users[user.id].credential_version == 1  # 默认全量轮换 agent 凭据
+    # 旧 token（ver=0）与新账号（ver=1）不匹配 → 视为失效。
+    assert token_version_matches({"ver": 0}, repo.users[user.id]) is False
+
+    token, _, _ = await _login(repo).execute(
+        username="awu", password="brand-new-pass"
+    )
+    assert decode_token(token, secret=SECRET)["ver"] == 1
+
+    # 再重置一次只再 +1，不会一次调用加两级。
+    await ResetUserPassword(repo).execute(user.id, password="another-pass")
+    assert repo.users[user.id].token_version == 2
+    assert repo.users[user.id].credential_version == 2
+
+
+async def test_admin_reset_can_keep_agent_credentials():
+    from app.identity.application.admin_users import ResetUserPassword
+
+    repo, user = await _registered()
+    result = await ResetUserPassword(repo).execute(
+        user.id, password="brand-new-pass", revoke_agent_credentials=False
+    )
+    assert result.agent_credentials_revoked is False
+    # 会话总是失效，agent 凭据水位不动。
+    assert repo.users[user.id].token_version == 1
+    assert repo.users[user.id].credential_version == 0
+
+
 async def test_admin_reset_unknown_user_is_404_not_silent():
     from app.identity.application.admin_users import ResetUserPassword
 
@@ -456,10 +831,11 @@ async def test_admin_disable_then_login_is_refused():
     repo, user = await _registered()
     await SetUserStatus(repo).execute(user.id, status="disabled")
 
-    login = LoginUser(repo, jwt_secret=SECRET, ttl_hours=1)
+    login = _login(repo)
     with pytest.raises(Forbidden) as exc:
         await login.execute(username="awu", password="original-pass")
-    assert exc.value.code == "auth.user_disabled"
+    # BF2：登录面不再区分「已停用」，与未知用户名/错口令同码
+    assert exc.value.code == "auth.bad_credentials"
 
     with pytest.raises(InvalidArgument) as exc:
         await SetUserStatus(repo).execute(user.id, status="deleted")

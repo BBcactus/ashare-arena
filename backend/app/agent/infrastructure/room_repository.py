@@ -8,13 +8,16 @@
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from uuid import UUID
 
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agent.domain.chat_queue import ChatQueueScope, ChatQueueStatus
 from app.agent.domain.models import (
     DIGEST_WINDOW_SECONDS,
     REPLY_MODE_MENTION,
@@ -25,10 +28,13 @@ from app.agent.domain.models import (
     RoomMessage,
     RoomSender,
 )
+from app.agent.infrastructure.models import ChatQueueItemRow
 from app.agent.infrastructure.models import ChatRoom as RoomRow
 from app.agent.infrastructure.models import ChatRoomAttachment as AttachmentRow
 from app.agent.infrastructure.models import ChatRoomMember as MemberRow
 from app.agent.infrastructure.models import ChatRoomMessage as MessageRow
+from app.agent.infrastructure.queue_history import visible_history_message
+from app.shared.infra.advisory import lock_attachment_keys
 
 
 def _now() -> datetime:
@@ -290,7 +296,18 @@ class SqlRoomRepository:
         before_id: int | None = None,
         limit: int = 50,
     ) -> list[RoomMessage]:
-        stmt = select(MessageRow).where(MessageRow.room_id == room_id)
+        # 未投递/软取消的队列源消息只在队列面板展示，不进对话历史（item 549）。
+        stmt = (
+            select(MessageRow)
+            .where(MessageRow.room_id == room_id)
+            .where(
+                visible_history_message(
+                    MessageRow.id,
+                    ChatQueueItemRow.room_message_id,
+                    scope=ChatQueueScope.ROOM,
+                )
+            )
+        )
         if after_id is not None:
             stmt = stmt.where(MessageRow.id > after_id)
             rows = (
@@ -402,6 +419,10 @@ class SqlRoomRepository:
 
     # -- 附件 -------------------------------------------------------------
 
+    async def lock_storage_keys(self, keys: list[str]) -> None:
+        """发消息侧锁住附件 key 到本事务 commit，与孤儿清理互斥（`shared/infra/advisory.py`）。"""
+        await lock_attachment_keys(self.session, keys)
+
     async def add_attachments(
         self, *, message_id: int, items: list[dict]
     ) -> list[RoomAttachment]:
@@ -487,7 +508,7 @@ class SqlRoomRepository:
             payload["dedupe_key"] = dedupe_key
             existing = await self.find_message_by_dedupe(room_id=room_id, dedupe_key=dedupe_key)
             if existing is not None:
-                return existing
+                return replace(existing, deduped=True)
         row = MessageRow(
             room_id=room_id,
             sender_type=RoomSender(sender).value,
@@ -497,8 +518,25 @@ class SqlRoomRepository:
             mentions=[str(a) for a in mentions or []],
             meta=payload,
         )
-        self.session.add(row)
-        await self.session.flush()
+        if dedupe_key is None:
+            self.session.add(row)
+            await self.session.flush()
+            return _message(row)
+        # 并发兜底（审计 P1-1）：上面的查重是 check-then-insert，挡不住两个事务同时
+        # 查不到；`ux_chat_room_message_dedupe` 是最终裁判。SAVEPOINT 包住 flush——
+        # 撞索引只回滚这一条插入，外层事务（同 session 的其它写入）不会进入 aborted。
+        try:
+            async with self.session.begin_nested():
+                self.session.add(row)
+        except IntegrityError:
+            if row in self.session:
+                self.session.expunge(row)
+            existing = await self.find_message_by_dedupe(
+                room_id=room_id, dedupe_key=dedupe_key
+            )
+            if existing is None:
+                raise
+            return replace(existing, deduped=True)
         return _message(row)
 
     async def touch_room(
@@ -529,6 +567,19 @@ class SqlRoomRepository:
             )
         )
 
+    async def update_message_content(
+        self, *, room_id: int, message_id: int, content: str
+    ) -> bool:
+        """同步编辑群聊源消息正文；只在本房间内命中。"""
+        result = await self.session.execute(
+            update(MessageRow)
+            .where(MessageRow.id == message_id)
+            .where(MessageRow.room_id == room_id)
+            .where(MessageRow.sender_type == RoomSender.USER.value)
+            .values(content=content)
+        )
+        return bool(result.rowcount)
+
     async def recall_message(
         self,
         *,
@@ -544,3 +595,31 @@ class SqlRoomRepository:
             .where(MessageRow.room_id == room_id)
             .values(recalled_at=at, recalled_by=recalled_by, recalled_reason=recalled_reason)
         )
+
+    async def cancel_undispatched_room_queue_items(
+        self, *, room_id: int, message_id: int, at: datetime
+    ) -> list[int]:
+        """撤回群消息时软取消各成员仍未派发的房间队列项；claimed/sent 不动。"""
+        rows = (
+            await self.session.execute(
+                update(ChatQueueItemRow)
+                .where(
+                    ChatQueueItemRow.room_id == room_id,
+                    ChatQueueItemRow.room_message_id == message_id,
+                    ChatQueueItemRow.status.in_(
+                        (
+                            ChatQueueStatus.QUEUED.value,
+                            ChatQueueStatus.FAILED.value,
+                        )
+                    ),
+                )
+                .values(
+                    status=ChatQueueStatus.CANCELLED.value,
+                    cancelled_at=at,
+                    updated_at=at,
+                    version=ChatQueueItemRow.version + 1,
+                )
+                .returning(ChatQueueItemRow.id)
+            )
+        ).scalars()
+        return [int(item) for item in rows]

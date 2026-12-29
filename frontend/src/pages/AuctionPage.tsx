@@ -1,9 +1,12 @@
 import { MobileDataCards } from "@/components/market/mobile-data-cards";
 import { PageHeader } from "@/components/layout/page-header";
+import { MarketNav } from "@/components/market/market-nav";
 import { EmptyState, ErrorState, TableSkeleton } from "@/components/market/data-state";
+import { Activity, ChevronLeft, ChevronRight } from "lucide-react"
 import { useEffect, useState } from "react"
-import { useNavigate, useSearchParams } from "react-router-dom"
+import { useNavigate, useSearchParams } from "react-router"
 
+import { AuctionProcessSheet } from "@/components/market/auction-process-sheet";
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardTitle, CardHeaderRow, CardHeader } from "@/components/ui/card";
@@ -19,6 +22,7 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { changeClass, formatAmount, formatPrice, formatRatioPct, toneClass } from "@/lib/format"
+import { paginationView } from "@/lib/pagination-model"
 import { useAuctionBoard } from "@/lib/queries"
 
 type Order = "amount" | "pct" | "desc"
@@ -54,6 +58,7 @@ export function AuctionPage() {
   const [keyword, setKeyword] = useState(params.get("q") ?? "")
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(100)
+  const [processCode, setProcessCode] = useState<string | null>(null)
 
   // 排序/筛选/搜索写回 URL，刷新与分享不丢
   useEffect(() => {
@@ -98,10 +103,13 @@ export function AuctionPage() {
   }))
   const selectStock = (code: string) => navigate("/market/stock/" + code)
   const counts = (summary?.counts ?? {}) as Partial<Record<BucketKey, number>>
+  const pageView = paginationView(fact?.pagination)
+  const showMobilePager = !!pageView && pageView.totalPages > 1
 
   return (
     <div className="space-y-4">
       <PageHeader title="集合竞价" back={{ to: "/market" }} />
+      <MarketNav />
       <Card>
         <CardHeaderRow>
           <div className="space-y-1">
@@ -237,10 +245,23 @@ export function AuctionPage() {
                     { label: "占昨额%", value: formatRatioPct(row.match_ratio, 1, false), className: "text-muted-foreground" },
                     { label: "涨停价", value: formatPrice(row.limit_up), className: "text-muted-foreground" },
                   ],
+                  actions: (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={(event) => {
+                        event.stopPropagation()
+                        setProcessCode(row.code)
+                      }}
+                    >
+                      <Activity />
+                      竞价过程
+                    </Button>
+                  ),
                 }))}
               />
               <div className="hidden overflow-x-auto sm:block">
-                <Table className="min-w-[720px]">
+                <Table className="min-w-[780px]">
                   <TableHeader>
                     <TableRow>
                       <TableHead className="w-14">#</TableHead>
@@ -250,6 +271,7 @@ export function AuctionPage() {
                       <TableHead className="text-right tabular-nums">竞价额</TableHead>
                       <TableHead className="text-right tabular-nums">占昨额%</TableHead>
                       <TableHead className="text-right tabular-nums">涨停价</TableHead>
+                      <TableHead className="text-right">过程</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -280,6 +302,20 @@ export function AuctionPage() {
                           <TableCell className="tabular-nums text-right text-muted-foreground">
                             {formatPrice(row.limit_up)}
                           </TableCell>
+                          <TableCell className="text-right">
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-7 px-2"
+                              onClick={(event) => {
+                                event.stopPropagation()
+                                setProcessCode(row.code)
+                              }}
+                            >
+                              <Activity className="size-3.5" />
+                              过程
+                            </Button>
+                          </TableCell>
                         </TableRow>
                       )
                     })}
@@ -289,7 +325,7 @@ export function AuctionPage() {
             </>
           )}
           <Pagination
-            className="mt-2"
+            className="mt-2 max-sm:hidden"
             pagination={fact?.pagination}
             onChange={setPage}
             onPageSizeChange={(size) => {
@@ -298,8 +334,69 @@ export function AuctionPage() {
             }}
             unit="只"
           />
+          {showMobilePager && (
+            <div aria-hidden className="h-16 sm:hidden" />
+          )}
         </CardContent>
+
+        {pageView && showMobilePager ? (
+          <nav
+            aria-label="竞价明细分页"
+            className="fixed inset-x-0 bottom-[var(--app-tabbar-h)] z-30 flex items-center justify-between gap-2 border-t bg-background/95 px-3 py-2 backdrop-blur sm:hidden"
+          >
+            <span className="text-[11px] tabular-nums text-muted-foreground">
+              第 <b className="text-foreground">{pageView.page}</b>/
+              {pageView.totalPages} 页 · {pageView.total} 只
+            </span>
+            <div className="flex items-center gap-1">
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-8 px-2"
+                aria-label="上一页"
+                disabled={!pageView.canPrevious}
+                onClick={() => setPage(pageView.page - 1)}
+              >
+                <ChevronLeft />
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-8 px-2"
+                aria-label="下一页"
+                disabled={!pageView.canNext}
+                onClick={() => setPage(pageView.page + 1)}
+              >
+                <ChevronRight />
+              </Button>
+              {[20, 50, 100].map((size) => (
+                <Button
+                  key={size}
+                  size="sm"
+                  variant={pageView.pageSize === size ? "secondary" : "ghost"}
+                  className="h-8 px-2 text-[11px]"
+                  aria-label={`每页 ${size} 条`}
+                  aria-pressed={pageView.pageSize === size}
+                  onClick={() => {
+                    setPageSize(size)
+                    setPage(1)
+                  }}
+                >
+                  {size}
+                </Button>
+              ))}
+            </div>
+          </nav>
+        ) : null}
       </Card>
+
+      <AuctionProcessSheet
+        code={processCode}
+        tradeDate={fact?.trade_date ?? null}
+        onOpenChange={(open) => {
+          if (!open) setProcessCode(null)
+        }}
+      />
     </div>
   )
 }

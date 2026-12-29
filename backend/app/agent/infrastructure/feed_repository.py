@@ -18,13 +18,13 @@ from uuid import UUID
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agent.domain.feed import ActionEntry, AgentActionPort, AgentEventPort
+from app.agent.domain.feed import ActionEntry, AgentActionPort, AgentEventPort, SkipEntry
 from app.agent.infrastructure.models import AgendaItem as AgendaRow
 from app.agent.infrastructure.models import Note as NoteRow
 from app.agent.infrastructure.models import Plan as PlanRow
 from app.shared.events.domain.models import EventRecord, RunRecord
 from app.shared.events.domain.render import first_sentence
-from app.shared.events.infrastructure.models import Event, WakeQueue
+from app.shared.events.infrastructure.models import Event, SubscriptionSkip, WakeQueue
 from app.shared.events.infrastructure.models import RunRecord as RunRecordRow
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.kernel.time import now_utc
@@ -114,6 +114,54 @@ class SqlAgentActionRepository(AgentActionPort):
 
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
+
+    async def page_skips(
+        self,
+        agent_id: UUID,
+        *,
+        limit: int,
+        event_type: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> list[SkipEntry]:
+        """发布时被闸门拦下、没进唤醒队列的事件（`subscription_skip` 是唯一落表的原因）。
+
+        时间窗按 `event.created_at`（跳过发生的时刻）过滤：`subscription_skip` 自己没有
+        时间列，拿 `as_of` 会答错「几点被拦下」（`as_of` 是事件的事实时点，可能早于发布）。
+        """
+        clauses = [SubscriptionSkip.agent_id == agent_id]
+        if event_type:
+            # `域.*` 与 `subscribe_list` 的写法一致；精确类型走等值，避免 `market.*` 误匹配
+            if event_type.endswith(".*"):
+                clauses.append(Event.type.like(f"{event_type[:-1]}%"))
+            else:
+                clauses.append(Event.type == event_type)
+        if since is not None:
+            clauses.append(Event.created_at >= since)
+        if until is not None:
+            clauses.append(Event.created_at <= until)
+        rows = (
+            await self.session.execute(
+                select(SubscriptionSkip.event_id, SubscriptionSkip.reason)
+                .join(Event, Event.id == SubscriptionSkip.event_id)
+                .where(and_(*clauses))
+                .order_by(Event.created_at.desc(), SubscriptionSkip.event_id.desc())
+                .limit(limit)
+            )
+        ).all()
+        if not rows:
+            return []
+        records = {
+            record.id: record
+            for record in await SqlEventStore(self.session).list_events_by_ids(
+                [event_id for event_id, _ in rows]
+            )
+        }
+        return [
+            SkipEntry(event=records[event_id], reason=reason)
+            for event_id, reason in rows
+            if event_id in records
+        ]
 
     async def page_actions(
         self, agent_id: UUID, *, offset: int, limit: int

@@ -137,7 +137,7 @@ STORE_IMPLEMENTATIONS: dict[str, Callable[[], StoreHarness]] = {
 }
 
 
-@pytest_asyncio.fixture(params=sorted(STORE_IMPLEMENTATIONS))
+@pytest_asyncio.fixture(params=sorted(STORE_IMPLEMENTATIONS), loop_scope="session")
 async def harness(request: pytest.FixtureRequest):
     impl = STORE_IMPLEMENTATIONS[request.param]()
     starter = getattr(impl, "start", None)

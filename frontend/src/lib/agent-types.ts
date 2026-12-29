@@ -161,17 +161,40 @@ export interface ActiveTurnFact {
 
 export type ActiveTurnResult = ToolResult<ActiveTurnFact>;
 
-/** 自选条件的三个维度（与后端 `app/agent/domain/watch.py` 的 CONDITION_METRICS 对齐）。 */
-export type WatchConditionMetric = "price" | "change_pct" | "limit_up" | "limit_down";
+/** 自选阈值的指标（与后端 `app/agent/domain/watch.py` 的个股 `STOCK_METRICS` 对齐）。 */
+export type WatchConditionMetric =
+  | "price"
+  | "change_pct"
+  | "limit_up"
+  | "limit_down"
+  | "volume_ratio";
 
 export type WatchConditionOp = ">=" | "<=" | ">" | "<";
 
-/** 一条阈值。`value` 是字符串化的 Decimal：涨跌幅是比例（0.05 = 5%），价格是元。 */
-export interface WatchCondition {
+/** 个股事件型条件（与后端 `WatchEvent` 对齐）：当日盘中事实成立即触发。 */
+export type WatchEventName =
+  | "first_seal"
+  | "re_seal"
+  | "broken_board"
+  | "seal_ratio_drop";
+
+/**
+ * 一条阈值。`value` 是字符串化的 Decimal：涨跌幅是比例（0.05 = 5%），价格是元，
+ * 量比是倍数（2 = 2 倍）。
+ */
+export interface WatchThresholdCondition {
   metric: WatchConditionMetric;
   op: WatchConditionOp;
   value: string;
 }
+
+/** 一条事件条件：当日首次封板 / 回封 / 单票炸板 / 封单比骤降（仅个股）。 */
+export interface WatchEventCondition {
+  event: WatchEventName;
+}
+
+/** 阈值条件之间 AND、事件条件之间 OR；混用须阈值全满足且至少一个事件成立。 */
+export type WatchCondition = WatchThresholdCondition | WatchEventCondition;
 
 /** 命中后：every 每天再报（同一方向每日一次），once 只报一次并自动到期。 */
 export type WatchOnTrigger = "every" | "once";
@@ -184,7 +207,7 @@ export interface WatchItem {
   note: string;
   /** 到期时间（北京 ISO）；null = 不过期（历史数据） */
   expires_at: string | null;
-  /** AND 语义；空数组 = 按涨跌停提醒 */
+  /** 阈值 AND / 事件 OR；空数组 = 按涨跌停提醒 */
   conditions: WatchCondition[];
   on_trigger: WatchOnTrigger;
   created_at: string | null;
@@ -203,8 +226,8 @@ export interface WatchFact {
 
 /** 用户视角的自选条目：多一个归属 agent（写操作要打给这个 agent）。 */
 export interface MyWatchItem extends WatchItem {
-  agent_id: AgentId;
-  agent_name: string;
+  agent_id: AgentId | null;
+  agent_name: string | null;
 }
 
 export interface MyWatchFact {
@@ -269,6 +292,11 @@ export interface SendMessageResult {
   batch_id: string;
   /** 幂等命中：同一条 message 已存在，不会再唤醒 */
   deduped: boolean;
+  /** 持久队列项（服务端落库的排队状态）；命中同 client_message_id 时复用原项 */
+  queue?: import("./chat-outbox").ServerQueueItemFact | null;
+  queued?: boolean;
+  dispatched?: boolean;
+  dispatch_reason?: string;
 }
 
 export type ActivityKind = "wake" | "note" | "plan" | "agenda" | "event";
@@ -331,6 +359,128 @@ export interface AcpReuseResult {
   cli: string;
   retention: number;
 }
+
+/** 会话策略的三档（与 listener `session_policy.py` 同口径）。 */
+export type SessionMode = "continuous" | "daily" | "idle";
+
+export interface SessionPolicySettings {
+  mode: SessionMode;
+  idle_minutes: number;
+  rotate_tokens: number;
+  handoff_turns: number;
+}
+
+/** listener 真正换会话后上报的短原因（不含私聊正文）。 */
+export interface SessionSwitchInfo {
+  /** epoch 秒 */
+  at: number;
+  reason: string;
+  mode: string;
+  transport: "acp" | "cli" | string;
+  session_id: string;
+  line: string;
+}
+
+export type CapabilitySupport = "supported" | "unsupported" | "unknown";
+
+export interface SessionCapabilities {
+  session_recovery: {
+    supported: CapabilitySupport;
+    enabled: "enabled" | "disabled" | "unknown";
+    observed_transport: string;
+    /** 实际传输层握手/调用声明的恢复方式（session/resume / session/load / cli --resume）。 */
+    resume_method?: string;
+    reason: string;
+  };
+  native_memory: {
+    supported: CapabilitySupport;
+    enabled: "enabled" | "disabled" | "unknown";
+    reason: string;
+  };
+}
+
+export interface SessionPolicyResult {
+  policy: SessionPolicySettings;
+  effective: SessionPolicySettings & {
+    mode_label: string;
+    reuse_enabled: boolean;
+  };
+  supported: boolean;
+  cli: string;
+  supported_reason: string;
+  last_switch: SessionSwitchInfo | null;
+  modes: { value: SessionMode; label: string }[];
+  /** GET 带上；PUT 只回 policy/effective，不重复能力探测 */
+  capabilities?: SessionCapabilities;
+  message?: string;
+}
+
+/** ACP `configOptions` 里的模型项（value 是不透明串，DSH 为 JSON [provider, model]）。 */
+export interface ModelChoice {
+  value: string;
+  name: string;
+  description?: string;
+  advertised?: boolean;
+}
+
+export interface ModelChoiceGroup {
+  group: string;
+  name: string;
+  options: ModelChoice[];
+}
+
+export type ModelSelectionStatus = "supported" | "unsupported" | "unknown";
+
+/** 模型选择模式：跟随本地默认（不向 ACP 传 model）或 owner 显式覆盖。 */
+export type ModelSelectionMode = "follow_local" | "override";
+
+export interface ModelOverrideError {
+  code: string;
+  message: string;
+  action: string;
+  selected_value: string;
+  observed_current_value: string;
+}
+
+/** `GET/PUT/DELETE /agent/model-selection`：选择独立于会话映射/session id，下一轮生效。 */
+export interface ModelSelectionResult {
+  source: string;
+  supported: boolean;
+  status: ModelSelectionStatus;
+  reason: string;
+  /** 当前模式：follow_local = 跟随本地默认（selected_value=null）；override = 显式覆盖。 */
+  mode: ModelSelectionMode;
+  selected_value: string | null;
+  selected: ModelChoice | null;
+  observed_current: ModelChoice | null;
+  effective: ModelChoice | null;
+  pending: boolean;
+  selection_valid: boolean;
+  /** 覆盖已失效（本地模型改名/移除）时的可操作错误；未失效为 null。 */
+  override_error: ModelOverrideError | null;
+  groups: ModelChoiceGroup[];
+  models: ModelChoice[];
+  /** epoch 秒 */
+  observed_at: number | null;
+  observed_transport: string;
+  observed_cli: string;
+  /** 最近一次观测来源：对话握手 / 空闲预检 / 尚未观测（空串）。 */
+  observed_source: ModelObservedSource;
+  /** 认领方 listener 是否已上报「支持模型目录预检」能力位。 */
+  preflight_supported: boolean;
+  /** 已登记的手动刷新请求是否尚未被 listener 回执。 */
+  refresh_pending: boolean;
+  /** 最近一次刷新请求时间（epoch 秒）；从未请求为 null。 */
+  refresh_requested_at: number | null;
+  /** 仅 DELETE 清除响应：是否真的清掉了一个已有覆盖（幂等，false=本来就没覆盖）。 */
+  cleared?: boolean;
+  message?: string;
+}
+
+export type ModelObservedSource =
+  | "turn_session"
+  | "preflight_session_options"
+  | "";
 
 /** 活动分类（后端 `ActivityCategory` 同一套取值） */
 export type ActivityCategory =

@@ -29,6 +29,7 @@ from app.marketdata.domain.ports import (
     TradingCalendarPort,
     ZtReasonPort,
 )
+from app.marketdata.domain.source_catalog import BUILTIN_SOURCES
 from app.marketdata.infrastructure import registry
 from app.marketdata.infrastructure.eastmoney import EastmoneyAdapter
 from app.marketdata.infrastructure.news_source import (
@@ -40,6 +41,7 @@ from app.marketdata.infrastructure.sina import SinaKlineAdapter, SinaSectorAdapt
 from app.marketdata.infrastructure.template import PROTOCOLS, TemplateAdapter
 from app.marketdata.infrastructure.tencent import TencentAdapter
 from app.marketdata.infrastructure.ths import ThsZtReasonAdapter
+from app.shared.kernel.data_capability import DataCapability
 from app.shared.kernel.errors import DataUnavailable, DomainError
 from app.shared.kernel.time import now_utc
 
@@ -70,7 +72,13 @@ def _port_methods(proto: type) -> list[str]:
 
 
 def _builtin_adapters() -> list[type]:
-    specs = set(registry.SOURCE_FACTORIES.values()) | set(registry.CAPABILITY_FACTORIES.values())
+    specs = {source.adapter for source in BUILTIN_SOURCES}
+    specs |= {
+        declared.adapter
+        for source in BUILTIN_SOURCES
+        for declared in source.capabilities
+        if declared.adapter is not None
+    }
     return sorted({registry.resolve(spec) for spec in specs}, key=lambda cls: cls.__name__)
 
 
@@ -221,15 +229,10 @@ async def test_depth_selection_goes_through_registry_capability() -> None:
         ctx = registry.SourceContext(
             client=client, settings=Settings(em_edge_enabled=False)
         )
-        adapter = registry.build("tencent", ctx, capability="depth")
+        adapter = registry.build("tencent", ctx, capability=DataCapability.DEPTH)
         assert isinstance(adapter, TencentAdapter)
         assert isinstance(adapter, DepthPort)
-        registry.require_methods(
-            adapter,
-            registry.DEPTH_METHODS,
-            name="tencent",
-            capability="depth",
-        )
+        registry.validate_adapter("tencent", adapter, capability=DataCapability.DEPTH)
     finally:
         await client.aclose()
 

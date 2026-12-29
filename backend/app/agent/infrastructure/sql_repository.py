@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
@@ -12,6 +12,13 @@ from sqlalchemy import Select, delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agent.domain.chat_queue import ChatQueueScope, ChatQueueStatus
+from app.agent.domain.commitment import (
+    Cadence,
+    Commitment,
+    CommitmentScope,
+    TimeWindow,
+)
 from app.agent.domain.memory_files import MemoryFile
 from app.agent.domain.models import (
     ActiveTurn,
@@ -34,8 +41,12 @@ from app.agent.domain.models import (
     WatchSource,
 )
 from app.agent.domain.outputs import AgentOutput
+from app.agent.domain.ports import BatchScope
 from app.agent.infrastructure.models import (
     AgendaItem as AgendaRow,
+)
+from app.agent.infrastructure.models import (
+    AgentCommitment as CommitmentRow,
 )
 from app.agent.infrastructure.models import (
     AgentConversation as ConversationRow,
@@ -50,10 +61,16 @@ from app.agent.infrastructure.models import (
     AgentOutput as OutputRow,
 )
 from app.agent.infrastructure.models import (
+    AgentReadOnlyTool as ReadOnlyToolRow,
+)
+from app.agent.infrastructure.models import (
     ChatDmRead as ChatDmReadRow,
 )
 from app.agent.infrastructure.models import (
     ChatMessage as ChatRow,
+)
+from app.agent.infrastructure.models import (
+    ChatQueueItemRow,
 )
 from app.agent.infrastructure.models import (
     Desk as DeskRow,
@@ -68,14 +85,19 @@ from app.agent.infrastructure.models import (
     Plan as PlanRow,
 )
 from app.agent.infrastructure.models import (
+    RunPrompt as RunPromptRow,
+)
+from app.agent.infrastructure.models import (
     WatchItem as WatchRow,
 )
+from app.agent.infrastructure.queue_history import visible_history_message
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.events.domain.models import RunState
 from app.shared.events.domain.turn_batch import turn_batch_for_wake
 from app.shared.events.infrastructure.models import Event as WakeEventRow
 from app.shared.events.infrastructure.models import RunRecord, WakeQueue
+from app.shared.infra.advisory import lock_attachment_keys
 from app.shared.infra.models import AuditLog as AuditLogRow
 from app.shared.kernel.time import now_utc
 
@@ -145,6 +167,43 @@ def _agenda(row: AgendaRow) -> AgendaItem:
         result_note_id=row.result_note_id,
         created_at=row.created_at,
         body=row.body,
+        commitment_id=row.commitment_id,
+        trigger_event_id=row.trigger_event_id,
+        dispatched_at=row.dispatched_at,
+        overdue_reminder_count=int(row.overdue_reminder_count or 0),
+        last_overdue_reminded_at=row.last_overdue_reminded_at,
+        auto_closed_at=row.auto_closed_at,
+    )
+
+
+def _commitment(row: CommitmentRow) -> Commitment:
+    data_window = None
+    if row.data_window_start is not None and row.data_window_end is not None:
+        data_window = TimeWindow(
+            start=row.data_window_start, end=row.data_window_end
+        )
+    return Commitment(
+        commitment_id=row.id,
+        scope=CommitmentScope(
+            owner_user_id=row.owner_user_id,
+            agent_id=row.agent_id,
+            room_id=row.room_id,
+        ),
+        due_at=row.due_at,
+        execution_window=timedelta(seconds=int(row.execution_window_seconds)),
+        cadence=Cadence(row.cadence),
+        cadence_weekday=row.cadence_weekday,
+        required_tools=tuple(row.required_tools or ()),
+        required_artifacts=tuple(row.required_artifacts or ()),
+        data_window=data_window,
+        source_message_id=row.source_message_id,
+        reply_message_id=row.reply_message_id,
+        canceled_at=row.canceled_at,
+        superseded_by=row.superseded_by,
+        superseded_at=row.superseded_at,
+        title=row.title,
+        created_by=row.created_by,
+        created_at=row.created_at,
     )
 
 
@@ -193,6 +252,7 @@ def _output(row: OutputRow) -> AgentOutput:
         created_at=row.created_at,
         updated_at=row.updated_at,
         deleted_at=row.deleted_at,
+        run_id=row.run_id,
     )
 
 
@@ -227,6 +287,19 @@ def _chat(row: ChatRow) -> ChatMessage:
         recalled_at=row.recalled_at,
         recalled_by=row.recalled_by,
         recalled_reason=row.recalled_reason,
+    )
+
+
+def _streamable(row: ChatRow) -> bool:
+    """流式写（chunk/finish）的准入：agent 自己开的、未撤回、还没收尾的 agent 气泡。
+
+    `streaming` 用严格布尔：`POST /chat/messages/agent` 的 `meta` 由调用方自带，
+    真值判断会把字符串 `"false"` 当成仍在流式。
+    """
+    return (
+        row.role == ChatRole.AGENT.value
+        and row.recalled_at is None
+        and (row.meta or {}).get("streaming") is True
     )
 
 
@@ -307,6 +380,144 @@ class SqlAgentRepository:
         row = (await self.session.execute(stmt)).scalar_one()
         return _desk(row)
 
+    # -- commitment -------------------------------------------------------
+
+    async def create_commitment(
+        self,
+        *,
+        commitment_id: str,
+        agent_id: UUID,
+        owner_user_id: UUID | None,
+        room_id: int | None,
+        title: str,
+        cadence: Cadence | str,
+        due_at: datetime,
+        execution_window_seconds: int,
+        required_tools: Sequence[str] = (),
+        required_artifacts: Sequence[str] = (),
+        data_window_start: datetime | None = None,
+        data_window_end: datetime | None = None,
+        source_message_id: int | None = None,
+        reply_message_id: int | None = None,
+        created_by: str = "agent",
+        cadence_weekday: int | None = None,
+    ) -> Commitment:
+        row = CommitmentRow(
+            id=commitment_id,
+            agent_id=agent_id,
+            owner_user_id=owner_user_id,
+            room_id=room_id,
+            title=title,
+            cadence=str(cadence),
+            cadence_weekday=cadence_weekday,
+            due_at=due_at,
+            execution_window_seconds=execution_window_seconds,
+            required_tools=list(required_tools),
+            required_artifacts=list(required_artifacts),
+            data_window_start=data_window_start,
+            data_window_end=data_window_end,
+            source_message_id=source_message_id,
+            reply_message_id=reply_message_id,
+            created_by=created_by,
+        )
+        self.session.add(row)
+        await self.session.flush()
+        return _commitment(row)
+
+    async def get_commitment(self, commitment_id: str) -> Commitment | None:
+        row = await self.session.get(CommitmentRow, commitment_id)
+        return _commitment(row) if row is not None else None
+
+    async def list_commitments(
+        self, *, agent_id: UUID, limit: int = 50
+    ) -> list[Commitment]:
+        stmt = (
+            select(CommitmentRow)
+            .where(CommitmentRow.agent_id == agent_id)
+            .order_by(CommitmentRow.due_at.desc(), CommitmentRow.id)
+            .limit(limit)
+        )
+        rows = (await self.session.execute(stmt)).scalars()
+        return [_commitment(row) for row in rows]
+
+    async def link_commitment_reply(
+        self, commitment_id: str, *, reply_message_id: int
+    ) -> None:
+        await self.session.execute(
+            update(CommitmentRow)
+            .where(CommitmentRow.id == commitment_id)
+            .values(reply_message_id=reply_message_id)
+        )
+
+    async def cancel_commitment(
+        self, commitment_id: str, *, canceled_at: datetime
+    ) -> None:
+        await self.session.execute(
+            update(CommitmentRow)
+            .where(CommitmentRow.id == commitment_id, CommitmentRow.canceled_at.is_(None))
+            .values(canceled_at=canceled_at)
+        )
+
+    async def supersede_commitment(
+        self,
+        commitment_id: str,
+        *,
+        superseded_by: str,
+        superseded_at: datetime,
+    ) -> None:
+        await self.session.execute(
+            update(CommitmentRow)
+            .where(CommitmentRow.id == commitment_id)
+            .values(superseded_by=superseded_by, superseded_at=superseded_at)
+        )
+
+    async def list_readonly_tool_names(self, agent_id: UUID) -> list[str]:
+        stmt = (
+            select(ReadOnlyToolRow.name)
+            .where(
+                ReadOnlyToolRow.agent_id == agent_id,
+                ReadOnlyToolRow.revoked_at.is_(None),
+            )
+            .order_by(ReadOnlyToolRow.name)
+        )
+        return list((await self.session.execute(stmt)).scalars())
+
+    async def grant_readonly_tool(
+        self,
+        *,
+        agent_id: UUID,
+        owner_user_id: UUID | None,
+        name: str,
+        label: str = "",
+    ) -> None:
+        stmt = (
+            pg_insert(ReadOnlyToolRow)
+            .values(
+                agent_id=agent_id,
+                owner_user_id=owner_user_id,
+                name=name,
+                label=label,
+            )
+            .on_conflict_do_update(
+                constraint="uq_agent_readonly_tool_agent_name",
+                set_={"label": label, "revoked_at": None},
+            )
+        )
+        await self.session.execute(stmt)
+
+    async def revoke_readonly_tool(
+        self, agent_id: UUID, name: str, *, revoked_at: datetime
+    ) -> None:
+        await self.session.execute(
+            update(ReadOnlyToolRow)
+            .where(
+                ReadOnlyToolRow.agent_id == agent_id,
+                ReadOnlyToolRow.name == name,
+                ReadOnlyToolRow.revoked_at.is_(None),
+            )
+            .values(revoked_at=revoked_at)
+        )
+
     # -- agenda -----------------------------------------------------------
 
     async def create_agenda(
@@ -319,6 +530,7 @@ class SqlAgentRepository:
         priority: int = 2,
         created_by: str = "agent",
         body: str | None = None,
+        commitment_id: str | None = None,
     ) -> AgendaItem:
         row = AgendaRow(
             agent_id=agent_id,
@@ -329,10 +541,81 @@ class SqlAgentRepository:
             status=AgendaStatus.PENDING.value,
             created_by=created_by,
             body=body,
+            commitment_id=commitment_id,
         )
         self.session.add(row)
         await self.session.flush()
         return _agenda(row)
+
+    async def find_commitment_agenda(
+        self, *, commitment_id: str, due_at: datetime
+    ) -> AgendaItem | None:
+        """同一承诺同一次触发的已有行；用于派发补行时的幂等回查。"""
+        stmt = select(AgendaRow).where(
+            AgendaRow.commitment_id == commitment_id, AgendaRow.due_at == due_at
+        )
+        row = (await self.session.execute(stmt)).scalar_one_or_none()
+        return _agenda(row) if row is not None else None
+
+    async def ensure_commitment_agenda(
+        self,
+        *,
+        agent_id: UUID,
+        commitment_id: str,
+        kind: AgendaKind | str,
+        question: str,
+        due_at: datetime,
+        priority: int = 2,
+        created_by: str = "agent",
+        body: str | None = None,
+    ) -> AgendaItem:
+        """为「这一次」落议程行；已存在则原样返回。
+
+        `ON CONFLICT DO NOTHING` 走部分唯一索引 `uq_agenda_item_commitment_due`：
+        并发派发 / 重启 / 重复请求都只会有一行，且不会把事务打挂。
+        """
+        stmt = (
+            pg_insert(AgendaRow)
+            .values(
+                agent_id=agent_id,
+                kind=str(kind),
+                question=question,
+                due_at=due_at,
+                priority=priority,
+                status=AgendaStatus.PENDING.value,
+                created_by=created_by,
+                body=body,
+                commitment_id=commitment_id,
+            )
+            .on_conflict_do_nothing(
+                index_elements=[AgendaRow.commitment_id, AgendaRow.due_at],
+                index_where=text("commitment_id IS NOT NULL"),
+            )
+        )
+        await self.session.execute(stmt)
+        found = await self.find_commitment_agenda(
+            commitment_id=commitment_id, due_at=due_at
+        )
+        if found is None:  # 理论上不可能；宁可直接报错，不返回一条假行
+            raise RuntimeError("commitment agenda insert conflicted without a row")
+        return found
+
+    async def mark_agenda_dispatched(
+        self,
+        agenda_id: int,
+        *,
+        trigger_event_id: int,
+        dispatched_at: datetime,
+    ) -> None:
+        await self.session.execute(
+            update(AgendaRow)
+            .where(AgendaRow.id == agenda_id)
+            .values(
+                trigger_event_id=trigger_event_id,
+                dispatched_at=dispatched_at,
+                status=AgendaStatus.DUE.value,
+            )
+        )
 
     async def get_agenda(self, agenda_id: int) -> AgendaItem | None:
         row = await self.session.get(AgendaRow, agenda_id)
@@ -401,12 +684,15 @@ class SqlAgentRepository:
         *,
         status: AgendaStatus | str | None = None,
         result_note_id: int | None = None,
+        auto_closed_at: datetime | None = None,
     ) -> None:
         values: dict[str, Any] = {}
         if status is not None:
             values["status"] = str(status)
         if result_note_id is not None:
             values["result_note_id"] = result_note_id
+        if auto_closed_at is not None:
+            values["auto_closed_at"] = auto_closed_at
         if values:
             await self.session.execute(
                 update(AgendaRow).where(AgendaRow.id == agenda_id).values(**values)
@@ -418,6 +704,96 @@ class SqlAgentRepository:
         )
         rows = (await self.session.execute(stmt)).scalars()
         return [_agenda(r) for r in rows]
+
+    async def overdue_agenda(
+        self,
+        *,
+        due_before: datetime,
+        last_reminded_before: datetime,
+        max_reminders: int,
+        limit: int = 100,
+    ) -> list[AgendaItem]:
+        """已投出、到点超过宽限、未超提醒上限且不在间隔内的 `due` 议程。"""
+        stmt = (
+            select(AgendaRow)
+            .where(
+                AgendaRow.status == AgendaStatus.DUE.value,
+                AgendaRow.due_at <= due_before,
+                AgendaRow.overdue_reminder_count < max_reminders,
+                or_(
+                    AgendaRow.last_overdue_reminded_at.is_(None),
+                    AgendaRow.last_overdue_reminded_at <= last_reminded_before,
+                ),
+            )
+            .order_by(AgendaRow.due_at, AgendaRow.id)
+            .limit(limit)
+            # 锁行到本次事务提交：并发扫描 / 同时 agenda_done 都串行化，不会对同一行重复提醒。
+            .with_for_update(skip_locked=True)
+        )
+        rows = (await self.session.execute(stmt)).scalars()
+        return [_agenda(r) for r in rows]
+
+    async def unfulfilled_commitment_agenda(
+        self,
+        *,
+        now: datetime,
+        lookback_start: datetime,
+        limit: int = 200,
+    ) -> list[AgendaItem]:
+        """绑定承诺且已过执行窗（due_at + execution_window_seconds）的议程行。
+
+        新截止的排前面：回看窗里已经通知过的旧行（事件去重后不重复发）不会把
+        刚超窗的新行挤到 limit 之外。通知去重键含 occurrence + 状态，见
+        `VerifyCommitments`。
+        """
+        deadline = AgendaRow.due_at + func.make_interval(
+            0, 0, 0, 0, 0, 0, CommitmentRow.execution_window_seconds
+        )
+        stmt = (
+            select(AgendaRow)
+            .join(CommitmentRow, CommitmentRow.id == AgendaRow.commitment_id)
+            .where(
+                AgendaRow.commitment_id.is_not(None),
+                AgendaRow.status.in_(
+                    (
+                        AgendaStatus.PENDING.value,
+                        AgendaStatus.DUE.value,
+                        AgendaStatus.DONE.value,
+                    )
+                ),
+                CommitmentRow.canceled_at.is_(None),
+                CommitmentRow.superseded_by.is_(None),
+                deadline <= now,
+                deadline >= lookback_start,
+            )
+            .order_by(deadline.desc(), AgendaRow.id.desc())
+            .limit(limit)
+        )
+        rows = (await self.session.execute(stmt)).scalars()
+        return [_agenda(r) for r in rows]
+
+    async def record_overdue_reminder(
+        self,
+        agenda_id: int,
+        *,
+        expected_count: int,
+        reminded_at: datetime,
+    ) -> bool:
+        """乐观推进提醒计数：并发重复扫描只有一次能写成功，避免同一序号重复提醒。"""
+        stmt = (
+            update(AgendaRow)
+            .where(
+                AgendaRow.id == agenda_id,
+                AgendaRow.status == AgendaStatus.DUE.value,
+                AgendaRow.overdue_reminder_count == expected_count,
+            )
+            .values(
+                overdue_reminder_count=expected_count + 1,
+                last_overdue_reminded_at=reminded_at,
+            )
+            .returning(AgendaRow.id)
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none() is not None
 
     async def delete_agenda(self, agenda_id: int) -> None:
         """硬删一条议程：只给 owner 撤自己留的事项用（审计表留痕）。
@@ -729,6 +1105,23 @@ class SqlAgentRepository:
         await self.session.flush()
         return _memory_file(row), "updated"
 
+    async def delete_memory_file(self, agent_id: UUID, path: str) -> bool:
+        """物理删行（表里没有软删列，快照删掉就是删掉）；重复删返回 `False`。
+
+        用 `DELETE ... RETURNING` 判「删没删到」：比先查后删少一次竞态，也不依赖
+        `rowcount` 在 `Result` 上的类型。
+        """
+        deleted = (
+            await self.session.execute(
+                delete(MemoryFileRow)
+                .where(
+                    MemoryFileRow.agent_id == agent_id, MemoryFileRow.path == path
+                )
+                .returning(MemoryFileRow.path)
+            )
+        ).scalar_one_or_none()
+        return deleted is not None
+
     # -- outputs ----------------------------------------------------------
 
     async def list_outputs(
@@ -783,6 +1176,7 @@ class SqlAgentRepository:
         as_of: datetime,
         trace_id: str | None,
         size_bytes: int,
+        run_id: int | None = None,
     ) -> tuple[AgentOutput | None, str]:
         """按 `(agent_id, slug)` upsert，返回 `(行, created|updated|unchanged)`。
 
@@ -816,6 +1210,7 @@ class SqlAgentRepository:
                         trace_id=trace_id,
                         version=1,
                         size_bytes=size_bytes,
+                        run_id=run_id,
                         created_at=now,
                         updated_at=now,
                     )
@@ -848,6 +1243,9 @@ class SqlAgentRepository:
         row.as_of = as_of
         row.trace_id = trace_id
         row.size_bytes = size_bytes
+        # `run_id` 是产物的出生归属，只在首次 insert 时绑定。后续改可见性、
+        # 标题或正文都不能改写它：否则一次无关 run 的编辑会把旧产物「继承」
+        # 成自己的履约证据，或把已核验的产物从原承诺里抹掉。
         row.deleted_at = None
         row.updated_at = now
         if changed:
@@ -966,14 +1364,23 @@ class SqlAgentRepository:
             raise RuntimeError("ensure_chat_message: 冲突但读不到已有行")
         return _chat(existing), False
 
-    async def append_chat_chunk(self, message_id: int, delta: str) -> ChatMessage | None:
-        """流式追加：把 delta 接到消息内容尾部，`meta.seq` 自增（幂等由调用方 dedupe）。"""
+    async def append_chat_chunk(
+        self, *, agent_id: UUID, message_id: int, delta: str
+    ) -> ChatMessage | None:
+        """流式追加：把 delta 接到消息内容尾部，`meta.seq` 自增（幂等由调用方 dedupe）。
+
+        只允许追加到**本 agent 自己**的、`role=agent` 且仍在 streaming 的消息。
+        消息 id 是自增的，不校验归属时任意 agent 都能按 id 改写别人的消息或
+        owner 的待处理指令（item 93 / 审计 P0-1）。不符一律返回 None（路由统一 404）。
+        """
         row = (
             await self.session.execute(
-                select(ChatRow).where(ChatRow.id == message_id).with_for_update()
+                select(ChatRow)
+                .where(ChatRow.id == message_id, ChatRow.agent_id == agent_id)
+                .with_for_update()
             )
         ).scalar_one_or_none()
-        if row is None:
+        if row is None or not _streamable(row):
             return None
         meta = dict(row.meta or {})
         meta["seq"] = int(meta.get("seq") or 0) + 1
@@ -982,13 +1389,18 @@ class SqlAgentRepository:
         await self.session.flush()
         return _chat(row)
 
-    async def finish_chat_stream(self, message_id: int) -> ChatMessage | None:
+    async def finish_chat_stream(
+        self, *, agent_id: UUID, message_id: int
+    ) -> ChatMessage | None:
+        """流式收尾：归属与状态边界同 `append_chat_chunk`。"""
         row = (
             await self.session.execute(
-                select(ChatRow).where(ChatRow.id == message_id).with_for_update()
+                select(ChatRow)
+                .where(ChatRow.id == message_id, ChatRow.agent_id == agent_id)
+                .with_for_update()
             )
         ).scalar_one_or_none()
-        if row is None:
+        if row is None or not _streamable(row):
             return None
         meta = dict(row.meta or {})
         meta["streaming"] = False
@@ -1006,8 +1418,23 @@ class SqlAgentRepository:
         before_id: int | None = None,
         limit: int = 50,
     ) -> list[ChatMessage]:
-        """取一页对话（按 id 升序返回）；`after_id` 增量、`before_id` 向上翻历史。"""
-        stmt = select(ChatRow).where(ChatRow.agent_id == agent_id).order_by(ChatRow.id.desc())
+        """取一页对话（按 id 升序返回）；`after_id` 增量、`before_id` 向上翻历史。
+
+        尚未投递/已软取消的队列源消息不返回（见 `queue_history.visible_history_message`），
+        队列面板是它们唯一的展示位置；落库行本身不删。
+        """
+        stmt = (
+            select(ChatRow)
+            .where(ChatRow.agent_id == agent_id)
+            .where(
+                visible_history_message(
+                    ChatRow.id,
+                    ChatQueueItemRow.chat_message_id,
+                    scope=ChatQueueScope.DM,
+                )
+            )
+            .order_by(ChatRow.id.desc())
+        )
         if after_id is not None:
             stmt = stmt.where(ChatRow.id > after_id)
         elif before_id is not None:
@@ -1054,6 +1481,18 @@ class SqlAgentRepository:
             )
             .scalar_subquery()
         )
+        # 服务端队列尚未投递（queued/claimed/failed/cancelled）的消息不能提前进入
+        # pending：否则 listener 的 `_merge_directives` / `freeze_prompt_claim` 会越过
+        # 队列顺序把后续消息直接合并进当前轮。sent 之后才允许被常规 pending 查询看到。
+        queue_held = (
+            select(ChatQueueItemRow.chat_message_id)
+            .where(
+                ChatQueueItemRow.agent_id == agent_id,
+                ChatQueueItemRow.chat_message_id.is_not(None),
+                ChatQueueItemRow.status != "sent",
+            )
+            .scalar_subquery()
+        )
         stmt = (
             select(ChatRow)
             .where(
@@ -1061,6 +1500,7 @@ class SqlAgentRepository:
                 ChatRow.role == ChatRole.USER.value,
                 ChatRow.batch_id.is_not(None),
                 ChatRow.batch_id.not_in(answered),
+                ChatRow.id.not_in(queue_held),
             )
             .order_by(ChatRow.id)
             .limit(limit)
@@ -1196,6 +1636,10 @@ class SqlAgentRepository:
 
     # -- chat attachments -------------------------------------------------
 
+    async def lock_storage_keys(self, keys: list[str]) -> None:
+        """发消息侧锁住附件 key 到本事务 commit，与孤儿清理互斥（`shared/infra/advisory.py`）。"""
+        await lock_attachment_keys(self.session, keys)
+
     async def add_chat_attachments(
         self, *, message_id: int, items: list[dict]
     ) -> list[ChatAttachment]:
@@ -1251,6 +1695,21 @@ class SqlAgentRepository:
         ).scalar_one_or_none()
         return _chat(row) if row is not None else None
 
+    async def update_chat_message_content(
+        self, *, agent_id: UUID, message_id: int, content: str
+    ) -> bool:
+        """同步编辑用户源消息正文：只在归属 agent 且 role=user 时命中。"""
+        result = await self.session.execute(
+            update(ChatRow)
+            .where(
+                ChatRow.id == message_id,
+                ChatRow.agent_id == agent_id,
+                ChatRow.role == "user",
+            )
+            .values(content=content)
+        )
+        return bool(result.rowcount)
+
     async def recall_chat_message(
         self,
         *,
@@ -1265,6 +1724,33 @@ class SqlAgentRepository:
             .where(ChatRow.id == message_id)
             .values(recalled_at=at, recalled_by=recalled_by, recalled_reason=recalled_reason)
         )
+
+    async def cancel_undispatched_chat_queue_items(
+        self, *, message_id: int, at: datetime
+    ) -> list[int]:
+        """撤回源消息时软取消仍未派发的单聊队列项；claimed/sent 不动。"""
+        rows = (
+            await self.session.execute(
+                update(ChatQueueItemRow)
+                .where(
+                    ChatQueueItemRow.chat_message_id == message_id,
+                    ChatQueueItemRow.status.in_(
+                        (
+                            ChatQueueStatus.QUEUED.value,
+                            ChatQueueStatus.FAILED.value,
+                        )
+                    ),
+                )
+                .values(
+                    status=ChatQueueStatus.CANCELLED.value,
+                    cancelled_at=at,
+                    updated_at=at,
+                    version=ChatQueueItemRow.version + 1,
+                )
+                .returning(ChatQueueItemRow.id)
+            )
+        ).scalars()
+        return [int(item) for item in rows]
 
     # -- watchlist --------------------------------------------------------
 
@@ -1320,7 +1806,7 @@ class SqlAgentRepository:
         limit: int | None = None,
     ) -> list[WatchItem]:
         """跨 agent 取观察池（watch 评估器一次读全量，避免 N 个 agent 各查一次库）。"""
-        stmt = select(WatchRow).order_by(WatchRow.id.asc())
+        stmt = select(WatchRow).where(WatchRow.agent_id.is_not(None)).order_by(WatchRow.id.asc())
         if source is not None:
             stmt = stmt.where(WatchRow.source == str(source))
         if limit is not None:
@@ -1359,6 +1845,20 @@ class SqlAgentRepository:
         if source is not None:
             stmt = stmt.where(WatchRow.source == str(source))
         return int((await self.session.execute(stmt)).scalar_one())
+
+    async def delete_expired_watch_items(self, *, cutoff: datetime) -> int:
+        """清理过期超过保留期（`expires_at <= cutoff`）的 watch_item（含 agent 自选与个人自选）。
+
+        `expires_at IS NULL` 永不过期的行不动；只删过期超过保留期的，近期过期留给
+        `include_expired` 回看。
+        """
+        result = await self.session.execute(
+            delete(WatchRow).where(
+                WatchRow.expires_at.is_not(None),
+                WatchRow.expires_at <= cutoff,
+            )
+        )
+        return int(result.rowcount or 0)
 
     async def mark_watch_fired(self, watch_item_id: int, at: datetime) -> None:
         """`on_trigger="once"` 命中后把 expires_at 置为 `at`（命中即自过期）。
@@ -1521,22 +2021,20 @@ class SqlConversationRepository:
         )
         return (await self.session.execute(stmt)).first() is not None
 
-    async def batch_belongs_to_agent(self, *, agent_id: UUID, batch_id: str) -> bool:
-        event_stmt = (
-            select(EventRow.id)
-            .join(ConversationRow, ConversationRow.id == EventRow.conversation_id)
-            .where(ConversationRow.agent_id == agent_id, EventRow.batch_id == batch_id)
-            .limit(1)
+    async def batch_scope(self, *, agent_id: UUID, batch_id: str) -> BatchScope:
+        # 一次查出这个 batch 的所有者（两条归属来源的并集），再判是「我的 / 别人的
+        # / 库里没有」。分开两次查会有 TOCTOU：平台唤醒的 `turn-run-{run_id}` 可能在
+        # 两次查询之间刚写出第一条事件，被误判成「不属于该 agent」。
+        owner_stmt = (
+            select(ConversationRow.agent_id)
+            .join(EventRow, EventRow.conversation_id == ConversationRow.id)
+            .where(EventRow.batch_id == batch_id)
+            .union(select(ChatRow.agent_id).where(ChatRow.batch_id == batch_id))
         )
-        if (await self.session.execute(event_stmt)).first() is not None:
-            return True
-        # 刚发出、listener 还没写事件的单聊 batch：`chat_message` 是归属凭据
-        message_stmt = (
-            select(ChatRow.id)
-            .where(ChatRow.agent_id == agent_id, ChatRow.batch_id == batch_id)
-            .limit(1)
-        )
-        return (await self.session.execute(message_stmt)).first() is not None
+        owners = set((await self.session.execute(owner_stmt)).scalars().all())
+        if agent_id in owners:
+            return "owned"
+        return "foreign" if owners else "expired"
 
     async def get_cli_session(self, *, agent_id: UUID, cli: str) -> str:
         conversation = await self.get_or_create_conversation(agent_id=agent_id)
@@ -1555,6 +2053,33 @@ class SqlConversationRepository:
             .values(cli_sessions=expression, updated_at=func.now())
         )
 
+    async def compare_and_set_cli_session(
+        self,
+        *,
+        agent_id: UUID,
+        cli: str,
+        expected: str,
+        session_id: str,
+    ) -> bool:
+        expression = (
+            ConversationRow.cli_sessions.op("||")(func.jsonb_build_object(cli, session_id))
+            if session_id
+            else ConversationRow.cli_sessions.op("-")(cli)
+        )
+        result = await self.session.execute(
+            update(ConversationRow)
+            .where(
+                ConversationRow.agent_id == agent_id,
+                # 键不存在时按空串比较：轮换轮第一次写回（expected=""）也要能命中。
+                func.coalesce(
+                    ConversationRow.cli_sessions.op("->>")(cli), ""
+                )
+                == expected,
+            )
+            .values(cli_sessions=expression, updated_at=func.now())
+        )
+        return bool(result.rowcount)
+
     async def get_acp_reuse_enabled(self, *, agent_id: UUID) -> bool:
         # 只读：listener 每轮开跑前都会问一次（经 `GetCliSession`），
         # 不能为了读一个默认值顺手 upsert 一行会话
@@ -1572,6 +2097,87 @@ class SqlConversationRepository:
             .where(ConversationRow.id == conversation.id)
             .values(acp_reuse_enabled=enabled, updated_at=func.now())
         )
+
+    async def get_session_settings(self, *, agent_id: UUID) -> dict:
+        row = (
+            await self.session.execute(
+                select(
+                    ConversationRow.session_policy,
+                    ConversationRow.session_last_switch,
+                    ConversationRow.acp_reuse_enabled,
+                ).where(ConversationRow.agent_id == agent_id)
+            )
+        ).first()
+        if row is None:
+            return {"policy": {}, "reuse_enabled": True, "last_switch": None}
+        policy = row.session_policy if isinstance(row.session_policy, dict) else {}
+        last_switch = row.session_last_switch if isinstance(row.session_last_switch, dict) else None
+        return {
+            "policy": policy,
+            "reuse_enabled": bool(row.acp_reuse_enabled),
+            "last_switch": last_switch,
+        }
+
+    async def set_session_policy(self, *, agent_id: UUID, policy: dict) -> None:
+        conversation = await self.get_or_create_conversation(agent_id=agent_id)
+        await self.session.execute(
+            update(ConversationRow)
+            .where(ConversationRow.id == conversation.id)
+            .values(session_policy=policy, updated_at=func.now())
+        )
+
+    async def set_session_last_switch(
+        self, *, agent_id: UUID, info: dict | None
+    ) -> None:
+        conversation = await self.get_or_create_conversation(agent_id=agent_id)
+        await self.session.execute(
+            update(ConversationRow)
+            .where(ConversationRow.id == conversation.id)
+            .values(session_last_switch=info, updated_at=func.now())
+        )
+
+    async def latest_prompt_transport(self, *, agent_id: UUID) -> str:
+        value = (
+            await self.session.execute(
+                select(RunPromptRow.transport)
+                .where(
+                    RunPromptRow.agent_id == agent_id,
+                    RunPromptRow.transport != "",
+                )
+                .order_by(RunPromptRow.reported_at.desc(), RunPromptRow.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        return str(value or "")
+
+    async def latest_prompt_observation(self, *, agent_id: UUID) -> dict | None:
+        """最近一轮 prompt 上报的传输/恢复/原生记忆观察；无记录返回 None。
+
+        字段全部来自 listener 上报的事实（`session_info` 为 JSONB，无表结构变更）；
+        旧 listener 没上报 `native_memory` 时它是 None，由能力归一化回落 unknown。
+        """
+        row = (
+            await self.session.execute(
+                select(
+                    RunPromptRow.cli,
+                    RunPromptRow.transport,
+                    RunPromptRow.session_info,
+                )
+                .where(RunPromptRow.agent_id == agent_id)
+                .order_by(RunPromptRow.reported_at.desc(), RunPromptRow.id.desc())
+                .limit(1)
+            )
+        ).first()
+        if row is None:
+            return None
+        info = row.session_info if isinstance(row.session_info, dict) else {}
+        return {
+            "cli": str(row.cli or ""),
+            "transport": str(row.transport or ""),
+            "resume_supported": info.get("resume_supported"),
+            "resume_method": str(info.get("resume_method") or ""),
+            "native_memory": info.get("native_memory"),
+        }
 
     async def latest_open_batch(self, *, agent_id: UUID) -> dict | None:
         """最近一个没有 done/error 的 batch；按最后一条事件时间取，不扫全表。

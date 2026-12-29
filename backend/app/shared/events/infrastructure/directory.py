@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from uuid import UUID
 
 from sqlalchemy import column, select, table
@@ -23,7 +24,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.shared.events.domain.ports import AgentSummary
 
-_AGENTS = table("agent", column("id"), column("name"), column("status"))
+_AGENTS = table(
+    "agent",
+    column("id"),
+    column("name"),
+    column("status"),
+    column("owner_user_id"),
+)
+# `user_account` 归 identity 域：同样只按表名引用，用于把 owner_user_id 翻成登录名。
+_ACCOUNTS = table("user_account", column("id"), column("username"))
 _OWNERSHIP = table(
     "agent",
     column("id"),
@@ -50,11 +59,25 @@ class SqlAgentDirectory:
         if not ids:
             return {}
         rows = (
-            await self.session.execute(select(_AGENTS).where(_AGENTS.c.id.in_(ids)))
+            await self.session.execute(
+                select(
+                    _AGENTS.c.id,
+                    _AGENTS.c.name,
+                    _AGENTS.c.status,
+                    _ACCOUNTS.c.username,
+                ).select_from(
+                    _AGENTS.outerjoin(
+                        _ACCOUNTS, _ACCOUNTS.c.id == _AGENTS.c.owner_user_id
+                    )
+                ).where(_AGENTS.c.id.in_(ids))
+            )
         ).all()
         return {
             row.id: AgentSummary(
-                agent_id=row.id, name=row.name, status=row.status
+                agent_id=row.id,
+                name=row.name,
+                status=row.status,
+                owner_username=row.username,
             )
             for row in rows
         }
@@ -95,4 +118,80 @@ class SqlAccountAudience:
         return {row for row in rows}
 
 
-__all__ = ["SqlAccountAudience", "SqlAgentDirectory"]
+_ROOM_MEMBERS = table(
+    "chat_room_member",
+    column("room_id"),
+    column("agent_id"),
+)
+_ROOMS = table(
+    "chat_room",
+    column("id"),
+    column("archived_at"),
+)
+
+
+class SqlDeliveryScope:
+    """投递授权（`domain/authorization.py`）的只读投影。
+
+    `agent` / `chat_room*` 分别归 identity 与 agent 域：跨域只按表名引用，不 import
+    对方 ORM（与 `SqlAgentDirectory` / `SqlAccountAudience` 同口径）。
+    """
+
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    async def owners_of(self, agent_ids: Sequence[UUID]) -> dict[UUID, UUID | None]:
+        ids = list(dict.fromkeys(agent_ids))
+        if not ids:
+            return {}
+        rows = (
+            await self.session.execute(
+                select(_OWNERSHIP.c.id, _OWNERSHIP.c.owner_user_id).where(
+                    _OWNERSHIP.c.id.in_(ids),
+                    _OWNERSHIP.c.deleted_at.is_(None),
+                )
+            )
+        ).all()
+        return {row.id: row.owner_user_id for row in rows}
+
+    async def room_member_ids(self, room_id: int) -> frozenset[UUID]:
+        stmt = (
+            select(_ROOM_MEMBERS.c.agent_id)
+            .select_from(
+                _ROOM_MEMBERS.join(_ROOMS, _ROOMS.c.id == _ROOM_MEMBERS.c.room_id)
+            )
+            .where(
+                _ROOM_MEMBERS.c.room_id == room_id,
+                _ROOMS.c.archived_at.is_(None),
+            )
+        )
+        rows = (await self.session.execute(stmt)).scalars().all()
+        return frozenset(rows)
+
+
+class SqlRoomAudience:
+    """`chat_room_member` 的只读投影：读者在哪些房间里（事件可见性用，item 92 P2-2）。
+
+    房间事件（`room.message` / `room.mention` / `room.digest`）的 payload 带聊天
+    全文、subject 是房间而不是 agent：读侧必须按成员判定，否则任何 agent 都能读到
+    别人房间的事件。`chat_room_member` 归 agent 域，这里按表名只读，不 import 对方
+    ORM（与 `SqlAccountAudience` 同口径）。
+    """
+
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    async def room_ids_for_agent(self, agent_id: UUID) -> frozenset[int]:
+        stmt = select(_ROOM_MEMBERS.c.room_id).where(
+            _ROOM_MEMBERS.c.agent_id == agent_id
+        )
+        rows = (await self.session.execute(stmt)).scalars().all()
+        return frozenset(int(room_id) for room_id in rows)
+
+
+__all__ = [
+    "SqlAccountAudience",
+    "SqlAgentDirectory",
+    "SqlDeliveryScope",
+    "SqlRoomAudience",
+]

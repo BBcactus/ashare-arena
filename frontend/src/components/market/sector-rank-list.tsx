@@ -5,7 +5,6 @@ import { Skeleton } from "@/components/ui/skeleton";
 import {
   Tooltip,
   TooltipContent,
-  TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { changeClass, formatRatioPct, toNumber } from "@/lib/format";
@@ -43,8 +42,7 @@ export function SectorRankList({
     return <EmptyState message="没有匹配的板块" />;
   }
   return (
-    <TooltipProvider delayDuration={200}>
-      <div className="flex min-h-0 flex-col gap-2">
+    <div className="flex min-h-0 flex-col gap-2">
         <div className="max-h-[62vh] min-h-0 flex-1 divide-y overflow-y-auto">
         {rows.map((row) => {
           const active = selected === row.board_code;
@@ -69,7 +67,7 @@ export function SectorRankList({
                 {formatRatioPct(row.change_pct)}
               </span>
               <span className="hidden w-9 shrink-0 text-right text-[10px] tabular-nums text-muted-foreground sm:block">
-                {row.zt_count ? `${row.zt_count}停` : "—"}
+                {row.zt_count != null ? `${row.zt_count}停` : "—"}
               </span>
               <span className="hidden w-9 shrink-0 text-right text-[10px] tabular-nums text-muted-foreground sm:block">
                 <Tooltip>
@@ -88,8 +86,7 @@ export function SectorRankList({
         {pagination ? (
           <Pagination pagination={pagination} onChange={onPageChange} unit="个板块" className="pt-1" />
         ) : null}
-      </div>
-    </TooltipProvider>
+    </div>
   );
 }
 

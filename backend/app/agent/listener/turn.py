@@ -26,7 +26,6 @@ logger = logging.getLogger(__name__)
 #: 攒够这么久 / 这么多字才发一次 delta（逐行 POST 会把链路打爆）
 FLUSH_INTERVAL_SECONDS = 0.4
 FLUSH_CHARS = 400
-MAX_TEXT_CHARS = 4000
 #: 进度提示节流：同一句 2s 内只发一次，整轮最多 30 条（前端只显示最后一条）
 PROGRESS_MIN_INTERVAL_SECONDS = 2.0
 MAX_PROGRESS_EVENTS = 30
@@ -288,7 +287,7 @@ class TurnWriter:
         await self.flush()
         await self.flush_thinking()
         await self.flush_thinking_delta()
-        payload = {"text": text[:MAX_TEXT_CHARS], **extra}
+        payload = {"text": text, **extra}
         if self.timing:
             payload["timing"] = self.timing
         await self._send("done", payload)

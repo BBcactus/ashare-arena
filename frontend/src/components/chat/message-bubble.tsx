@@ -17,16 +17,14 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { AttachmentList } from "@/components/chat/attachments";
 import { AgentMessageContent } from "@/components/chat/agent-message-content";
 import { PartialMessageMarker } from "@/components/chat/partial-message-marker";
-import { useChatDisplay } from "@/components/chat/chat-display";
 import { CollapsibleContent } from "@/components/chat/collapsible-content";
+import { resolveLiveWaitFeedback } from "@/lib/chat-process-visibility";
 import {
-  BlockCards,
-  splitBlocks,
-  ThinkingBlock,
-  ToolCards,
-  UnknownEventRows,
-  UsageLine,
-} from "@/components/chat/message-blocks";
+  resolveTurnBlocks,
+  TurnLead,
+  TurnTrail,
+  useTurnProcessVisibility,
+} from "@/components/chat/turn-blocks-view";
 import type {
   ActiveTurnFact,
   ChatAttachment,
@@ -37,6 +35,13 @@ import type { TurnStreamState } from "@/lib/agent-queries";
 import { chatTurnStatus } from "@/lib/chat-turn-status";
 import type { LongTextSummary } from "@/lib/long-text";
 import { summarizeLongToken } from "@/lib/long-text";
+import {
+  failureCategoryLabel,
+  failureRecoveryNotice,
+  isModelOverrideInvalid,
+  parseMessageFailure,
+  type MessageFailure,
+} from "@/lib/chat-failure";
 import { cn } from "@/lib/utils";
 import { formatBeijingTime } from "@/lib/time";
 
@@ -59,7 +64,7 @@ function Avatar({ role }: { role: MessageRole }) {
         "mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full",
         isUser
           ? "bg-primary text-primary-foreground"
-          : "bg-primary/10 text-primary"
+          : "bg-primary/10 text-primary",
       )}
       aria-hidden
     >
@@ -102,6 +107,11 @@ export interface MessageBubbleProps {
   createdAt?: string | null;
   /** 结构化块（`meta.blocks`）：思考在气泡上方，卡片在正文下方 */
   blocks?: MessageBlock[];
+  /**
+   * 这一轮的事件流状态（历史 SSE 回放或当前 active turn）：
+   * 有值时工具调用 / 思考 / Token 用量 / 未知事件与群聊走同一份渲染口径。
+   */
+  turnState?: TurnStreamState | null;
   /** 单聊附件：正文下方按图片 / 文件卡片渲染 */
   attachments?: ChatAttachment[];
   /** 单聊附件属于哪个 agent（群聊传 null）：附件下载是 agent 通道 */
@@ -112,6 +122,10 @@ export interface MessageBubbleProps {
   canRecall?: boolean;
   recalling?: boolean;
   onRecall?: () => void;
+  /** 覆盖失效时的一键恢复（清除 selected_value，恢复跟随本地默认）。 */
+  onResetModelOverride?: () => void;
+  resettingModelOverride?: boolean;
+  resetModelOverrideError?: string | null;
   /** 乐观消息：失败可在原地重试 */
   failed?: boolean;
   error?: string;
@@ -119,6 +133,11 @@ export interface MessageBubbleProps {
   onRetry?: () => void;
   partial?: boolean;
   timedOut?: boolean;
+  /** 历史消息的持久失败记录（`meta.failure`）；失败消息不渲染成正常回答 */
+  failure?: MessageFailure | null;
+  /** 显式恢复入口：父层先弹确认（说明结果不确定），再由用户确认重发 */
+  onRetryFailure?: () => void;
+  retryingFailure?: boolean;
 }
 
 /** 一条对话气泡：user / agent（markdown）/ system（提示条）。 */
@@ -127,18 +146,25 @@ export function MessageBubble({
   content,
   createdAt,
   blocks,
+  turnState = null,
   attachments,
   agentId = null,
   recalled = false,
   canRecall = false,
   recalling = false,
   onRecall,
+  onResetModelOverride,
+  resettingModelOverride = false,
+  resetModelOverrideError = null,
   failed = false,
   error,
   retrying = false,
   onRetry,
   partial = false,
   timedOut = false,
+  failure = null,
+  onRetryFailure,
+  retryingFailure = false,
 }: MessageBubbleProps) {
   if (role === "system") {
     const event = summarizeLongToken(content);
@@ -158,10 +184,37 @@ export function MessageBubble({
     );
   }
 
+  if (role === "agent" && !recalled && failure) {
+    return (
+      <TurnFailureRow
+        failure={failure}
+        stream={turnState}
+        blocks={blocks}
+        onRetry={onRetryFailure}
+        retrying={retryingFailure}
+        onResetModelOverride={onResetModelOverride}
+        resettingModelOverride={resettingModelOverride}
+        resetModelOverrideError={resetModelOverrideError}
+      />
+    );
+  }
+
   const isUser = role === "user";
   // 已撤回：正文/附件/卡片都不渲染，只留灰色占位与时间戳（原文在库里供审计）
-  const { thinking, cards } = splitBlocks(
-    isUser || recalled ? [] : (blocks ?? [])
+  const activeTurnState = !isUser && !recalled && turnState ? turnState : null;
+  const view = resolveTurnBlocks(
+    isUser || recalled ? [] : (blocks ?? []),
+    activeTurnState,
+    isUser || recalled
+      ? undefined
+      : {
+          text: content,
+          partial,
+          timedOut,
+          failure,
+          // 已落库消息：过程/完成态按持久化正文与 meta 判，避免旧 SSE 回放卡 streaming/error
+          persisted: true,
+        },
   );
   const files = recalled ? [] : (attachments ?? []);
   // 只发了附件：正文是占位符，不渲染空气泡
@@ -171,8 +224,8 @@ export function MessageBubble({
   return (
     <div
       className={cn(
-        "group flex gap-2",
-        isUser ? "flex-row-reverse" : "flex-row"
+        "group flex min-w-0 max-w-full gap-2",
+        isUser ? "flex-row-reverse" : "flex-row",
       )}
       data-pending={failed ? "failed" : undefined}
     >
@@ -180,7 +233,7 @@ export function MessageBubble({
       <div
         className={cn(
           "flex min-w-0 max-w-[85%] flex-col gap-1 sm:max-w-[75%]",
-          isUser ? "items-end" : "items-start"
+          isUser ? "items-end" : "items-start",
         )}
       >
         <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
@@ -189,7 +242,7 @@ export function MessageBubble({
           {failed ? <span className="text-destructive">发送失败</span> : null}
           <span>{formatTime(createdAt)}</span>
         </div>
-        {thinking ? <ThinkingBlock text={thinking} /> : null}
+        <TurnLead view={view} className="flex w-full min-w-0 flex-col gap-1" />
         {recalled ? (
           <div className="rounded-lg border px-3 py-2 text-xs text-muted-foreground italic">
             已撤回
@@ -201,7 +254,7 @@ export function MessageBubble({
               isUser
                 ? "bg-primary text-primary-foreground [&_.markdown]:text-primary-foreground"
                 : "bg-card",
-              failed && "border-destructive/40"
+              failed && "border-destructive/40",
             )}
           >
             {event ? (
@@ -227,7 +280,7 @@ export function MessageBubble({
             />
           </div>
         ) : null}
-        <BlockCards blocks={cards} />
+        <TurnTrail view={view} className="flex w-full min-w-0 flex-col gap-1" />
         {canRecall && !recalled ? (
           <Button
             type="button"
@@ -275,18 +328,23 @@ export interface StreamingBubbleProps {
 
 /** 正在输出中的 agent 气泡（事件流 delta 拼接，还没有服务端消息 id）。 */
 export function StreamingBubble({ stream, activeTurn }: StreamingBubbleProps) {
-  const { showTools } = useChatDisplay();
   const hasText = stream.text.trim().length > 0;
-  const { cards } = splitBlocks(stream.blocks);
   const failed = stream.status === "error";
   const running =
     stream.status === "streaming" || stream.status === "cancelling";
-  const hasThinking = stream.thinking.trim().length > 0 || stream.thinkingRedacted;
-  // 工具卡被显示开关关掉时按「没有工具」算，否则正文占位会一起消失、留一片空白
-  const visibleToolCount = showTools ? stream.tools.length : 0;
-  // 正文占位只在「还没有任何东西可看」时出现：工具有卡、未知事件有行，就不再顶一个思考中
-  const showBody =
-    hasText || failed || (visibleToolCount === 0 && stream.unknown.length === 0);
+  const view = resolveTurnBlocks([], stream);
+  const visibility = useTurnProcessVisibility(view);
+  // 运行中且没有正文/失败/未知事件时，与群聊共用同一份等待占位判定：
+  // 过程开关关掉或暂无过程 → 显示三点等待；过程块可见时由 TurnLead 承担反馈。
+  // 结束态不挂等待占位：空答显示过程，成功完成由 TurnLead 按偏好隐藏。
+  const showWait = resolveLiveWaitFeedback({
+    running,
+    failed,
+    hasText,
+    unknownCount: view.unknown.length,
+    visibility,
+  });
+  const showBody = hasText || failed || showWait;
 
   // 每秒重绘：等待时长 / 静默提醒都得靠时间流逝触发
   const [now, setNow] = useState(() => Date.now());
@@ -304,13 +362,15 @@ export function StreamingBubble({ stream, activeTurn }: StreamingBubbleProps) {
       <div className="flex min-w-0 max-w-[85%] flex-col gap-1 sm:max-w-[75%]">
         <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
           <span>{ROLE_LABEL.agent}</span>
-          {stream.partial ? <PartialMessageMarker timedOut={stream.timedOut} /> : null}
+          {stream.partial ? (
+            <PartialMessageMarker timedOut={stream.timedOut} />
+          ) : null}
           {running ? (
             <span
               className={cn(
                 stream.status === "cancelling"
                   ? "text-amber-600"
-                  : "text-emerald-600"
+                  : "text-emerald-600",
               )}
             >
               {activity.label}
@@ -328,19 +388,15 @@ export function StreamingBubble({ stream, activeTurn }: StreamingBubbleProps) {
             </span>
           ) : null}
         </div>
-        {hasThinking ? (
-          <ThinkingBlock
-            text={stream.thinking}
-            streaming={running}
-            redacted={stream.thinkingRedacted}
-          />
-        ) : null}
-        <ToolCards tools={stream.tools} />
+        <TurnLead
+          view={view}
+          className="flex w-full min-w-0 flex-col gap-1"
+        />
         {showBody ? (
           <div
             className={cn(
               "rounded-lg border bg-card px-3 py-2",
-              failed && "border-destructive/40"
+              failed && "border-destructive/40",
             )}
           >
             {hasText ? (
@@ -355,7 +411,16 @@ export function StreamingBubble({ stream, activeTurn }: StreamingBubbleProps) {
                 <p className="text-sm text-destructive">
                   {stream.error ?? "执行失败"}
                 </p>
-                {stream.cancelled ? (
+                {stream.failure ? (
+                  <p className="text-[11px] text-muted-foreground">
+                    错误类别：{failureCategoryLabel(stream.failure.code)}
+                  </p>
+                ) : null}
+                {stream.failure ? (
+                  <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                    {failureRecoveryNotice(stream.failure)}
+                  </p>
+                ) : stream.cancelled ? (
                   <p className="text-[11px] text-muted-foreground">已中断</p>
                 ) : null}
               </div>
@@ -369,9 +434,7 @@ export function StreamingBubble({ stream, activeTurn }: StreamingBubbleProps) {
             )}
           </div>
         ) : null}
-        <BlockCards blocks={cards} />
-        <UnknownEventRows events={stream.unknown} />
-        <UsageLine usage={stream.usage} />
+        <TurnTrail view={view} className="flex w-full min-w-0 flex-col gap-1" />
       </div>
     </div>
   );
@@ -387,21 +450,71 @@ export function StreamingBubble({ stream, activeTurn }: StreamingBubbleProps) {
  * 文案全部来自事件 payload（cancelled / timed_out / message），不在这里
  * 替后端编原因——「用户取消」这种归因只能由后端给。
  */
-export function TurnFailureRow({ stream }: { stream: TurnStreamState }) {
+export function TurnFailureRow({
+  stream,
+  failure,
+  blocks,
+  onRetry,
+  retrying = false,
+  onResetModelOverride,
+  resettingModelOverride = false,
+  resetModelOverrideError = null,
+  authorName,
+}: {
+  stream?: TurnStreamState | null;
+  failure?: MessageFailure | null;
+  /** 持久化消息的 `meta.blocks`：没有 turnState 时失败轮的过程也从这里显示 */
+  blocks?: MessageBlock[];
+  onRetry?: () => void;
+  retrying?: boolean;
+  onResetModelOverride?: () => void;
+  resettingModelOverride?: boolean;
+  resetModelOverrideError?: string | null;
+  authorName?: string;
+}) {
   const [open, setOpen] = useState(false);
-  const reason = stream.error?.trim() || "执行失败";
-  const label = stream.cancelled
-    ? "已中断"
-    : stream.timedOut
-      ? "超时已中止"
-      : "本轮失败";
+  const resolved =
+    failure ??
+    stream?.failure ??
+    (stream ? parseMessageFailure({ message: stream.error, cancelled: stream.cancelled, timed_out: stream.timedOut }) : null);
+  const reason = resolved?.reason || stream?.error?.trim() || "执行失败";
+  const cancelled = resolved?.cancelled ?? stream?.cancelled ?? false;
+  const timedOut = resolved?.timed_out ?? stream?.timedOut ?? false;
+  const label = resolved
+    ? cancelled
+      ? "已中断"
+      : timedOut
+        ? "超时已中止"
+        : "本轮失败"
+    : cancelled
+      ? "已中断"
+      : timedOut
+        ? "超时已中止"
+        : "本轮失败";
+  const category =
+    resolved && resolved.code && resolved.code !== "error"
+      ? failureCategoryLabel(resolved.code)
+      : null;
+  const overrideInvalid = isModelOverrideInvalid(resolved);
+  const notice =
+    resolved && !overrideInvalid && (resolved.uncertain || resolved.prompt_submitted)
+      ? failureRecoveryNotice(resolved)
+      : null;
+  const partialText =
+    stream?.text?.trim() || resolved?.partial_text?.trim() || "";
+  // 失败终态（含 cancelled / timed_out / blocked / uncertain）永远显示过程：
+  // completed=false 让「完成后隐藏过程」偏好不生效，错误摘要与显式恢复入口保持原样。
+  const view = resolveTurnBlocks(blocks ?? [], stream ?? null, {
+    text: partialText,
+    failure: resolved,
+  });
 
   return (
-    <div className="flex gap-2">
+    <div className="flex gap-2" data-turn-failure={resolved?.code ?? "error"}>
       <Avatar role="agent" />
       <div className="flex min-w-0 flex-col gap-1">
-        <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
-          <span>{ROLE_LABEL.agent}</span>
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+          <span>{authorName || ROLE_LABEL.agent}</span>
           <Button
             type="button"
             variant="ghost"
@@ -414,15 +527,73 @@ export function TurnFailureRow({ stream }: { stream: TurnStreamState }) {
             <AlertTriangle className="size-3" />
             <span className="truncate">{label}</span>
           </Button>
+          {category ? (
+            <span className="rounded bg-destructive/10 px-1.5 py-0.5 text-destructive">
+              {category}
+            </span>
+          ) : null}
         </div>
-        {open ? (
-          <p className="max-w-[75%] whitespace-pre-wrap break-words text-xs text-muted-foreground">
-            {reason}
+        <p className="max-w-[75%] whitespace-pre-wrap break-words text-xs text-muted-foreground">
+          {reason}
+        </p>
+        {notice ? (
+          <p className="max-w-[75%] text-xs text-amber-700 dark:text-amber-300">
+            {notice}
           </p>
         ) : null}
-        {stream.text.trim() ? (
+        {overrideInvalid ? (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {onResetModelOverride ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-6 gap-1 px-2 text-[11px]"
+                disabled={resettingModelOverride}
+                onClick={onResetModelOverride}
+              >
+                {resettingModelOverride ? (
+                  <Loader2 className="size-3 animate-spin" />
+                ) : (
+                  <RotateCcw className="size-3" />
+                )}
+                {resettingModelOverride ? "清除中…" : "恢复跟随本地默认"}
+              </Button>
+            ) : null}
+            {resetModelOverrideError ? (
+              <span role="alert" className="text-[11px] text-destructive">
+                {resetModelOverrideError}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+        {onRetry && !overrideInvalid ? (
+          <div>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-6 gap-1 px-2 text-[11px]"
+              disabled={retrying}
+              onClick={onRetry}
+            >
+              <RotateCcw className="size-3" />
+              重新发送…
+            </Button>
+          </div>
+        ) : null}
+        <TurnLead
+          view={view}
+          className="flex w-full min-w-0 flex-col gap-1"
+        />
+        {open && stream ? (
+          <p className="max-w-[75%] whitespace-pre-wrap break-words text-xs text-muted-foreground">
+            {stream.error?.trim() || reason}
+          </p>
+        ) : null}
+        {partialText ? (
           <Markdown className="markdown text-sm text-muted-foreground">
-            {stream.text}
+            {partialText}
           </Markdown>
         ) : null}
       </div>

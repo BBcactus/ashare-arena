@@ -11,6 +11,7 @@ from contextlib import AbstractAsyncContextManager
 from datetime import date, datetime, time
 from typing import ClassVar
 
+from app.marketdata.application.lhb_view import enrich_lhb_rows
 from app.marketdata.application.sector_flow_local import (
     KINDS as SECTOR_LOCAL_KINDS,
 )
@@ -52,7 +53,7 @@ _POOL_META = {
 }
 
 _SECTOR_MEMBERS_EVIDENCE = (
-    "本地 sector_member + kline_daily（成分每交易日 16:00 刷新；"
+    "本地 sector_member + kline_daily（成分每周刷新一次，本周未成功时按交易日补跑；"
     "行情取每只成分股最新一根日线，原价不复权）"
 )
 _KIND_LABELS = {"industry": "行业", "concept": "概念"}
@@ -501,7 +502,7 @@ class GetSectorFlow:
 class GetSectorMembers:
     """板块成分股 + 每只成分股最新一根日线（只读库，不打上游）。
 
-    成分关系来自 `sector_member`（每交易日 16:00 整板先删后插）；行情来自
+    成分关系来自 `sector_member`（每周刷新一次，本周未成功时按交易日补跑；整板先删后插）；行情来自
     `kline_daily`，一次 `LEFT JOIN LATERAL` 查询取全板块，避免 N+1。**盘中调用
     拿到的也是最近一根日线（通常是上一交易日收盘），不是实时价**；要实时值用行情接口。
     「最新」是**每只股票各自的最后一根日线**，不是全市场同一交易日：停牌股会停在
@@ -558,7 +559,7 @@ class GetSectorMembers:
             return missing(
                 "sector_members.empty",
                 evidence=_SECTOR_MEMBERS_EVIDENCE,
-                notes=[f"本地 sector_member 没有 {code} 的成分股（每交易日 16:00 刷新）"],
+                notes=[f"本地 sector_member 没有 {code} 的成分股（成分每周刷新一次，16:00 时点，本周未成功时补跑）"],
             )
         quotes = build_member_quote_rows(rows)
         fact: dict = {
@@ -694,19 +695,25 @@ class GetLhbDetail:
                 evidence="东财 datacenter 龙虎榜 3 报表",
                 as_of=as_of,
             )
-        rows = [detail.to_payload() for detail in details]
+        # P15：分类行过滤 + 纯派生（四净额/净占比/买一卖一）不依赖外部 I/O，先做；
+        # 之后任何画像装饰（alias/grade/tags、活跃席位集合）失败都回退到这份已过滤、
+        # 已派生的 rows——不把含分类行、无派生列的原始 payload 漏给调用方。
+        # 纯派生刻意放在 try 之外：它是本地确定性计算，出错说明代码或数据契约坏了，
+        # 必须让请求失败暴露问题，不能像画像装饰那样静默降级回原始 payload。
+        rows = enrich_lhb_rows([detail.to_payload() for detail in details])
+        notes = list(resolved.notes)
         if self._decorator is not None:
             try:
                 rows = await self._decorator(rows)
-            except Exception:  # noqa: BLE001 - 派生列失败不影响原始榜单
-                rows = [detail.to_payload() for detail in details]
+            except Exception as exc:  # noqa: BLE001 - 画像装饰失败降级，纯派生行仍可用
+                notes.append(f"席位画像装饰失败：{exc}（alias/grade/tags 与 active_net 缺省）")
         return ok(
             {
                 "trade_date": resolved.trade_date.isoformat(),
                 "is_final": resolved.is_final,
                 "count": len(details),
                 "stocks": rows,
-                "notes": list(resolved.notes),
+                "notes": notes,
             },
             evidence=(
                 "东财 datacenter RPT_DAILYBILLBOARD_DETAILSNEW + "

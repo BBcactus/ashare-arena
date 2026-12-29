@@ -25,7 +25,11 @@ from app.shared.events.domain.catalog import (
 from app.shared.events.domain.config_diff import config_changed_event
 from app.shared.events.domain.defaults import DEFAULT_SUBSCRIPTIONS
 from app.shared.events.domain.market_feed import MARKET_FEED, feed_settings
-from app.shared.events.domain.matching import where_matches
+from app.shared.events.domain.matching import (
+    MAX_CONTAINS_LENGTH,
+    check_where_regex,
+    where_matches,
+)
 from app.shared.events.domain.models import WakePolicyRecord
 from app.shared.events.domain.ports import EventStorePort
 from app.shared.kernel.errors import Conflict, InvalidArgument
@@ -395,7 +399,43 @@ def _validate_where(where: dict[str, Any] | None) -> dict[str, Any]:
         return {}
     if not isinstance(where, dict):
         raise InvalidArgument("where 必须是对象", code=INVALID_CODE)
-    return dict(where)
+    cleaned = dict(where)
+    for key, expected in cleaned.items():
+        if not isinstance(expected, dict):
+            continue
+        if "regex" in expected:
+            # 编译失败/超长/高危结构都拒，不静默降级成「不过滤」——降级后 agent 以为
+            # 过滤生效，实际全量透传，比报错难排查得多。
+            pattern = expected["regex"]
+            if not isinstance(pattern, str):
+                raise InvalidArgument(
+                    f"where.{key}: regex 必须是字符串", code=INVALID_CODE
+                )
+            try:
+                check_where_regex(pattern)
+            except ValueError as exc:
+                raise InvalidArgument(
+                    f"where.{key}: {exc}", code=INVALID_CODE
+                ) from exc
+        if "contains" in expected:
+            needle = expected["contains"]
+            if not isinstance(needle, str) or len(needle) > MAX_CONTAINS_LENGTH:
+                raise InvalidArgument(
+                    f"where.{key}: contains 必须是 <= {MAX_CONTAINS_LENGTH} 字符的字符串",
+                    code=INVALID_CODE,
+                )
+        if "ignorecase" in expected:
+            if not isinstance(expected["ignorecase"], bool):
+                raise InvalidArgument(
+                    f"where.{key}: ignorecase 必须是 true/false", code=INVALID_CODE
+                )
+            if "regex" not in expected and "contains" not in expected:
+                # 单写 ignorecase 不构成条件，静默忽略会让 agent 以为过滤生效。
+                raise InvalidArgument(
+                    f"where.{key}: ignorecase 只能和 regex / contains 一起用",
+                    code=INVALID_CODE,
+                )
+    return cleaned
 
 
 def _validate_priority(priority: int | None) -> int:
@@ -426,13 +466,22 @@ def _validate_budget(budget: dict[str, Any] | None) -> dict[str, Any]:
     for key in POSITIVE_INT_BUDGET_KEYS:
         if key in cleaned:
             value = cleaned[key]
-            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-                raise InvalidArgument(f"budget.{key} 必须是正整数", code=INVALID_CODE)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise InvalidArgument(f"budget.{key} 必须是非负整数（0 表示不限制）", code=INVALID_CODE)
 
     if "coalesce_ms" in cleaned:
         value = cleaned["coalesce_ms"]
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise InvalidArgument("budget.coalesce_ms 必须是 >= 0 的整数", code=INVALID_CODE)
+
+    if "max_severity" in cleaned:
+        value = cleaned["max_severity"]
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 2:
+            raise InvalidArgument(
+                "budget.max_severity 必须是 0/1/2（severity 数值越小越紧急：0=P0，2=P2；"
+                "设 1 保留 P0+P1、丢 P2，设 0 只留 P0；缺省不过滤）",
+                code=INVALID_CODE,
+            )
 
     if "quiet_hours" in cleaned:
         quiet_hours = cleaned["quiet_hours"]

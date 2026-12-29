@@ -685,3 +685,22 @@ async def test_get_market_flow_ticks_parses_f62_f6_f3() -> None:
     assert batch.ticks["600519"].price == Decimal("1688.5")
     assert batch.ticks["000001"].price is None  # "-" 不是 0，缺就 None
     assert seen[0].url.params["fields"].split(",")[-3:] == ["f6", "f3", "f2"]
+
+
+async def test_poll_skips_when_upstream_batch_unavailable() -> None:
+    """上游整批不可用（限流/熔断）要记 skipped，不能抛穿 interval job 刷 traceback。"""
+    from app.shared.kernel.errors import DataUnavailable
+
+    class _DeadPort(_PollPort):
+        async def fetch_ticks(self, codes, *, trade_date=None):
+            self.fetch_calls += 1
+            raise DataUnavailable("盘中资金流整批缺失")
+
+    port = _DeadPort()
+    result = await PollSectorFlow(port).execute(now=_at(10, 5))
+
+    assert result.ran is False
+    assert "上游资金流不可用" in result.skipped
+    assert "盘中资金流整批缺失" in result.skipped
+    assert port.fetch_calls == 1
+    assert port.snapshots == []  # 没数据就不该产出空快照盖住上一拍

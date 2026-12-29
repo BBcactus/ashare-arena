@@ -2,7 +2,7 @@
 title: Agent 生命周期
 aliases: [Agent Lifecycle, 生命周期]
 status: stable
-updated: 2026-11-24
+updated: 2026-12-14
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent]
 ---
@@ -29,7 +29,7 @@ code_anchor: [backend/app/agent]
 
 1. **身份与执行端分离**：`agent`（身份/记忆/mandate）≠ `engine`（CLI 类型 + 本机凭据）。换引擎只换执行端，身份不动。
 2. **解绑 = 吊销凭据**：`POST /my/agents/{id}/unbind` 吊销该 agent 所有 active apikey，listener 下一次轮询即 401，自然失联；本地目录由 `agent.unbound` 事件清理。
-3. **删除 = 按有无历史分流 + 下发**：`DELETE /my/agents/{id}` 先查在途资产（见 2.1），没有在途时按 `shared.agent_purge` 清单判定——**没有历史行就硬删**（清私有 role/playbook 与运行时行、物理删 `agent` 行，名字立刻可再用），**有历史行就软删**（`deleted_at` + `status=disabled`，行为记录原样保留）。两条路都吊销凭据、清运行时行、发 `agent.deleted`（P0 定向事件），listener 收到后清 `workdir/agent-{id}` 并停止该 agent 的心跳。`audit_log` / `event` 一律不动。
+3. **删除 = 按有无历史分流 + 下发**：`DELETE /my/agents/{id}` 先查在途资产（见 2.1），没有在途时按 `shared.agent_purge` 清单判定——**没有历史行就硬删**（清私有 role/playbook 与运行时行、物理删 `agent` 行，名字立刻可再用），**有历史行就软删**（`deleted_at` + `status=disabled`，行为记录原样保留）。两条路都吊销凭据、清运行时行、发 `agent.deleted`（P0 定向事件），listener 收到后清 `workdir/agent-{id}` 并停止该 agent 的心跳。`audit_log` / `event` 一律不动。**软删是终态**：`deleted_at` 置位后所有 owner 写入口（status / PATCH / web-access / unbind / pairing-code / apikey / 账户绑定 / 日历议程 / 配置批准）一律 404 `agent.not_owned`，不能改回 active 或改名“复活”；只读历史视图保留，资金账户（归属按 principal）与私聊/群聊历史也不随 agent 删除消失。
 4. **消息状态是 turn 的一等公民**：一轮对话有明确状态机，前端永远能回答「它在跑吗？能中断吗？」。
 5. **富卡片是消息的 `blocks`，不是 Markdown 硬拼**：消息体 = `text + blocks[]`，前端按 block 类型渲染组件。
 6. **群聊复用同一套 turn 事件流**：群聊 = `room` 维度的事件流，不另造一套协议。
@@ -152,7 +152,7 @@ reset → (delta|progress)* → done | error | cancelled
 | 成员 | `chat_room_member(room_id, agent_id, role, joined_at)`，主键 `(room_id, agent_id)`；用户恒为房主，不入表 |
 | 消息 | 独立表 `chat_room_message(id, room_id, sender_type, sender_id, content, meta jsonb, created_at)`；`meta.dedupe_key` 做幂等（不回写 `agent_conversation`，避免和私聊轮次混流） |
 | 唤醒 | `@名字` / `@all` → 每个命中 agent 一条 `human.directive`（payload 带 `room_id / room_name / members / message_id / content / room_context / batch_id`，`origin="human:room"` → full 权限），`dedupe_key=room-directive:{message_id}:{agent_id}` |
-| 回灌 | 服务端在 `done` 时按 `batch_id` 前缀决定落点：`room{room_id}-{cmid}-{agent_id}`（`parse_room_batch_id`）→ 写 `chat_room_message` 且**不写**单聊 `chat_message`；`turn-{cmid}` → 写单聊。房间已解散或 agent 已被移出时退回单聊，回复不丢。`dedupe_key=room-agent:{batch_id}`（同轮重试只留一条）；**超时中断标记两条路径同源**：`_interruption_marks(done_payload)` 生成的 `meta.partial` / `meta.timed_out` 既写单聊 `chat_message.meta`，也经 `_append_room_reply(marks=…)` → `AppendRoomAgentReply(meta=…)` 写进 `chat_room_message.meta`（群聊轮不再把半截回复当正常收尾）；listener 的 `client.room_reply(room_id, text, batch_id)` → `POST /agent/rooms/{id}/messages` 退为兜底（服务端旧版本 / 回灌失败时仍能进群） |
+| 回灌 | 服务端在 `done` 时按 `batch_id` 前缀决定落点：`room{room_id}-{cmid}-{agent_id}`（`parse_room_batch_id`）→ 写 `chat_room_message` 且**不写**单聊 `chat_message`；`turn-{cmid}` → 写单聊。房间已解散或 agent 已被移出时退回单聊，回复不丢。`dedupe_key=room-agent:{agent_id}:{batch_id}`（同轮重试只留一条；带调用者身份，跨 agent 不可抢注，batch 内嵌 agent 与调用者不符 → 403 `room.batch_id_agent_mismatch`）；**超时中断标记两条路径同源**：`_interruption_marks(done_payload)` 生成的 `meta.partial` / `meta.timed_out` 既写单聊 `chat_message.meta`，也经 `_append_room_reply(marks=…)` → `AppendRoomAgentReply(meta=…)` 写进 `chat_room_message.meta`（群聊轮不再把半截回复当正常收尾）；listener 的 `client.room_reply(room_id, text, batch_id)` → `POST /agent/rooms/{id}/messages` 退为兜底（服务端旧版本 / 回灌失败时仍能进群） |
 | 上下文 | 每个 agent 只拿最近 `ROOM_CONTEXT_MESSAGES=10` 条公共消息，`{who, you, content}` 三元组；listener 从 `event_payload` 直接读到，无需额外工具 |
 | 安装文档 | `GET /install.md?cli=claude\|codex\|qwen\|dsh\|opencode`（未知值退化为 claude），按引擎给不同的 MCP 配置形态与 `--cli` 启动命令 |
 
@@ -182,7 +182,7 @@ reset → (delta|progress)* → done | error | cancelled
 ### S2 已完成
 
 - 事件流第 6 类 `kind='cancel'`（`ConversationEventKind.CANCEL`），`has_event_kind` 仓储方法。
-- 端点：`POST /api/v1/turns/{batch_id}/cancel`（写事件 + 审计 `turn.cancel`，已结束的轮次幂等返回 `reason=finished`）、`GET /api/v1/turns/{batch_id}/cancel`（listener 只读轮询）。两个端点都校验 **batch 归属**：该 batch 的事件不在 `identity.agent_id` 的会话里、也没有带该 batch 的 `chat_message` 时 → 409 `turn.batch_mismatch` 且不写事件（2026-11-24 修：前端切会话复用组件实例，曾把 agent 4 的 batch 以 agent 3 身份取消，落了一条错会话的 cancel 事件）。
+- 端点：`POST /api/v1/turns/{batch_id}/cancel`（写事件 + 审计 `turn.cancel`，已结束的轮次幂等返回 `reason=finished`）、`GET /api/v1/turns/{batch_id}/cancel`（listener 只读轮询）。两个端点都校验 **batch 归属**，三态（2026-12-02 再修：把「过期」与「越权」拆开）：`owned` 正常处理；**batch 已在别的 agent 名下** → 409 `turn.batch_mismatch` 且不写事件（2026-11-24 修：前端切会话复用组件实例，曾把 agent 4 的 batch 以 agent 3 身份取消，落了一条错会话的 cancel 事件）；**batch 已过期**（库里两条归属凭据都查不到：轮次已轮换，或平台唤醒的 `turn-run-{run_id}` 还没写第一条事件）→ 幂等忽略，不抛错、不写事件、不建会话，POST 返回 `reason="expired"`、GET 返回 `finished=false`。旧实现把后两类混成一个 409，正常时序也在报域错误。
 - listener：`run_cli_streaming(..., cancel_check=)` 每 1s（`CANCEL_POLL_SECONDS`）问平台，命中即 `_kill_tree`；`RunResult.cancelled=True` → `writer.error("已中断（用户取消）", cancelled=True)`，保留已流出的半截内容。
 - 前端：`TurnStreamState` 增 `cancelRequested / startedAt / lastEventAt / cancelled / timedOut / batchId`，状态 `cancelling`；`StreamingBubble` 显示「已等待 12s」+ 静默 30s 提示 / 90s「可能卡住」+ `中断` 按钮（点了置灰「正在中断」）；`useCancelTurn(batchId)`。
 - 终态不再占用流式气泡（item 164）：`stream.batchId === activeBatchId` 才认领当前轮（换 batch 的那一帧 effect 还没重跑，避免闪上一轮终态）；`AgentChat` 只在 `streaming / cancelling` 时渲染 `StreamingBubble`，`error` 折叠成 `TurnFailureRow` 一行小字（`已中断` / `超时已中止` / `本轮失败`，全部取自事件 payload 的 `cancelled / timed_out / message`，点开或 title 看原始错误），已流出的半截内容保留。前端不替后端编「用户取消」这类归因。
@@ -205,7 +205,7 @@ reset → (delta|progress)* → done | error | cancelled
 ### S5 已完成
 
 - 迁移 `20261121_rooms01`：`chat_room` / `chat_room_member` / `chat_room_message` 三表 + 三个索引（房间按 owner、成员按 agent、消息按 room）。
-- 领域：`RoomSender`、`ChatRoom`、`RoomMessage`、`RoomRepositoryPort`（`create_room / list_rooms / get_room / add_members / list_messages / recent_messages / append_message / find_message_by_dedupe`）；常量 `MAX_ROOM_MEMBERS=8`、`ROOM_CONTEXT_MESSAGES=10`、`MAX_ROOM_CHARS=2000`。
+- 领域：`RoomSender`、`ChatRoom`、`RoomMessage`、`RoomRepositoryPort`（`create_room / list_rooms / get_room / add_members / list_messages / recent_messages / append_message / find_message_by_dedupe`）；常量 `MAX_ROOM_MEMBERS=8`、`ROOM_CONTEXT_MESSAGES=10`（正文不设字符上限，item #545）。
 - 应用 `app/agent/application/rooms.py`：`parse_mentions`（`@all` 归一 + 名字最长匹配，`@阿戊` 不会吃掉 `@阿戊2`）、`room_batch_id(room_id, agent_id, cmid)`；`CreateRoom`（只允许自己名下的 agent，越权 `room.agent_not_found`）、`ListRooms`、`ListRoomMessages`、`SendRoomMessage`（同 `client_message_id` 重发回 `deduped=true` 且不重复唤醒）、`AppendRoomAgentReply`（同 `batch_id` 幂等）。
 - 端点：`GET/POST /api/v1/rooms`、`GET/POST /api/v1/rooms/{id}/messages`（用户 JWT）、`POST /api/v1/agent/rooms/{id}/messages`（agent 凭证，必须是自己所在房间，否则 `room.not_found`）。
 - listener：`client.room_reply()`；daemon 在 `writer.done()` 之后按 `ctx.event_payload.room_id` 自动回灌（不需要 agent 额外调用工具）。主路径在服务端：`AppendTurnEvents` 用 `parse_room_batch_id` 认出群聊轮并直接写房间（listener 回灌只在服务端是旧版本时兜底，同 `dedupe_key` 幂等）。

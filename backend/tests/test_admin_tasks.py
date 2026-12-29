@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from typing import Any
@@ -112,12 +113,22 @@ class FakeScheduler:
         health: dict[str, dict[str, Any]] | None = None,
         conflict: set[str] | None = None,
         running: list[str] | None = None,
+        weekly: set[str] | None = None,
+        week_done: set[str] | None = None,
+        weekly_attempts: dict[str, list[str]] | None = None,
+        weekly_history_ready: dict[str, bool] | None = None,
+        trading_day_only: set[str] | None = None,
     ) -> None:
         self._jobs = jobs if jobs is not None else {"pools": "15:05", "seal:10:00": "10:00"}
         self._intervals = intervals if intervals is not None else {"agenda-dispatch": 30.0}
         self._health = health or {}
         self._conflict = conflict or set()
         self._running = running or []
+        self._weekly = weekly or set()
+        self._week_done = week_done or set()
+        self._weekly_attempts = weekly_attempts or {}
+        self._weekly_history_ready = weekly_history_ready or {}
+        self._trading_day_only = trading_day_only or set()
         self.ran: list[str] = []
         self.resumed: list[str] = []
         self._off: set[str] = set()
@@ -130,7 +141,26 @@ class FakeScheduler:
 
     def status(self) -> dict[str, Any]:
         return {
-            "jobs": [{"name": name, "at": at} for name, at in self._jobs.items()],
+            "jobs": [
+                {
+                    "name": name,
+                    "at": at,
+                    "weekly": name in self._weekly,
+                    "week_done": name in self._week_done,
+                    "trading_day_only": name not in self._trading_day_only,
+                    "weekly_history_ready": (
+                        self._weekly_history_ready.get(name, True)
+                        if name in self._weekly
+                        else None
+                    ),
+                    "weekly_attempts": (
+                        list(self._weekly_attempts.get(name, []))
+                        if name in self._weekly
+                        else []
+                    ),
+                }
+                for name, at in self._jobs.items()
+            ],
             "interval_jobs": [
                 {"name": name, "seconds": seconds}
                 for name, seconds in self._intervals.items()
@@ -200,6 +230,12 @@ class FakeHistory:
 
     async def successful_results_since(self, *, since: datetime) -> dict[str, Any]:
         return {}
+
+    async def successful_result_variants(self, *, since: datetime, task_names):
+        return {name: [] for name in task_names}
+
+    async def attempt_times_since(self, *, since: datetime, task_names):
+        return {name: [] for name in task_names}
 
 
 class FakeStore:
@@ -286,6 +322,34 @@ def test_list_tasks_covers_daily_interval_and_matcher() -> None:
     ]
 
 
+def test_list_tasks_uses_weekly_attempts_for_next_run() -> None:
+    """周更任务未成功时，`next_run` = 最后一次尝试 started_at + 当天退避，不是「明天 at」。
+
+    展示值与调度器 gate 共用 `next_run_at` 的同一套计算（见
+    `test_next_run_matches_scheduler_weekly_gate`）。
+    """
+    scheduler = FakeScheduler(
+        jobs={"members": "16:00"},
+        weekly={"members"},
+        week_done=set(),
+        weekly_attempts={"members": ["2026-11-20T16:00:00+08:00"]},
+    )
+    fact = ListTasks(scheduler, FakeMatcher()).execute(now=_at(16, 10))
+    members = _view(fact, "members")
+    # 16:00 尝试一次失败 → 30m 退避 → 16:30（晚于当天 16:00 的槽位）
+    assert members["next_run"] == "2026-11-20T16:30:00+08:00"
+
+    done = FakeScheduler(
+        jobs={"members": "16:00"},
+        weekly={"members"},
+        week_done={"members"},
+        weekly_attempts={"members": ["2026-11-20T16:00:00+08:00"]},
+    )
+    fact_done = ListTasks(done, FakeMatcher()).execute(now=_at(16, 10))
+    # 本周已成功 → 下一个交易日（周一）16:00
+    assert _view(fact_done, "members")["next_run"] == "2026-11-23T16:00:00+08:00"
+
+
 def test_list_tasks_marks_paused_and_running() -> None:
     scheduler = FakeScheduler(running=["pools"])
     scheduler._off.add("pools")
@@ -307,6 +371,228 @@ def test_next_run_daily_skips_non_trading_days() -> None:
     assert result is not None
     assert result.date() == date(2026, 11, 23)  # 周日的 15:05 已过 → 下周一
     assert result.hour == 15 and result.minute == 5
+
+
+# -- 日更 next_run：非交易日口径（等价重构的守恒用例） -------------------------
+# 下面新增的 5 个用例在重构前的实现上同样是绿的：它们钉住的是「行为没变」
+# （非交易日仍一律跳到下一交易日、无日历仍显示原值），不是本片修复了 next_run 行为的
+# 回归证据。真正的行为变化只有 `trading_day_only=False` 的 overseas 任务（见
+# `test_next_run_overseas_ignores_ashare_trading_calendar`），不要混为一谈。
+
+
+@pytest.mark.parametrize(
+    ("now", "expected"),
+    [
+        # 交易日 + 今天 at 未过 → 今天
+        (datetime(2026, 12, 1, 10, 0, tzinfo=CN_TZ), datetime(2026, 12, 1, 15, 5, tzinfo=CN_TZ)),
+        # 交易日 + 今天 at 已过 → 下一个交易日
+        (datetime(2026, 12, 1, 16, 0, tzinfo=CN_TZ), datetime(2026, 12, 2, 15, 5, tzinfo=CN_TZ)),
+        # 非交易日（周六）+ 今天 at 未过 → 下一个交易日，**不能显示今天**
+        (datetime(2026, 12, 5, 10, 0, tzinfo=CN_TZ), datetime(2026, 12, 7, 15, 5, tzinfo=CN_TZ)),
+        # 非交易日 + 今天 at 已过 → 下一个交易日
+        (datetime(2026, 12, 5, 16, 0, tzinfo=CN_TZ), datetime(2026, 12, 7, 15, 5, tzinfo=CN_TZ)),
+    ],
+)
+def test_next_run_daily_non_trading_day_always_next_trading_day(
+    now: datetime, expected: datetime
+) -> None:
+    """非交易日对**所有** daily 任务都展示下一个交易日的 `at`（不只 weekly）。
+
+    今天的 `at` 未过也要判断交易日：gate 在非交易日不会放行，今天这个时点不可执行。
+
+    守恒用例：重构前后同一行为，不是行为修复的回归证据。
+    """
+    result = next_run_at(
+        KIND_DAILY,
+        now=now,
+        at=time(15, 5),
+        is_trading_day=lambda day: day.weekday() < 5,
+    )
+    assert result == expected
+
+
+def test_next_run_daily_without_calendar_shows_raw_slot() -> None:
+    """无日历时保守显示原值：不知道周六休市，就按每天都是交易日算，不编造下周一。
+
+    守恒用例：重构前后同一行为，不是行为修复的回归证据。
+    """
+    before = next_run_at(
+        KIND_DAILY, now=datetime(2026, 12, 5, 10, 0, tzinfo=CN_TZ), at=time(15, 5)
+    )
+    after = next_run_at(
+        KIND_DAILY, now=datetime(2026, 12, 5, 16, 0, tzinfo=CN_TZ), at=time(15, 5)
+    )
+    assert before == datetime(2026, 12, 5, 15, 5, tzinfo=CN_TZ)
+    assert after == datetime(2026, 12, 6, 15, 5, tzinfo=CN_TZ)
+
+
+def test_next_run_overseas_ignores_ashare_trading_calendar() -> None:
+    """`trading_day_only=False` 的任务（overseas）在 A 股休市日照常运行。
+
+    周六 10:00 应显示当天 16:20（不是下周一）；当天 16:20 已过则显示下一自然日。
+    这是本片真正修的行为：此前展示层无条件套「下一个 A 股交易日」规则。
+    """
+
+    def _closed(day: date) -> bool:
+        return day.weekday() < 5  # 周末休市
+
+    before = next_run_at(
+        KIND_DAILY,
+        now=datetime(2026, 12, 5, 10, 0, tzinfo=CN_TZ),
+        at=time(16, 20),
+        is_trading_day=_closed,
+        trading_day_only=False,
+    )
+    after = next_run_at(
+        KIND_DAILY,
+        now=datetime(2026, 12, 5, 17, 0, tzinfo=CN_TZ),
+        at=time(16, 20),
+        is_trading_day=_closed,
+        trading_day_only=False,
+    )
+
+    assert before == datetime(2026, 12, 5, 16, 20, tzinfo=CN_TZ)
+    assert after == datetime(2026, 12, 6, 16, 20, tzinfo=CN_TZ)
+
+
+def test_next_run_weekly_non_trading_manual_attempt_shows_next_trading_day() -> None:
+    """非交易日的手动尝试不能让 next_run 落回周六（gate 当天不会放行）。
+
+    守恒用例：重构前后同一行为，不是行为修复的回归证据。
+    """
+    saturday_attempt = datetime(2026, 12, 5, 16, 0, tzinfo=CN_TZ)
+    result = next_run_at(
+        KIND_DAILY,
+        now=datetime(2026, 12, 5, 16, 10, tzinfo=CN_TZ),
+        at=time(16, 0),
+        is_trading_day=lambda day: day.weekday() < 5,
+        weekly=True,
+        week_done=False,
+        weekly_attempts=[saturday_attempt],
+    )
+    assert result == datetime(2026, 12, 7, 16, 0, tzinfo=CN_TZ)
+
+
+def test_next_run_weekly_compares_week_done() -> None:
+    """周更任务本周已成功后，next_run 必须跳到下周，而不是显示明天。"""
+
+    def _trading(day: date) -> bool:
+        return day.weekday() < 5
+
+    tuesday = datetime(2026, 11, 24, 16, 0, tzinfo=CN_TZ)
+    done = next_run_at(
+        KIND_DAILY,
+        now=tuesday,
+        at=time(16, 0),
+        is_trading_day=_trading,
+        weekly=True,
+        week_done=True,
+    )
+    pending = next_run_at(
+        KIND_DAILY,
+        now=tuesday,
+        at=time(16, 0),
+        is_trading_day=_trading,
+        weekly=True,
+        week_done=False,
+    )
+
+    assert done is not None and done.date() == date(2026, 11, 30)  # 下周一
+    assert pending is not None and pending.date() == date(2026, 11, 25)  # 明天继续补跑
+
+
+def test_next_run_weekly_week_done_takes_precedence_over_natural_day_slot() -> None:
+    """weekly + `trading_day_only=False` 时，完成标记必须优先于「当天/下一自然日」。
+
+    旧实现先判 `not trading_day_only` 并直接返回，`week_done=True` 被绕过：本周已成功
+    的任务仍显示明天 16:00，而 gate 当天会直接跳过它。完成标记优先，展示下周。
+    """
+    tuesday = datetime(2026, 11, 24, 16, 0, tzinfo=CN_TZ)
+    result = next_run_at(
+        KIND_DAILY,
+        now=tuesday,
+        at=time(16, 0),
+        is_trading_day=lambda day: day.weekday() < 5,
+        weekly=True,
+        week_done=True,
+        trading_day_only=False,
+    )
+    # 不跟 A 股日历，按自然周周一；不能被周末休市再推到周二。
+    assert result == datetime(2026, 11, 30, 16, 0, tzinfo=CN_TZ)
+
+
+def test_next_run_weekly_after_failure_shows_retry_not_tomorrow() -> None:
+    """周更失败后实际 30 分钟后重试：next_run 必须是今天 16:30，不能显示明天 16:00。"""
+
+    def _trading(day: date) -> bool:
+        return day.weekday() < 5
+
+    tuesday = datetime(2026, 11, 24, 16, 10, tzinfo=CN_TZ)
+    first = datetime(2026, 11, 24, 16, 0, tzinfo=CN_TZ)
+    retry = next_run_at(
+        KIND_DAILY,
+        now=tuesday,
+        at=time(16, 0),
+        is_trading_day=_trading,
+        weekly=True,
+        week_done=False,
+        weekly_attempts=[first],
+    )
+    # 第 3 次尝试（16:00 / 16:40 / 17:40）之后 → 2h 退避 → 19:40
+    backoff = next_run_at(
+        KIND_DAILY,
+        now=datetime(2026, 11, 24, 18, 0, tzinfo=CN_TZ),
+        at=time(16, 0),
+        is_trading_day=_trading,
+        weekly=True,
+        week_done=False,
+        weekly_attempts=[
+            first,
+            datetime(2026, 11, 24, 16, 40, tzinfo=CN_TZ),
+            datetime(2026, 11, 24, 17, 40, tzinfo=CN_TZ),
+        ],
+    )
+
+    assert retry == datetime(2026, 11, 24, 16, 30, tzinfo=CN_TZ)
+    assert backoff == datetime(2026, 11, 24, 19, 40, tzinfo=CN_TZ)
+
+
+def test_next_run_weekly_exhausted_shows_next_trading_day() -> None:
+    """今天 4 次尝试用完（gate 当天不再放行）→ 展示下一个交易日的 at，而不是 +4h。"""
+
+    def _trading(day: date) -> bool:
+        return day.weekday() < 5
+
+    attempts = [
+        datetime(2026, 11, 24, hour, minute, tzinfo=CN_TZ)
+        for hour, minute in ((16, 0), (16, 40), (17, 40), (19, 40))
+    ]
+    tuesday = next_run_at(
+        KIND_DAILY,
+        now=datetime(2026, 11, 24, 20, 0, tzinfo=CN_TZ),
+        at=time(16, 0),
+        is_trading_day=_trading,
+        weekly=True,
+        week_done=False,
+        weekly_attempts=attempts,
+    )
+    # 周五 4 次用完 → 跳过周末 → 下周一 16:00
+    friday_attempts = [
+        datetime(2026, 11, 20, hour, minute, tzinfo=CN_TZ)
+        for hour, minute in ((16, 0), (16, 40), (17, 40), (19, 40))
+    ]
+    friday = next_run_at(
+        KIND_DAILY,
+        now=datetime(2026, 11, 20, 20, 0, tzinfo=CN_TZ),
+        at=time(16, 0),
+        is_trading_day=_trading,
+        weekly=True,
+        week_done=False,
+        weekly_attempts=friday_attempts,
+    )
+
+    assert tuesday == datetime(2026, 11, 25, 16, 0, tzinfo=CN_TZ)
+    assert friday == datetime(2026, 11, 23, 16, 0, tzinfo=CN_TZ)
 
 
 class _WeekendClosedClock:
@@ -332,6 +618,53 @@ def test_list_tasks_next_run_skips_weekend_when_calendar_present() -> None:
     ).execute(now=_at(15, 30))
 
     assert _view(fact, "pools")["next_run"] == "2026-11-23T15:05:00+08:00"
+
+
+def test_list_tasks_non_trading_day_uses_next_trading_at_even_before_at() -> None:
+    """周六 10:00 看 15:05 的任务：今天的 at 还没到，但 gate 不会放行 → 下周一。
+
+    守恒用例：重构前后同一行为，不是行为修复的回归证据。
+    """
+    scheduler = FakeScheduler(jobs={"pools": "15:05"})
+    calendar = asyncio.run(_WeekendClosedCalendar().get_calendar())
+
+    fact = ListTasks(
+        scheduler, FakeMatcher(), is_trading_day=calendar.is_trading_day
+    ).execute(now=datetime(2026, 12, 5, 10, 0, tzinfo=CN_TZ))
+
+    assert _view(fact, "pools")["next_run"] == "2026-12-07T15:05:00+08:00"
+
+
+def test_list_tasks_without_calendar_keeps_raw_slot_on_weekend() -> None:
+    """日历缺失时 ListTasks 保守显示原值时点，不猜交易日。
+
+    守恒用例：重构前后同一行为，不是行为修复的回归证据。
+    """
+    scheduler = FakeScheduler(jobs={"pools": "15:05"})
+    fact = ListTasks(scheduler, FakeMatcher()).execute(
+        now=datetime(2026, 12, 5, 10, 0, tzinfo=CN_TZ)
+    )
+    assert _view(fact, "pools")["next_run"] == "2026-12-05T15:05:00+08:00"
+
+
+def test_list_tasks_overseas_keeps_today_slot_on_weekend() -> None:
+    """周末的后台任务页：overseas 显示当天 16:20，普通 A 股任务仍显示下周一。"""
+    scheduler = FakeScheduler(
+        jobs={"pools": "15:05", "overseas": "16:20"},
+        trading_day_only={"overseas"},
+    )
+    calendar = asyncio.run(_WeekendClosedCalendar().get_calendar())
+
+    fact = ListTasks(
+        scheduler, FakeMatcher(), is_trading_day=calendar.is_trading_day
+    ).execute(now=datetime(2026, 12, 5, 10, 0, tzinfo=CN_TZ))
+
+    overseas = _view(fact, "overseas")
+    assert overseas["next_run"] == "2026-12-05T16:20:00+08:00"
+    assert overseas["trading_day_only"] is False
+    pools = _view(fact, "pools")
+    assert pools["next_run"] == "2026-12-07T15:05:00+08:00"
+    assert pools["trading_day_only"] is True
 
 
 def test_next_run_interval_uses_last_started_plus_interval() -> None:
@@ -603,10 +936,25 @@ def test_scheduler_writes_history_for_manual_and_scheduled_runs() -> None:
     assert "upstream timeout" in history.finished_calls[-1]["error"]
 
 
+class _EmptyRepo:
+    """收盘后的 run_once 只做 T+1 解锁兜底（item 88 P1-1）：无账户即无操作。"""
+
+    async def list_accounts(self):
+        return []
+
+    async def commit(self) -> None:
+        pass
+
+
+@asynccontextmanager
+async def _empty_repo_scope():
+    yield _EmptyRepo()
+
+
 def test_matcher_run_once_writes_history_and_conflicts_when_running() -> None:
     history = FakeHistory()
     matcher = OrderMatcher(
-        repo_scope=lambda: None,  # type: ignore[arg-type]  # 非交易时段用不到仓储
+        repo_scope=_empty_repo_scope,  # T+1 解锁会碰仓储，其余撮合路径不跑
         market=None,  # type: ignore[arg-type]
         settings=settings,
         history=history,
@@ -665,3 +1013,25 @@ def test_history_filters_by_name_and_paginates() -> None:
     assert all_rows["name"] is None
     assert all_rows["pagination"]["total"] == 3
     assert [item["id"] for item in all_rows["items"]] == [3, 2, 1]
+
+
+def test_list_tasks_weekly_not_ready_has_null_next_run() -> None:
+    """周更状态未恢复时，`next_run` 必须是 null（页面显示「待跑」），不能编造时点。"""
+    scheduler = FakeScheduler(
+        jobs={"members": "16:00"},
+        weekly={"members"},
+        weekly_history_ready={"members": False},
+    )
+    fact = ListTasks(scheduler, FakeMatcher()).execute(now=_at(16, 10))
+    members = _view(fact, "members")
+
+    assert members["weekly_history_ready"] is False
+    assert members["next_run"] is None
+
+    ready = FakeScheduler(
+        jobs={"members": "16:00"},
+        weekly={"members"},
+        weekly_history_ready={"members": True},
+    )
+    ready_fact = ListTasks(ready, FakeMatcher()).execute(now=_at(16, 10))
+    assert _view(ready_fact, "members")["next_run"] is not None

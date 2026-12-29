@@ -1,5 +1,7 @@
+import { accountDisplayName } from "@/lib/account-name";
 /** agent 详情页齿轮抽屉使用的编辑、引擎接入和账户管理对话框。 */
 import { useEffect, useState } from "react";
+import { toast } from "sonner";
 import { useQuery } from "@tanstack/react-query";
 import { Check, ShieldAlert } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -48,12 +50,12 @@ import {
 import type { MyAccount } from "@/lib/account-types";
 import { formatAmount } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 
 function AccountLabel({ account }: { account: MyAccount }) {
   return (
     <div className="min-w-0">
-      <div className="break-words text-sm font-medium">{account.name}</div>
+      <div className="break-words text-sm font-medium">{accountDisplayName(account)}</div>
       <div className="text-xs text-muted-foreground">
         可用资金 {formatAmount(account.available_cash)} {account.currency}
       </div>
@@ -412,14 +414,21 @@ export function BindEngineDialog({
             <div className="space-y-2 rounded-md border bg-muted/40 p-3">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-mono text-sm">{issued.code}</span>
-                <CopyButton value={issued.code} label="复制配对码" />
+                <CopyButton
+                  value={issued.code}
+                  label="复制配对码"
+                  onFailed={() => toast.error("复制配对码失败，请手动选中复制")}
+                />
               </div>
               <p className="text-xs text-muted-foreground">24h 内有效</p>
               <div className="flex items-start gap-2">
                 <code className="min-w-0 flex-1 break-all rounded bg-background p-2 font-mono text-[11px]">
                   {command}
                 </code>
-                <CopyButton value={command} />
+                <CopyButton
+                  value={command}
+                  onFailed={() => toast.error("复制命令失败，请手动选中复制")}
+                />
               </div>
             </div>
           ) : null}

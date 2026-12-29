@@ -29,7 +29,6 @@ from app.agent.application.watchlist import (
     WatchBadRequest,
 )
 from app.agent.domain.models import (
-    MAX_CHAT_CHARS,
     MAX_WATCH_ITEMS,
     ChatMessage,
     ChatRole,
@@ -430,14 +429,15 @@ async def test_list_pending_directives_returns_unanswered_in_order() -> None:
         await ListPendingDirectives(repo).execute(agent_id=1, limit=0)
 
 
-async def test_send_directive_rejects_blank_and_oversize() -> None:
+async def test_send_directive_rejects_blank_and_accepts_long_text() -> None:
     repo = FakeAgentRepo()
     case = SendDirective(repo, PublishEvent(FakeStore()))
     with pytest.raises(InvalidArgument):
         await case.execute(agent_id=1, content="   ")
-    with pytest.raises(InvalidArgument):
-        await case.execute(agent_id=1, content="x" * (MAX_CHAT_CHARS + 1))
     assert repo.chat == []
+    long_text = "x" * 4001 + "😀"
+    await case.execute(agent_id=1, content=long_text)
+    assert [m.content for m in repo.chat] == [long_text]
 
 
 async def test_list_messages_orders_and_supports_after_id() -> None:

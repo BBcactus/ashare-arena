@@ -13,6 +13,7 @@ import contextlib
 from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from uuid import UUID
 
 from app.shared.events.api import routes
 from app.shared.events.domain.models import EventRecord
@@ -60,7 +61,9 @@ class FakeStore:
         since=None,
         until=None,
         after_id=None,
+        ids=None,
         viewer_agent_id=None,
+        viewer_room_ids=None,
         limit: int = 100,
         offset: int = 0,
     ) -> list[EventRecord]:
@@ -77,8 +80,16 @@ class FakeStore:
             rows = [e for e in rows if e.created_at <= until]
         if after_id is not None:
             rows = [e for e in rows if e.id > after_id]
+        if ids is not None:
+            wanted = set(ids)
+            rows = [e for e in rows if e.id in wanted]
         if viewer_agent_id is not None:
-            rows = [e for e in rows if visible_to_agent(e, viewer_agent_id)]
+            room_ids = frozenset(viewer_room_ids or ())
+            rows = [
+                e
+                for e in rows
+                if visible_to_agent(e, viewer_agent_id, room_ids=room_ids)
+            ]
         return rows[offset : offset + limit]
 
 
@@ -87,11 +98,29 @@ async def _fake_scope():
     yield None
 
 
+class FakeRooms:
+    """读者所在房间（item 92 P2-2）：默认无房。"""
+
+    def __init__(self, room_ids: tuple[int, ...] = ()) -> None:
+        self.room_ids = frozenset(room_ids)
+
+    async def room_ids_for_agent(self, agent_id) -> frozenset[int]:
+        return self.room_ids
+
+
 async def _read_as(
-    monkeypatch, events: list[EventRecord], agent_id: int, **kwargs
+    monkeypatch,
+    events: list[EventRecord],
+    agent_id: UUID,
+    *,
+    room_ids: tuple[int, ...] = (),
+    **kwargs,
 ) -> list[dict]:
     monkeypatch.setattr(routes, "session_scope", _fake_scope)
     monkeypatch.setattr(routes, "SqlEventStore", lambda _session: FakeStore(events))
+    monkeypatch.setattr(
+        routes, "SqlRoomAudience", lambda _session: FakeRooms(room_ids)
+    )
     identity = SimpleNamespace(agent=SimpleNamespace(id=agent_id))
     result = await routes.list_events(identity=identity, **kwargs)
     return result["data"]["events"]
@@ -182,5 +211,44 @@ async def test_since_and_after_id_are_intersected(monkeypatch) -> None:
         since=datetime(2026, 11, 23, 10, 30, tzinfo=UTC),
         after_id=2,
     )
+
+    assert [row["id"] for row in rows] == [3]
+
+
+async def test_agent_only_sees_events_of_joined_rooms(monkeypatch) -> None:
+    """房间事件（room.message 等）带聊天全文：非成员房间一律不可见（item 92 P2-2）。"""
+    events = [
+        _record(
+            1,
+            "room.message",
+            subject_type="room",
+            subject_id="7",
+            payload={"room_id": 7, "content": "my room"},
+        ),
+        _record(
+            2,
+            "room.message",
+            subject_type="room",
+            subject_id="8",
+            payload={"room_id": 8, "content": "someone else's room"},
+        ),
+    ]
+
+    member = await _read_as(monkeypatch, events, agent_id=agent_uuid(3), room_ids=(7,))
+    outsider = await _read_as(monkeypatch, events, agent_id=agent_uuid(3))
+
+    assert [row["id"] for row in member] == [1]
+    assert outsider == []
+
+
+async def test_event_ids_still_apply_agent_scope(monkeypatch) -> None:
+    """`event_list(event_ids=...)` 是详情入口，不能绕过读侧可见性。"""
+    events = [
+        _record(3, "agent.status_changed", subject_id=str(agent_uuid(3))),
+        _record(4, "agent.deleted", subject_id=str(agent_uuid(71)),
+                payload={"agent_id": str(agent_uuid(71))}),
+    ]
+
+    rows = await _read_as(monkeypatch, events, agent_id=agent_uuid(3), event_ids=[3, 4])
 
     assert [row["id"] for row in rows] == [3]

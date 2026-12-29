@@ -2,7 +2,7 @@
 title: 通知通道
 aliases: [Notification, 通知]
 status: stable
-updated: 2026-11-28
+updated: 2026-12-21
 tags: [doc/spec, domain/system]
 code_anchor: [backend/app/notification, backend/app/shared/events/application/publish.py, frontend/src/pages/NotificationsPage.tsx]
 ---
@@ -49,11 +49,14 @@ Listener 可以通过 `GET /api/v1/agent/events/stream` 接收 SSE 提示。服�
 
 | 触发事件 | 站内信 `kind` | 用户看到的内容 |
 |---|---|---|
-| `risk.stop_loss`、`risk.take_profit`、`risk.daily_loss_limit` | `risk_alert` | 个股触线或账户日亏损触线 |
+| `risk.stop_loss`、`risk.take_profit`、`risk.daily_loss_limit` | `risk_alert` | 个股触线或账户日亏损触线。**item 385**：`risk.daily_loss_limit` 标题带账户（`[风控] <agent> · <账户名>（<account_id 前 8 位>…） 触发 日亏损熔断（risk.daily_loss_limit）`），亏损显示为负号（`-100.00%`，此前印成 `+100.00%`）；正文「处置」给自助解除入口（默认文案兜底，不依赖 payload 是否带 `hint`） |
 | `risk.anomaly_pause` | `anomaly` | 异常下单规则、影响及处理提示 |
 | `contest.eliminated` | `bust` | 参赛 Agent 的出局原因与权益（若载荷提供） |
 | `contest.finished` | `contest` | 可解析到单个 Agent 时生成赛况通知 |
 | `system.listener_lost` | `listener` | 模板含最后心跳、影响与处理提示。当前失联巡检直接写事件表，详见下文 |
+| `system.data_gap`（`payload.scope="freshness"`） | `system_alert` | 日终新鲜度 fail 汇总（P5.6）：交易日、告警数 / fail 数、涉及表与任务、首条失败、处置入口；warn 只进看板不发信，同一交易日只发一条 |
+| `agent.commitment_unfulfilled` | `commitment` | 承诺后台核验（item 622）：绑定承诺的议程过了执行窗（`due_at + execution_window`）仍判定 `missed` / `failed` / `unproven` / `partial` 时由 `VerifyCommitments` 发出的 owner 提醒（`origin=scheduler`、`wake_agents=False`，不唤醒 Agent、不耗唤醒预算、不因静默时段丢失）。标题 `[承诺核验] <agent_name> 承诺未核验通过：<title>`，正文列承诺 id、原定与截止时间、当前状态与原因、自称/声明，并说明后续证据补齐以 `commitment_list` / 承诺页最新状态为准（不改写历史）。按「承诺 + occurrence + 状态」去重，周期扫描/重启不刷屏 |
+| `agent.wake_budget_exhausted` | `wake_budget` | 某 Agent 当日唤醒次数已达上限时的一次性观测信号（`PublishEvent` 发出，`wake_agents=False`，同一 Agent 每上海日一条）；标题 `[唤醒预算] <agent_name> 今日唤醒次数已用尽`，正文列日期 / 今日已唤醒 / 上限 / 今日因 `wake_budget` 跳过条数与摘要。原事件的 `subscription_skip(reason='wake_budget')` 与 `wake_skip_list` 不变，信号本身不再入队或耗预算 |
 
 **收件人解析顺序**如下，找到 Agent 后只取其 `owner_user_id`。
 
@@ -61,6 +64,11 @@ Listener 可以通过 `GET /api/v1/agent/events/stream` 接收 SSE 提示。服�
 2. 若主体为 `agent`，再取 `subject_id`。
 3. 若有 `payload.account_id`，先查 `capital_account.owner_agent_id`，再查有效绑定中的一条（默认绑定优先）。
 4. 任一环节最终无法确定 Agent 或其 Owner 时，跳过该站内信。
+
+`system.data_gap` 的 `scope=freshness` 汇总事件**没有** agent/account 语义，因此不走上面的
+解析链：收件人是全部 `status="active"` 的 `user_account`（平台 owner；管理端在后台通知页
+能看全站），由 `notify_operators` 逐个写入，`dedupe_key` 直接复用 `freshness:{trade_date}`
+做按收件人幂等。缺口记录器的单缺口事件（没有 `scope`）仍然只落缺口表与事件表，不发信。
 
 **失联巡检的实际路径。** 定时作业 `listener-watch` 调用 `WatchListeners`，检测到失联时直接调用 `SqlEventStore.append` 并提交，按“Agent + 最后心跳”去重。巡检结果中的 `alerted` 统计本轮新写的事件数。这一路径跳过 `PublishEvent` 的通知钩子及唤醒分发，因此仅有失联事件和日志，Owner 收件箱中不会自动增加对应站内信。[巡检用例](../backend/app/identity/application/listener_watch.py) · [调度装配](../backend/app/main.py)
 
@@ -96,7 +104,7 @@ Listener 在认领后把唤醒事件放入本轮会话的上下文。用户在�
 
 ### 6.2 站内信文案与数据
 
-后端 `render(kind, payload)` 生成 `title` 与 `body`。风控模板显示规则和触发值，爆仓模板显示权益和原因，赛况模板识别结算，异常和失联模板给出处理提示，测试信会显式说明用途。分发时还在 `payload` 中保存 `agent_id`、`agent_name`、`event_type`、`event_id`、`event_severity` 和 `severity_label`。这些字段可用于把用户看到的通知与来源事实对应起来。[模板实现](../backend/app/notification/infrastructure/templates.py)
+后端 `render(kind, payload)` 生成 `title` 与 `body`。风控模板显示规则和触发值，爆仓模板显示权益和原因，赛况模板识别结算，异常和失联模板给出处理提示，唤醒预算模板显示 `day` / `wakes_used` / `daily_wake_limit` / `wake_skip_count` 与 `summary`（告知 Agent 已被限流、可查 `wake_skip_list`），承诺核验模板显示承诺标题/id、原定与截止时间、状态与原因，并注明「仅自称完成不算核验通过、后续证据补齐以最新状态为准」，测试信会显式说明用途。分发时还在 `payload` 中保存 `agent_id`、`agent_name`、`event_type`、`event_id`、`event_severity` 和 `severity_label`。这些字段可用于把用户看到的通知与来源事实对应起来。[模板实现](../backend/app/notification/infrastructure/templates.py)
 
 ## 七、排查缺字段或缺信
 

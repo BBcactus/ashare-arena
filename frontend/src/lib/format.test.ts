@@ -18,6 +18,7 @@ import {
   formatPrice,
   formatRatioPct,
   formatSignedAmount,
+  formatTradeTime,
 } from "./format.ts";
 
 test("六个格式化函数的缺失值统一显示 em dash「—」", () => {
@@ -73,4 +74,11 @@ test("formatAmountShort：万 / 亿 / 万亿档位", () => {
   assert.equal(formatAmountShort(2_500_000_000_000), "2.50万亿");
   assert.equal(formatAmountShort(-15000), "-1.5万");
   assert.equal(formatAmountShort(null), "—");
+});
+
+
+test("交易时间包含北京时间短日期，跨 UTC 日期也正确", () => {
+  assert.equal(formatTradeTime("2026-12-02T16:31:00Z"), "26-12-03 00:31");
+  assert.equal(formatTradeTime("2026-12-02T13:31:00+08:00"), "26-12-02 13:31");
+  assert.equal(formatTradeTime(null), "—");
 });

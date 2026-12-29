@@ -94,6 +94,7 @@ class WriteOutput:
         as_of: datetime | None = None,
         trace_id: str | None = None,
         confirm_share: bool = False,
+        run_id: int | None = None,
     ) -> dict[str, object]:
         kind = normalize_kind(kind)
         title = normalize_title(title)
@@ -152,6 +153,7 @@ class WriteOutput:
             as_of=as_of or now_utc(),
             trace_id=trace_id,
             size_bytes=size,
+            run_id=run_id,
         )
         if output is None:  # 并发写同一 slug 且对方刚删：让 agent 重试，别静默丢内容
             raise InvalidArgument("产出正在被并发修改，请重试", code="output.write_conflict")
@@ -185,6 +187,7 @@ class WriteOutput:
             "trace_id": trace_id,
             "content_sha256": output.content_sha256,
             "source_path": output.source_path,
+            "run_id": output.run_id,
             "as_of": to_beijing_iso(output.as_of),
             "created": status == "created",
             "changed": status != "unchanged",

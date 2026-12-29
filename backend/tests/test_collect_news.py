@@ -14,6 +14,7 @@ from sqlalchemy.dialects import postgresql
 
 from app.marketdata.application.collect_news import NEWS_FLASH_TYPE, CollectNews
 from app.marketdata.domain.models import NewsItem
+from app.marketdata.domain.news_severity import NewsSeverityRule
 from app.marketdata.infrastructure.news_source import (
     WSCN_NEWS_URLS,
     ClsNewsAdapter,
@@ -25,7 +26,7 @@ from app.marketdata.infrastructure.news_source import (
     parse_wscn_news,
 )
 from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
-from app.shared.events.domain.models import EventRecord, NewEvent, WakePolicyRecord
+from app.shared.events.domain.models import EventRecord, NewEvent, Severity, WakePolicyRecord
 from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.time import CN_TZ
 from tests.support_events import RecordingSubscriptionSkips
@@ -34,7 +35,13 @@ NOW = datetime(2026, 11, 20, 10, 0, 0, tzinfo=CN_TZ)
 CTIME = int(NOW.timestamp())
 
 
-def _item(news_id: str = "1", *, title: str = "标题", source: str = "ths") -> NewsItem:
+def _item(
+    news_id: str = "1",
+    *,
+    title: str = "标题",
+    source: str = "ths",
+    url: str | None = None,
+) -> NewsItem:
     return NewsItem(
         id=f"{source}-{news_id}",
         source=source,
@@ -42,6 +49,7 @@ def _item(news_id: str = "1", *, title: str = "标题", source: str = "ths") -> 
         content="摘要",
         topics={"sectors": [], "stocks": [], "level": ""},
         published_at=NOW,
+        url=url,
     )
 
 
@@ -106,6 +114,22 @@ def test_parse_ths_news_maps_fields_and_topics():
     assert news.topics["sectors"] == [{"name": "人工智能"}]
     assert news.topics["stocks"] == [{"code": "002015", "name": "协鑫能科"}]
     assert news.topics["level"] == "red"
+    # 源站 item 直接带绝对 url；没有就是 None，不拼 seq
+    assert news.url is None
+
+
+def test_parse_ths_news_keeps_source_url():
+    news = parse_ths_news(
+        {
+            "id": 9,
+            "title": "某公司公告",
+            "digest": "x",
+            "ctime": CTIME,
+            "url": "https://news.10jqka.com.cn/20261205/c682578422.shtml",
+        }
+    )
+
+    assert news.url == "https://news.10jqka.com.cn/20261205/c682578422.shtml"
 
 
 def test_parse_ths_news_falls_back_to_digest_and_rejects_incomplete():
@@ -227,6 +251,8 @@ def test_parse_cls_news_maps_fields_and_filters_column_names():
     assert news.topics["sectors"] == [{"name": "人工智能"}, {"name": "光伏"}]
     assert news.topics["stocks"] == [{"code": "002015", "name": "协鑫能科"}]
     assert news.topics["level"] == "A"
+    # 源 item 只有 api3 分享页；详情页模板实测可访问，优先落它
+    assert news.url == "https://www.cls.cn/detail/8888"
 
 
 def test_parse_cls_news_falls_back_to_inline_title_and_rejects_incomplete():
@@ -322,6 +348,8 @@ def test_parse_wscn_news_maps_fields_and_empty_sectors_is_ok():
     assert news.topics["sectors"] == [{"name": "美联储"}, {"name": "宏观"}]
     assert news.topics["stocks"] == [{"code": "600000", "name": "浦发银行"}]
     assert news.topics["level"] == "2"
+    # 源站 `uri` 本身就是绝对地址；缺了就留 None，不按 id 猜模板
+    assert news.url is None
 
     # 海外宏观常没有题材：sectors 为空是预期，不伪造
     bare = parse_wscn_news(
@@ -329,6 +357,19 @@ def test_parse_wscn_news_maps_fields_and_empty_sectors_is_ok():
     )
     assert bare.topics["sectors"] == []
     assert bare.topics["stocks"] == []
+
+
+def test_parse_wscn_news_uses_uri_as_url():
+    news = parse_wscn_news(
+        {
+            "id": 3211005,
+            "content_text": "某公司消息",
+            "display_time": CTIME,
+            "uri": "https://wallstreetcn.com/livenews/3211005",
+        }
+    )
+
+    assert news.url == "https://wallstreetcn.com/livenews/3211005"
 
 
 def test_parse_wscn_news_falls_back_to_inline_title_and_rejects_incomplete():
@@ -648,6 +689,15 @@ class FakeEventStore(RecordingSubscriptionSkips):
     async def has_pending_wake(self, agent_id: int, event_type: str) -> bool:
         return False
 
+    async def enqueue_wake(
+        self, *, event_id: int, agent_id: int, priority: int, run_after: datetime | None = None,
+    ) -> bool:
+        """P0 走的即时唤醒通道：直接入队，不经过资讯批。"""
+        event_type, created = self._created[event_id]
+        self.delivered.append((event_type, agent_id, created))
+        self.woken.append((event_type, agent_id))
+        return True
+
     async def enqueue_news_batch(
         self, *, event_id: int, agent_id: int, priority: int, run_after: datetime,
     ) -> bool:
@@ -674,8 +724,8 @@ class FakeEventStore(RecordingSubscriptionSkips):
 
 def test_collect_publishes_news_flash_for_new_items():
     sources = [
-        FakeSource([_item("c1", source="cls", title="国家队出手稳市")], name="cls"),
-        FakeSource([_item("w1", source="wscn", title="美联储降息预期升温")], name="wscn"),
+        FakeSource([_item("c1", source="cls", title="沪指高开低走")], name="cls"),
+        FakeSource([_item("w1", source="wscn", title="美联储议息会议纪要公布")], name="wscn"),
     ]
     store = FakeEventStore()
 
@@ -690,9 +740,12 @@ def test_collect_publishes_news_flash_for_new_items():
 
     payload = store.events[0].payload
     assert payload["news_id"] == "cls-c1"
-    assert payload["title"] == "国家队出手稳市"
+    assert payload["title"] == "沪指高开低走"
     assert payload["source"] == "cls"
     assert payload["published_at"].startswith("2026-11-20T10:00:00")
+    # 普通资讯：severity 2（P2）落库并随 payload 下发，事件仍是 catalog 默认 P1 进资讯批
+    assert payload["severity"] == 2
+    assert store.events[0].severity == 1
     # 华尔街见闻没有 A 股题材也要推：宏观消息是它的主用途
     assert store.events[1].payload["source"] == "wscn"
     assert store.events[1].payload["topics"] == {"sectors": [], "stocks": [], "level": ""}
@@ -767,6 +820,44 @@ def test_collect_without_cooldown_wakes_every_round():
     _round("c2", store.now)
 
     assert len(store.woken) == 2
+
+
+def test_collect_marks_p0_news_and_delivers_without_batching():
+    """P0 资讯：落库 severity=0，事件 severity 也 0 → 不进资讯批/不吃冷却，直接唤醒。"""
+    store = FakeEventStore()
+    repo = FakeRepo()
+    sources = [FakeSource([_item("c1", source="cls", title="某公司被立案调查")], name="cls")]
+
+    result = asyncio.run(
+        CollectNews(sources, repo, events=store, wake_cooldown_seconds=900).execute(now=NOW)
+    )
+
+    assert result.published == 1
+    assert [item.severity for item in repo.written] == [0]
+    assert store.events[0].severity == 0
+    assert store.events[0].payload["severity"] == 0
+    assert store.batches == {}  # 不进资讯批
+    assert store.woken == [(NEWS_FLASH_TYPE, AGENT_ID)]  # 立即可唤醒
+
+
+def test_collect_severity_rules_are_injectable():
+    """规则可配置：自定义关键词命中即升级，未命中的仍按 P2 进资讯批。"""
+    store = FakeEventStore()
+    repo = FakeRepo()
+    rules = (NewsSeverityRule(severity=Severity.P0, keywords=("某公司",)),)
+
+    result = asyncio.run(
+        CollectNews(
+            [FakeSource([_item("c1", source="cls", title="某公司中标")], name="cls")],
+            repo,
+            events=store,
+            severity_rules=rules,
+        ).execute(now=NOW)
+    )
+
+    assert result.published == 1
+    assert [item.severity for item in repo.written] == [0]
+    assert store.events[0].severity == 0
 
 
 def test_news_collection_defaults_are_three_minutes():

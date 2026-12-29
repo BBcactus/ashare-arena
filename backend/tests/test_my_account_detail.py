@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -22,6 +22,7 @@ from app.shared.kernel.errors import DataUnavailable, NotFound
 from app.shared.kernel.time import CN_TZ
 from app.trading.api import binding_routes
 from app.trading.api.binding_routes import my_account_detail
+from app.trading.domain.breaker import Breaker
 from app.trading.domain.models import Account, AccountBinding, Position, QuoteView
 
 # --------------------------------------------------------------------------- 假件
@@ -39,9 +40,14 @@ class FakeRepo:
         # D2：playbook_id → key；agent_id → 主打法 key（缺省 = 没配 / 已删）
         self.playbook_keys: dict[int, str] = {}
         self.agent_playbooks: dict[int, str] = {}
+        # item 385：详情/列表会带当日生效的日亏损熔断（缺省 = 没有熔断）
+        self.breakers: dict[tuple[int, date], Breaker] = {}
 
     async def get_account(self, account_id: int, *, for_update: bool = False):
         return self.accounts.get(account_id)
+
+    async def get_breaker(self, account_id: int, day, *, kind=None):
+        return self.breakers.get((account_id, day))
 
     async def list_positions(self, account_id: int) -> list[Position]:
         return self.positions.get(account_id, [])
@@ -321,7 +327,7 @@ async def test_overview_market_value_uses_position_qty_total(monkeypatch) -> Non
         Position(account_id=1, code="600000", qty_total=100, last_price=Decimal("10.00"))
     ]
 
-    async def no_agents(session, user):
+    async def no_agents(session, user, *, include_deleted=False):
         return []
 
     monkeypatch.setattr(binding_routes, "_own_agents", no_agents)
@@ -346,7 +352,7 @@ async def test_agent_accounts_market_value_uses_position_qty_total(monkeypatch) 
         AccountBinding(id=3, agent_id=7, account_id=1, is_default=True)
     ]
 
-    async def owned_agents(session, user):
+    async def owned_agents(session, user, *, include_deleted=True):
         return [SimpleNamespace(id=7, principal_id=1)]
 
     monkeypatch.setattr(binding_routes, "_own_agents", owned_agents)
@@ -546,7 +552,7 @@ async def test_activity_counts_match_real_rows() -> None:
                     fee=Decimal("5.00"),
                     commission=Decimal("5.00"),
                     stamp_tax=Decimal("0.00"),
-                    transfer_fee=Decimal("0.01"),
+                    transfer_fee=Decimal("0.00"),
                 )
             )
             session.add_all(
@@ -585,3 +591,23 @@ async def test_activity_counts_match_real_rows() -> None:
             await session.rollback()
     finally:
         await engine.dispose()
+
+
+@pytest.mark.parametrize("opening,expected", [("100000.00", -5000.0), ("94000.00", 1000.0), (None, None)])
+def test_today_pnl_is_equity_minus_day_start(opening, expected) -> None:
+    account = _account(cash="90000.00")
+    account.day_start_equity = Decimal(opening) if opening is not None else None
+    payload = binding_routes._account_payload(account, market_value=Decimal("5000.00"))
+    assert payload["today_pnl"] == expected
+    assert payload["total_pnl"] == -5000.0
+
+
+async def test_account_list_exposes_today_pnl_and_open_position_count(monkeypatch) -> None:
+    repo = _playbook_repo(agent_key="daban")
+    repo.accounts[1].day_start_equity = Decimal("95000.00")
+    _allow(monkeypatch, {1})
+    payload = await binding_routes.my_accounts(_user(1), _request(FakeContainer(repo, FakeMarket())), include_archived=False)
+    item = next(item for item in payload["data"]["items"] if item["account_id"] == 1)
+    assert item["position_count"] == 0
+    assert item["equity"] == 90000.0
+    assert item["today_pnl"] == -5000.0

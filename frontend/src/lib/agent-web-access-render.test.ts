@@ -1,9 +1,9 @@
 /**
- * 「主动 web 访问」那一行：显示当前开/关，并且**必须只读**。
+ * 「联网」那一行：开关跟着**这个 agent** 的 `allow_web` 走（片 D 下放，可写）。
  *
- * 出网是全局配置（`agent.allow_web`，`backend/app/agent/domain/web_gate.py`），
- * 用户端没有写接口。这个用例就是防止哪天有人在本页补一个假开关——点了不生效
- * 比没有更糟。
+ * 这里只验渲染与勾选状态；写入路径（PUT `/my/agents/{id}/web-access` + 失效查询）
+ * 在 `agent-web-access-write.test.ts`。安全口径的断言也在这里：文案不能暗示
+ * 「打开就无限制」——目标级 SSRF 检查与出网审计不随开关放宽。
  */
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -14,6 +14,7 @@ import { resolve } from "node:path";
 import ts from "typescript";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -41,33 +42,39 @@ registerHooks({
 const { AgentWebAccess } = await import("../components/agents/agent-web-access.tsx");
 
 const render = (allowWeb?: boolean) =>
-  renderToStaticMarkup(createElement(AgentWebAccess, { allowWeb }));
+  renderToStaticMarkup(
+    createElement(
+      QueryClientProvider,
+      { client: new QueryClient() },
+      createElement(AgentWebAccess, {
+        agentId: "00000000-0000-0000-0000-000000000001",
+        allowWeb,
+      }),
+    ),
+  );
 
-test("出网开着就显示「开」并说明联网可用", () => {
+test("agent 自己的 allow_web=true 时开关打开", () => {
   const html = render(true);
-  assert.match(html, /主动 web 访问/);
-  assert.match(html, />开</);
-  assert.match(html, /已允许联网（WebSearch \/ WebFetch）/);
-  assert.doesNotMatch(html, />关</);
+  assert.match(html, /联网/);
+  assert.match(html, /role="switch"/);
+  assert.match(html, /aria-checked="true"/);
 });
 
-test("出网关着就显示「关」并说明调不通", () => {
+test("allow_web=false 时开关关闭，文案说明只断出网", () => {
   const html = render(false);
-  assert.match(html, />关</);
-  assert.match(html, /联网已关闭/);
-  assert.doesNotMatch(html, />开</);
+  assert.match(html, /role="switch"/);
+  assert.match(html, /aria-checked="false"/);
+  assert.match(html, /只放行公网地址/);
 });
 
-test("后端没给这个字段时不猜「开」，显示未知", () => {
+test("字段缺失时按关显示，不猜成开", () => {
   const html = render(undefined);
-  assert.match(html, /未知/);
-  assert.doesNotMatch(html, />开</);
+  assert.match(html, /aria-checked="false"/);
 });
 
-test("整行只读：没有任何写入口（开关 / 按钮 / 输入框）", () => {
-  for (const value of [true, false, undefined]) {
-    const html = render(value);
-    assert.doesNotMatch(html, /<button|<input|role="switch"/, String(value));
-    assert.match(html, /由管理员在配置中心统一调整/);
-  }
+test("文案不暗示「打开即无限制」：SSRF 与审计写在界面上", () => {
+  const html = render(true);
+  assert.match(html, /内网与云元数据由服务端拦截/);
+  assert.match(html, /每次出网留审计/);
+  assert.doesNotMatch(html, /无限制|任意地址/);
 });

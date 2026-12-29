@@ -86,7 +86,7 @@ def test_static_and_dynamic_partition_cover_all_sections() -> None:
 
     static_keys = {s.key for s in split.sections if s.key in STATIC_SECTION_KEYS}
     dynamic_keys = {s.key for s in split.sections if s.key not in STATIC_SECTION_KEYS}
-    # item 273 S1：system 段 = 11 段骨架（含 role / playbook），动态段只剩 situation /
+    # item 273 S1：system 段 = 12 段骨架（含 role / playbook），动态段只剩 situation /
     # owner_notes；owner / competition 是条件段，没有环境快照时不出现。
     assert set(PROMPT_SECTION_KEYS) - static_keys <= {"owner", "competition"}
     assert static_keys.isdisjoint(dynamic_keys)
@@ -228,12 +228,8 @@ def test_static_prompt_stays_small() -> None:
 # ---------------------------------------------------------------- 7. 段瘦身（item 368）
 
 
-def test_tools_and_competition_sections_are_slim() -> None:
-    """常驻层只放「工具名」与「比赛清单」：描述与规则全文留在按需查询里。
-
-    tools 段的内联描述合计约 3 万字符、competition 段每场规则可达 4000 字符——这两笔
-    是 static 段最大的噪声。这里锁住「即使目录/快照里有全文，系统提示词里也不出现」。
-    """
+def test_tools_are_slim_and_competition_rules_are_inlined() -> None:
+    """工具描述仍在按需查询里；比赛规则全文按 m02728 内联并附动态补充。"""
     context, full_kwargs, _ = CASES["contest_slim_layers"]
     prompt = build_prompt(context, **full_kwargs)
     # tools：分类标题 + 工具名，没有 ` — 描述`
@@ -245,9 +241,10 @@ def test_tools_and_competition_sections_are_slim() -> None:
     assert "| 比赛 | 比赛账户 | 赛期 | 状态 | 规则摘要 |" in prompt
     assert "| 十一月赛（contest #3） | account #41（A3） | 2026-11-01 ~ 2026-11-30 | 进行中 |" in prompt
     assert "单票 ≤ 20%、总仓 ≤ 60%" in prompt
-    # 规则全文（prompt_text）与旧版小标题都不进 system
-    assert "单票不超过 20%" not in prompt
-    assert "#### 本场规则" not in prompt
+    # m02728：规则全文进 system（否则 agent 不调 contest_get 就等于没看到）
+    assert "单票不超过 20%" in prompt
+    assert "本场规则全文（比赛提示词）" in prompt
+    assert "平台动态补充" in prompt
 
 
 def test_split_sections_partitions_without_render() -> None:
@@ -339,6 +336,77 @@ async def test_cli_transport_inline_keeps_full_prompt_bytes() -> None:
     assert list(call["command"]) == list(preset.command)
     # inline：正文还是全量（静态段仍在里面），一个字节都不变
     assert call["prompt"] == request.prompt
+    assert channels == [SYSTEM_CHANNEL_INLINE]
+
+
+def test_command_line_limit_for_windows_shim_vs_native(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.agent.listener import runner
+
+    monkeypatch.setattr(runner.os, "name", "nt")
+    monkeypatch.setattr(
+        runner, "resolve_command", lambda argv: ("C:/tools/claude.CMD", *argv[1:])
+    )
+    assert runner.command_line_limit_for(("claude",)) == runner.WINDOWS_CMD_LINE_LIMIT
+    monkeypatch.setattr(
+        runner, "resolve_command", lambda argv: ("C:/tools/claude.exe", *argv[1:])
+    )
+    assert (
+        runner.command_line_limit_for(("claude",))
+        == runner.WINDOWS_CREATE_PROCESS_LINE_LIMIT
+    )
+    monkeypatch.setattr(runner.os, "name", "posix")
+    assert runner.command_line_limit_for(("claude",)) == 0
+
+
+def test_command_line_too_long_respects_limit() -> None:
+    from app.agent.listener.runner import command_line_too_long
+
+    assert command_line_too_long(("claude", "x" * 100), limit=50) is True
+    assert command_line_too_long(("claude", "x"), limit=50) is False
+    assert command_line_too_long(("claude", "x" * 100), limit=0) is False
+
+
+def test_command_line_too_long_measures_resolved_shim_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """量的是 PATH 解析后的全名：安装路径本身也占 cmd.exe 的 8191 上限。"""
+    from app.agent.listener import runner
+
+    monkeypatch.setattr(runner.os, "name", "nt")
+    shim = "C:/very/long/install/path/claude.cmd"
+    monkeypatch.setattr(runner, "resolve_command", lambda argv: (shim, *argv[1:]))
+    # 原始 argv 离 8000 还差几个字符，加上解析出的安装路径就越界
+    arg = "x" * (runner.WINDOWS_CMD_LINE_LIMIT - 7 - 10)
+    assert len(f"claude {arg}") < runner.WINDOWS_CMD_LINE_LIMIT
+    assert runner.command_line_too_long(("claude", arg)) is True
+    assert runner.command_line_too_long(("claude", "x")) is False
+
+
+async def test_cli_transport_falls_back_inline_when_command_line_too_long(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows `.cmd` 垫片命令行超限时退回 inline，避免 cmd.exe exit 1 + 乱码报错。"""
+    from app.agent.listener import transport as transport_mod
+
+    runner = _RecordingRunner()
+    channels: list[str] = []
+
+    async def on_system_prompt(state: SystemPromptState) -> None:
+        channels.append(state.channel)
+
+    request = _cli_request(
+        system_prompt="x" * 200, on_system_prompt=on_system_prompt
+    )
+    monkeypatch.setattr(
+        transport_mod, "command_line_too_long", lambda argv: len(argv[-1]) > 50
+    )
+    await CliTransport(PRESETS["claude"], runner=runner).run(request, _noop_sink)
+
+    call = runner.calls[0]
+    command = list(call["command"])
+    assert "--append-system-prompt" not in command
+    assert command == list(PRESETS["claude"].command)
+    assert call["prompt"] == request.full_prompt
     assert channels == [SYSTEM_CHANNEL_INLINE]
 
 
@@ -434,6 +502,8 @@ async def _run_fake_adapter(
         cwd=tmp_path,
         session_id="wake:1",
         timeout=30,
+        # 本组用例只测 system 通道；无限制轮才保持默认 full（受限轮会降档/fail-closed）。
+        allow_web=True,
         on_text=_noop_text,
         on_thinking=_noop_text,
         on_tool_call=_noop,
@@ -585,6 +655,8 @@ async def test_acp_rejected_system_prompt_retries_inline_and_logs(
             prompt_dynamic="## 二、现在什么情况",
             on_system_prompt=on_system_prompt,
             timeout=30,
+            # 本用例只测 systemPrompt 拒收降级；无限制轮才保持默认 full。
+            allow_web=True,
             on_text=_noop_text,
             on_thinking=_noop_text,
             on_tool_call=_noop,
@@ -750,6 +822,7 @@ async def test_acp_session_load_never_resends_system_prompt(
         resume_prompt_dynamic=dynamic,
         on_system_prompt=on_system_prompt,
         timeout=30,
+        allow_web=True,
         on_text=_noop_text,
         on_thinking=_noop_text,
         on_tool_call=_noop,
@@ -772,10 +845,10 @@ async def test_acp_session_load_never_resends_system_prompt(
     assert states[0].load_failed is False
 
 
-async def test_acp_session_load_failure_falls_back_to_new_with_system_prompt(
+async def test_acp_session_load_failure_fails_explicitly_without_new_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """load 失败 → 新开会话并注入；用户消息退回全量的动态段（不能丢 situation/memory）。"""
+    """load 失败 → 本轮显式 reuse_failed，不悄悄 session/new 也不重放 prompt。"""
     script = tmp_path / "fake_acp_load_fail.py"
     script.write_text(
         _FAKE_ADAPTER.replace(
@@ -820,6 +893,7 @@ async def test_acp_session_load_failure_falls_back_to_new_with_system_prompt(
         prompt_dynamic=full_dynamic,
         on_system_prompt=on_system_prompt,
         timeout=30,
+        allow_web=True,
         on_text=_noop_text,
         on_thinking=_noop_text,
         on_tool_call=_noop,
@@ -829,18 +903,19 @@ async def test_acp_session_load_failure_falls_back_to_new_with_system_prompt(
         on_usage=_noop,
     )
 
-    assert result.ok, result.stderr
-    assert json.loads(new_params.read_text(encoding="utf-8"))["systemPrompt"] == {
-        "mode": "append",
-        "content": [{"type": "text", "text": static}],
-    }
-    assert json.loads(prompt_text.read_text(encoding="utf-8"))["prompt"] == [
-        {"type": "text", "text": full_dynamic}
-    ]
-    assert channels == [SYSTEM_CHANNEL_ACP_NEW]
-    # 回退的新会话照样有 id，但 `load_failed` 必须置真——它是回退率的分子
-    assert states[0].context_session_id == "sess-sys-1"
-    assert states[0].load_failed is True
+    assert not result.ok
+    assert result.error_code == "reuse_failed"
+    assert result.session_reused is False
+    assert result.load_failed is False
+    assert result.session_id == ""
+    assert "上一轮 ACP 会话 sess-old 恢复失败（session/load）" in result.stderr
+    assert "本轮未启动新会话" in result.stderr
+    assert "请显式开始新会话后再发消息" in result.stderr
+    # 不自动 session/new、不把 prompt 重放进新会话，也不触发新会话的 system prompt 通道
+    assert not new_params.exists()
+    assert not prompt_text.exists()
+    assert channels == []
+    assert states == []
 
 
 async def test_static_prompt_is_deterministic() -> None:

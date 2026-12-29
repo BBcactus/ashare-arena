@@ -1,4 +1,9 @@
-import type { AccountId, AgentId, PrincipalId, UserId } from "@/lib/identity-ids";
+import type {
+  AccountId,
+  AgentId,
+  PrincipalId,
+  UserId,
+} from "@/lib/identity-ids";
 /**
  * agent ↔ 股票账户分离管理的类型（`docs` 口径：agent 可绑 0..n 个账户，
  * 一个账户最多绑 1 个 agent，有交易记录的账户只能归档不能删）。
@@ -27,6 +32,8 @@ export interface MyAccount {
   market_value?: number;
   equity?: number;
   total_pnl?: number;
+  today_pnl?: number | null;
+  position_count?: number;
   rules: AccountRules;
   /** 比赛账户的归属信息由后端按实际可用字段返回。 */
   contest_name?: string | null;
@@ -40,6 +47,32 @@ export interface MyAccount {
   binding_locked?: boolean;
   /** 禁用理由（中文，直接当 tooltip）；未锁定时 null。 */
   binding_lock_reason?: string | null;
+  /** 当日仍生效的账户级熔断；旧后端或未触发时可能缺失/为 null。 */
+  breaker?: AccountBreaker | null;
+}
+
+/** `/my/accounts` 与详情共用的当日账户级熔断投影。 */
+export interface AccountBreaker {
+  id: number | null;
+  kind: "daily_loss" | "anomaly_pause";
+  status: "active" | "cleared";
+  day: string;
+  account_id: AccountId;
+  principal_id: PrincipalId | null;
+  agent_id: AgentId | null;
+  loss_pct: string;
+  limit_pct: string;
+  equity: string;
+  day_start_equity: string;
+  triggered_at: string | null;
+  cleared_at: string | null;
+  cleared_by: string | null;
+  note: string;
+}
+
+export interface ClearAccountBreakerResult extends AccountBreaker {
+  account_name: string;
+  gate_open: true;
 }
 
 export interface AccountRules {
@@ -79,7 +112,12 @@ export interface AccountDetail extends MyAccount {
 /** 「我的」页汇总。 */
 export interface MyOverview {
   agents: { total: number; bound: number; unbound: number };
-  accounts: { total: number; active: number; archived: number; unbound: number };
+  accounts: {
+    total: number;
+    active: number;
+    archived: number;
+    unbound: number;
+  };
   cash: number;
   market_value: number;
   equity: number;

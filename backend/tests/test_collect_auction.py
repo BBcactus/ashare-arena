@@ -1,6 +1,7 @@
 """集合竞价每日采集单测（不连库不联网）。
 
-覆盖：09:25 窗口判定、非交易日跳过、force 绕过窗口、去重 / 非法价格过滤、
+覆盖：09:25 窗口判定、非交易日跳过、force 绕过窗口、窗口关后「末次失败」
+置 failure + 落 gap（09:31 后无当天数据）、去重 / 非法价格过滤、
 单源失败降级 gap、涨跌幅百分数转比例、涨停价复用交易规则、仓储
 `ON CONFLICT (code, trade_date) DO UPDATE` 幂等 SQL。
 连库语义由仓储编译 SQL + 迁移冒烟覆盖。
@@ -8,8 +9,9 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
+from typing import Any
 
 from sqlalchemy.dialects import postgresql
 
@@ -51,20 +53,36 @@ class FakeSource:
 
 
 class FakeRepo:
-    def __init__(self) -> None:
+    def __init__(self, *, stored: bool = False) -> None:
         self.rows: list[AuctionTick] = []
         self.trade_date = None
         self.captured_at = None
         self.ingested_at = None
+        self.stored = stored
 
     async def upsert_auction(
-        self, rows, *, trade_date, captured_at, ingested_at
+        self, rows, *, trade_date, captured_at, ingested_at, source=None
     ) -> int:
         self.rows.extend(rows)
         self.trade_date = trade_date
         self.captured_at = captured_at
         self.ingested_at = ingested_at
         return len(rows)
+
+    async def has_auction(self, *, trade_date: date) -> bool:
+        return self.stored
+
+
+class FakeGapRecorder:
+    def __init__(self) -> None:
+        self.records: list[dict[str, Any]] = []
+
+    async def record(self, **kwargs: Any) -> bool:
+        self.records.append(kwargs)
+        return True
+
+    async def resolve(self, **kwargs: Any) -> int:
+        return 0
 
 
 class _Calendar:
@@ -84,6 +102,13 @@ class FakeCalendar:
 
     async def refresh(self) -> _Calendar:
         return _Calendar(self.trading)
+
+
+class FakeListing:
+    """上市位置查询：返回空映射，`_apply_listing_limits` 用默认位置重算涨跌停。"""
+
+    async def positions(self, codes, trade_date):
+        return {}
 
 
 # ---------------------------------------------------------------- 解析
@@ -122,17 +147,89 @@ def test_parse_auction_row_skips_invalid_code_and_price():
 # ---------------------------------------------------------------- 窗口 / 交易日
 
 
-def test_auction_skips_outside_window():
+def test_auction_window_closed_without_data_is_visible_failure():
+    """窗口关后没有当天数据 = 末次失败：不抓数、不打 ok，交 failure + gap。"""
     source = FakeSource()
-    repo = FakeRepo()
-    use_case = CollectAuction(source, repo, calendar=FakeCalendar(True))
+    repo = FakeRepo(stored=False)
+    recorder = FakeGapRecorder()
+    use_case = CollectAuction(
+        source, repo, calendar=FakeCalendar(True), gap_recorder=recorder
+    )
+
+    result = asyncio.run(use_case.execute(now=NOW.replace(hour=12)))
+
+    assert result.ran is False
+    assert result.skipped == "window_missed"
+    assert result.failure is not None and "不能回填" in result.failure
+    assert source.calls == 0  # 09:30 后重抓是连续竞价价，绝不能补
+    assert repo.rows == []
+    assert len(recorder.records) == 1
+    gap = recorder.records[0]
+    assert gap["trade_date"] == TRADE_DATE
+    assert gap["data_point"] == "auction"
+    assert gap["error_type"] == "all_sources_failed"
+    assert gap["detail"]["reason"] == "auction_window_missed"
+
+
+def test_auction_window_closed_with_data_skips_without_failure():
+    source = FakeSource()
+    repo = FakeRepo(stored=True)
+    recorder = FakeGapRecorder()
+    use_case = CollectAuction(
+        source, repo, calendar=FakeCalendar(True), gap_recorder=recorder
+    )
 
     result = asyncio.run(use_case.execute(now=NOW.replace(hour=12)))
 
     assert result.ran is False
     assert result.skipped == "outside_auction_window"
-    assert source.calls == 0
-    assert repo.rows == []
+    assert result.failure is None
+    assert recorder.records == []
+
+
+def test_auction_before_window_skips_without_failure():
+    """09:25 之前没有数据是正常的，不能记缺口。"""
+    source = FakeSource()
+    recorder = FakeGapRecorder()
+    use_case = CollectAuction(
+        source, FakeRepo(), calendar=FakeCalendar(True), gap_recorder=recorder
+    )
+
+    result = asyncio.run(use_case.execute(now=NOW.replace(hour=8)))
+
+    assert result.skipped == "outside_auction_window"
+    assert result.failure is None
+    assert recorder.records == []
+
+
+def test_auction_window_closed_on_non_trading_day_is_not_failure():
+    recorder = FakeGapRecorder()
+    use_case = CollectAuction(
+        FakeSource(),
+        FakeRepo(stored=False),
+        calendar=FakeCalendar(False),
+        gap_recorder=recorder,
+    )
+
+    result = asyncio.run(use_case.execute(now=NOW.replace(hour=12)))
+
+    assert result.skipped == "non_trading_day"
+    assert result.failure is None
+    assert recorder.records == []
+
+
+def test_auction_missing_source_is_terminal_failure():
+    recorder = FakeGapRecorder()
+    result = asyncio.run(
+        CollectAuction(
+            None, FakeRepo(), calendar=FakeCalendar(True), gap_recorder=recorder
+        ).execute(now=NOW)
+    )
+
+    assert result.ran is False
+    assert result.skipped == "source_unavailable"
+    assert result.failure is not None
+    assert recorder.records[0]["detail"]["reason"] == "source_unavailable"
 
 
 def test_auction_skips_non_trading_day():
@@ -186,6 +283,130 @@ def test_auction_dedupes_codes_and_drops_invalid_price():
 
     assert result.written == 1
     assert [row.code for row in repo.rows] == ["600000"]
+    # 被丢掉的行不能静默：全批无效时要能从结果里看出原因。
+    assert "auction:invalid_rows:1" in result.gaps
+
+
+def test_auction_all_invalid_rows_evidence_keeps_real_fetched_count():
+    """全非法时 `skipped` 结果的 `fetched` 是真实抓回条数，不是 0。
+
+    `invalid_rows` 属可重试态；调度器/审计需要区分「上游没给行」（fetched=0）
+    与「给了 2 行但全脏」（fetched=2），否则抓回脏行的现场信息丢失。
+    """
+    source = FakeSource([_tick("600000", price="0"), _tick("000001", price="-1")])
+    repo = FakeRepo()
+    use_case = CollectAuction(source, repo, calendar=FakeCalendar(True))
+
+    result = asyncio.run(use_case.execute(now=NOW))
+
+    assert result.skipped == "invalid_rows"
+    assert result.fetched == 2
+    assert result.gaps == ("auction:invalid_rows:2",)
+
+
+def test_auction_all_invalid_rows_reports_gap_instead_of_silent_zero():
+    """全批价格非法：返回 `invalid_rows` + gap，不再静默 `written=0`。"""
+    source = FakeSource([_tick("600000", price="0"), _tick("000001", price="-1")])
+    repo = FakeRepo()
+    use_case = CollectAuction(source, repo, calendar=FakeCalendar(True))
+
+    result = asyncio.run(use_case.execute(now=NOW))
+
+    assert result.ran is False
+    assert result.skipped == "invalid_rows"
+    assert result.written == 0
+    assert "auction:invalid_rows:2" in result.gaps
+    assert repo.rows == []
+
+
+def test_auction_dirty_row_does_not_shadow_later_valid_row_of_same_code():
+    """同一 code 先脏行后合法行：合法行必须落库（去重只能发生在校验之后）。"""
+    source = FakeSource([_tick("600000", price="0"), _tick("600000", price="11.50")])
+    repo = FakeRepo()
+    use_case = CollectAuction(source, repo, calendar=FakeCalendar(True))
+
+    result = asyncio.run(use_case.execute(now=NOW))
+
+    assert result.written == 1
+    assert [row.code for row in repo.rows] == ["600000"]
+    assert repo.rows[0].auction_price == Decimal("11.50")
+    assert "auction:invalid_rows:1" in result.gaps
+
+
+def test_auction_partial_invalid_rows_writes_valid_rows_and_reports_gap():
+    """部分行非法：合法行照常落库，非法行计入 gap（不静默丢弃）。"""
+    source = FakeSource([_tick("600000"), _tick("000001", price="0")])
+    repo = FakeRepo()
+    use_case = CollectAuction(source, repo, calendar=FakeCalendar(True))
+
+    result = asyncio.run(use_case.execute(now=NOW))
+
+    assert result.ran is True
+    assert result.written == 1
+    assert [row.code for row in repo.rows] == ["600000"]
+    assert "auction:invalid_rows:1" in result.gaps
+
+
+def test_auction_dedupe_uses_normalized_code():
+    """用例层与仓储层按归一 code 去重：混合格式只留一条，不同股票不误并。"""
+    source = FakeSource(
+        [_tick("600000"), _tick("sh600000", price="11.50"), _tick("000001")]
+    )
+    repo = FakeRepo()
+    use_case = CollectAuction(source, repo, calendar=FakeCalendar(True))
+
+    result = asyncio.run(use_case.execute(now=NOW))
+
+    assert result.written == 2
+    assert [row.code for row in repo.rows] == ["600000", "000001"]
+    assert repo.rows[0].auction_price == Decimal("11.00")  # 保留第一条
+
+
+def test_apply_listing_limits_skips_invalid_code_directly():
+    """直接单测 helper：入口校验拦不住时，非法 code 仍只跳过该行、不让整批失败。
+
+    适配器路径当前已过滤脏 code（经 `execute` 的用例测试走不到这个分支），
+    所以这里不经适配器，直接给 `_apply_listing_limits` 喂混合输入。
+    """
+    rows = [_tick("600000"), _tick("XX"), _tick("000001")]
+    use_case = CollectAuction(None, FakeRepo(), calendar=FakeCalendar(True), listing=FakeListing())
+
+    kept, skipped = asyncio.run(use_case._apply_listing_limits(rows, TRADE_DATE))
+
+    assert [row.code for row in kept] == ["600000", "000001"]
+    assert skipped == 1
+
+
+def test_auction_invalid_code_in_listing_limits_does_not_abort_batch():
+    """`_apply_listing_limits` 遇到非法 code 只跳过该行，不让整批落库失败。"""
+    source = FakeSource([_tick("600000"), _tick("XX"), _tick("000001")])
+    repo = FakeRepo()
+    use_case = CollectAuction(
+        source, repo, calendar=FakeCalendar(True), listing=FakeListing()
+    )
+
+    result = asyncio.run(use_case.execute(now=NOW))
+
+    assert result.ran is True
+    assert result.written == 2
+    assert [row.code for row in repo.rows] == ["600000", "000001"]
+    assert "auction:invalid_rows:1" in result.gaps
+
+
+def test_auction_all_invalid_codes_reports_invalid_rows():
+    """全批都是非法 code：同样走 `invalid_rows`，不返回无信息的 empty。"""
+    source = FakeSource([_tick("XX"), _tick("YY")])
+    repo = FakeRepo()
+    use_case = CollectAuction(
+        source, repo, calendar=FakeCalendar(True), listing=FakeListing()
+    )
+
+    result = asyncio.run(use_case.execute(now=NOW))
+
+    assert result.ran is False
+    assert result.skipped == "invalid_rows"
+    assert "auction:invalid_rows:2" in result.gaps
+    assert repo.rows == []
 
 
 def test_auction_records_gap_on_source_failure():

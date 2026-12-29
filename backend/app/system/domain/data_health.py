@@ -22,6 +22,7 @@ from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID
 
+from app.shared.kernel.lhb import INVESTOR_CATEGORY_SEAT_CODES
 from app.shared.kernel.task_run import RUN_OK, RUN_RUNNING
 from app.shared.kernel.time import CN_TZ, to_beijing_iso
 
@@ -47,6 +48,17 @@ REFERENCE_BASELINE_TABLES: Mapping[str, str] = {
 MEDIAN_BASELINE_TABLES = frozenset({"sector_daily"})
 #: 取多少个交易日算中位数（不含被检查的那一天）。
 BASELINE_WINDOW = 5
+
+# ------------------------------------------------------------ 当日 vs 前一交易日腰斩
+# 为什么要单独一条：上面的「完整性」只看最新交易日相对基线，最新交易日**整天缺行**
+# 时表状态是 `stale`（warn），既不发通知也不显眼。2026-12-03 全市场 `kline_daily`
+# 缺 0 行（11-30 / 12-01 / 12-02 都齐）就是这样悄悄发生的：日终采集没入库，第二天
+# 才发现，事故复盘时无法确认当时库里的行情停在哪天。这里按「当日条数 vs 前一交易日」
+# 判 fail，16:30 守卫直接通知 owner/管理员。
+#: 当日条数低于前一交易日的这个比例即判腰斩；后台可调（`Settings.kline_daily_drop_ratio`）。
+DAY_DROP_RATIO = 0.9
+#: 早于这个时点，当天的日线本来就还没采（`kline-daily` 15:10 跑），不判腰斩。
+DAY_DROP_AFTER = time(16, 0)
 
 STATUS_SEVERITY: Mapping[DataHealthStatus, HealthSeverity] = {
     "ok": "ok",
@@ -108,6 +120,14 @@ SCHEDULE_CHECKS: tuple[ScheduleCheckSpec, ...] = (
         description="09:25 定开盘价后采集集合竞价快照",
         table="auction_daily",
     ),
+    # 两融是 T+1 发布、日更任务默认取最近 5 个交易日：窗口内漏采下一轮能自愈，但任务没跑/
+    # 跑失败仍必须在**当天**就看见（否则可能一路拖出窗口）。16:25 是任务自身的截止时点，
+    # 排在 16:30 守卫之前；「跑成功但返回 gap」由 source_gaps 那条路径兜住。
+    ScheduleCheckSpec(
+        task_name="margin",
+        due_at=time(16, 25),
+        description="16:25 采集两融最近 5 个交易日（T+1 发布；5 是默认窗口，可加大/翻页回补）",
+    ),
 )
 
 
@@ -161,12 +181,16 @@ def evaluate_schedule(
     is_trading_day: bool,
     runs: Sequence[TaskRunSnapshot],
     rows: int | None = None,
+    enabled: bool = True,
 ) -> ScheduleCheck:
     """判定一个时点任务到点后是否已产出。
 
-    优先级：非交易日 > 未到点 > 成功（且表有行）> 运行中 > 失败/缺失。
+    优先级：非交易日 > 已停用 > 未到点 > 成功（且表有行）> 运行中 > 失败/缺失。
     一天里只要有一次成功的执行就算 ok（手动补跑、重启补跑都算），
     不要求一定是 `due_at` 之后那次。
+
+    `enabled=False`（后台把端点关掉）时返回 `skipped` 而不是 missing：任务停用是
+    管理员的显式选择，不能每天误报一次「到点仍未执行」。
     """
     moment = now.astimezone(CN_TZ)
     latest = max(runs, key=lambda run: run.started_at, default=None)
@@ -187,6 +211,8 @@ def evaluate_schedule(
 
     if not is_trading_day:
         return _check("skipped", f"{spec.task_name} 非交易日，不检查")
+    if not enabled:
+        return _check("skipped", f"{spec.task_name} 已在后台停用，不检查")
     if moment.timetz().replace(tzinfo=None) < spec.due_at:
         return _check("pending", f"{spec.task_name} 还没到 {spec.due_at:%H:%M}")
 
@@ -273,6 +299,12 @@ class TableSpec:
 LHB_PUBLISH_AFTER = time(20, 0)
 LHB_TABLES = frozenset({"lhb_record", "lhb_stock_stat"})
 
+# LHB 的评分侧下游 `candidate-rescore`（20:30，见 `app/main.py`）会在榜单落库后覆盖重算
+# `candidates`：同一天两次写库只改 `ingested_at`、不改 `trade_date`，所以 `candidates` 的
+# spec 保持「按交易日判新鲜度、无发布时点门槛」，15:35~20:30 之间不会因这次重写误报。
+# 若有人把它改成 `ingested_at` 口径或加 `publish_after`，
+# `tests/test_analysis_lhb_scoring.py::test_candidates_health_spec_stays_date_based` 会红。
+
 
 def _trade_date_spec(name: str) -> TableSpec:
     return TableSpec(
@@ -282,7 +314,7 @@ def _trade_date_spec(name: str) -> TableSpec:
     )
 
 
-#: 有 `trade_date` 的 19 张表（`margin_trade_daily` 上游 T+1 发布，容一天滞后）。
+#: 有 `trade_date` 的 20 张表（`margin_trade_daily` 上游 T+1 发布，容一天滞后）。
 TRADE_DATE_TABLES: tuple[TableSpec, ...] = tuple(
     _trade_date_spec(name)
     for name in (
@@ -305,12 +337,32 @@ TRADE_DATE_TABLES: tuple[TableSpec, ...] = tuple(
         "stock_flow",
         "candidates",
     )
-) + (TableSpec(table="margin_trade_daily", date_column="trade_date", allowed_lag_days=1),)
+) + (
+    TableSpec(table="margin_trade_daily", date_column="trade_date", allowed_lag_days=1),
+    # 估值 15:18 才采：15:20 之前缺当日数据是正常的（同龙虎榜发布时点口径），
+    # 过了 15:20 或次日仍缺才落 stale；覆盖率 <95% 由采集器写 market_data_gap。
+    TableSpec(table="fact_valuation", date_column="trade_date", publish_after=time(15, 20)),
+)
 
-#: 只有入库时间、没有业务日期的 4 张表。
-INGESTED_AT_TABLES: tuple[TableSpec, ...] = tuple(
-    TableSpec(table=name, date_column="ingested_at")
-    for name in ("news", "sector_member", "sector_meta", "securities")
+#: 只有入库时间、没有业务日期的 5 张表。
+#:
+#: `sector_member` / `securities` 是静态数据，调度改成「每周成功一次，本周未成功时补跑」
+#: （见 `system/application/scheduler.py` 的 `Job.weekly`）。新鲜度判定相应放宽到 10 个
+#: 交易日：周更任务成功后本周不再写，「一致到上一次成功」本身就跨 5 个交易日（含当天）；
+#: 再留 5 个交易日余量给周内重试 / 节假日调休，超过 10 个交易日仍没刷新才报 stale。
+#: `news` / `sector_meta` 仍是日更，维持默认 0。
+#:
+#: `dim_stock_status_history` 是事件表（ST/名称变化才新增区间）：写入侧每天刷新开放区间的
+#: `observed_at/ingested_at` 作为心跳，所以按 10 个交易日判「任务是不是停了」；历史区间本身
+#: 不按日期判脏。没有上游可重拉，修复入口只有人工 CSV（`scripts/backfill_st_history.py`）。
+INGESTED_AT_TABLES: tuple[TableSpec, ...] = (
+    TableSpec(table="news", date_column="ingested_at"),
+    TableSpec(table="sector_member", date_column="ingested_at", allowed_lag_days=10),
+    TableSpec(table="sector_meta", date_column="ingested_at"),
+    TableSpec(table="securities", date_column="ingested_at", allowed_lag_days=10),
+    TableSpec(
+        table="dim_stock_status_history", date_column="ingested_at", allowed_lag_days=10
+    ),
 )
 
 #: 业务日期不是 `trade_date` 的表：外盘日线按**美股当地交易日** `us_date` 落库，
@@ -322,6 +374,38 @@ US_DATE_TABLES: tuple[TableSpec, ...] = (
 TABLE_SPECS: tuple[TableSpec, ...] = (
     TRADE_DATE_TABLES + INGESTED_AT_TABLES + US_DATE_TABLES
 )
+
+#: 表名 → 中文说明，给数据健康看板的人读列用（与 `docs/data-model.md` 的标题对齐）。
+#: 表名本身是库内标识、不能翻译；说明只做展示，不参与任何判定。
+#: 新增表时这里必须补一条：`tests/test_data_health_repair.py` 会钉住覆盖率。
+TABLE_LABELS: dict[str, str] = {
+    "kline_daily": "个股日线",
+    "index_kline": "指数日线",
+    "zt_pool": "涨停池",
+    "zb_pool": "炸板池",
+    "dt_pool": "跌停池",
+    "emotion_daily": "每日情绪指标",
+    "sector_daily": "板块水位",
+    "sector_flow_daily": "板块资金流日线",
+    "theme_daily": "每日题材榜",
+    "lhb_record": "龙虎榜明细",
+    "lhb_stock_stat": "龙虎榜个股统计",
+    "auction_daily": "集合竞价",
+    "seal_snapshot": "封单快照",
+    "market_intraday": "日内情绪快照",
+    "pool_flow": "板块资金流（涨停池口径）",
+    "zt_reason": "涨停原因",
+    "stock_flow": "个股资金流",
+    "candidates": "龙头候选池",
+    "margin_trade_daily": "两融余额日频",
+    "fact_valuation": "日频估值",
+    "news": "资讯",
+    "sector_member": "板块成分股",
+    "sector_meta": "板块元数据",
+    "securities": "证券主数据",
+    "dim_stock_status_history": "历史 ST 状态",
+    "overseas_kline": "海外指数日线",
+}
 
 
 # ---------------------------------------------------------------- 可修性判定
@@ -498,16 +582,27 @@ UNREPAIRABLE_REASON: Mapping[str, str] = {
         "历史数据需回补，见 docs/data-bootstrap.md。"
     ),
     "margin_trade_daily": (
-        "东财两融汇总只给当前最新一行（T+1 发布），历史缺口无法从现有采集入口回补；"
-        "日更已接入（16:25 的 margin 任务），历史数据需回补，见 docs/data-bootstrap.md。"
+        "日更任务默认只写最近 5 个交易日（T+1 发布），窗口内缺口下一轮自愈；"
+        "更早的历史现有调度入口不翻页，需手动用 `SyncMarginTrade(days=…)` 或按 pageNumber 翻页回补，"
+        "见 docs/data-bootstrap.md。"
     ),
     "market_intraday": (
         "盘中情绪脉冲只在当时提供，上游不提供历史；"
         "日更已接入（连续竞价每 3 分钟，intraday-snapshot），历史数据需回补，见 docs/data-bootstrap.md。"
     ),
+    "fact_valuation": (
+        "估值（PE/PB/量比/市值）来自东财 ulist 的当日快照，上游不提供历史值；"
+        "当日漏采可手动跑 `python -m scripts.backfill_valuation --date <今天>` 重采，"
+        "更早只能从 raw 快照回放（若当天采集已落盘），见 docs/data-bootstrap.md。"
+    ),
     "news": (
         "资讯上游只提供最新一页，历史缺口无法自动回补；"
         "历史数据需回补，见 docs/data-bootstrap.md。"
+    ),
+    "dim_stock_status_history": (
+        "历史 ST 区间没有完整回溯源：只能从上线日起每日观测，早期区间靠人工从公告/"
+        "交易所名录补录（`scripts/backfill_st_history.py --file <csv>`，source='manual'）。"
+        "任务停止只会缺观测日后的变更，不会让既有区间失真。"
     ),
 }
 
@@ -633,6 +728,7 @@ class TableFreshness:
         repair = REPAIR_BY_TABLE.get(self.table)
         return {
             "table": self.table,
+            "label": TABLE_LABELS.get(self.table),
             "date_column": self.date_column,
             "rows": self.rows,
             "latest": _iso(self.latest),
@@ -767,6 +863,217 @@ def sector_flow_recon_anomalies(
 
 
 @dataclass(frozen=True, slots=True)
+class SourceGap:
+    """一条未解决的采集缺口（`market_data_gap` 一行，storage 在 marketdata 域）。"""
+
+    trade_date: date
+    data_point: str
+    code: str
+    source: str
+    error_type: str
+    attempts: int
+    first_seen_at: datetime
+    last_seen_at: datetime
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "trade_date": self.trade_date.isoformat(),
+            "data_point": self.data_point,
+            "code": self.code,
+            "source": self.source,
+            "error_type": self.error_type,
+            "attempts": self.attempts,
+            "first_seen_at": to_beijing_iso(self.first_seen_at),
+            "last_seen_at": to_beijing_iso(self.last_seen_at),
+        }
+
+
+def source_gap_anomalies(gaps: Sequence[SourceGap]) -> tuple[Anomaly, ...]:
+    """把未解决缺口翻成异常条目：全源失败 → fail，其余 → warn。
+
+    只读 `market_data_gap`，不写任何东西；成功采集后由 `SqlGapRecorder.resolve`
+    把行置为已解决，这里自然消失。
+    """
+    anomalies: list[Anomaly] = []
+    for gap in gaps:
+        where = gap.data_point if not gap.code else f"{gap.data_point}:{gap.code}"
+        severity: HealthSeverity = (
+            "fail" if gap.error_type == "all_sources_failed" else "warn"
+        )
+        anomalies.append(
+            Anomaly(
+                severity=severity,
+                message=(
+                    f"采集缺口 {gap.trade_date} {where}：{gap.error_type}"
+                    f"（尝试 {gap.attempts} 次，最近 {to_beijing_iso(gap.last_seen_at)}；"
+                    f"来源 {gap.source or '全部候选源'}）"
+                ),
+            )
+        )
+    return tuple(anomalies)
+
+
+# ---------------------------------------------------------------- LHB 投资者分类行 code 巡检
+# 为什么要单独一条：「严重异常波动」榜的席位是投资者分类行（五类、类别相互重叠），
+# 派生净额与展示必须整行剔除，判据硬编码了上游的 `seat_code`
+# （`shared/kernel/lhb.py`）。东财若给分类行换了新 code（名称不变也会漏：有 code
+# 时只认 code），剔除会**静默失效**——派生净额和页面席位数组重新变脏，没有任何
+# 现成信号。这里在数据健康看板里核对：窗口内每条「严重异常」榜记录的席位行里
+# 是否仍能看到已知分类 code。
+#
+# 为什么不是「最近 N 个 LHB 交易日里出现过该 code」：分类行只在严重异常榜出现，
+# 这类榜是稀疏事件（真库 2026-11-30~12-08 的 7 个 LHB 日里只有 2 天有）。按「N 天
+# 内必须出现」判会把「最近没有严重异常榜」误报成「上游换码」，天天狼来了。按
+# **记录**核对则只在真有分类行可查时下结论；窗口内没有这类榜就安静不报。
+
+#: 回看的 LHB 交易日数（按 `lhb_record` 里出现过的交易日倒序，不是自然日）。
+INVESTOR_CATEGORY_LOOKBACK_LHB_DAYS = 20
+
+#: 分类行判据失效的修复建议：换码只能人工确认后改常量 + 重算派生。
+INVESTOR_CATEGORY_REPAIR = RepairAdvice(
+    mode="manual",
+    action=(
+        "核对 lhb_seat 里该记录的席位名与 code；确认是投资者分类行后，把新 code "
+        "补进 app/shared/kernel/lhb.py 的 INVESTOR_CATEGORY_SEAT_CODES，并用 "
+        "scripts/backfill_lhb_derived.py 重算受影响交易日的派生表"
+    ),
+    reason="分类行判据依赖上游硬编码取值，换码/换名要人工确认后更新，不能自动改",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class InvestorCategorySeatRecord:
+    """一条「严重异常波动」榜记录的席位分类行核对事实（只读聚合，storage 在 marketdata 域）。"""
+
+    trade_date: date
+    trade_id: str
+    code: str
+    seat_rows: int
+    #: `seat_code` 命中已知投资者分类 code 的席位行数（判据仍生效的信号）。
+    category_code_rows: int
+    #: `seat_name` 命中分类行名称的行数（code 缺失时的兜底判据）。
+    category_name_rows: int
+
+
+def investor_category_seat_anomalies(
+    records: Sequence[InvestorCategorySeatRecord],
+) -> tuple[Anomaly, ...]:
+    """把「严重异常榜记录的席位行核对事实」翻成异常条目（warn）。
+
+    判定（逐条记录）：
+    - 席位行 0 条：明细缺席位是采集完整性问题，由 LHB 表新鲜度/席位为 0 的 warning
+      负责，这里不重复报；
+    - 有任一席位行命中已知分类 code：判据仍生效，不报；
+    - 无 code 命中但名称命中：名称兜底还能剔除，但 code 判据已失效 → warn；
+    - code 与名称都不命中：若上游仍按分类行发布，剔除完全失效 → warn。
+    窗口内没有严重异常榜记录时拿到空序列、安静返回——「最近没发生」不构成异常。
+    """
+    known_codes = "/".join(sorted(INVESTOR_CATEGORY_SEAT_CODES))
+    anomalies: list[Anomaly] = []
+    for record in records:
+        if record.seat_rows <= 0 or record.category_code_rows > 0:
+            continue
+        where = f"LHB 严重异常榜 {record.trade_date} {record.code}（trade_id {record.trade_id}）"
+        if record.category_name_rows > 0:
+            message = (
+                f"{where} 的 {record.seat_rows} 条席位行没有已知分类行 seat_code"
+                f"（{known_codes}），只有名称命中分类行——上游可能已更换分类行 code，"
+                "名称兜底尚可剔除，但 code 判据已失效，请更新判据并重算派生"
+            )
+        else:
+            message = (
+                f"{where} 的 {record.seat_rows} 条席位行既无已知分类行 seat_code"
+                f"（{known_codes}）、也无分类行名称——投资者分类行剔除判据可能已完全失效"
+                "（上游换码/换名），请人工核对席位明细后更新判据"
+            )
+        anomalies.append(
+            Anomaly(severity="warn", message=message, repair=INVESTOR_CATEGORY_REPAIR)
+        )
+    return tuple(anomalies)
+
+
+@dataclass(frozen=True, slots=True)
+class DayDropGap:
+    """当日入库条数不足前一交易日阈值（`kline_daily` 整天缺行的事故口径）。"""
+
+    table: str
+    trade_date: date
+    previous_trade_date: date
+    rows: int
+    previous_rows: int
+    ratio: float
+    threshold: float
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "table": self.table,
+            "trade_date": self.trade_date.isoformat(),
+            "previous_trade_date": self.previous_trade_date.isoformat(),
+            "rows": self.rows,
+            "previous_rows": self.previous_rows,
+            "ratio": round(self.ratio, 4),
+            "threshold": self.threshold,
+        }
+
+
+def should_check_day_drop(*, expected: date, now: datetime) -> bool:
+    """现在是否该判「当日 vs 前一日」。
+
+    当天还没到 `DAY_DROP_AFTER` 时当天的日线本来就没入库，拿 0 行去比只会误报；
+    过了时点、或已经是次日（`expected < today`，缺行没人补就持续可见）都该判。
+    """
+    moment = now.astimezone(CN_TZ)
+    return expected < moment.date() or moment.timetz().replace(tzinfo=None) >= DAY_DROP_AFTER
+
+
+def evaluate_day_drop(
+    table: str,
+    *,
+    trade_date: date,
+    previous_trade_date: date,
+    rows: int,
+    previous_rows: int,
+    threshold: float,
+) -> DayDropGap | None:
+    """当日条数跌破前一交易日 `threshold` 即返回缺口；前一日没有可比基线返回 None。"""
+    if previous_rows <= 0:
+        return None
+    ratio = rows / previous_rows
+    if ratio >= threshold:
+        return None
+    return DayDropGap(
+        table=table,
+        trade_date=trade_date,
+        previous_trade_date=previous_trade_date,
+        rows=rows,
+        previous_rows=previous_rows,
+        ratio=ratio,
+        threshold=threshold,
+    )
+
+
+def day_drop_message(gap: DayDropGap) -> str:
+    return (
+        f"{gap.table} {gap.trade_date} 只入库 {gap.rows} 行，"
+        f"不足前一交易日 {gap.previous_trade_date} {gap.previous_rows} 行的 "
+        f"{gap.threshold:.0%}（当日采集疑似失败）"
+    )
+
+
+def day_drop_anomalies(gaps: Sequence[DayDropGap]) -> tuple[Anomaly, ...]:
+    """当日腰斩一律 fail：日线缺整天会让回测/风情/榜单全部读到旧数据。"""
+    return tuple(
+        Anomaly(
+            severity="fail",
+            message=day_drop_message(gap),
+            repair=table_repair_advice(gap.table),
+            table=gap.table,
+        )
+        for gap in gaps
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class DataHealthReport:
     as_of: datetime
     latest_trade_date: date
@@ -774,6 +1081,8 @@ class DataHealthReport:
     orphans: dict[str, int]
     anomalies: tuple[Anomaly, ...]
     schedule: tuple[ScheduleCheck, ...] = ()
+    source_gaps: tuple[SourceGap, ...] = ()
+    day_drops: tuple[DayDropGap, ...] = ()
 
     @property
     def summary(self) -> dict[str, int]:
@@ -792,6 +1101,8 @@ class DataHealthReport:
             "orphans": dict(self.orphans),
             "anomalies": [anomaly.to_payload() for anomaly in self.anomalies],
             "schedule": [check.to_payload() for check in self.schedule],
+            "source_gaps": [gap.to_payload() for gap in self.source_gaps],
+            "day_drops": [gap.to_payload() for gap in self.day_drops],
         }
 
 
@@ -1085,8 +1396,12 @@ def _money(value: Decimal | None) -> str:
 
 __all__ = [
     "BASELINE_WINDOW",
+    "DAY_DROP_AFTER",
+    "DAY_DROP_RATIO",
     "INCOMPLETE_THRESHOLD",
     "INGESTED_AT_TABLES",
+    "INVESTOR_CATEGORY_LOOKBACK_LHB_DAYS",
+    "INVESTOR_CATEGORY_REPAIR",
     "LHB_PUBLISH_AFTER",
     "LHB_TABLES",
     "MAX_REPAIR_DAYS",
@@ -1103,6 +1418,7 @@ __all__ = [
     "SCHEDULE_STATUS_SEVERITY",
     "SECTOR_FLOW_REPAIR",
     "STATUS_SEVERITY",
+    "TABLE_LABELS",
     "TABLE_SPECS",
     "TRADE_DATE_TABLES",
     "UNREPAIRABLE_REASON",
@@ -1111,7 +1427,9 @@ __all__ = [
     "Anomaly",
     "DataHealthReport",
     "DataHealthStatus",
+    "DayDropGap",
     "HealthSeverity",
+    "InvestorCategorySeatRecord",
     "OrphanAccountRef",
     "RepairAdvice",
     "RepairKind",
@@ -1126,12 +1444,17 @@ __all__ = [
     "TaskRunSnapshot",
     "build_anomalies",
     "classify_status",
+    "day_drop_anomalies",
+    "day_drop_message",
+    "evaluate_day_drop",
     "evaluate_schedule",
     "freshness_message",
+    "investor_category_seat_anomalies",
     "median_baseline",
     "plan_orphan_archive",
     "recent_trading_days",
     "schedule_anomalies",
+    "should_check_day_drop",
     "trading_lag",
     "waits_for_publish",
 ]

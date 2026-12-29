@@ -126,6 +126,10 @@ def start_server(root: Path, python: str) -> subprocess.Popen[bytes]:
         str(START_PORT),
         "--log-level",
         "warning",
+        # 与 run.py 默认一致：不透传 uvicorn 的 server 头，也不让 loopback 的
+        # X-Forwarded-* 改写 scheme/client（安全整改 D，评审 P2-1）。
+        "--no-server-header",
+        "--no-proxy-headers",
     ]
     flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     return subprocess.Popen(cmd, cwd=root / "backend", creationflags=flags)

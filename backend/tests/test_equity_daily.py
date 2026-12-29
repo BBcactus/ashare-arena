@@ -41,7 +41,7 @@ NOW = datetime(2026, 11, 23, 15, 40, tzinfo=UTC)
 
 
 def test_net_flow_counts_only_capital_channels():
-    """买卖与手续费是内部转换，不算出入金；四个资金通道才算。"""
+    """买卖与手续费是内部转换，不算出入金；资金通道（含运维清零 writeoff）才算。"""
     entries = [
         ("buy", D("-10000.00")),
         ("sell", D("8000.00")),
@@ -51,9 +51,11 @@ def test_net_flow_counts_only_capital_channels():
         ("contest_prize", D("300.00")),
         ("contest_refund", D("100.00")),
         ("capital_out", D("-2000.00")),
+        # 清零已归档账户：钱不是亏掉的，算流出，日历剔除后盈亏为 0（item 385）
+        ("writeoff", D("-500.00")),
     ]
-    # 5000 - 100 + 300 + 100 - 2000
-    assert net_flow_of(entries) == D("3300.00")
+    # 5000 - 100 + 300 + 100 - 2000 - 500
+    assert net_flow_of(entries) == D("2800.00")
 
 
 def test_net_flow_direction_and_zero():
@@ -257,7 +259,23 @@ async def test_snapshot_skips_non_trading_day():
     assert result["status"] == "skipped"
     assert result["reason"] == "not_trading_day"
     assert repo.rows == {}
-    assert repo.commits == 0
+
+
+@module_loop
+async def test_snapshot_skips_archived_accounts():
+    """归档账户不再续写日终快照（item 385）：余额已清零，写进去只会在日历上留一条假亏损。"""
+    repo = _FakeRepo(
+        [_account(1), _account(2)],
+        positions={1: [_position(1)], 2: [_position(2)]},
+    )
+    repo.accounts[0].archived_at = datetime(2026, 11, 20, 9, 0, tzinfo=UTC)
+    result = await SnapshotDailyEquity(repo, _FakeMarket({"600000": D("10.000")})).execute(
+        trade_date=date(2026, 11, 23)
+    )
+
+    assert result["written"] == 1
+    assert (2, date(2026, 11, 23)) in repo.rows
+    assert (1, date(2026, 11, 23)) not in repo.rows
 
 
 @module_loop

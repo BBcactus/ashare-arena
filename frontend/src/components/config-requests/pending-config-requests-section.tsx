@@ -119,7 +119,7 @@ export function PendingConfigRequestsSection({ hideWhenEmpty = false }: PendingC
                     <TableCell className="whitespace-nowrap tabular-nums">
                       {formatBeijingTime(item.created_at, { date: true })}
                     </TableCell>
-                    <TableCell>
+                    <TableCell className="text-right">
                       <div className="flex justify-end gap-2">
                         <Button
                           size="sm"

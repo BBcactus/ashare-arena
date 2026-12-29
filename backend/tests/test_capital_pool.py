@@ -43,8 +43,13 @@ class FakeRepo:
         self.ledger: list = []
         self.bindings: dict[int, list] = {}
         self.contest_gates: dict[int, ContestTradeGate] = {}
+        self.breakers: dict[tuple[int, object], object] = {}
         self.commits = 0
         self._account_seq = 0
+
+    async def get_breaker(self, account_id: int, day, *, kind=None):
+        """item 385：`/my/accounts` 会带当日生效的日亏损熔断，缺省没有。"""
+        return self.breakers.get((account_id, day))
 
     # ---- 本金池
     async def ensure_user_capital(self, principal_id, *, total, available):
@@ -96,6 +101,25 @@ class FakeRepo:
             and not account.archived
             and account.principal_id in (1, 2)
         )
+
+    # ---- 归档闸门（item 88 P1-5）：本文件账户没有持仓/在途委托，闸门直接放行
+    async def list_positions(self, account_id):
+        return []
+
+    async def list_orders(self, account_id, *, statuses=None, limit=100):
+        return []
+
+    # ---- 归档锁（PR #292 对抗评审 P2-2）：假仓储单线程，锁恒成功
+    async def try_lock_account(self, account_id) -> bool:
+        return True
+
+    async def get_account_for_update(self, account_id):
+        return self.accounts.get(account_id)
+
+    async def update_account_archived_at(self, account_id, archived_at) -> None:
+        account = self.accounts.get(account_id)
+        if account is not None:
+            account.archived_at = archived_at
 
     async def list_user_capitals(self, search=""):
         return [

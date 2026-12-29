@@ -3,13 +3,19 @@ from __future__ import annotations
 
 from datetime import datetime
 from decimal import Decimal
+from unittest.mock import AsyncMock
 
 import pytest
 
-from app.marketdata.infrastructure.fallback import FallbackKlinePort, FallbackQuotePort
+from app.marketdata.infrastructure.legacy_failover import (
+    LegacyKlineFailover,
+    LegacyQuoteFailover,
+)
+from app.marketdata.infrastructure.routed_ports import RoutedIndexQuotePort
 from app.marketdata.infrastructure.sina import SinaKlineAdapter, SinaSectorAdapter
 from app.marketdata.infrastructure.tencent import TencentAdapter
-from app.shared.kernel.errors import DataUnavailable
+from app.shared.kernel.data_capability import DataCapability
+from app.shared.kernel.errors import DataUnavailable, SourceNotApplicable
 from app.shared.kernel.time import CN_TZ
 
 INGESTED = datetime(2026, 11, 19, 15, 30, tzinfo=CN_TZ)
@@ -109,7 +115,7 @@ class _Port:
 async def test_fallback_quote_port_uses_secondary_on_failure():
     primary = _Port(fail=True)
     secondary = _Port(source="tencent")
-    port = FallbackQuotePort(primary, secondary)
+    port = LegacyQuoteFailover(primary, secondary)
     quote = await port.get_quote("600000")
     assert quote.source == "tencent"
     assert secondary.calls == 1
@@ -122,7 +128,7 @@ async def test_fallback_quote_port_uses_secondary_on_failure():
 async def test_fallback_quote_port_keeps_primary_when_healthy():
     primary = _Port()
     secondary = _Port()
-    port = FallbackQuotePort(primary, secondary)
+    port = LegacyQuoteFailover(primary, secondary)
     await port.get_quote("600000")
     assert primary.calls == 1
     assert secondary.calls == 0
@@ -142,7 +148,7 @@ class _KlinePort:
 async def test_fallback_kline_port_skips_sources_with_too_little_history():
     thin = _KlinePort([object()])
     full = _KlinePort([object()] * 120)
-    chain = FallbackKlinePort(thin, full)
+    chain = LegacyKlineFailover(thin, full)
     bars = await chain.get_index_kline_all("bj50")
     assert len(bars) == 120
     assert thin.calls == 1 and full.calls == 1
@@ -161,3 +167,49 @@ def test_sina_index_kline_parses_jsonp():
     assert bars[-1].amount is None
     assert bars[-1].source == "sina"
     assert bars[-1].as_of.hour == 15
+
+
+@pytest.mark.asyncio
+async def test_tencent_index_quotes_map_secid_and_keep_missing_fields_none():
+    adapter = object.__new__(TencentAdapter)
+    fields = [""] * 40
+    fields[1:5] = ["上证指数", "000001", "3606.49", "3476.47"]
+    fields[30], fields[32] = "20261127101500", "3.73"
+    adapter._fetch_text = AsyncMock(return_value='v_sh000001="' + "~".join(fields) + '";')
+
+    quotes = await adapter.get_index_quotes(["1.000001"])
+
+    quote = quotes["1.000001"]
+    assert quote.code == "sh" and quote.source == "tencent"
+    assert quote.price == Decimal("3606.49")
+    assert quote.amount is None and quote.prev_close is None  # 拿不到不填 0
+    assert quote.as_of.isoformat() == "2026-11-27T10:15:00+08:00"
+
+    with pytest.raises(SourceNotApplicable):
+        await adapter.get_index_quotes(["1.000016"])
+
+
+@pytest.mark.asyncio
+async def test_sina_unsupported_index_is_not_a_source_failure():
+    adapter = object.__new__(SinaKlineAdapter)
+    adapter._client = AsyncMock()
+    with pytest.raises(SourceNotApplicable):
+        await adapter.get_index_kline_all("sh50")
+    adapter._client.get.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_routed_index_quote_uses_capability_router():
+    class _Router:
+        seen = None
+
+        async def call(self, capability, method, *args):
+            self.seen = (capability, method, args)
+            return {"1.000001": "ok"}
+
+    router = _Router()
+    port = RoutedIndexQuotePort(router)
+    assert await port.get_index_quotes(["1.000001"]) == {"1.000001": "ok"}
+    assert router.seen == (DataCapability.INDEX_QUOTE, "get_index_quotes", (["1.000001"],))
+    await port.fetch_index_quotes(["1.000001"])
+    assert router.seen[1] == "fetch_index_quotes"

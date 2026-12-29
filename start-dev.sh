@@ -106,6 +106,17 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 say "== A股竞技场 开发环境 =="
+# 匿名兜底默认关闭（安全整改 A / VULN-01/02/12）：本机开发若不想带凭证，在 backend/.env
+# 显式设 DEV_ANONYMOUS_FALLBACK=true（且 APP_ENV=dev、API_AUTH_REQUIRED=false）。
+# 1/yes/on 也按开启处理，与 pydantic 侧解析保持一致，避免「实际开着却提示没开」。
+fallback_raw="$(env_get DEV_ANONYMOUS_FALLBACK || true)"
+case "$(printf '%s' "$fallback_raw" | tr '[:upper:]' '[:lower:]')" in
+    1 | true | yes | on) fallback_on=1 ;;
+    *) fallback_on=0 ;;
+esac
+if [ "$fallback_on" -eq 0 ]; then
+    say "提示：DEV_ANONYMOUS_FALLBACK 未开启，匿名请求会 401；本机免凭证开发见 backend/.env.example"
+fi
 
 # 1. 中间件检查（PG 硬依赖，Redis 当前代码不连只警告）
 if [ "$skip_middleware" -eq 1 ]; then
@@ -126,24 +137,48 @@ else
 fi
 
 # 2. 数据库迁移（幂等；失败必须停止启动——带病起来的服务只会在请求时才炸）
+# 迁移走 backend/alembic/env.py 里的单点 advisory lock（同库互斥、跨库无关）：
+#   - 退出码 3 = 另一路 alembic 进程正持锁（不一定是 upgrade：check/current/downgrade
+#     也拿锁）。此时**不能盲目跳过**——库可能还没到 head。先跑
+#     `scripts.check_alembic_at_head`（不拿锁的读）比对版本：
+#       已在 head → 跳过本次自动迁移继续启动；
+#       未到 head → 停止启动，不起 schema 落后/半迁移的后端。
+#   - 其它非 0 = 迁移真的失败（连接串错 / DDL 报错），照旧停止启动。
 say "[2/5] 执行数据库迁移 (alembic upgrade head)..."
 if [ ! -x "$PY" ]; then
-    warn "  ✗ 找不到 $PY —— 先建 venv：cd backend && python3 -m venv .venv && . .venv/bin/activate && pip install -e '.[dev]'"
+    warn "  ✗ 找不到 $PY —— 先在 backend 下装依赖：cd backend && uv sync --frozen（按 uv.lock 装；需 uv 0.13.13+，没装见 docs/deploy-local.md）"
     warn "    （本脚本只用 venv 里的 python，不会退回系统 python）"
     exit 1
 fi
 # 必须在 backend 目录下跑：alembic.ini 的 script_location = alembic 按当前目录解析，
 # env.py 也从 cwd 下的 .env 读连接串。
-if ! (cd "$ROOT/backend" && "$PY" -m alembic -c alembic.ini upgrade head); then
-    warn "  ✗ 数据库迁移失败（alembic 非 0 退出），已停止启动。修好迁移或连接串再重试。"
+# `|| rc=$?` 是必须的写法：脚本开了 `set -e`，裸跑失败命令会直接退出，
+# 那样退出码 3（另一路迁移持锁）就会被当成致命错误。
+migrate_rc=0
+(cd "$ROOT/backend" && "$PY" -m alembic -c alembic.ini upgrade head) || migrate_rc=$?
+if [ "$migrate_rc" -eq 3 ]; then
+    warn "  ⚠️ 另一路 alembic 进程正持迁移锁（退出码 3），先校验库是否已到 head..."
+    head_rc=0
+    (cd "$ROOT/backend" && "$PY" -m scripts.check_alembic_at_head) || head_rc=$?
+    if [ "$head_rc" -eq 0 ]; then
+        warn "     库已在 head，跳过本次自动迁移继续启动。"
+    else
+        warn "  ✗ 库未到 head（校验退出码 $head_rc）：持锁的一方可能仍在升级，或持锁者只是只读命令。"
+        warn "    已停止启动，避免起一个 schema 落后/半迁移的后端。等迁移结束后重试；"
+        warn "    详见 docs/deployment.md §四·补·2「并发迁移与锁」。"
+        exit 1
+    fi
+elif [ "$migrate_rc" -ne 0 ]; then
+    warn "  ✗ 数据库迁移失败（alembic 退出码 $migrate_rc），已停止启动。修好迁移或连接串再重试。"
     exit 1
+else
+    say "      迁移 OK（已是最新或已升级到 head）"
 fi
-say "      迁移 OK（已是最新或已升级到 head）"
 
 # 3. 前端依赖（与 ps1 共用 frontend/scripts/ensure-deps.mjs）
 say "[3/5] 检查前端依赖..."
 if ! command -v node >/dev/null 2>&1; then
-    warn "  ✗ 找不到 node —— 先装 Node.js LTS（https://nodejs.org/），再重试"
+    warn "  ✗ 找不到 node —— 先装 Node 22.18+（https://nodejs.org/），再重试"
     exit 1
 fi
 if ! node "$ROOT/frontend/scripts/ensure-deps.mjs"; then

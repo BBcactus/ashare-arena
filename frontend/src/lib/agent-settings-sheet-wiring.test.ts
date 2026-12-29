@@ -50,6 +50,14 @@ Object.assign(globalThis, {
       refetch() {},
     }),
     useSetAcpReuse: () => ({ mutate() {}, isPending: false, error: null }),
+    useSessionPolicy: () => ({
+      data: undefined,
+      isLoading: false,
+      isError: false,
+      error: null,
+      refetch() {},
+    }),
+    useSetSessionPolicy: () => ({ mutate() {}, isPending: false, error: null }),
   },
 });
 
@@ -69,13 +77,15 @@ const queriesStub =
       // 惰性读全局：桩模块在 import 时求值，而每个用例渲染前才换数据
       "export const useAgentSubscription = () => globalThis.sheetTestBudgetQuery;",
       "export const useUpdateSubscriptionBudget = () => ({ mutate() {}, isPending: false, error: null });",
+      "export const useSetAgentWebAccess = () => ({ mutate() {}, isPending: false, error: null });",
+      "export const useSetAgentPermissionMode = () => ({ mutate() {}, isPending: false, error: null });",
     ].join("\n"),
   );
 
 const agentQueriesStub =
   "data:text/javascript," +
   encodeURIComponent(
-    "const s = globalThis.sheetTestStubs; export const useAcpReuse = s.useAcpReuse, useSetAcpReuse = s.useSetAcpReuse;",
+    "const s = globalThis.sheetTestStubs; export const useAcpReuse = s.useAcpReuse, useSetAcpReuse = s.useSetAcpReuse, useSessionPolicy = s.useSessionPolicy, useSetSessionPolicy = s.useSetSessionPolicy;",
   );
 
 const connectCardStub = "data:text/javascript,export const AgentConnectCard = globalThis.sheetTestConnectCard;";
@@ -177,11 +187,11 @@ test("抽屉里有「运行预算」，且读的是这条订阅的预算", () =>
   assert.match(html, /id="budget-tokens"[^>]*value="3000000"/);
 });
 
-test("抽屉里有「主动 web 访问」，且状态跟着 agent.allow_web 走", () => {
+test("抽屉里有「联网」开关，且状态跟着 agent.allow_web 走", () => {
   const on = renderSheet(true, { data: SUBSCRIPTION, isLoading: false, isError: false, refetch() {} });
-  assert.match(on, /主动 web 访问/);
-  assert.match(on, />开</);
+  assert.match(on, /联网/);
+  assert.match(on, /role="switch"[^>]*aria-checked="true"|aria-checked="true"[^>]*role="switch"/);
 
   const off = renderSheet(false, { data: SUBSCRIPTION, isLoading: false, isError: false, refetch() {} });
-  assert.match(off, />关</);
+  assert.match(off, /aria-checked="false"/);
 });

@@ -19,9 +19,10 @@ from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.errors import InvalidArgument, NotFound
+from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
 from app.shared.kernel.query import reject_unknown_query_params
 from app.trading.api.binding_routes import _account_payload, _container, role_template_of
+from app.trading.application import portfolio as portfolio_uc
 from app.trading.application.binding import (
     ArchiveAccount,
     BindAccount,
@@ -42,6 +43,16 @@ router = APIRouter(
 _AdminDep = Annotated[AdminPrincipal, Depends(require_admin("account:account:read"))]
 _AdminWriteDep = Annotated[AdminPrincipal, Depends(require_admin("account:account:write"))]
 _AgentReadDep = Annotated[AdminPrincipal, Depends(require_admin("agent:agent:read"))]
+
+
+def _is_contest_account(account) -> bool:
+    """比赛账户判据（与 owner 端规则入口同口径）：`contest_id` 非空或 `source='contest'`。
+
+    三个管理端写入口（改规则 / 归档 / 解档）与删除共用同一个判据——过去改规则按
+    `source or contest_id`、归档按 `is_contest`（仅 contest_id），`source='contest'`
+    而 `contest_id` 为空的历史行会出现「改规则被拦、归档放行」的分叉（PR #312 评审 P2-4）。
+    """
+    return account.contest_id is not None or account.source == "contest"
 
 
 class AdminCreateAccountBody(BaseModel):
@@ -193,9 +204,19 @@ async def admin_update_account_rules(
         raise InvalidArgument("没有要修改的字段", code="account.no_rules_change")
     container = _container(request)
     async with container.repo_scope() as repo:
-        account = await repo.get_account(account_id)
+        # 锁内列读（roadmap #20①）：本入口只改规则，但 `save_account` 按调用方对象
+        # 回写多列；`get_account` 命中身份映射时是旧快照，会覆盖并发入金/结算。
+        account = await repo.get_account_for_update(account_id)
         if account is None:
             raise NotFound(f"账户 {account_id} 不存在", code="account.not_found")
+        if _is_contest_account(account):
+            # 比赛账户的规则是报名时从赛制参数快照下来的（`contest.params.account_rules`），
+            # 赛后由赛制/收口统一决定；管理端单独改单个比赛账户会绕开「同赛规则不分叉」
+            # 的不变量（roadmap #30 / PR #310 评审 P3-6）。与 owner 端 `/my/accounts/{id}/rules`
+            # 同一错误码（`account.contest_rules`），两个入口口径一致。
+            raise InvalidArgument(
+                "比赛账户的交易规则由赛制指定", code="account.contest_rules"
+            )
         before = account.rules.to_payload()
         mandate = {
             name: getattr(body, name)
@@ -231,6 +252,19 @@ async def admin_update_account_rules(
 async def admin_archive_account(request: Request, account_id: UUID, admin: _AdminWriteDep):
     container = _container(request)
     async with container.repo_scope() as repo:
+        target = await repo.get_account(account_id)
+        if target is None:
+            raise NotFound(f"账户 {account_id} 不存在", code="account.not_found")
+        if _is_contest_account(target):
+            # 比赛账户赛期内由赛制锁定，赛后由 `release_contest_account` 统一收口归档。
+            # 管理端单独归档一个 ACTIVE 报名的比赛账户，账户清零但报名仍 ACTIVE，
+            # 榜单/爆仓会按清零净值当 -100% 爆仓（审计 P2-12 / roadmap #29）。与 owner 端
+            # 自助归档同一口径（`account.contest_locked` 409）。
+            raise Conflict(
+                "比赛账户不能在赛期内归档，赛后由系统统一收口",
+                code="account.contest_locked",
+                detail={"contest_id": str(target.contest_id)},
+            )
         account = await ArchiveAccount(repo).execute(account_id=account_id)
         await audit_record(
             repo.session,
@@ -251,6 +285,19 @@ async def admin_archive_account(request: Request, account_id: UUID, admin: _Admi
 async def admin_unarchive_account(request: Request, account_id: UUID, admin: _AdminWriteDep):
     container = _container(request)
     async with container.repo_scope() as repo:
+        target = await repo.get_account(account_id)
+        if target is None:
+            raise NotFound(f"账户 {account_id} 不存在", code="account.not_found")
+        if _is_contest_account(target):
+            # 比赛账户不参与人工解档（roadmap #29 / PR #310 评审 P3-2）：赛后的比赛账户由
+            # `release_contest_account` 收口归档，「归档后无法再报名」这条结论才成立
+            # （`uq_capital_account_contest_agent` 含已归档行，解档也救不回重试报名，
+            # 只会让一个 0 现金账户被误当成可复用）。与归档同一错误码。
+            raise Conflict(
+                "比赛账户不能由管理端解档，赛后由系统统一收口",
+                code="account.contest_locked",
+                detail={"contest_id": str(target.contest_id)},
+            )
         account = await RestoreAccount(repo).execute(account_id=account_id)
         await audit_record(
             repo.session,
@@ -271,6 +318,19 @@ async def admin_unarchive_account(request: Request, account_id: UUID, admin: _Ad
 async def admin_delete_account(request: Request, account_id: UUID, admin: _AdminWriteDep):
     container = _container(request)
     async with container.repo_scope() as repo:
+        target = await repo.get_account(account_id)
+        if target is None:
+            raise NotFound(f"账户 {account_id} 不存在", code="account.not_found")
+        if _is_contest_account(target):
+            # 比赛账户不参与人工删除（PR #312 评审 P2-5 / roadmap #29）：owner 端
+            # `DeletePersonalAccount` 早已拒绝，管理端过去没设闸门——「建户但从未注资」的
+            # 比赛账户可被物理删除，`uq_capital_account_contest_agent` 让路后
+            # 「归档后无法再报名」的结论在这条路径上就不成立。与归档/解档同一错误码。
+            raise Conflict(
+                "比赛账户不能由管理端删除，赛后由系统统一收口",
+                code="account.contest_locked",
+                detail={"contest_id": str(target.contest_id)},
+            )
         counts = await DeleteAccount(repo).execute(account_id=account_id)
         await audit_record(
             repo.session,
@@ -354,6 +414,136 @@ async def admin_unbind_account(
         )
         await repo.commit()
     return api_ok({"account_id": account_id, "agent_id": agent_id, "unbound": True})
+
+
+# ------------------------------------------------------------------ 账户交易明细
+
+
+async def _admin_target_account(repo, account_id: UUID):
+    """后台按账户 id 直接取户：admin 不受绑定关系约束，只看账户是否存在。"""
+    account = await repo.get_account(account_id)
+    if account is None:
+        raise NotFound("账户不存在", code="account.not_found")
+    return account
+
+
+@router.get("/accounts/{account_id}/positions")
+async def admin_account_positions(request: Request, account_id: UUID, admin: _AdminDep):
+    """任一账户的持仓（实时行情重估 + 触发单保护数量），只读。"""
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        account = await _admin_target_account(repo, account_id)
+        result = await portfolio_uc.list_positions(
+            repo, container.market, container.settings, account=account
+        )
+    return api_ok(result.to_dict())
+
+
+@router.get("/accounts/{account_id}/orders")
+async def admin_account_orders(
+    request: Request,
+    account_id: UUID,
+    admin: _AdminDep,
+    status: Annotated[
+        list[str] | None, Query(description="submitted/partial/filled/cancelled/expired")
+    ] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+):
+    """任一账户的委托，只读。"""
+    from app.trading.domain.models import OrderStatus
+
+    unknown = [s for s in status or [] if s not in {item.value for item in OrderStatus}]
+    if unknown:
+        raise InvalidArgument(
+            f"未知委托状态：{', '.join(unknown)}",
+            code="order.status_invalid",
+            detail={"allowed": [item.value for item in OrderStatus]},
+        )
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        account = await _admin_target_account(repo, account_id)
+        result = await portfolio_uc.list_orders(
+            repo,
+            container.settings,
+            account=account,
+            statuses=status,
+            limit=limit,
+        )
+    return api_ok(result.to_dict())
+
+
+@router.get("/accounts/{account_id}/triggers")
+async def admin_account_triggers(
+    request: Request,
+    account_id: UUID,
+    admin: _AdminDep,
+    status: Annotated[
+        list[str] | None,
+        Query(
+            description="pending_fill/armed/paused/firing/child_live/filled/cancelled/expired/rejected"
+        ),
+    ] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+):
+    """任一账户的条件单/保护单，只读（撤销走 agent 通道，后台不做代撤）。"""
+    from app.trading.domain.trigger import TriggerStatus
+
+    unknown = [s for s in status or [] if s not in {item.value for item in TriggerStatus}]
+    if unknown:
+        raise InvalidArgument(
+            f"未知触发单状态：{', '.join(unknown)}",
+            code="trigger.status_invalid",
+            detail={"allowed": [item.value for item in TriggerStatus]},
+        )
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        account = await _admin_target_account(repo, account_id)
+        result = await portfolio_uc.list_triggers(
+            repo,
+            container.settings,
+            account=account,
+            statuses=status,
+            limit=limit,
+        )
+    return api_ok(result.to_dict())
+
+
+@router.get("/accounts/{account_id}/trades")
+async def admin_account_trades(
+    request: Request,
+    account_id: UUID,
+    admin: _AdminDep,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+):
+    """任一账户的成交，只读。"""
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        account = await _admin_target_account(repo, account_id)
+        result = await portfolio_uc.list_trades(
+            repo, container.settings, account=account, limit=limit
+        )
+    return api_ok(result.to_dict())
+
+
+@router.get("/accounts/{account_id}/ledger")
+async def admin_account_ledger(
+    request: Request,
+    account_id: UUID,
+    admin: _AdminDep,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+):
+    """任一账户的资金流水，只读（与 `/portfolio/ledger` 同口径）。"""
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        account = await _admin_target_account(repo, account_id)
+        entries = await repo.list_ledger(account.id, limit=limit)
+    return api_ok(
+        {
+            "entries": [e.to_payload() for e in entries],
+            "account_id": account.id,
+            "account_name": account.name,
+        }
+    )
 
 
 # ------------------------------------------------------------------ 用户本金池

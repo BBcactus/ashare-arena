@@ -30,10 +30,10 @@ from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
 
-from app.shared.kernel.errors import DataUnavailable
+from app.shared.kernel.errors import Conflict, DataUnavailable
 from app.shared.kernel.time import now_cn, trade_date_of
-from app.shared.kernel.trading_rules import Side
-from app.trading.application.events import order_event
+from app.trading.application.orders import cancel_order_locked
+from app.trading.application.protection import cancel_account_protections
 from app.trading.domain.models import (
     ZERO,
     Account,
@@ -73,6 +73,8 @@ class LiquidateOutcome:
     converted: Decimal
     cash_after: Decimal
     cancelled_orders: int
+    #: 本次被置为 `cancelled(reason=liquidation)` 的保护腿数量（§5.7）
+    cancelled_triggers: int = 0
     positions: tuple[LiquidatedPosition, ...] = ()
     gaps: tuple[str, ...] = ()
 
@@ -106,9 +108,27 @@ class LiquidateAccountAtMarket:
         # 行情在拿锁之前取：网络请求不能压在账户行锁里等
         prices, gaps = await self._prices(account_id)
 
-        locked = await self.repo.get_account(account_id, for_update=True)
+        # 与撮合/下单/撤单/废单同序（roadmap #20④ 残余）：清算原本直接「账户行 →
+        # 订单行」，而撮合是「advisory → 订单行 → 账户行」，两边交叉等待会 40P01。
+        # 先拿同一账户的 advisory，让清算与撮合串行化；一把 xact 锁覆盖整个清算事务
+        # （多张订单的累计解冻仍同事务）。拿不到按账户忙碌处理，与 place/cancel 同口径：
+        # 不阻塞撮合轮次，清算调用方（退赛/结算收口）本身可重入，重试安全。
+        if not await self.repo.try_lock_account(account_id):
+            raise Conflict(
+                "账户正在记账（撮合结算中），请稍后重试", code="account.busy"
+            )
+
+        # 锁内重读最新值（item 85 P2-2）：上面的 `get_account` 是在行情获取前做的
+        # 归档预检，身份映射里留有旧对象；`get_account(for_update=True)` 会命中它并
+        # 返回旧值，折算入账后整行回写会抹掉并发的成交/出入金。此处无挂起改动，
+        # 用绕过身份映射的锁内重读。
+        locked = await self.repo.get_account_for_update(account_id)
         if locked is None:
             return None
+
+        # §5.7 接线表：先撤全部 trigger（含 OCO），再撤订单/平仓。
+        # 反过来会让平仓后的 armed 腿再下卖单（被 insufficient_position 拒、刷 rejection 噪音）。
+        cancelled_triggers = await cancel_account_protections(self.repo, account_id, now=at)
 
         cancelled = await self._cancel_open_orders(locked, at=at)
 
@@ -118,22 +138,30 @@ class LiquidateAccountAtMarket:
             price, source = self._price_of(position.code, prices, position.last_price)
             qty = position.qty_total
             value = money(price * qty)
+            # 幂等键按「每笔折算」代际生成：同一 (前缀, 票) 的第二次折算——收口窗口里又买回来、
+            # 或归档前失败后重试期间 agent 正常买入——必须**按增量入账**，不能命中旧键就跳过。
+            # 过去命中旧键时只跳过入账、仍把 qty 清零，等于把新持仓的钱静默蒸发
+            # （PR #312 评审 P1-1：同票窗口成交实测少退 6000，重试路径同样触发）。
+            # 入账与清零现在绑在同一分支、同一事务里，二者不可能再分叉。
             key = f"{self.dedupe_prefix}:{position.code}"
-            if await self.repo.get_ledger_by_dedupe(key) is None:
-                locked.cash = money(locked.cash + value)
-                await self.repo.add_ledger(
-                    LedgerEntry(
-                        account_id=account_id,
-                        trade_date=trade_date_of(at),
-                        type=LedgerType.LIQUIDATE,
-                        delta_cash=value,
-                        delta_qty=-qty,
-                        balance_after=locked.cash,
-                        note=f"{self.note or '账户收口'}：{position.code} {qty} 股 @ {price}",
-                        dedupe_key=key,
-                    )
+            generation = 1
+            while await self.repo.get_ledger_by_dedupe(key) is not None:
+                generation += 1
+                key = f"{self.dedupe_prefix}:{position.code}:g{generation}"
+            locked.cash = money(locked.cash + value)
+            await self.repo.add_ledger(
+                LedgerEntry(
+                    account_id=account_id,
+                    trade_date=trade_date_of(at),
+                    type=LedgerType.LIQUIDATE,
+                    delta_cash=value,
+                    delta_qty=-qty,
+                    balance_after=locked.cash,
+                    note=f"{self.note or '账户收口'}：{position.code} {qty} 股 @ {price}",
+                    dedupe_key=key,
                 )
-                converted = money(converted + value)
+            )
+            converted = money(converted + value)
             # 仓位清零（qty=0 的持仓行保留，历史可查）
             position.qty_total = 0
             position.qty_available = 0
@@ -157,6 +185,7 @@ class LiquidateAccountAtMarket:
             converted=converted,
             cash_after=locked.available_cash,
             cancelled_orders=cancelled,
+            cancelled_triggers=len(cancelled_triggers),
             positions=tuple(rows),
             gaps=gaps,
         )
@@ -196,37 +225,50 @@ class LiquidateAccountAtMarket:
         """撤掉账户全部在途委托并解冻（冻结直接扣在传进来的账户对象上，不另读一行）。
 
         不撤的话账户归档后委托仍在队列里，matcher 照样能成交——钱已经退回本金池，
-        成交会把 cash 打成负数。账务与 `orders.cancel_order` 同一套：买解冻资金、
-        卖解冻数量。
+        成交会把 cash 打成负数。账务走 `orders.cancel_order_locked`（与单笔撤单/
+        批量撤同一套 helper）：买解冻资金、卖解冻数量；收口已先 `cancel_account_protections`
+        撤过全部保护腿，这里不再重复保护联动。
+
+        **分页撤到没有在途委托为止**（item 88 P1-2）：`list_orders` 默认只返回
+        100 张，退赛账户挂单超过 100 张时，第 101 张起会留在队列里、归档后继续
+        被撮合。每批撤完再查下一批，直到查不到 `submitted/partial`。
         """
         cancelled = 0
-        for order in await self.repo.list_orders(
-            account.id, statuses=[OrderStatus.SUBMITTED, OrderStatus.PARTIAL]
-        ):
-            current = await self.repo.get_order_for_update(order.id)
-            if current is None or current.status not in (
-                OrderStatus.SUBMITTED,
-                OrderStatus.PARTIAL,
-            ):
-                continue
-            if current.side is Side.BUY:
-                account.frozen_cash = money(
-                    max(ZERO, account.frozen_cash - current.frozen_remaining())
+        while True:
+            batch = await self.repo.list_orders(
+                account.id,
+                statuses=[OrderStatus.SUBMITTED, OrderStatus.PARTIAL],
+                limit=200,
+            )
+            if not batch:
+                break
+            progressed = 0
+            for order in batch:
+                current = await self.repo.get_order_for_update(order.id)
+                if current is None or current.status not in (
+                    OrderStatus.SUBMITTED,
+                    OrderStatus.PARTIAL,
+                ):
+                    continue
+                reason = f"{self.note or '账户收口'}：撤在途委托"
+                row_reason = (
+                    f"{current.reason} | {reason}" if current.reason else reason
                 )
-            else:
-                position = await self.repo.get_position(account.id, current.code, for_update=True)
-                if position is not None:
-                    position.frozen_qty = max(0, position.frozen_qty - current.remaining_qty)
-                    await self.repo.save_position(position)
-            reason = f"{self.note or '账户收口'}：撤在途委托"
-            current.status = OrderStatus.CANCELLED
-            current.cancelled_at = at
-            current.reason = f"{current.reason} | {reason}" if current.reason else reason
-            await self.repo.save_order(current)
-            event = order_event(current, as_of=at, reason=reason)
-            if event is not None:
-                await self.repo.emit(event)
-            cancelled += 1
+                await cancel_order_locked(
+                    self.repo,
+                    current,
+                    account,
+                    now=at,
+                    row_reason=row_reason,
+                    event_reason=reason,
+                    protection_enabled=False,
+                    save_account_row=False,
+                )
+                cancelled += 1
+                progressed += 1
+            # 一批里一张都没撤成（全部已被并发撤掉/状态变化）就没有下一批可撤了
+            if progressed == 0:
+                break
         return cancelled
 
 

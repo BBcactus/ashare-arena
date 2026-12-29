@@ -28,7 +28,7 @@ export function useContests(status?: ContestStatus) {
     queryFn: () =>
       apiGet<{ items: Contest[]; count: number }>("/contests", {
         status,
-        limit: 50,
+        limit: 200,
       }),
     staleTime: 30_000,
   });
@@ -72,6 +72,7 @@ export function useJoinContest(contestId: number) {
     mutationFn: (agentId: AgentId) =>
       apiPost<ContestEntry>(`/contests/${contestId}/join`, {}, { agentId }),
     onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["contest", "me", contestId] });
       void qc.invalidateQueries({ queryKey: ["contest", "leaderboard", contestId] });
       void qc.invalidateQueries({ queryKey: ["contest", "list"] });
     },

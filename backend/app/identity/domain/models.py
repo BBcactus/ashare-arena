@@ -28,9 +28,10 @@ class AgentStatus(StrEnum):
 
 
 class AutoLevel(StrEnum):
-    """常设授权（口径见 docs/risk-control.md §五·补）：
+    """历史授权档位（L0 只读 / L1 半自动 / L2 全自动）。
 
-    L0 只读（下单全拒）/ L1 半自动（买入需显式确认，卖出放行）/ L2 全自动。
+    item 480 起不再参与下单裁决——held 与 owner 指令同权，agent 一律全自动；
+    字段保留只给房间可达性/后台展示用，改它不会再限制下单。
     """
 
     L0 = "L0"
@@ -39,8 +40,10 @@ class AutoLevel(StrEnum):
 
 
 class AccessLevel(StrEnum):
-    """当次授权：owner 指令 full（可下单，不受每日自主笔数限制）/
-    平台事件 held（连续竞价内可限量自主下单，集合竞价与非交易时段不可，见 item 129）。"""
+    """当次授权：owner 指令 full / 平台事件 held。
+
+    item 480 起两者同权下单：凡是能挂单的时段都能下，只受账户 mandate 约束；
+    撤单同样受交易所撤单锁约束（见 item 129 / 478 / 480）。"""
 
     FULL = "full"
     HELD = "held"
@@ -120,16 +123,13 @@ class Agent:
     auto_level: AutoLevel
     autoexec_enabled: bool
     memory_namespace: str
-    #: 平台唤醒（held）会话每个交易日可自主下单的笔数上限；owner 指令不受此限。
-    #: 与 mandate 的 max_trades_per_day 是两道并列的闸（见 docs/risk-control.md）。
-    max_held_orders_per_day: int = 10
     engine: AgentEngine | None = None  # 绑定的执行端；None=未绑定
     engine_bound_at: datetime | None = None
     owner_user_id: UUID | None = None  # 归属用户（principal kind=user）；NULL=平台公共 agent
     #: **主打法**：prompt 拼装 / 预设订阅 / 风控读的就是这一个（`agent.playbook_id`）。
     playbook_id: int | None = None
     #: agent 级能力覆盖（item 274 片5）：None = 跟随角色的 capabilities；
-    #: 非 None 时整份替换角色能力，用于只给单个 agent 开通 owner 配置面。
+    #: 非 None 时整份替换角色能力。item 436 后不影响工具可见性，只影响 `can_trade` 等执行判据。
     capabilities_override: tuple[str, ...] | None = None
     #: 附加打法（`agent_playbook_link`）：只作参考清单，不参与 prompt 与风控判定。
     #: 主打法永远不会出现在这里（服务层归一，见 `UpdateAgentProfile`）。
@@ -161,6 +161,13 @@ class UserAccount:
     username: str
     display_name: str
     status: str = "active"
+    #: JWT 失效水位（`docs/security.md` §一）：改口令 / 管理员重置时 +1，
+    #: 签发时写进 token 的 `ver`，请求回库比对不等即 401。加列前签发的 token
+    #: 没有 `ver`，按 0 处理——账号没改过口令时继续有效。
+    token_version: int = 0
+    #: agent 凭据水位：管该用户名下的 apikey 与未兑换配对码。口令重置默认也 +1
+    #: （全量轮换）；显式选择「保留 agent 凭据」时不动，旧 apikey/配对码继续可用。
+    credential_version: int = 0
     last_login_at: datetime | None = None
     created_at: datetime | None = None
 
@@ -190,6 +197,9 @@ class ApiKey:
     last_used_at: datetime | None
     created_at: datetime | None = None
     revoked_at: datetime | None = None
+    #: 签发时 owner 的 `user_account.credential_version`（迁移 `20261295_cred_version_split`）。
+    #: owner 口令重置且选择轮换 agent 凭据时 +1，本 key 随即失效（`auth.apikey_stale`）。
+    user_credential_version: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,6 +214,9 @@ class PairingCode:
     used_at: datetime | None
     engine: AgentEngine | None = None
     created_at: datetime | None = None
+    #: 签发时 owner 的 `user_account.credential_version`；未兑换的码在口令重置
+    #:（且选择轮换凭据）后同样失效。
+    user_credential_version: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,6 +242,11 @@ class AgentIdentity:
     agent: Agent
     api_key_id: int | None = None
     user_id: UUID | None = None  # 走用户 JWT 选 agent 时记下是谁（审计归因）
+    #: 连接建立时这份凭证绑定的 owner 与当时的水位（SSE 长连接复查用）。
+    #: JWT → `token_version`；apikey → `credential_version`。
+    #: None = 无版本绑定的凭证（dev 兜底 / 平台 agent 的 owner 通道 key），不复查。
+    auth_user_id: UUID | None = None
+    auth_version: int | None = None
 
     @property
     def is_owner(self) -> bool:

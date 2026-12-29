@@ -21,6 +21,7 @@ CAP_STRATEGY_READ = "strategy.read"
 CAP_STRATEGY_WRITE = "strategy.write"
 #: owner 配置面：给 agent 定规矩的工具（角色 / 打法 / 比赛 / 派活 / 本金池）。
 #: **`*` 不覆盖它**——交易角色的默认能力就是 `*`，若 `*` 连它一起给，这层分层永远不生效。
+#: item 436（工具全放开）后它**不再决定工具可见性**（全量可见），词表值保留兼容存量角色。
 CAP_STRATEGY_CONFIG = "strategy.config"
 
 #: 已知能力全集（不允许自造：新增能力要同时改工具映射与文档）。
@@ -49,8 +50,10 @@ def has_capability(capabilities: Sequence[str], capability: str) -> bool:
 def has_explicit_capability(capabilities: Sequence[str], capability: str) -> bool:
     """owner 显式开的能力：`CAPABILITIES_NOT_IMPLIED_BY_ALL` 里的能力只有字面出现才算。
 
-    用途只有一个：`strategy.config`（owner 配置面）默认不挂给普通 agent，
-    即使它的角色能力是 `*`。其余能力仍走 `has_capability` 的 `*` 通吃语义。
+    历史上只有一个用途：`strategy.config`（owner 配置面）默认不挂给普通 agent，
+    即使它的角色能力是 `*`。item 436（工具全放开）后**没有闸门再读它**（工具全量可见），
+    归一化规则保留，避免「`*` 悄悄吞掉例外」这类漂移在别的判定里复活。
+    其余能力仍走 `has_capability` 的 `*` 通吃语义。
     """
     if capability in CAPABILITIES_NOT_IMPLIED_BY_ALL:
         return capability in capabilities

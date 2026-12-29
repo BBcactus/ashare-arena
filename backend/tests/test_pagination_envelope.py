@@ -15,7 +15,12 @@ item 142 的现场：`/market/dragon-tiger` 的用例返回 `rows`，路由却�
 """
 from __future__ import annotations
 
+from datetime import date
+
 import pytest
+from sqlalchemy import text
+
+from app.shared.infra.db import get_engine
 
 module_loop = pytest.mark.asyncio(loop_scope="session")
 #: 依赖真库行情数据；CI 空库时由 tests/conftest.py 统一 skip。
@@ -129,30 +134,33 @@ async def test_news_envelope_matches_news(api_client) -> None:
 # ---------------------------------------------------------------- item 146 补齐
 
 
+async def _expected_sector_codes(kind: str, trade_date: str) -> set[str]:
+    # 独立从目录和同日快照取全集，不能用接口自己报的 total 作为期待值。
+    async with get_engine().connect() as conn:
+        rows = await conn.execute(text("""
+            SELECT board_code FROM sector_meta WHERE kind=:kind
+            UNION
+            SELECT board_code FROM sector_daily WHERE kind=:kind AND trade_date=:day
+        """), {"kind": kind, "day": date.fromisoformat(str(trade_date))})
+        return set(rows.scalars())
+
+
 @module_loop
 @env_data
-async def test_sector_board_total_covers_all_996_boards(api_client) -> None:
-    """板块榜：行业 496 + 概念 500 = 996（2026-11-23 实测），旧 limit=600 只回 600。
-
-    单 kind 都没到 600，所以「996」是两 kind 合计；这里分别断言两个 kind 的 total，
-    并证明第二页拿得到剩下的板块，而不是被用例切掉。
-    """
-    industry = _fact(await api_client.get("/api/v1/market/sector-board"))
-    concept = _fact(
-        await api_client.get("/api/v1/market/sector-board", params={"kind": "concept"})
-    )
-    assert industry["pagination"]["total"] == 496
-    assert concept["pagination"]["total"] == 500
-    assert industry["pagination"]["total"] + concept["pagination"]["total"] == 996
-
-    third = _fact(
-        await api_client.get(
-            "/api/v1/market/sector-board",
-            params={"kind": "concept", "page": 3, "page_size": 200},
-        )
-    )
-    assert third["items"] and len(third["items"]) == 100
-    _assert_envelope(third, alias="boards", page=3, page_size=200, total=500)
+async def test_sector_board_total_covers_catalog_beyond_old_500_cap(api_client) -> None:
+    """板块数量随目录变化；逐页结果须等于数据库全集，不能把历史 500 截断写死为契约。"""
+    for kind in ("industry", "concept"):
+        first = _fact(await api_client.get("/api/v1/market/sector-board", params={"kind": kind, "page_size": 200}))
+        expected = await _expected_sector_codes(kind, first["trade_date"])
+        assert len(expected) > 200, "需要跨页数据验证截断契约"
+        _assert_envelope(first, alias="boards", page=1, page_size=200, total=len(expected))
+        actual = [row["board_code"] for row in first["items"]]
+        for page in range(2, first["pagination"]["total_pages"] + 1):
+            payload = _fact(await api_client.get("/api/v1/market/sector-board", params={"kind": kind, "page": page, "page_size": 200}))
+            _assert_envelope(payload, alias="boards", page=page, page_size=200, total=len(expected))
+            actual.extend(row["board_code"] for row in payload["items"])
+        assert len(actual) == len(set(actual)) == len(expected)
+        assert set(actual) == expected
 
 
 @module_loop
@@ -166,27 +174,38 @@ async def test_sector_board_clamps_out_of_range_page(api_client) -> None:
     )
     assert fact["pagination"]["page"] == fact["pagination"]["total_pages"]
     assert len(fact["items"]) > 0
-    assert fact["count"] == fact["pagination"]["total"] == 496
+    assert fact["count"] == fact["pagination"]["total"] == len(await _expected_sector_codes("industry", fact["trade_date"]))
 
 
 @module_loop
 @env_data
 async def test_lhb_seats_and_profiles_return_all(api_client) -> None:
-    """活跃席位 184 / 画像 93 都是小表：默认一次取全，不再被 limit=50 切掉。"""
+    """活跃席位 / 画像都是小表：默认一次取全，不再被 limit=50 切掉。
+
+    席位总数随 LHB 快照漂移（item 390 重新导出后是 183，旧断言写死 184），所以总数从
+    响应里取，不写死；断的是「默认页把整表一次给全、信封与翻页自洽」这个契约。
+    """
     seats = _fact(await api_client.get("/api/v1/market/lhb/seats"))
     profiles = _fact(await api_client.get("/api/v1/market/lhb/profiles"))
-    assert seats["pagination"]["total"] == 184
-    assert profiles["pagination"]["total"] == 93
-    _assert_envelope(seats, alias="seats", page=1, page_size=200, total=184)
-    _assert_envelope(profiles, alias="profiles", page=1, page_size=200, total=93)
+    seat_total = seats["pagination"]["total"]
+    profile_total = profiles["pagination"]["total"]
+    # 场景前置：两张表都要超过旧的 limit=50（否则测不出截断），且装得进默认页（一次取全）。
+    assert profile_total > 50, f"画像表只有 {profile_total} 条，测不出旧的 limit=50 截断"
+    assert 100 < seat_total <= 200, (
+        f"席位表 {seat_total} 条：需 >100 才能测第二页，需 ≤200 才能被默认页一次取全"
+    )
+    _assert_envelope(seats, alias="seats", page=1, page_size=200, total=seat_total)
+    _assert_envelope(
+        profiles, alias="profiles", page=1, page_size=200, total=profile_total
+    )
 
     page2 = _fact(
         await api_client.get(
             "/api/v1/market/lhb/seats", params={"page": 2, "page_size": 100}
         )
     )
-    assert len(page2["items"]) == 84
-    _assert_envelope(page2, alias="seats", page=2, page_size=100, total=184)
+    assert len(page2["items"]) == seat_total - 100
+    _assert_envelope(page2, alias="seats", page=2, page_size=100, total=seat_total)
 
 
 @module_loop
@@ -225,38 +244,63 @@ async def test_limit_up_dates_marks_complete_not_truncated(api_client) -> None:
     assert fact["complete"] is True and fact["truncated"] is False
 
 
+async def _auction_sample_date(min_rows: int = 1000) -> tuple[str, int]:
+    """从真库挑一个「集合竞价数据足够满」的交易日，避免把某一天写死。"""
+    async with get_engine().connect() as conn:
+        row = (
+            await conn.execute(
+                text(
+                    """
+                    SELECT trade_date::text AS d, count(*) AS n
+                    FROM auction_daily
+                    GROUP BY trade_date
+                    HAVING count(*) >= :min_rows
+                    ORDER BY trade_date DESC
+                    LIMIT 1
+                    """
+                ),
+                {"min_rows": min_rows},
+            )
+        ).first()
+    assert row is not None, "真库没有足够满的集合竞价日（需要先跑一次竞价采集）"
+    return row.d, int(row.n)
+
+
 @module_loop
 @env_data
 async def test_auction_pages_through_all_quotes(api_client) -> None:
-    """集合竞价：单日 5523 条，旧 limit=50/200 只给头部且没有 total。"""
+    """集合竞价：整日一次给全（旧 limit=50/200 只给头部且没有 total）。"""
+    trade_date, total = await _auction_sample_date()
     first = _fact(
         await api_client.get(
-            "/api/v1/market/auction", params={"trade_date": "2026-11-20"}
+            "/api/v1/market/auction", params={"trade_date": trade_date}
         )
     )
-    assert first["pagination"]["total"] == 5523
+    assert first["pagination"]["total"] == total
     _assert_envelope(
-        first, alias="rows", page=1, page_size=50, total=5523
+        first, alias="rows", page=1, page_size=50, total=total
     )
 
     second = _fact(
         await api_client.get(
             "/api/v1/market/auction",
-            params={"trade_date": "2026-11-20", "page": 2, "page_size": 100},
+            params={"trade_date": trade_date, "page": 2, "page_size": 100},
         )
     )
     assert len(second["items"]) == 100
-    _assert_envelope(second, alias="rows", page=2, page_size=100, total=5523)
+    _assert_envelope(second, alias="rows", page=2, page_size=100, total=total)
 
     # 页码越界收敛到末页（不是「当日没数据」的 gap）
     last = _fact(
         await api_client.get(
             "/api/v1/market/auction",
-            params={"trade_date": "2026-11-20", "page": 999, "page_size": 50},
+            params={"trade_date": trade_date, "page": 999, "page_size": 50},
         )
     )
-    assert last["pagination"]["page"] == last["pagination"]["total_pages"] == 111
-    assert len(last["items"]) == 23
+    expected_pages = max(1, -(-total // 50))
+    expected_tail = total - (expected_pages - 1) * 50
+    assert last["pagination"]["page"] == last["pagination"]["total_pages"] == expected_pages
+    assert len(last["items"]) == expected_tail
 
     # 没有竞价数据的日子是 gap（数据没到），不是「截断成 0 条」
     empty = await api_client.get(

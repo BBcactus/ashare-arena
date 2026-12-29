@@ -194,16 +194,15 @@ class FakeConversationRepo:
             for e in self.events
         )
 
-    async def batch_belongs_to_agent(self, *, agent_id: int, batch_id: str) -> bool:
-        conversation = next(
-            (c for c in self.conversations.values() if c.agent_id == agent_id), None
-        )
-        if conversation is None:
-            return False
-        return any(
-            e.conversation_id == conversation.id and e.batch_id == batch_id
-            for e in self.events
-        )
+    async def batch_scope(self, *, agent_id: int, batch_id: str) -> str:
+        owners = {
+            self.conversations[event.conversation_id].agent_id
+            for event in self.events
+            if event.batch_id == batch_id
+        }
+        if agent_id in owners:
+            return "owned"
+        return "foreign" if owners else "expired"
 
 
 async def claim_batch(repo: FakeConversationRepo, agent_id: int, batch_id: str) -> None:
@@ -282,6 +281,80 @@ async def test_done_materializes_agent_message_once() -> None:
     assert chat.chat[0].content == "在线探测"
     assert chat.chat[0].batch_id == batch
     assert replay["message"]["id"] == first["message"]["id"]
+
+
+async def test_error_materializes_durable_failure_without_fake_reply() -> None:
+    """provider 失败不能只留一条 error 事件：刷新后历史里要有失败记录（item 541）。"""
+    chat = FakeChatRepo()
+    conversations = FakeConversationRepo()
+    publisher = FakeEventPublisher()
+    use_case = AppendTurnEvents(conversations, chat, events=publisher)  # type: ignore[arg-type]
+    batch = "turn-fail-1"
+    events = [
+        (ConversationEventKind.DELTA, {"text": "先看到半截回答"}, "e-1"),
+        (
+            ConversationEventKind.ERROR,
+            {
+                "message": "Insufficient Balance (api_key=sk-secret-123)",
+                "code": "quota",
+                "retryable": False,
+                "prompt_submitted": True,
+                "uncertain": True,
+            },
+            "e-2",
+        ),
+    ]
+
+    first = await use_case.execute(agent_id=1, batch_id=batch, events=events)
+    replay = await use_case.execute(agent_id=1, batch_id=batch, events=events)
+
+    assert len(chat.chat) == 1
+    message = chat.chat[0]
+    assert message.role == ChatRole.AGENT
+    assert message.batch_id == batch
+    assert message.content.startswith("本轮执行失败：")
+    assert "Insufficient Balance" in message.content
+    assert "sk-secret-123" not in message.content
+    failure = message.meta["failure"]
+    assert failure["code"] == "quota"
+    assert failure["prompt_submitted"] is True
+    assert failure["uncertain"] is True
+    assert failure["retryable"] is False
+    assert "sk-secret-123" not in failure["reason"]
+    assert failure["partial_text"] == "先看到半截回答"
+    assert message.meta["done"] is True and message.meta["streaming"] is False
+    # 失败不是成功回复：不产 `agent.reply`
+    assert publisher.published == []
+    assert first["message"]["id"] == replay["message"]["id"]
+    assert replay["count"] == 0
+    assert replay["message"]["failure"]["code"] == "quota"
+
+
+async def test_error_with_empty_message_still_has_readable_failure() -> None:
+    chat = FakeChatRepo()
+    conversations = FakeConversationRepo()
+    use_case = AppendTurnEvents(conversations, chat)  # type: ignore[arg-type]
+    batch = "turn-fail-empty"
+    await use_case.execute(
+        agent_id=1,
+        batch_id=batch,
+        events=[
+            (
+                ConversationEventKind.ERROR,
+                {"message": "   ", "cancelled": True, "prompt_submitted": False},
+                "e-1",
+            ),
+        ],
+    )
+
+    assert len(chat.chat) == 1
+    failure = chat.chat[0].meta["failure"]
+    assert failure["code"] == "error"
+    assert failure["reason"] == "listener 未返回失败原因"
+    assert failure["prompt_submitted"] is False
+    assert failure["uncertain"] is False
+    assert failure["cancelled"] is True
+    assert chat.chat[0].content == "本轮执行失败：listener 未返回失败原因"
 
 
 async def test_done_with_empty_text_does_not_materialize_message() -> None:
@@ -611,17 +684,33 @@ async def test_cancel_rejects_batch_of_another_agent() -> None:
     assert ConversationEventKind.CANCEL not in [e.kind for e in repo.events]
 
 
-async def test_cancel_rejects_unknown_batch() -> None:
-    """归属不明（库里没有任何凭据）同样拒绝：宁可让前端刷新，也不猜着写。"""
+async def test_cancel_expired_batch_is_noop() -> None:
+    """过期 batch（轮次已轮换 / 库里已无凭据）幂等忽略，不再报 batch_mismatch。
+
+    旧 listener 轮换后还会拿着上一轮的 batch 发回执；平台规则唤醒的
+    `turn-run-{run_id}` 在写出第一条事件前库里也没有归属凭据——都是正常时序，
+    不是越权，所以不抛错、不写事件、也不建会话。
+    """
     repo = FakeConversationRepo()
 
-    with pytest.raises(Conflict) as excinfo:
-        await RequestTurnCancel(repo).execute(  # type: ignore[arg-type]
-            agent_id=3, batch_id="turn-unknown"
-        )
+    first = await RequestTurnCancel(repo).execute(agent_id=3, batch_id="turn-expired")  # type: ignore[arg-type]
+    second = await RequestTurnCancel(repo).execute(agent_id=3, batch_id="turn-expired")  # type: ignore[arg-type]
 
-    assert excinfo.value.code == "turn.batch_mismatch"
+    assert first == {"batch_id": "turn-expired", "cancelled": False, "reason": "expired"}
+    assert second == first
     assert repo.events == []
+    assert repo.conversations == {}
+
+
+async def test_get_turn_cancel_expired_batch_is_not_finished() -> None:
+    """过期 batch 的轮询同样幂等；但不能报 finished，否则 listener 会把新轮跳过。"""
+    repo = FakeConversationRepo()
+
+    fact = await GetTurnCancel(repo).execute(agent_id=3, batch_id="turn-expired")  # type: ignore[arg-type]
+
+    assert fact == {"batch_id": "turn-expired", "cancelled": False, "finished": False}
+    assert repo.events == []
+    assert repo.conversations == {}
 
 
 async def test_cancel_after_done_is_noop() -> None:

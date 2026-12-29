@@ -160,3 +160,33 @@ async def test_announcement_status_unknown_contest_is_404(api_client) -> None:
 
     assert response.status_code == 404
     assert response.json()["data"]["code"] == "contest.not_found"
+
+
+async def test_manual_dispatch_retries_dedupe_and_latest_status(api_client) -> None:
+    from uuid import UUID
+
+    from app.competition.application.contests import PushContestAnnouncement
+
+    contest_id = await _seed(started=True)
+    request_id = UUID("44444444-4444-4444-4444-444444444444")
+    try:
+        async with session_scope() as session:
+            result = await PushContestAnnouncement(SqlContestRepository(session)).execute(
+                contest_id=contest_id, request_id=request_id, message="主动推送测试",
+            )
+            assert result["created"] == 2
+        async with session_scope() as session:
+            retry = await PushContestAnnouncement(SqlContestRepository(session)).execute(
+                contest_id=contest_id, request_id=request_id, message="主动推送测试",
+            )
+            assert retry["created"] == 0
+        status = await _status(api_client, contest_id)
+        assert status["data"]["announced_count"] == 2
+        async with session_scope() as session:
+            events = (await session.scalars(select(Event).where(
+                Event.type == "contest.announced", Event.subject_id == str(contest_id),
+            ))).all()
+            assert len(events) == 2
+            assert all(row.payload["message"] == "主动推送测试" for row in events)
+    finally:
+        await _cleanup([contest_id])

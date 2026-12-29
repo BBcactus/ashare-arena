@@ -6,21 +6,24 @@
 """
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+import logging
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from typing import cast
 from uuid import UUID
 
-from sqlalchemy import column, delete, func, select, table, text, update
+from sqlalchemy import column, delete, func, or_, select, table, text, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.identity.domain.models import AgentStatus
 from app.identity.infrastructure.models import Agent as AgentRow
 from app.identity.infrastructure.models import Principal, UserAccount
 from app.shared.audit.records import AuditRecord
-from app.shared.audit.store import count_held_orders
 from app.shared.events.application.publish import PublishEvent
 from app.shared.events.domain.models import NewEvent
 from app.shared.events.infrastructure.directory import SqlAccountAudience
@@ -28,7 +31,7 @@ from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.infra.models import ConfigEntry
 from app.shared.kernel.capabilities import effective_capabilities
-from app.shared.kernel.errors import Forbidden, NotFound
+from app.shared.kernel.errors import Conflict, Forbidden, NotFound
 from app.shared.kernel.time import CN_TZ, MARKET_CLOSE, combine_cn, now_utc, to_utc
 from app.shared.kernel.trading_rules import Side
 from app.trading.domain.account_rules import AccountRules, normalize_allowed_boards
@@ -41,6 +44,10 @@ from app.trading.domain.capital import (
 )
 from app.trading.domain.equity_daily import FLOW_LEDGER_TYPES, EquityDaily
 from app.trading.domain.fill_probability import FillFeatures
+from app.trading.domain.idempotency import (
+    ORDER_IDEMPOTENCY_INDEX,
+    DuplicateOrderIdempotencyError,
+)
 from app.trading.domain.kill_switch import (
     KEY_KILL_SWITCH,
     SCOPE_GLOBAL,
@@ -52,6 +59,8 @@ from app.trading.domain.mandate import MandateLimits
 from app.trading.domain.models import (
     Account,
     AccountBinding,
+    AuctionSettlement,
+    AuctionSnapshot,
     LedgerEntry,
     LedgerType,
     Order,
@@ -63,12 +72,18 @@ from app.trading.domain.models import (
     money,
 )
 from app.trading.domain.ports import ContestTradeGate, RoleTradingGate
+from app.trading.domain.rejections import OrderRejection, RejectionScope
+from app.trading.domain.trade_rule import RuleType, TradeRule
+from app.trading.domain.trigger import OcoRole, OrderTrigger, TriggerKind, TriggerStatus
 from app.trading.infrastructure.models import (
     AccountEquityDaily,
     AgentAccountBinding,
     CapitalAccount,
+    OmsAuctionSettlement,
     OmsLedger,
     OmsOrder,
+    OmsOrderReject,
+    OmsOrderTrigger,
     OmsPosition,
     OmsRoll,
     OmsTrade,
@@ -78,11 +93,40 @@ from app.trading.infrastructure.models import (
     CapitalTransfer as CapitalTransferRow,
 )
 from app.trading.infrastructure.models import (
+    TradeRule as TradeRuleRow,
+)
+from app.trading.infrastructure.models import (
     UserCapital as UserCapitalRow,
 )
 
+logger = logging.getLogger(__name__)
+
 # 咨询锁命名空间，避免和别的模块的 advisory lock 撞 key
 _LOCK_NS = 0x5452  # "TR"
+
+#: 跨域只读投影：09:25 开盘价取 marketdata 的 auction_daily，不 import 对方 ORM。
+_AUCTION_DAILY = table(
+    "auction_daily",
+    column("code"),
+    column("trade_date"),
+    column("auction_price"),
+    column("auction_volume"),
+    column("auction_amount"),
+)
+
+
+def _trade_rule(row: TradeRuleRow) -> TradeRule:
+    """行 → 领域规则。`params` 原样透出（写入口已校验，读路径不改写历史参数）。"""
+    return TradeRule(
+        id=row.id,
+        agent_id=row.agent_id,
+        rule_type=RuleType(row.rule_type),
+        params=dict(row.params or {}),
+        enabled=row.enabled,
+        source=row.source,
+        note=row.note,
+        created_at=row.created_at,
+    )
 
 
 def _breaker(row: RiskBreaker) -> Breaker:
@@ -102,6 +146,7 @@ def _breaker(row: RiskBreaker) -> Breaker:
         cleared_at=row.cleared_at,
         cleared_by=row.cleared_by,
         note=row.note,
+        rule=row.rule,
     )
 
 
@@ -239,6 +284,99 @@ def _order(row: OmsOrder) -> Order:
         queued_at=row.queued_at,
         queue_ref_volume=row.queue_ref_volume,
         queue_ref_seal=row.queue_ref_seal,
+        last_match_skip=row.last_match_skip,
+        last_match_at=row.last_match_at,
+        origin=row.origin or "agent",
+        parent_trigger_id=row.parent_trigger_id,
+        replaces_order_id=row.replaces_order_id,
+        replaced_by_order_id=row.replaced_by_order_id,
+        priority=row.priority if row.priority is not None else 100,
+        auction_pending=bool(row.auction_pending),
+        trial_budget_id=row.trial_budget_id,
+        playbook_key=row.playbook_key,
+        playbook_version=row.playbook_version,
+        strategy_rule_id=row.strategy_rule_id,
+        strategy_version_id=row.strategy_version_id,
+        strategy_signal_id=row.strategy_signal_id,
+    )
+
+
+def _trigger(row: OmsOrderTrigger) -> OrderTrigger:
+    return OrderTrigger(
+        id=row.id,
+        account_id=row.account_id,
+        agent_id=row.agent_id,
+        code=row.code,
+        side=Side(row.side),
+        kind=TriggerKind(row.kind),
+        status=TriggerStatus(row.status),
+        qty=row.qty,
+        reserved_qty=row.reserved_qty,
+        trigger_spec=row.trigger_spec,
+        action_spec=row.action_spec,
+        oco_group=row.oco_group,
+        oco_role=OcoRole(row.oco_role) if row.oco_role else None,
+        parent_order_id=row.parent_order_id,
+        child_order_id=row.child_order_id,
+        child_idempotency_key=row.child_idempotency_key,
+        fire_seq=row.fire_seq,
+        last_observed_price=row.last_observed_price,
+        last_seal_volume=row.last_seal_volume,
+        last_quote_as_of=row.last_quote_as_of,
+        last_quote_code=row.last_quote_code,
+        last_quote_source=row.last_quote_source,
+        last_quote_prev_close=row.last_quote_prev_close,
+        armed_at=row.armed_at,
+        triggered_at=row.triggered_at,
+        firing_since=row.firing_since,
+        valid_until=row.valid_until,
+        expires_reason=row.expires_reason,
+        last_block_reason=row.last_block_reason,
+        last_block_at=row.last_block_at,
+        retry_count=row.retry_count,
+        reason=row.reason or "",
+        trace_id=row.trace_id,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
+def _rejection(row: OmsOrderReject) -> OrderRejection:
+    return OrderRejection(
+        id=row.id,
+        account_id=row.account_id,
+        agent_id=row.agent_id,
+        code=row.code,
+        side=Side(row.side),
+        price=row.price,
+        qty=row.qty,
+        reason_code=row.reason_code,
+        scope=RejectionScope(row.scope),
+        message=row.message,
+        price_band=row.price_band,
+        counters=row.counters or [],
+        facts=row.facts or {},
+        resume=row.resume,
+        session_access=row.session_access,
+        session_id=row.session_id,
+        trace_id=row.trace_id,
+        created_at=row.created_at,
+    )
+
+
+def _auction_settlement(row: OmsAuctionSettlement) -> AuctionSettlement:
+    return AuctionSettlement(
+        id=row.id,
+        trade_date=row.trade_date,
+        code=row.code,
+        auction_price=row.auction_price,
+        status=row.status,
+        source=row.source or "",
+        filled_orders=row.filled_orders,
+        filled_qty=row.filled_qty,
+        gap=row.gap or "",
+        created_at=row.created_at,
+        updated_at=row.updated_at,
     )
 
 
@@ -261,6 +399,8 @@ def _trade(row: OmsTrade) -> Trade:
             total=row.fee,
         ),
         traded_at=row.traded_at,
+        match_type=row.match_type or "continuous",
+        realized_pnl=row.realized_pnl if row.realized_pnl is not None else Decimal("0.00"),
     )
 
 
@@ -324,18 +464,342 @@ _BOOK_SEAL_TABLE = table(
 )
 
 
+def _is_order_idempotency_conflict(exc: IntegrityError) -> bool:
+    """这次 `IntegrityError` 是不是撞了 `uq_oms_order_idempotency_key`。
+
+    只认这个约束：其它唯一/外键冲突照常抛。asyncpg 方言的约束名在
+    `exc.orig` 里要往里走一层（同 `identity.infrastructure.sql_repository` 的
+    `_is_agent_name_conflict` 口径）。
+    """
+    error = exc.orig
+    unique_violation = False
+    for _ in range(3):
+        if error is None:
+            break
+        if getattr(error, "sqlstate", None) == "23505":
+            unique_violation = True
+        if getattr(error, "constraint_name", None) == ORDER_IDEMPOTENCY_INDEX:
+            return unique_violation
+        error = getattr(error, "orig", None)
+    return False
+
+
 class SqlTradingRepository:
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(
+        self,
+        session: AsyncSession,
+        *,
+        trial_guard: object | None = None,
+        strategy_guard: object | None = None,
+    ) -> None:
         self.session = session
+        # 试验预算守卫（item 635）：只在下单/成交同事务里追加约束与自动停用，
+        # 不替换任何既有风控。由 container 装配；测试可留空（不挂用预算）。
+        self.trial_guard = trial_guard
+        # 策略模拟盘执行守卫（item 641 S3）：只对带 strategy_version_id 的单追加
+        # 版本闸门/成交归属/自动停用撤单；不替换既有风控与账务。
+        self.strategy_guard = strategy_guard
+
+    async def notify_trial_settled(
+        self,
+        *,
+        order: Order,
+        account: Account | None = None,
+        trade_ids: Sequence[int] | None = None,
+        now: datetime,
+    ) -> None:
+        """成交结算后同事务通知试验预算（归属分片已写、重算/自动停用/撤在途；不 commit）。"""
+        guard = self.trial_guard
+        if guard is None or order.trial_budget_id is None and not trade_ids:
+            return
+        callback = getattr(guard, "on_trades_settled", None)
+        if callable(callback):
+            await callback(
+                order=order, account=account, trade_ids=trade_ids, now=now
+            )
+            return
+        legacy = getattr(guard, "on_order_settled", None)
+        if legacy is None or order.trial_budget_id is None:
+            return
+        await legacy(
+            account_id=order.account_id,
+            trial_budget_id=order.trial_budget_id,
+            now=now,
+        )
+
+    async def attribute_trial_trade(
+        self, *, order: Order, trade: Trade, now: datetime
+    ) -> Trade:
+        """为单笔成交写试验归属分片（幂等），回写 `oms_trade.realized_pnl` 的试验口径。"""
+        guard = self.trial_guard
+        callback = getattr(guard, "allocate_trade", None)
+        if guard is None or not callable(callback):
+            return trade
+        pnl = await callback(order=order, trade=trade, now=now)
+        if trade.id is not None:
+            await self.session.execute(
+                update(OmsTrade)
+                .where(OmsTrade.id == trade.id)
+                .values(realized_pnl=pnl)
+            )
+            trade.realized_pnl = pnl
+        return trade
+
+    async def allow_trial_fill(
+        self,
+        *,
+        order: Order,
+        account: Account,
+        position: Position | None,
+        now: datetime,
+    ) -> bool:
+        """撮合写入成交前校验试验预算（BUY 且带归属才查；停用/达限/缺数据撤单不成交）。"""
+        guard = self.trial_guard
+        if guard is None or order.trial_budget_id is None:
+            return True
+        if str(getattr(order.side, "value", order.side)).lower() != "buy":
+            return True
+        callback = getattr(guard, "allow_buy_settlement", None)
+        if not callable(callback):
+            return True
+        return bool(
+            await callback(
+                repo=self,
+                order=order,
+                account=account,
+                position=position,
+                now=now,
+            )
+        )
+
+    async def allow_strategy_fill(
+        self,
+        *,
+        order: Order,
+        account: Account,
+        position: Position | None,
+        now: datetime,
+    ) -> bool:
+        """撮合写入成交前校验策略版本闸门（BUY 且带策略归属才查；§6.7）。
+
+        - 版本 active 且账户策略总闸未启用 → True；
+        - 否则由守卫同事务撤剩余量 + `fill_rejected` gap 并返回 False；
+        - 守卫未装配但订单带 `strategy_version_id` → fail-closed 返回 False（不成交）。
+        """
+        if order.strategy_version_id is None:
+            return True
+        if str(getattr(order.side, "value", order.side)).lower() != "buy":
+            return True
+        guard = self.strategy_guard
+        if guard is None:
+            logger.error(
+                "strategy.guard_unavailable: allow_strategy_fill without strategy_guard order_id=%s",
+                order.id,
+            )
+            return False
+        callback = getattr(guard, "allow_buy_settlement", None)
+        if not callable(callback):
+            logger.error(
+                "strategy.guard_unavailable: allow_buy_settlement missing order_id=%s",
+                order.id,
+            )
+            return False
+        return bool(
+            await callback(
+                repo=self,
+                order=order,
+                account=account,
+                position=position,
+                now=now,
+            )
+        )
+
+    async def attribute_strategy_trade(
+        self, *, order: Order, trade: Trade, now: datetime
+    ) -> Trade:
+        """为单笔策略归属成交写 `strategy_fill` 并更新 `strategy_position`（幂等，§6.7）。"""
+        if order.strategy_version_id is None:
+            return trade
+        guard = self.strategy_guard
+        callback = getattr(guard, "allocate_trade", None)
+        if guard is None or not callable(callback):
+            # fail-closed：带策略归属的成交必须能归因，守卫缺失时拒绝整笔结算
+            logger.error(
+                "strategy.guard_unavailable: attribute_strategy_trade without strategy_guard "
+                "order_id=%s trade_id=%s",
+                order.id,
+                trade.id,
+            )
+            raise Conflict(
+                "策略执行守卫未装配，无法归因策略成交",
+                code="strategy.guard_unavailable",
+                detail={"order_id": order.id, "trade_id": trade.id},
+            )
+        await callback(order=order, trade=trade, now=now)
+        return trade
+
+    async def has_open_strategy_order(
+        self,
+        account_id: UUID,
+        strategy_version_id: int,
+        *,
+        code: str,
+        side: str,
+    ) -> bool:
+        """该策略版本在某代码方向上是否已有在途单（runner 判 order_in_flight 用，只读）。"""
+        row = (
+            await self.session.execute(
+                select(OmsOrder.id)
+                .where(
+                    OmsOrder.account_id == account_id,
+                    OmsOrder.strategy_version_id == strategy_version_id,
+                    OmsOrder.code == code,
+                    OmsOrder.side == side.lower(),
+                    OmsOrder.status.in_(["submitted", "partial"]),
+                )
+                .limit(1)
+            )
+        ).first()
+        return row is not None
+
+    async def list_open_strategy_buy_orders(
+        self, account_id: UUID, strategy_version_id: int
+    ) -> list[Order]:
+        """该账户该策略版本剩余未成交买单（含部分成交，按 id 升序并加行锁）。"""
+        rows = (
+            await self.session.execute(
+                select(OmsOrder)
+                .where(
+                    OmsOrder.account_id == account_id,
+                    OmsOrder.strategy_version_id == strategy_version_id,
+                    OmsOrder.side == "buy",
+                    OmsOrder.status.in_(["submitted", "partial"]),
+                )
+                .order_by(OmsOrder.id.asc())
+                .with_for_update()
+            )
+        ).scalars().all()
+        return [_order(row) for row in rows]
+
+    async def list_open_strategy_account_buy_orders(
+        self, account_id: UUID
+    ) -> list[Order]:
+        """该账户下所有策略归属的未成交买单（不区分版本，按 id 升序并加行锁）。"""
+        rows = (
+            await self.session.execute(
+                select(OmsOrder)
+                .where(
+                    OmsOrder.account_id == account_id,
+                    OmsOrder.strategy_version_id.is_not(None),
+                    OmsOrder.side == "buy",
+                    OmsOrder.status.in_(["submitted", "partial"]),
+                )
+                .order_by(OmsOrder.id.asc())
+                .with_for_update()
+            )
+        ).scalars().all()
+        return [_order(row) for row in rows]
+
+    async def list_open_trial_buy_orders(
+        self, account_id: UUID, trial_budget_id: int
+    ) -> list[Order]:
+        """该账户该试验预算下剩余未成交买单（含部分成交，按 id 升序并加行锁）。"""
+        rows = (
+            await self.session.execute(
+                select(OmsOrder)
+                .where(
+                    OmsOrder.account_id == account_id,
+                    OmsOrder.trial_budget_id == trial_budget_id,
+                    OmsOrder.side == "buy",
+                    OmsOrder.status.in_(["submitted", "partial"]),
+                )
+                .order_by(OmsOrder.id.asc())
+                .with_for_update()
+            )
+        ).scalars().all()
+        return [_order(row) for row in rows]
 
     # ------------------------------------------------------------------ 账户
 
-    async def get_account(self, account_id: UUID, *, for_update: bool = False) -> Account | None:
+    async def get_account(
+        self,
+        account_id: UUID,
+        *,
+        for_update: bool = False,
+        refresh: bool = False,
+    ) -> Account | None:
+        """按 id 取账户；`for_update` 只加行锁，`refresh` 才保证读到库里的值。
+
+        **锁不是刷新**：命中 session 身份映射时，`for_update=True` 仍返回会话里
+        读到的那份快照（见下），拿它做「先读后整行写」会按旧值落库（roadmap #20③）。
+        需要「锁内一定读库值」的写路径用 `get_account_for_update`，或显式
+        `refresh=True`（`populate_existing`）。默认 `refresh=False` 保持身份映射
+        语义不变——`refund_archived_account` 等依赖同一事务未提交值的调用方
+        不能被动改变行为。**会话里有未 flush 的 ORM 改动时不要用 `refresh=True`**：
+        `populate_existing` 会用库里的行覆盖内存改动（本仓储 `autoflush=False`，
+        未 flush 的改动不会先落库）。
+        """
         stmt = select(CapitalAccount).where(CapitalAccount.id == account_id)
         if for_update:
+            # 保持身份映射语义（不加 populate_existing）：命中会话对象时返回会话里的
+            # 值，调用方在本事务内先读后改的顺序依赖这一点。需要「锁内一定读库值」
+            # 的路径（下单/撤单/竞价结算/归档退款）用 get_account_for_update。
             stmt = stmt.with_for_update()
+        if refresh:
+            stmt = stmt.execution_options(populate_existing=True)
         row = (await self.session.execute(stmt)).scalar_one_or_none()
         return _account(row) if row else None
+
+    async def get_accounts_bulk(self, account_ids: list[UUID]) -> dict[UUID, Account]:
+        """一次按 id 批量取账户（排行榜快照用，审计 P2-10）：把 N 次 get_account 压成 1 次。
+
+        不存在于结果里的 id 表示账户缺失，调用方按「无账户」处理，与 get_account 返回
+        None 同口径。
+        """
+        ids = list(dict.fromkeys(account_ids))
+        if not ids:
+            return {}
+        stmt = select(CapitalAccount).where(CapitalAccount.id.in_(ids))
+        rows = (await self.session.execute(stmt)).scalars().all()
+        return {row.id: _account(row) for row in rows}
+
+    async def get_account_for_update(
+        self, account_id: UUID, *, refresh: bool = False
+    ) -> Account | None:
+        """锁内重读账户：直接读列值（`SELECT ... FOR UPDATE`），绕过 session 身份映射。
+
+        为什么不能复用 `get_account(..., for_update=True)`：后者命中身份映射时返回的是
+        会话里的旧对象，拿它做资金校验或整行回写会覆盖并发提交的成交/出入金
+        （item 85 P0-2；归档退款同理，PR #292 对抗评审 P2-2）。
+
+        `refresh=False`（默认）只读列、不碰身份映射：同一事务里更早写下的值（如归档
+        刚写的未提交 `archived_at`）对这条 SELECT 可见。`refund_archived_account` 依赖
+        这一点——它随后 `save_account(locked)` 回写该列，读不到就会清空归档时间。
+        `refresh=True` 额外用 `populate_existing` 把会话里的 ORM 实例对齐到锁内行，
+        供「先读、刷新、再用 ORM 读/写」的调用方使用；不要把它做成全局默认——契约外
+        的调用方是否依赖未提交的会话值无法在这里判断。会话里有**未 flush 的 ORM 改动**
+        时不要用 `refresh=True`：`populate_existing` 会用库里的行覆盖未 flush 的内存改动
+        （本仓储 `autoflush=False`）。
+        """
+        if refresh:
+            locked = (
+                await self.session.execute(
+                    select(CapitalAccount)
+                    .where(CapitalAccount.id == account_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
+            return _account(locked) if locked else None
+        row = (
+            await self.session.execute(
+                select(CapitalAccount.__table__)
+                .where(CapitalAccount.id == account_id)
+                .with_for_update()
+            )
+        ).first()
+        # 列读的 Row 与 ORM 实体同列同名，`_account` 只做属性搬运
+        return _account(cast(CapitalAccount, row)) if row else None
 
     async def get_account_by_principal(
         self, principal_id: UUID, *, for_update: bool = False
@@ -464,6 +928,23 @@ class SqlTradingRepository:
         rows = (await self.session.execute(stmt)).scalars().all()
         return [_binding(r) for r in rows]
 
+    async def list_bindings_by_owner(
+        self, owner_user_id: UUID, *, active_only: bool = True
+    ) -> list[AccountBinding]:
+        """该 owner 名下所有 agent 的绑定（跨 agent 只读，S6；走 `ix_..._owner`）。"""
+        stmt = select(AgentAccountBinding).where(
+            AgentAccountBinding.owner_user_id == owner_user_id
+        )
+        if active_only:
+            stmt = stmt.where(AgentAccountBinding.revoked_at.is_(None))
+        stmt = stmt.order_by(
+            AgentAccountBinding.is_default.desc(),
+            AgentAccountBinding.created_at.desc(),
+            AgentAccountBinding.id.desc(),
+        )
+        rows = (await self.session.execute(stmt)).scalars().all()
+        return [_binding(r) for r in rows]
+
     async def list_bindings_by_account(
         self, account_id: UUID, *, active_only: bool = True
     ) -> list[AccountBinding]:
@@ -484,6 +965,14 @@ class SqlTradingRepository:
             stmt = stmt.where(AgentAccountBinding.revoked_at.is_(None))
         row = (await self.session.execute(stmt.limit(1))).scalar_one_or_none()
         return _binding(row) if row else None
+
+    async def agent_owner_user_id(self, agent_id: UUID) -> UUID | None:
+        """agent 的归属用户（S8）：比赛自动绑定要写的 `owner_user_id` 来源。"""
+        return (
+            await self.session.execute(
+                select(AgentRow.owner_user_id).where(AgentRow.id == agent_id)
+            )
+        ).scalar_one_or_none()
 
     async def add_binding(self, binding: AccountBinding) -> AccountBinding:
         row = AgentAccountBinding(
@@ -515,7 +1004,12 @@ class SqlTradingRepository:
             .where(
                 AgentAccountBinding.agent_id == agent_id,
                 AgentAccountBinding.revoked_at.is_(None),
-                AgentAccountBinding.is_default.is_(True),
+                # 裸列与部分唯一索引 `uq_agent_account_binding_default`
+                # （`WHERE is_default AND revoked_at IS NULL`）的谓词逐字一致，
+                # PG 才能证明查询谓词蕴含索引谓词、用上该索引；
+                # `.is_(True)` 渲染成 `IS true`，蕴含证明失败（roadmap #26）。
+                # 列 `NOT NULL DEFAULT false`，两种写法行集等价。
+                AgentAccountBinding.is_default,
             )
             .values(is_default=False, updated_at=func.now())
         )
@@ -553,6 +1047,34 @@ class SqlTradingRepository:
         row.allowed_boards = rules.board_values()
         row.allowed_playbooks = list(rules.allowed_playbooks)
         row.forbidden = list(rules.forbidden)
+
+    async def update_account_archived_at(
+        self, account_id: UUID, archived_at: datetime
+    ) -> None:
+        """归档只写 `archived_at` 一列（PR #292 对抗评审 P2-2）。
+
+        整行 `save_account` 会把调用方读到的现金/冻结按旧值写回，抹掉并发成交的
+        扣款（退款按旧余额算 = 净造钱）。归档只改归档状态，资金列一概不碰。
+        """
+        await self.session.execute(
+            update(CapitalAccount)
+            .where(CapitalAccount.id == account_id)
+            .values(archived_at=archived_at)
+        )
+
+    async def save_day_start_equity(
+        self,
+        account_id: UUID,
+        *,
+        equity: Decimal | None,
+        trade_date: date | None,
+    ) -> None:
+        """只写日初基准两列，不碰现金/冻结（item 85 P0-2：禁止陈旧整行回写）。"""
+        await self.session.execute(
+            update(CapitalAccount)
+            .where(CapitalAccount.id == account_id)
+            .values(day_start_equity=equity, day_start_date=trade_date)
+        )
 
     async def add_account(self, account: Account) -> Account:
         rules = account.rules
@@ -614,9 +1136,44 @@ class SqlTradingRepository:
             OmsPosition.account_id == account_id, OmsPosition.code == code
         )
         if for_update:
+            # 不加 populate_existing（item 85 P2-1 评估）：liquidation._cancel_open_orders
+            # 在同一事务里对同一持仓连续处理多张卖单，依赖身份映射里逐笔累计的
+            # frozen_qty 扣减；刷新会丢掉前一笔未提交的修改。其它调用方会话内首读即锁。
             stmt = stmt.with_for_update()
         row = (await self.session.execute(stmt)).scalar_one_or_none()
         return _position(row) if row else None
+
+    async def get_position_for_update(self, account_id: UUID, code: str) -> Position | None:
+        """锁内重读持仓：直接读列值（`SELECT ... FOR UPDATE`），绕过 session 身份映射。
+
+        为什么不能复用 `get_position(..., for_update=True)`：后者命中身份映射时返回
+        会话里的对象。`expire_open_orders` 每单 commit（同一会话跨事务复用仓储），
+        第二张卖单若命中上一单留下的旧持仓对象，会按旧 `frozen_qty` 解冻并整行回写，
+        把期间并发成交已解冻的冻结重新冻回去（roadmap #20②，真库实测泄漏 100 股）。
+        调用点在锁读前没有未提交的持仓修改，列读不会丢挂起变更。
+
+        `liquidation._cancel_open_orders` 仍在**同一事务**里对同一持仓连续处理多张
+        卖单，依赖身份映射逐笔累计，继续用 `get_position(for_update=True)`。
+        """
+        stmt = (
+            select(OmsPosition.__table__)
+            .where(OmsPosition.account_id == account_id, OmsPosition.code == code)
+            .with_for_update()
+        )
+        row = (await self.session.execute(stmt)).first()
+        if row is None:
+            return None
+        # 列读返回的是 Row 而非 OmsPosition，不能走 `_position()`（类型不同）；
+        # 这里的映射与 `_position` 同一口径。
+        return Position(
+            account_id=row.account_id,
+            code=row.code,
+            qty_total=row.qty_total,
+            qty_available=row.qty_available,
+            frozen_qty=row.frozen_qty,
+            cost_price=row.cost_price,
+            last_price=row.last_price,
+        )
 
     async def list_positions(self, account_id: UUID) -> list[Position]:
         rows = (
@@ -630,6 +1187,67 @@ class SqlTradingRepository:
             )
         ).scalars().all()
         return [_position(row) for row in rows]
+
+    async def list_closed_positions(self, account_id: UUID, day: date) -> list[Position]:
+        """当日清仓的持仓行：`qty_total=0` 且当天存在卖出成交。
+
+        持仓行在清仓后保留（`qty_total=0`、`cost_price=0`），所以「今天清仓」不能靠
+        `updated_at`（`last_price` 盯市也会刷这列），必须回到成交表看当天有没有卖出。
+        时区按北京时间切日，避免 UTC 会话把 15:00 后的回补成交算到第二天。
+        """
+        start = combine_cn(day, time.min)
+        end = start + timedelta(days=1)
+        sold_today = (
+            select(OmsTrade.id)
+            .where(
+                OmsTrade.account_id == OmsPosition.account_id,
+                OmsTrade.code == OmsPosition.code,
+                OmsTrade.side == Side.SELL.value,
+                OmsTrade.traded_at >= start,
+                OmsTrade.traded_at < end,
+            )
+            .exists()
+        )
+        rows = (
+            await self.session.execute(
+                select(OmsPosition)
+                .where(
+                    OmsPosition.account_id == account_id,
+                    OmsPosition.qty_total == 0,
+                    sold_today,
+                )
+                .order_by(OmsPosition.code)
+            )
+        ).scalars().all()
+        return [_position(row) for row in rows]
+
+    async def list_positions_bulk(self, account_ids: list[UUID]) -> dict[UUID, list[Position]]:
+        """一次按 account_id 批量取持仓（排行榜快照用，审计 P2-10）：N 次 list_positions → 1 次。
+
+        与单账户版同口径：只取 `qty_total > 0`、按 code 排序；无持仓的账户返回空列表。
+        """
+        ids = list(dict.fromkeys(account_ids))
+        if not ids:
+            return {}
+        stmt = (
+            select(OmsPosition)
+            .where(OmsPosition.account_id.in_(ids), OmsPosition.qty_total > 0)
+            .order_by(OmsPosition.account_id, OmsPosition.code)
+        )
+        rows = (await self.session.execute(stmt)).scalars().all()
+        out: dict[UUID, list[Position]] = {account_id: [] for account_id in ids}
+        for row in rows:
+            out.setdefault(row.account_id, []).append(_position(row))
+        return out
+
+    async def list_position_trades(self, account_id: UUID, codes: list[str]) -> list[Trade]:
+        if not codes:
+            return []
+        rows = (await self.session.execute(
+            select(OmsTrade).where(OmsTrade.account_id == account_id, OmsTrade.code.in_(codes))
+            .order_by(OmsTrade.traded_at, OmsTrade.id)
+        )).scalars().all()
+        return [_trade(row) for row in rows]
 
     async def save_position(self, position: Position) -> None:
         row = (
@@ -649,6 +1267,26 @@ class SqlTradingRepository:
         row.cost_price = position.cost_price
         row.last_price = position.last_price
 
+    async def update_position_last_price(
+        self, account_id: UUID, code: str, price: Decimal
+    ) -> None:
+        """定向更新盯市价，不动数量/成本（pulse 并发安全的写入口，item 88 P1-4）。"""
+        await self.session.execute(
+            update(OmsPosition)
+            .where(OmsPosition.account_id == account_id, OmsPosition.code == code)
+            .values(last_price=price)
+        )
+
+    async def update_position_available(
+        self, account_id: UUID, code: str, qty_available: int
+    ) -> None:
+        """定向更新可卖数量，不动总量/成本（T+1 解锁并发安全的写入口，item 88 P1-4）。"""
+        await self.session.execute(
+            update(OmsPosition)
+            .where(OmsPosition.account_id == account_id, OmsPosition.code == code)
+            .values(qty_available=qty_available)
+        )
+
     # ------------------------------------------------------------------ 委托
 
     async def add_order(self, order: Order) -> Order:
@@ -666,13 +1304,34 @@ class SqlTradingRepository:
             reason=order.reason,
             idempotency_key=order.idempotency_key,
             submitted_at=order.submitted_at or now_utc(),
+            filled_at=order.filled_at,
             queue_ahead=order.queue_ahead,
             queued_at=order.queued_at,
             queue_ref_volume=order.queue_ref_volume,
             queue_ref_seal=order.queue_ref_seal,
+            origin=order.origin,
+            parent_trigger_id=order.parent_trigger_id,
+            replaces_order_id=order.replaces_order_id,
+            replaced_by_order_id=order.replaced_by_order_id,
+            priority=order.priority,
+            auction_pending=order.auction_pending,
+            trial_budget_id=order.trial_budget_id,
+            playbook_key=order.playbook_key,
+            playbook_version=order.playbook_version,
+            strategy_rule_id=order.strategy_rule_id,
+            strategy_version_id=order.strategy_version_id,
+            strategy_signal_id=order.strategy_signal_id,
         )
         self.session.add(row)
-        await self.session.flush()
+        try:
+            await self.session.flush()
+        except IntegrityError as exc:
+            # 并发同键下单：预检与 INSERT 之间有窗口，唯一索引是最后一道闸。
+            # 先回滚本事务（precheck 之后可能已有未提交写入），调用方回读原单。
+            if not _is_order_idempotency_conflict(exc):
+                raise
+            await self.session.rollback()
+            raise DuplicateOrderIdempotencyError from None
         order.id = row.id
         order.submitted_at = row.submitted_at
         return order
@@ -682,9 +1341,20 @@ class SqlTradingRepository:
         return _order(row) if row else None
 
     async def get_order_for_update(self, order_id: int) -> Order | None:
+        """锁内重读订单：`populate_existing` 保证一定用库里的值（item 85 P2-1）。
+
+        身份映射对 ORM 实例是弱引用，但同会话里任何强引用（路由预读、eager load、
+        关系加载）都会让它存活到锁内重读；不加 `populate_existing` 就会拿锁前的
+        `filled_qty/status` 解冻与改状态——已成交订单可被撤成 cancelled、部分成交
+        会多解冻（蚕食其它委托的冻结）。各调用方在本次锁读前都没有未提交的订单
+        修改（撤单/废单/撮合/竞价/收口都是「锁读后才改」），刷新不会丢挂起变更。
+        """
         row = (
             await self.session.execute(
-                select(OmsOrder).where(OmsOrder.id == order_id).with_for_update()
+                select(OmsOrder)
+                .where(OmsOrder.id == order_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
             )
         ).scalar_one_or_none()
         return _order(row) if row else None
@@ -698,6 +1368,14 @@ class SqlTradingRepository:
         return _order(row) if row else None
 
     async def save_order(self, order: Order) -> None:
+        """整行回写委托的账务与状态列（无乐观锁/版本比对）。
+
+        **调用方契约**：必须已持有该委托的行锁（`get_order_for_update`），并在锁内
+        完成状态迁移后再落库——`auction_pending` 按对象原样回写（终态迁移走
+        `Order.enter_terminal` 时已一并清零），锁外用陈旧对象整行回写会覆盖并发
+        成交/撤单（item 85 的 P0 教训）。本方法不做防御性兜底：业务规则不进
+        infrastructure，静默强改字段会掩盖调用方错误（PR #309 评审 adv P3-5）。
+        """
         row = await self.session.get(OmsOrder, order.id)
         if row is None:
             raise LookupError(f"委托不存在: {order.id}")
@@ -706,6 +1384,9 @@ class SqlTradingRepository:
         row.est_fee = order.est_fee
         row.status = str(order.status)
         row.reason = order.reason
+        # 改单继承幂等键：旧单必须先清空（唯一约束 uq_oms_order_idempotency_key），
+        # 新单再写入同一个 key。save_order 是幂等键唯一的锁内写入口。
+        row.idempotency_key = order.idempotency_key
         row.filled_at = order.filled_at
         row.cancelled_at = order.cancelled_at
         row.expired_at = order.expired_at
@@ -713,18 +1394,83 @@ class SqlTradingRepository:
         row.queued_at = order.queued_at
         row.queue_ref_volume = order.queue_ref_volume
         row.queue_ref_seal = order.queue_ref_seal
+        row.last_match_skip = order.last_match_skip
+        row.last_match_at = order.last_match_at
+        row.auction_pending = order.auction_pending
+        row.replaced_by_order_id = order.replaced_by_order_id
+        # 试验归属只在首次落库时确定；存量旧行（无归属）在首次 save 时补写一次，
+        # 之后归属不可变（改单继承原单归属，绝不会被 save_order 改写）。
+        if row.trial_budget_id is None and order.trial_budget_id is not None:
+            row.trial_budget_id = order.trial_budget_id
+            row.playbook_key = order.playbook_key
+            row.playbook_version = order.playbook_version
+        # 策略归属同理：首次落库确定，之后不可变。
+        if row.strategy_version_id is None and order.strategy_version_id is not None:
+            row.strategy_rule_id = order.strategy_rule_id
+            row.strategy_version_id = order.strategy_version_id
+            row.strategy_signal_id = order.strategy_signal_id
+
+    async def record_match_skip(
+        self,
+        order_id: int,
+        *,
+        reason: str,
+        at: datetime,
+        min_interval_seconds: float,
+    ) -> bool:
+        """有界写入「最近一次撮合跳过原因」（roadmap #17）。
+
+        一条 UPDATE 同时表达三个条件：委托仍在途、原因有变化或距上次写入超过
+        阈值。阈值判断放在 SQL 里而不是先读后写，避免与并发终态转换竞态——
+        已撤/已成交的委托不会被这条 UPDATE 重新写回跳过原因。
+        """
+        result = await self.session.execute(
+            update(OmsOrder)
+            .where(
+                OmsOrder.id == order_id,
+                OmsOrder.status.in_(["submitted", "partial"]),
+                or_(
+                    OmsOrder.last_match_skip.is_(None),
+                    OmsOrder.last_match_skip != reason,
+                    OmsOrder.last_match_at.is_(None),
+                    OmsOrder.last_match_at
+                    <= at - timedelta(seconds=min_interval_seconds),
+                ),
+            )
+            .values(last_match_skip=reason, last_match_at=at)
+            .execution_options(synchronize_session=False)
+        )
+        return int(getattr(result, "rowcount", 0) or 0) > 0
 
     async def list_orders(
         self,
         account_id: UUID,
         *,
         statuses: list[OrderStatus] | None = None,
+        code: str | None = None,
+        side: Side | None = None,
         limit: int = 100,
+        after_id: int | None = None,
+        ascending: bool = False,
     ) -> list[Order]:
+        # 会话是 autoflush=False：先 flush 本事务里挂起的 `save_order` 改动，再查。
+        # 分页撤销（liquidation._cancel_open_orders）依赖「查到的就是本事务的当前
+        # 视图」——不 flush 的话已撤的委托仍会按旧状态被查回来（item 88 P1-2）。
+        await self.session.flush()
         stmt = select(OmsOrder).where(OmsOrder.account_id == account_id)
         if statuses:
             stmt = stmt.where(OmsOrder.status.in_([str(s) for s in statuses]))
-        stmt = stmt.order_by(OmsOrder.id.desc()).limit(limit)
+        if code is not None:
+            stmt = stmt.where(OmsOrder.code == code)
+        if side is not None:
+            stmt = stmt.where(OmsOrder.side == str(side))
+        if after_id is not None:
+            stmt = stmt.where(
+                OmsOrder.id > after_id if ascending else OmsOrder.id < after_id
+            )
+        stmt = stmt.order_by(
+            OmsOrder.id.asc() if ascending else OmsOrder.id.desc()
+        ).limit(limit)
         rows = (await self.session.execute(stmt)).scalars().all()
         return [_order(row) for row in rows]
 
@@ -733,11 +1479,117 @@ class SqlTradingRepository:
             await self.session.execute(
                 select(OmsOrder)
                 .where(OmsOrder.status.in_(["submitted", "partial"]))
-                .order_by(OmsOrder.submitted_at.asc(), OmsOrder.id.asc())
+                # §4.2：保护子单优先（priority 10 < 条件单 50 < 普通 100），同优先级 FIFO。
+                .order_by(
+                    OmsOrder.priority.asc(),
+                    OmsOrder.submitted_at.asc(),
+                    OmsOrder.id.asc(),
+                )
                 .limit(limit)
             )
         ).scalars().all()
         return [_order(row) for row in rows]
+
+    async def list_auction_pending_orders(
+        self, *, since: datetime, before: datetime
+    ) -> list[Order]:
+        rows = (
+            await self.session.execute(
+                select(OmsOrder)
+                .where(
+                    # 裸列写法与部分索引 `ix_oms_order_auction_pending` 的谓词
+                    # （`WHERE auction_pending`）逐字一致，PG 才会走该索引；
+                    # `.is_(True)` 渲染成 `IS true`，谓词蕴含证明失败（item 106 实测）。
+                    # 列 `NOT NULL DEFAULT false`（迁移 20261279），两种写法行集等价。
+                    OmsOrder.auction_pending,
+                    OmsOrder.status.in_(["submitted", "partial"]),
+                    OmsOrder.submitted_at >= since,
+                    OmsOrder.submitted_at < before,
+                )
+                .order_by(OmsOrder.submitted_at.asc(), OmsOrder.id.asc())
+            )
+        ).scalars().all()
+        return [_order(row) for row in rows]
+
+    async def clear_auction_pending(self, *, since: datetime) -> int:
+        result = await self.session.execute(
+            update(OmsOrder)
+            .where(
+                # 同 `list_auction_pending_orders`：裸列才命中部分索引（item 106）。
+                OmsOrder.auction_pending,
+                OmsOrder.status.in_(["submitted", "partial"]),
+                OmsOrder.submitted_at >= since,
+            )
+            .values(auction_pending=False)
+        )
+        # CursorResult 运行时一定有 rowcount；sqlalchemy 的 Result 类型没声明它。
+        return int(getattr(result, "rowcount", 0) or 0)
+
+    async def get_auction_snapshot(
+        self, trade_date: date, code: str
+    ) -> AuctionSnapshot | None:
+        row = (
+            await self.session.execute(
+                select(
+                    _AUCTION_DAILY.c.auction_price,
+                    _AUCTION_DAILY.c.auction_volume,
+                    _AUCTION_DAILY.c.auction_amount,
+                ).where(
+                    _AUCTION_DAILY.c.trade_date == trade_date,
+                    _AUCTION_DAILY.c.code == code,
+                )
+            )
+        ).one_or_none()
+        # 0 / NULL 都是「没有开盘价」，不能当成交价用。
+        if row is None or row.auction_price is None or row.auction_price <= 0:
+            return None
+        return AuctionSnapshot(
+            price=row.auction_price,
+            volume=row.auction_volume,
+            amount=row.auction_amount,
+        )
+
+    async def get_auction_settlement(
+        self, trade_date: date, code: str
+    ) -> AuctionSettlement | None:
+        row = (
+            await self.session.execute(
+                select(OmsAuctionSettlement).where(
+                    OmsAuctionSettlement.trade_date == trade_date,
+                    OmsAuctionSettlement.code == code,
+                )
+            )
+        ).scalar_one_or_none()
+        return _auction_settlement(row) if row else None
+
+    async def upsert_auction_settlement(self, settlement: AuctionSettlement) -> None:
+        stmt = pg_insert(OmsAuctionSettlement).values(
+            trade_date=settlement.trade_date,
+            code=settlement.code,
+            auction_price=settlement.auction_price,
+            status=settlement.status,
+            source=settlement.source,
+            filled_orders=settlement.filled_orders,
+            filled_qty=settlement.filled_qty,
+            gap=settlement.gap,
+        )
+        await self.session.execute(
+            stmt.on_conflict_do_update(
+                index_elements=[
+                    OmsAuctionSettlement.trade_date,
+                    OmsAuctionSettlement.code,
+                ],
+                set_={
+                    "auction_price": stmt.excluded.auction_price,
+                    "status": stmt.excluded.status,
+                    "source": stmt.excluded.source,
+                    "filled_orders": stmt.excluded.filled_orders,
+                    "filled_qty": stmt.excluded.filled_qty,
+                    "gap": stmt.excluded.gap,
+                    "updated_at": func.now(),
+                },
+            )
+        )
 
     async def list_open_order_codes(self) -> list[str]:
         """在途委托代码（`submitted/partial`，去重）。
@@ -754,12 +1606,271 @@ class SqlTradingRepository:
         ).scalars().all()
         return sorted(rows)
 
+    # ------------------------------------------------------------------ 触发单
+    # 执行链 §4.1：本片只做纯读写映射；认领、fire_seq、reserved_qty 重算由 PR-3 的引擎负责。
+
+    async def add_trigger(self, trigger: OrderTrigger) -> OrderTrigger:
+        row = OmsOrderTrigger(
+            account_id=trigger.account_id,
+            agent_id=trigger.agent_id,
+            code=trigger.code,
+            side=str(trigger.side),
+            kind=str(trigger.kind),
+            status=str(trigger.status),
+            qty=trigger.qty,
+            reserved_qty=trigger.reserved_qty,
+            trigger_spec=trigger.trigger_spec,
+            action_spec=trigger.action_spec,
+            oco_group=trigger.oco_group,
+            oco_role=str(trigger.oco_role) if trigger.oco_role else None,
+            parent_order_id=trigger.parent_order_id,
+            child_order_id=trigger.child_order_id,
+            child_idempotency_key=trigger.child_idempotency_key,
+            fire_seq=trigger.fire_seq,
+            last_observed_price=trigger.last_observed_price,
+            last_seal_volume=trigger.last_seal_volume,
+            last_quote_as_of=trigger.last_quote_as_of,
+            last_quote_code=trigger.last_quote_code,
+            last_quote_source=trigger.last_quote_source,
+            last_quote_prev_close=trigger.last_quote_prev_close,
+            armed_at=trigger.armed_at,
+            triggered_at=trigger.triggered_at,
+            firing_since=trigger.firing_since,
+            valid_until=trigger.valid_until,
+            expires_reason=trigger.expires_reason,
+            last_block_reason=trigger.last_block_reason,
+            last_block_at=trigger.last_block_at,
+            retry_count=trigger.retry_count,
+            reason=trigger.reason,
+            trace_id=trigger.trace_id,
+        )
+        self.session.add(row)
+        await self.session.flush()
+        return _trigger(row)
+
+    async def update_trigger_status(
+        self, trigger_id: int, status: TriggerStatus
+    ) -> None:
+        row = await self.session.get(OmsOrderTrigger, trigger_id)
+        if row is None:
+            raise LookupError(f"触发单不存在: {trigger_id}")
+        row.status = str(status)
+
+    async def save_trigger(self, trigger: OrderTrigger) -> None:
+        if trigger.id is None:
+            raise LookupError("save_trigger 需要已落库的触发单（id 为空）")
+        row = await self.session.get(OmsOrderTrigger, trigger.id)
+        if row is None:
+            raise LookupError(f"触发单不存在: {trigger.id}")
+        row.agent_id = trigger.agent_id
+        row.code = trigger.code
+        row.side = str(trigger.side)
+        row.kind = str(trigger.kind)
+        row.status = str(trigger.status)
+        row.qty = trigger.qty
+        row.reserved_qty = trigger.reserved_qty
+        row.trigger_spec = trigger.trigger_spec
+        row.action_spec = trigger.action_spec
+        row.oco_group = trigger.oco_group
+        row.oco_role = str(trigger.oco_role) if trigger.oco_role else None
+        row.parent_order_id = trigger.parent_order_id
+        row.child_order_id = trigger.child_order_id
+        row.child_idempotency_key = trigger.child_idempotency_key
+        row.fire_seq = trigger.fire_seq
+        row.last_observed_price = trigger.last_observed_price
+        row.last_seal_volume = trigger.last_seal_volume
+        row.last_quote_as_of = trigger.last_quote_as_of
+        row.last_quote_code = trigger.last_quote_code
+        row.last_quote_source = trigger.last_quote_source
+        row.last_quote_prev_close = trigger.last_quote_prev_close
+        row.armed_at = trigger.armed_at
+        row.triggered_at = trigger.triggered_at
+        row.firing_since = trigger.firing_since
+        row.valid_until = trigger.valid_until
+        row.expires_reason = trigger.expires_reason
+        row.last_block_reason = trigger.last_block_reason
+        row.last_block_at = trigger.last_block_at
+        row.retry_count = trigger.retry_count
+        row.reason = trigger.reason
+        row.trace_id = trigger.trace_id
+
+    async def get_trigger(self, trigger_id: int) -> OrderTrigger | None:
+        row = await self.session.get(OmsOrderTrigger, trigger_id)
+        return _trigger(row) if row is not None else None
+
+    async def get_trigger_for_update(self, trigger_id: int) -> OrderTrigger | None:
+        row = (
+            await self.session.execute(
+                select(OmsOrderTrigger)
+                .where(OmsOrderTrigger.id == trigger_id)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        return _trigger(row) if row is not None else None
+
+    async def find_trigger_by_child_idempotency_key(
+        self, key: str
+    ) -> OrderTrigger | None:
+        row = (
+            await self.session.execute(
+                select(OmsOrderTrigger).where(
+                    OmsOrderTrigger.child_idempotency_key == key
+                )
+            )
+        ).scalar_one_or_none()
+        return _trigger(row) if row is not None else None
+
+    async def list_triggers_by_status(
+        self,
+        statuses: list[TriggerStatus],
+        *,
+        limit: int = 100,
+    ) -> list[OrderTrigger]:
+        rows = (
+            await self.session.execute(
+                select(OmsOrderTrigger)
+                .where(
+                    OmsOrderTrigger.status.in_([str(status) for status in statuses])
+                )
+                .order_by(OmsOrderTrigger.id.asc())
+                .limit(limit)
+            )
+        ).scalars().all()
+        return [_trigger(row) for row in rows]
+
+    async def list_triggers_by_account(
+        self,
+        account_id: UUID,
+        *,
+        statuses: list[TriggerStatus] | None = None,
+        code: str | None = None,
+        side: Side | None = None,
+        limit: int = 100,
+    ) -> list[OrderTrigger]:
+        stmt = select(OmsOrderTrigger).where(OmsOrderTrigger.account_id == account_id)
+        if statuses:
+            stmt = stmt.where(
+                OmsOrderTrigger.status.in_([str(status) for status in statuses])
+            )
+        if code is not None:
+            stmt = stmt.where(OmsOrderTrigger.code == code)
+        if side is not None:
+            stmt = stmt.where(OmsOrderTrigger.side == str(side))
+        rows = (
+            await self.session.execute(
+                stmt.order_by(OmsOrderTrigger.id.desc()).limit(limit)
+            )
+        ).scalars().all()
+        return [_trigger(row) for row in rows]
+
+    async def list_triggers_by_code(
+        self,
+        code: str,
+        *,
+        statuses: list[TriggerStatus] | None = None,
+        limit: int = 100,
+    ) -> list[OrderTrigger]:
+        stmt = select(OmsOrderTrigger).where(OmsOrderTrigger.code == code)
+        if statuses:
+            stmt = stmt.where(
+                OmsOrderTrigger.status.in_([str(status) for status in statuses])
+            )
+        rows = (
+            await self.session.execute(
+                stmt.order_by(OmsOrderTrigger.id.desc()).limit(limit)
+            )
+        ).scalars().all()
+        return [_trigger(row) for row in rows]
+
+    async def list_triggers_by_oco_group(
+        self, oco_group: UUID
+    ) -> list[OrderTrigger]:
+        rows = (
+            await self.session.execute(
+                select(OmsOrderTrigger)
+                .where(OmsOrderTrigger.oco_group == oco_group)
+                .order_by(OmsOrderTrigger.id.asc())
+            )
+        ).scalars().all()
+        return [_trigger(row) for row in rows]
+
+    async def get_trigger_by_child_order(
+        self, child_order_id: int
+    ) -> OrderTrigger | None:
+        row = (
+            await self.session.execute(
+                select(OmsOrderTrigger).where(
+                    OmsOrderTrigger.child_order_id == child_order_id
+                )
+            )
+        ).scalar_one_or_none()
+        return _trigger(row) if row is not None else None
+
+    async def list_triggers_by_parent_order(
+        self, parent_order_id: int
+    ) -> list[OrderTrigger]:
+        rows = (
+            await self.session.execute(
+                select(OmsOrderTrigger)
+                .where(OmsOrderTrigger.parent_order_id == parent_order_id)
+                .order_by(OmsOrderTrigger.id.asc())
+            )
+        ).scalars().all()
+        return [_trigger(row) for row in rows]
+
+    # ------------------------------------------------------------------ 拒单回执
+
+    async def add_rejection(self, rejection: OrderRejection) -> OrderRejection:
+        row = OmsOrderReject(
+            account_id=rejection.account_id,
+            agent_id=rejection.agent_id,
+            code=rejection.code,
+            side=str(rejection.side),
+            price=rejection.price,
+            qty=rejection.qty,
+            reason_code=rejection.reason_code,
+            scope=str(rejection.scope),
+            message=rejection.message,
+            price_band=rejection.price_band,
+            counters=rejection.counters,
+            facts=rejection.facts,
+            resume=rejection.resume,
+            session_access=rejection.session_access,
+            session_id=rejection.session_id,
+            trace_id=rejection.trace_id,
+        )
+        self.session.add(row)
+        await self.session.flush()
+        return _rejection(row)
+
+    async def list_rejections(
+        self,
+        account_id: UUID,
+        *,
+        since: datetime | None = None,
+        code: str | None = None,
+        limit: int = 20,
+    ) -> list[OrderRejection]:
+        stmt = select(OmsOrderReject).where(OmsOrderReject.account_id == account_id)
+        if since is not None:
+            stmt = stmt.where(OmsOrderReject.created_at >= since)
+        if code is not None:
+            stmt = stmt.where(OmsOrderReject.code == code)
+        rows = (
+            await self.session.execute(
+                stmt.order_by(
+                    OmsOrderReject.created_at.desc(), OmsOrderReject.id.desc()
+                ).limit(limit)
+            )
+        ).scalars().all()
+        return [_rejection(row) for row in rows]
+
     async def load_fill_features(
         self, code: str, *, trade_date: date, now: datetime
     ) -> FillFeatures:
         """贴板概率特征：封单强度 / 封板时长 / 开板次数 / 当日封单分位 / 距收盘。
 
-        - `seal_ratio` 优先取当日最近的 `seal_snapshot`（10:00/11:00/14:30/15:00 四个
+        - `seal_ratio` 优先取当日最近的 `seal_snapshot`（10:00/11:00/13:30/14:30/15:00 五个
           时点），没有今日快照再退到 `zt_pool`（15:05 后才有当日行）；仍没有就是
           `None` → 上游不给概率、按确定性队列走。
         - 封单量分位用自己采的 `quote_book.bid1_vol`（当日贴板快照），捕捉「封单还在
@@ -843,6 +1954,8 @@ class SqlTradingRepository:
             stamp_tax=trade.fee.stamp_tax,
             transfer_fee=trade.fee.transfer_fee,
             traded_at=trade.traded_at or now_utc(),
+            match_type=trade.match_type,
+            realized_pnl=trade.realized_pnl,
         )
         self.session.add(row)
         await self.session.flush()
@@ -963,7 +2076,12 @@ class SqlTradingRepository:
         return roll
 
     async def count_trades(
-        self, account_id: UUID, trade_date: date, *, side: Side | None = None
+        self,
+        account_id: UUID,
+        trade_date: date,
+        *,
+        side: Side | None = None,
+        before: datetime | None = None,
     ) -> int:
         start = to_utc(combine_cn(trade_date, time.min))
         end = to_utc(combine_cn(trade_date + timedelta(days=1), time.min))
@@ -974,7 +2092,53 @@ class SqlTradingRepository:
         )
         if side is not None:
             stmt = stmt.where(OmsTrade.side == str(side))
+        if before is not None:
+            stmt = stmt.where(OmsTrade.traded_at < to_utc(before))
         return int((await self.session.execute(stmt)).scalar() or 0)
+
+    async def count_trades_bulk(
+        self, account_ids: list[UUID], trade_date: date
+    ) -> dict[UUID, int]:
+        """一次按账户分组数当日成交笔数（排行榜快照用，审计 P2-10）：N 次 count_trades → 1 次。
+
+        与 count_trades 同一时间窗（北京自然日），无成交的账户返回 0。
+        """
+        ids = list(dict.fromkeys(account_ids))
+        if not ids:
+            return {}
+        start = to_utc(combine_cn(trade_date, time.min))
+        end = to_utc(combine_cn(trade_date + timedelta(days=1), time.min))
+        stmt = (
+            select(OmsTrade.account_id, func.count(OmsTrade.id))
+            .where(
+                OmsTrade.account_id.in_(ids),
+                OmsTrade.traded_at >= start,
+                OmsTrade.traded_at < end,
+            )
+            .group_by(OmsTrade.account_id)
+        )
+        counts = dict((await self.session.execute(stmt)).all())
+        return {account_id: int(counts.get(account_id, 0)) for account_id in ids}
+
+    async def buy_qty_by_code(
+        self, account_id: UUID, trade_date: date
+    ) -> dict[str, int]:
+        """当日买入成交数量按证券汇总（T+1 解锁：当天买入的部分不能变可卖）。"""
+        start = to_utc(combine_cn(trade_date, time.min))
+        end = to_utc(combine_cn(trade_date + timedelta(days=1), time.min))
+        rows = (
+            await self.session.execute(
+                select(OmsTrade.code, func.coalesce(func.sum(OmsTrade.qty), 0))
+                .where(
+                    OmsTrade.account_id == account_id,
+                    OmsTrade.side == str(Side.BUY),
+                    OmsTrade.traded_at >= start,
+                    OmsTrade.traded_at < end,
+                )
+                .group_by(OmsTrade.code)
+            )
+        ).all()
+        return {str(code): int(qty or 0) for code, qty in rows}
 
     async def sum_turnover(self, account_id: UUID, trade_date: date) -> Decimal:
         """当日成交额合计（item 377：`contest.rival_action` 的大额调仓信号）。
@@ -1005,12 +2169,72 @@ class SqlTradingRepository:
             stmt = stmt.where(OmsOrder.submitted_at < to_utc(until))
         return int((await self.session.execute(stmt)).scalar() or 0)
 
-    async def count_held_orders_since(self, actor_id: str, since: datetime) -> int:
-        # 口径在 shared.audit.store：数 place_order 成功审计里 detail.access=held 的行
-        # （订单表没有 origin/access 列；审计与订单同一事务落库，因此等价于「已入队」）
-        return await count_held_orders(
-            self.session, actor_id=actor_id, since=to_utc(since)
+    # ---- agent 交易规则（片 B）：按 agent 读写，检查路径只读启用中的行 ----
+
+    async def list_rules_by_agent(
+        self, agent_id: UUID, *, enabled_only: bool = True
+    ) -> list[TradeRule]:
+        stmt = select(TradeRuleRow).where(TradeRuleRow.agent_id == agent_id)
+        if enabled_only:
+            stmt = stmt.where(TradeRuleRow.enabled.is_(True))
+        rows = (await self.session.execute(stmt.order_by(TradeRuleRow.id))).scalars().all()
+        return [_trade_rule(row) for row in rows]
+
+    async def get_rule(self, rule_id: int) -> TradeRule | None:
+        row = await self.session.get(TradeRuleRow, rule_id)
+        return _trade_rule(row) if row is not None else None
+
+    async def get_rule_by_agent_type(
+        self, agent_id: UUID, rule_type: RuleType | str
+    ) -> TradeRule | None:
+        stmt = select(TradeRuleRow).where(
+            TradeRuleRow.agent_id == agent_id,
+            TradeRuleRow.rule_type == str(rule_type),
         )
+        row = (await self.session.execute(stmt)).scalars().first()
+        return _trade_rule(row) if row is not None else None
+
+    async def add_rule(self, rule: TradeRule) -> TradeRule:
+        row = TradeRuleRow(
+            agent_id=rule.agent_id,
+            rule_type=rule.rule_type.value,
+            params=dict(rule.params),
+            enabled=rule.enabled,
+            source=rule.source,
+            note=rule.note,
+        )
+        self.session.add(row)
+        await self.session.flush()
+        # created_at 是 server default，读回来给调用方回显（同事务，不需要 commit）
+        await self.session.refresh(row)
+        return _trade_rule(row)
+
+    async def save_rule(self, rule: TradeRule) -> None:
+        if rule.id is None:
+            raise NotFound("规则没有 id，无法保存", code="rule.not_found")
+        row = await self.session.get(TradeRuleRow, rule.id)
+        if row is None:
+            raise NotFound(f"规则 {rule.id} 不存在", code="rule.not_found")
+        row.params = dict(rule.params)
+        row.enabled = rule.enabled
+        row.note = rule.note
+        await self.session.flush()
+
+    async def delete_rule(self, rule_id: int) -> None:
+        await self.session.execute(delete(TradeRuleRow).where(TradeRuleRow.id == rule_id))
+        await self.session.flush()
+
+    async def count_agent_orders_since(
+        self, agent_id: UUID, since: datetime, *, until: datetime | None = None
+    ) -> int:
+        # 日频上限按 agent 跨账户计（同 count_orders_since 的「已入队、不分状态」口径）
+        stmt = select(func.count(OmsOrder.id)).where(
+            OmsOrder.agent_id == agent_id,
+            OmsOrder.submitted_at >= to_utc(since),
+        )
+        if until is not None:
+            stmt = stmt.where(OmsOrder.submitted_at < to_utc(until))
+        return int((await self.session.execute(stmt)).scalar() or 0)
 
     async def agent_autoexec_enabled(self, agent_id: UUID) -> bool | None:
         # 自动执行总开关（item 136）：只读 identity.agent 的一列，不绕过仓储直接摸表
@@ -1019,6 +2243,25 @@ class SqlTradingRepository:
                 select(AgentRow.autoexec_enabled).where(AgentRow.id == agent_id)
             )
         ).scalar_one_or_none()
+
+    async def agent_access_block_reason(self, agent_id: UUID) -> str | None:
+        # 停用/软删闸（撮合与保护 trigger 用）：只读 identity.agent 两列，不 import
+        # 对方应用/仓储。行不存在按 deleted 处理（fail-closed，理由见 port 文档）。
+        row = (
+            await self.session.execute(
+                select(AgentRow.status, AgentRow.deleted_at).where(
+                    AgentRow.id == agent_id
+                )
+            )
+        ).first()
+        if row is None:
+            return "agent.deleted"
+        status, deleted_at = row
+        if deleted_at is not None:
+            return "agent.deleted"
+        if status == AgentStatus.DISABLED.value:
+            return "agent.disabled"
+        return None
 
     async def agent_role_gate(self, agent_id: UUID) -> RoleTradingGate | None:
         # 角色闸门（item 111 / S2）：identity.agent.role 存的是角色名，再按名查 role 表。
@@ -1127,6 +2370,7 @@ class SqlTradingRepository:
             equity=breaker.equity,
             day_start_equity=breaker.day_start_equity,
             note=breaker.note,
+            rule=breaker.rule,
             triggered_at=breaker.triggered_at or now_utc(),
         )
         self.session.add(row)
@@ -1148,11 +2392,17 @@ class SqlTradingRepository:
         return _breaker(row) if row is not None else None
 
     async def list_breakers(
-        self, *, status: BreakerStatus | None = BreakerStatus.ACTIVE, limit: int = 100
+        self,
+        *,
+        status: BreakerStatus | None = BreakerStatus.ACTIVE,
+        limit: int = 100,
+        account_ids: set[UUID] | None = None,
     ) -> list[Breaker]:
         stmt = select(RiskBreaker).order_by(RiskBreaker.id.desc()).limit(limit)
         if status is not None:
             stmt = stmt.where(RiskBreaker.status == str(status))
+        if account_ids is not None:
+            stmt = stmt.where(RiskBreaker.account_id.in_(account_ids))
         rows = (await self.session.execute(stmt)).scalars().all()
         return [_breaker(row) for row in rows]
 
@@ -1298,6 +2548,64 @@ class SqlTradingRepository:
         ).scalar_one_or_none()
         return _capital_transfer(row) if row else None
 
+    async def list_capital_transfers_by_dedupe_prefix(
+        self, principal_id: UUID, prefixes: list[str]
+    ) -> list[CapitalTransferRecord]:
+        """按去重键前缀取本金池流水（报名费净额判定用，item 87 P1-06）。
+
+        匹配 `dedupe_key` 恰等于某个前缀，或以 `前缀:` 开头（代际键
+        `{业务键}:charge:{n}` / `{业务键}:refund:{n}`）；前缀里的 `%` / `_`
+        按字面量处理，不当通配符。按 id 升序返回，调用方据此算净额与下一代键。
+        """
+        if not prefixes:
+            return []
+        matches = []
+        for prefix in prefixes:
+            matches.append(CapitalTransferRow.dedupe_key == prefix)
+            matches.append(
+                CapitalTransferRow.dedupe_key.startswith(prefix + ":", autoescape=True)
+            )
+        rows = (
+            await self.session.execute(
+                select(CapitalTransferRow)
+                .where(
+                    CapitalTransferRow.principal_id == principal_id,
+                    or_(*matches),
+                )
+                .order_by(CapitalTransferRow.id)
+            )
+        ).scalars().all()
+        return [_capital_transfer(row) for row in rows]
+
+    async def sum_entry_fee_totals(self, contest_id: int) -> tuple[Decimal, Decimal]:
+        """某赛事的报名费流水合计 `(fees_charged, fees_refunded)`（PR #312 评审 P2-1）。
+
+        汇总 dedupe_key 以 `contest:{id}:entry:` 开头的 fee / refund 流水（新代际键
+        `...:entry:{agent}:charge|refund:{n}` 与旧式 `...:entry:refund:{agent}` 都覆盖）；
+        归档退回本金池的 refund 走 `capital:*` 键，不计入。结算前用它校验奖金池与实收净额
+        是否一致。
+        """
+        prefix = f"contest:{contest_id}:entry:"
+        rows = (
+            await self.session.execute(
+                select(CapitalTransferRow.kind, CapitalTransferRow.amount).where(
+                    CapitalTransferRow.dedupe_key.startswith(prefix, autoescape=True),
+                    CapitalTransferRow.kind.in_(
+                        (CapitalTransferKind.FEE.value, CapitalTransferKind.REFUND.value)
+                    ),
+                )
+            )
+        ).all()
+        charged = sum(
+            (row.amount for row in rows if row.kind == CapitalTransferKind.FEE.value),
+            Decimal("0.00"),
+        )
+        refunded = sum(
+            (row.amount for row in rows if row.kind == CapitalTransferKind.REFUND.value),
+            Decimal("0.00"),
+        )
+        return charged, refunded
+
     async def list_capital_transfers(
         self, principal_id: UUID, *, limit: int = 50
     ) -> list[CapitalTransferRecord]:
@@ -1343,7 +2651,12 @@ class SqlTradingRepository:
         ).scalar_one_or_none()
 
     async def _owned_principals(self, principal_id: UUID) -> set[UUID]:
-        """用户本金 principal + 其名下 agent 的 principal。"""
+        """用户本金 principal + 其名下 agent 的 principal。
+
+        不过滤 `deleted_at`：软删 agent 的现金账户仍属于用户、仍在 `/my/accounts`
+        可见可操作，也就仍占「最多 5 个个人账户」的名额。若要释放名额，得先
+        归档/删除账户，而不是靠删 agent 绕过配额。
+        """
         principals = {principal_id}
         user_ids = (
             await self.session.execute(
@@ -1374,6 +2687,20 @@ class SqlTradingRepository:
                 )
             )
         ).scalar_one()
+
+    async def sum_unarchived_initial_capital(self, owner_principal: UUID) -> Decimal:
+        principals = await self._owned_principals(owner_principal)
+        total = (
+            await self.session.execute(
+                select(
+                    func.coalesce(func.sum(CapitalAccount.initial_capital), Decimal(0))
+                ).where(
+                    CapitalAccount.principal_id.in_(principals),
+                    CapitalAccount.archived_at.is_(None),
+                )
+            )
+        ).scalar_one()
+        return Decimal(total or 0)
 
     async def list_user_capitals(self, search: str = "") -> list[CapitalPoolRow]:
         stmt = (
@@ -1497,6 +2824,11 @@ class SqlTradingRepository:
 
     async def rollback(self) -> None:
         await self.session.rollback()
+
+    async def flush(self) -> None:
+        # 会话是 autoflush=False：批量改写状态后需要显式 flush，
+        # 否则同事务里的下一次 SELECT 仍读到旧状态（见 cancel_account_protections）。
+        await self.session.flush()
 
 
 @asynccontextmanager

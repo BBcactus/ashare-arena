@@ -27,6 +27,8 @@ from uuid import UUID
 from app.trading.domain.models import LedgerType, money
 
 # 资金进出账户的流水类型：这些才是「出入金」，买卖与手续费不是。
+# `writeoff`（运维清零已归档账户）也算流出——钱不是亏掉的，算进净出入金才能让
+# 日历的「剔除出入金盈亏」归零，否则清零当天会被记成 -100% 交易亏损（item 385）。
 FLOW_LEDGER_TYPES: frozenset[str] = frozenset(
     {
         LedgerType.CAPITAL_IN,
@@ -34,6 +36,7 @@ FLOW_LEDGER_TYPES: frozenset[str] = frozenset(
         LedgerType.CONTEST_ENTRY,
         LedgerType.CONTEST_PRIZE,
         LedgerType.CONTEST_REFUND,
+        LedgerType.WRITEOFF,
     }
 )
 

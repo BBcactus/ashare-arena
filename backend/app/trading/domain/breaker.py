@@ -6,8 +6,8 @@
 - 熔断按「账户 × 交易日 × 种类」置位，**当日有效**：跨日自然失效（新交易日重新记基准）。
 - 解除只能人工（`cleared`），不做自动恢复——事故态要有人签字（§五「需人工解除」）。
 - 拒单码 `risk.breaker.daily_loss`（`platform` 层），事件 `risk.daily_loss_limit`（P0，
-  `docs/event-catalog.md` risk 段，dedupe `dailyloss:{agent}:{day}`）——两者一个是拒单理由、
-  一个是通知事实，不要混用。
+  `docs/event-catalog.md` risk 段，dedupe `dailyloss:{account_id}:{day}`——按账户而不是 agent，
+  否则同一 agent 的第二个账户置位时事件会被吞）——两者一个是拒单理由、一个是通知事实，不要混用。
 """
 from __future__ import annotations
 
@@ -58,6 +58,9 @@ class Breaker:
     cleared_at: datetime | None = None
     cleared_by: str | None = None
     note: str = ""
+    # 细分原因（anomaly 的 order_amount/hourly/daily、protection_failed 的 stop_leg_failed…）；
+    # 现有 unique(account_id, kind, day) 不变，rule 只补充说明，不参与定位。
+    rule: str | None = None
     id: int | None = None
 
     def is_active(self, today: date) -> bool:

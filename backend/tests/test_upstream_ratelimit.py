@@ -275,3 +275,24 @@ def test_build_client_stacks_limiter_under_breaker():
 
     only_limiter = build_client(limiter=HostRateLimiter())
     assert isinstance(only_limiter._transport, RateLimitTransport)
+
+
+async def test_half_open_rate_block_releases_probe_for_next_request():
+    now = [0.0]
+    breaker = SourceCircuitBreaker(failure_threshold=1, cooldown_seconds=60, clock=lambda: now[0])
+    host = "push2.eastmoney.com"
+    breaker.record_failure(host)
+    now[0] = 61
+    attempts = []
+
+    def handler(request):
+        attempts.append(request)
+        if len(attempts) == 1:
+            raise UpstreamRateLimited("限速等待超时")
+        return httpx.Response(200, json={"data": {}})
+
+    async with httpx.AsyncClient(transport=CircuitBreakerTransport(httpx.MockTransport(handler), breaker)) as client:
+        with pytest.raises(UpstreamRateLimited):
+            await client.get(f"https://{host}/api/qt/ulist")
+        assert (await client.get(f"https://{host}/api/qt/ulist")).status_code == 200
+    assert len(attempts) == 2 and not breaker.is_open(host)

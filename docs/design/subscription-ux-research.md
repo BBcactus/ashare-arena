@@ -4,7 +4,7 @@ aliases: [subscription-ux, 订阅管理交互, 事件选择器, event picker]
 status: draft
 updated: 2026-11-28
 tags: [doc/design, domain/frontend, domain/events, domain/agent]
-code_anchor: [backend/app/shared/events/domain/catalog.py, backend/app/shared/events/application/subscription.py, backend/app/shared/events/api/subscription_routes.py, backend/app/agent/api/admin_agent_routes.py, frontend/src/components/agents/agent-subscription-panel.tsx, frontend/src/pages/admin/AdminAgentSubscriptionsTab.tsx, frontend/src/lib/event-catalog.ts]
+code_anchor: [backend/app/shared/events/domain/catalog.py, backend/app/shared/events/application/subscription.py, backend/app/shared/events/api/subscription_routes.py, backend/app/agent/api/admin_agent_routes.py, frontend/src/components/agents/agent-subscription-panel.tsx, frontend/src/admin-v2/pages/agents/tabs/Subscriptions.tsx, frontend/src/lib/event-catalog.ts]
 ---
 
 # 事件订阅管理的交互与展示方式（调研）

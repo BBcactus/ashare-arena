@@ -16,11 +16,16 @@ from __future__ import annotations
 
 from typing import Any
 
+from sqlalchemy import Text, literal, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.strategy.domain.role_profile import KIND_TRADING, default_profile
-from app.strategy.infrastructure.models import PlaybookRow, RoleRow
+from app.strategy.infrastructure.models import (
+    PlaybookRow,
+    PlaybookVersionRow,
+    RoleRow,
+)
 
 #: 9 个预设打法。key 与中文名固定（术语以 glossary 为准），模板其余键可按领域微调。
 PRESET_PLAYBOOKS: list[dict[str, Any]] = [
@@ -794,7 +799,13 @@ PRESET_ROLE_SUBSCRIPTIONS: dict[str, list[str]] = {
         "trading.order_filled",
         "risk.take_profit",
     ],
-    "趋势跟随": ["market.sector_surge", "market.limit_up", "market.limit_down", "risk.take_profit"],
+    "趋势跟随": [
+        "market.sector_surge",
+        "market.box_breakout",
+        "market.limit_up",
+        "market.limit_down",
+        "risk.take_profit",
+    ],
     # ---- 11 个游资
     "章盟主": ["market.limit_up", "market.sector_surge", "market.zt_pool_final", "market.lhb_publish"],
     "陈小群": ["market.limit_up", "market.limit_down", "market.sector_surge", "market.zt_pool_final"],
@@ -835,7 +846,7 @@ PRESET_PLAYBOOK_SUBSCRIPTIONS: dict[str, list[str]] = {
     "shouyin": ["market.limit_down", "market.watch_hit"],
     "shouban": ["market.limit_up", "market.sector_surge"],
     "ma5_pullback": ["market.watch_hit", "risk.take_profit"],
-    "trend_follow": ["market.sector_surge", "risk.take_profit"],
+    "trend_follow": ["market.sector_surge", "market.box_breakout", "risk.take_profit"],
     "low_absorb": ["market.limit_down", "market.watch_hit"],
     "sector_rotate": ["market.sector_surge", "market.news_flash"],
 }
@@ -875,11 +886,43 @@ def _playbook_row(playbook: dict[str, Any]) -> dict[str, Any]:
 
 
 async def seed_presets(session: AsyncSession) -> None:
-    """幂等补齐预设：`ON CONFLICT DO NOTHING`，已存在的行（含 owner 改过的）原样保留。"""
+    """幂等补齐预设：`ON CONFLICT DO NOTHING`，已存在的行（含 owner 改过的）原样保留。
+
+    新补进来的预设打法同步写 v1 `playbook_version` 快照（`ON CONFLICT DO NOTHING`：
+    已有快照不覆盖、不重复写；事务内先插 playbook 再 SELECT 回填，并发启动也由唯一约束兜底）。
+    """
+    preset_keys = [item["key"] for item in PRESET_PLAYBOOKS]
     await session.execute(
         pg_insert(PlaybookRow)
         .values([_playbook_row(p) for p in PRESET_PLAYBOOKS])
         .on_conflict_do_nothing(index_elements=["key"])
+    )
+    await session.execute(
+        pg_insert(PlaybookVersionRow)
+        .from_select(
+            [
+                "playbook_key",
+                "version",
+                "name",
+                "template",
+                "description",
+                "change_reason",
+                "created_by",
+            ],
+            select(
+                PlaybookRow.key,
+                PlaybookRow.version,
+                PlaybookRow.name,
+                PlaybookRow.template,
+                PlaybookRow.description,
+                literal(None, type_=Text()),
+                literal("preset", type_=Text()),
+            ).where(
+                PlaybookRow.key.in_(preset_keys),
+                PlaybookRow.source == "preset",
+            ),
+        )
+        .on_conflict_do_nothing(index_elements=["playbook_key", "version"])
     )
     await session.execute(
         pg_insert(RoleRow)

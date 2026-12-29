@@ -13,6 +13,7 @@ Windows 上 listener 由计划任务常驻，任何一处漏传都会在屏幕�
 """
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 from pathlib import Path
@@ -106,6 +107,43 @@ async def test_kill_tree_forwards_creationflags(monkeypatch) -> None:
 
     assert recorded["argv"][:2] == ("taskkill", "/PID")
     assert recorded["creationflags"] == windowless.CREATE_NO_WINDOW
+
+
+async def test_kill_tree_kills_child_when_cancelled_during_taskkill(monkeypatch) -> None:
+    """等待 taskkill 时被取消（二次取消）：finally 仍要同步 `process.kill()` 直接子进程（R8 P2）。"""
+    killer_started = asyncio.Event()
+
+    class _HangingKiller:
+        returncode: int | None = None
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            killer_started.set()
+            await asyncio.Event().wait()  # 永久挂起：等用例取消 _kill_tree 任务
+            return b"", b""
+
+    async def fake_spawn(*argv, **kwargs):
+        return _HangingKiller()
+
+    class _KillableProc:
+        pid = 4242
+
+        def __init__(self) -> None:
+            self.killed = False
+
+        def kill(self) -> None:
+            self.killed = True
+
+    proc = _KillableProc()
+    monkeypatch.setattr(runner_mod, "no_window_kwargs", lambda: dict(FLAG))
+    monkeypatch.setattr(runner_mod.asyncio, "create_subprocess_exec", fake_spawn)
+    monkeypatch.setattr(runner_mod.os, "name", "nt")
+
+    task = asyncio.create_task(runner_mod._kill_tree(proc))
+    await asyncio.wait_for(killer_started.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert proc.killed is True
 
 
 async def test_acp_spawn_forwards_creationflags(tmp_path: Path, monkeypatch) -> None:

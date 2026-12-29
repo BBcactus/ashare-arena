@@ -38,18 +38,50 @@ class IdentityRepositoryPort(Protocol):
         max_trades_per_day: int,
         auto_level: str,
         memory_namespace: str,
-        max_held_orders_per_day: int = 10,
         playbook_id: int | None = None,
         owner_user_id: UUID | None = None,
     ) -> Agent: ...
 
     async def get_agent(self, agent_id: UUID) -> Agent | None: ...
 
+    async def get_agent_for_update(self, agent_id: UUID) -> Agent | None:
+        """取 agent 并**锁住行**（`SELECT ... FOR UPDATE`），直到本事务提交/回滚。
+
+        删除与「签发凭据」（兑换配对码 / owner 发 apikey）必须持有同一把行锁，才能
+        串行化「删除吊销 → 并发兑换又建一把 key」这类交错：先到的先做完，后到的在
+        锁释放后读到**已提交**的 `deleted_at`，直接拒绝。
+
+        停启用的「读现状 → 写目标状态」也走这把锁：否则管理员停用与 owner 恢复
+        并发时，owner 先读 `paused`、管理员写 `disabled` 提交、owner 再写
+        `active`，终态被覆盖成 active（PR #344 复评 P3）。
+
+        调用方必须按同一顺序取锁（先 agent 行、再 pairing_code 行），否则兑换与删除
+        会互相等出死锁；`ExchangePairingCode` 因此把 agent 读提到 `claim_pairing_code`
+        之前。锁要持有到提交，别在拿到后提前 `commit()` 再写。
+        """
+        ...
+
     async def get_agent_by_principal(self, principal_id: UUID) -> Agent | None: ...
+
+    async def is_agent_name_taken(self, name: str) -> bool:
+        """全库范围（不限 owner）是否有**活着的** agent 用这个名字。
+
+        只算 `deleted_at IS NULL` 的行：软删让出名字，同名可以重建（与部分唯一索引
+        `uq_agent_name_active` 同口径）。这是创建前的预检，不是并发保证——
+        预检与 INSERT 之间仍有窗口，唯一索引才是最后一道闸。
+        """
+        ...
 
     async def list_agents(self) -> list[Agent]: ...
 
-    async def list_agents_by_owner(self, owner_user_id: UUID) -> list[Agent]: ...
+    async def list_agents_by_owner(
+        self, owner_user_id: UUID, *, include_deleted: bool = False
+    ) -> list[Agent]:
+        """按归属用户列 agent，默认排除软删（与 `/my/agents` 列表口径一致）。
+
+        需要看软删行的调用方（历史/日历等只读聚合）显式传 `include_deleted=True`。
+        """
+        ...
 
     async def list_agents_by_owner_page(
         self,
@@ -68,8 +100,14 @@ class IdentityRepositoryPort(Protocol):
         """
         ...
 
-    async def get_agent_by_owner(self, owner_user_id: UUID, agent_id: UUID) -> Agent | None:
-        """按「归属人 + id」取单个 agent；别人的 id 查不到（调用方转 404）。"""
+    async def get_agent_by_owner(
+        self, owner_user_id: UUID, agent_id: UUID, *, include_deleted: bool = False
+    ) -> Agent | None:
+        """按「归属人 + id」取单个 agent；别人的 id 查不到（调用方转 404）。
+
+        默认排除软删（写路径不得“复活”已删 agent）；`/my/agents/{id}` 等
+        「软删后仍可看历史」的只读入口显式传 `include_deleted=True`。
+        """
         ...
 
     async def update_agent_profile(
@@ -82,13 +120,11 @@ class IdentityRepositoryPort(Protocol):
         playbook_id: int | None = None,
         clear_playbook: bool = False,
         autoexec_enabled: bool | None = None,
-        max_held_orders_per_day: int | None = None,
     ) -> Agent | None:
         """改展示信息 / mandate / 打法绑定（`None` = 不动该项）。
 
         `playbook_id=None` 语义是「不动」；要解绑请传 `clear_playbook=True`。
         `autoexec_enabled=None` 也是「不动」（布尔开关没有「清空」语义）。
-        `max_held_orders_per_day=None` 同理（held 会话每日自主笔数上限，1..50）。
 
         写入主打法时，实现方必须顺手删掉同 id 的附加关联（主不能同时是附加）。
         """
@@ -155,6 +191,20 @@ class IdentityRepositoryPort(Protocol):
 
     async def update_user_password(self, user_account_id: UUID, *, password_hash: str) -> None: ...
 
+    async def bump_user_token_version(self, user_account_id: UUID) -> int | None:
+        """让该用户的旧 JWT / SSE 全部失效：`token_version += 1`（数据库原子自增），返回新值。
+
+        必须与密码更新在同一个事务里调用；用户不存在返回 None。
+        """
+        ...
+
+    async def bump_user_credential_version(self, user_account_id: UUID) -> int | None:
+        """轮换该用户名下的 apikey / 未兑换配对码：`credential_version += 1`，返回新值。
+
+        口令重置默认调用（全量轮换）；显式保留 agent 凭据时不调用。
+        """
+        ...
+
     async def update_user_status(self, user_account_id: UUID, *, status: str) -> UserAccount | None:
         """active / disabled；停用后登录与已登录用户都会被拒。"""
         ...
@@ -178,6 +228,7 @@ class IdentityRepositoryPort(Protocol):
         key_hash: str,
         name: str,
         expires_at: datetime | None,
+        user_credential_version: int = 0,
     ) -> ApiKey: ...
 
     async def get_api_key_by_hash(self, key_hash: str) -> ApiKey | None: ...
@@ -200,11 +251,22 @@ class IdentityRepositoryPort(Protocol):
         code_hash: str,
         expires_at: datetime,
         engine: str | None = None,
+        user_credential_version: int = 0,
     ) -> PairingCode: ...
 
     async def get_pairing_by_hash(self, code_hash: str) -> PairingCode | None: ...
 
-    async def mark_pairing_used(self, pairing_id: int, at: datetime) -> None: ...
+    async def claim_pairing_code(self, pairing_id: int, at: datetime) -> bool:
+        """原子占用配对码：只有 `used_at IS NULL` 时才置位，返回是否抢到。
+
+        兑换路径必须靠这一个 SQL 闸（`UPDATE ... WHERE used_at IS NULL RETURNING`）
+        保证「一次性」在并发下也成立；先查后写会 TOCTOU。
+        """
+        ...
+
+    async def invalidate_pairing_codes(self, agent_id: UUID, at: datetime) -> int:
+        """作废该 agent 所有未兑换的配对码（软删/硬删时调用，返回作废条数）。"""
+        ...
 
     # -- session ----------------------------------------------------------
 

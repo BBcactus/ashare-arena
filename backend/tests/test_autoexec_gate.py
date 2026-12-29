@@ -1,11 +1,11 @@
 """自动执行总开关（item 136，`agent.autoexec_enabled`）。
 
-三闸关系：`autoexec_enabled`（总开关）→ `access`（held/full）→ `auto_level`（L0/L1/L2）。
-本文件只钉住第一层：
+闸门关系：`autoexec_enabled`（总开关）→ `access`（held/full）→ 交易时段 → 账户 mandate。
+item 480 起没有 auto_level 档位与每日笔数，本文件只钉住总开关：
 
-- false + held（平台唤醒）→ 拒 `risk.autoexec_disabled`，连 L2/连续竞价都不看；
+- false + held（平台唤醒）→ 拒 `risk.autoexec_disabled`，连连续竞价都不看；
 - false + full（owner 显式指令）→ 放行；
-- true + held + L2 + 连续竞价 → 放行（时段/额度由 item 129 的 session_window 管）；
+- true + held + 连续竞价 → 放行（时段由 session_window 管）；
 - 撤单不经过下单用例，关着也永远放行。
 """
 from __future__ import annotations
@@ -43,7 +43,6 @@ def _cmd(*, agent_id: UUID = AGENT_ID, access: str = "held") -> PlaceOrderComman
         price=Decimal("10.00"),
         qty=100,
         agent_id=agent_id,
-        auto_level="L2",
         session_access=access,
         session_id="run-1" if access == "held" else None,
     )

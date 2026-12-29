@@ -1,6 +1,6 @@
 import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
 import { ErrorState, EmptyState } from "@/components/market/data-state";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router";
 
 import { Skeleton } from "@/components/ui/skeleton";
 import { changeClass, formatAmount, formatAmountShort, formatRatioPct } from "@/lib/format";

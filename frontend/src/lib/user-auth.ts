@@ -7,7 +7,8 @@ import type { AgentId, PrincipalId, UserId } from "@/lib/identity-ids";
  * 不再有全局「当前选中的 agent」兜底；`/my/*` 只认 JWT。
  * 存储部分在 `lib/auth-storage.ts`（给 api.ts 复用，避免循环依赖）。
  */
-import { apiDelete, apiGet, apiPatch, apiPost } from "@/lib/api";
+import { apiDelete, apiGet, apiPatch, apiPost, apiPut } from "@/lib/api";
+import type { AgentMemoryGraph, MemoryStatus } from "@/lib/memory-graph";
 import type { PaginationMeta } from "@/lib/types";
 
 export { currentToken, useAuthStore } from "@/lib/auth-storage";
@@ -61,6 +62,13 @@ export interface AgentSubscriptionPreset {
   suggested: string[];
 }
 
+/** listener 心跳上报的本机 `tools/` 自建工具（只读清单：名字/大小/时间；不含内容、不执行）。 */
+export interface LocalToolInfo {
+  name: string;
+  size: number;
+  updated_at: string | null;
+}
+
 export interface MyAgent {
   agent_id: AgentId;
   principal_id: PrincipalId;
@@ -76,10 +84,6 @@ export interface MyAgent {
   autoexec_enabled: boolean;
   owner_user_id: UserId | null;
   mandate: MyAgentMandate;
-  /** 平台唤醒（held）会话每日自主下单上限；owner 指令不受此限 */
-  max_held_orders_per_day?: number;
-  /** 今日已自主下单笔数（只有详情接口算，列表没有） */
-  held_orders_today?: number;
   /** 绑定的执行端；`null` = 还没配对（记忆仍在，换引擎不影响历史） */
   engine?: AgentEngine | null;
   engine_bound_at?: string | null;
@@ -101,6 +105,13 @@ export interface MyAgent {
   latest_version?: string;
   outdated?: boolean;
   missing_capabilities?: string[];
+  /** item 621：listener 心跳上报的本机只读状态（旧版 listener 不报 → 空列表 / null）。 */
+  memory_conflicts?: string[];
+  local_tools?: LocalToolInfo[];
+  local_state_reported_at?: string | null;
+  /** 近 1 小时检测到多个 listener 同时认领该 agent（只提示，不做互斥）。 */
+  listener_conflict_at?: string | null;
+  listener_conflict_peers?: string[];
   /** 软删水位：有历史的 agent 删除后行还在，列表里显示「已删除」并可看历史。 */
   deleted_at?: string | null;
   /** 只有 `PATCH /my/agents/{id}` 改了角色或打法时才有这个键。 */
@@ -127,12 +138,15 @@ export function loginUser(username: string, password: string) {
 export function registerUser(
   username: string,
   password: string,
-  displayName = ""
+  displayName = "",
+  inviteCode = ""
 ) {
+  const code = inviteCode.trim();
   return apiPost<UserMe>("/auth/register", {
     username,
     password,
     display_name: displayName,
+    ...(code ? { invite_code: code } : {}),
   });
 }
 
@@ -170,17 +184,186 @@ export function fetchAgentDeletePreview(agentId: AgentId) {
 }
 
 /** 详情：基础信息 + 在线状态 + 历史摘要（完整时间线走 `fetchAgentHistory`）。 */
+export interface AgentPermissionModeOption {
+  value: string;
+  label: string;
+  description: string;
+  risk: string;
+}
+
+export interface AgentPermissionModeState {
+  supported: boolean;
+  provider: string;
+  options: AgentPermissionModeOption[];
+  default_mode?: string | null;
+  status?: "supported" | "partial" | "unsupported" | "default" | "configured";
+  reason: string;
+  value: string | null;
+  configured: boolean;
+  source?: "agent" | "default" | "unsupported";
+  enforced_by: string;
+  enforcement?: string;
+}
+
 export type MyAgentDetail = MyAgent & {
   history_summary: AgentHistorySummary;
   /**
-   * 出网总闸（`agent.allow_web`）当前值。**全局配置**，不是 per-agent 能力：
-   * 设置面板只读显示，改它要去管理端配置中心。
+   * 联网开关（`agent.allow_web`，片 D 下放）。**这个 agent 自己的值**，缺配置行=开；
+   * 写入口是 `setAgentWebAccess`（设置抽屉里的开关）。
    */
   allow_web?: boolean;
+  /** 逐 agent ACP 权限档位（provider 原生模式；DSH 明确 supported=false）。 */
+  permission_mode?: AgentPermissionModeState;
 };
 
 export function fetchMyAgent(agentId: AgentId) {
   return apiGet<MyAgentDetail>(`/my/agents/${agentId}`);
+}
+
+/** 平台能力升级记录（skill / listener 的真实版本变化，仅不含首次基线）。 */
+export interface AgentCapabilityUpgrade {
+  component: "skill" | "listener";
+  component_label: string;
+  from_version: string | null;
+  to_version: string;
+  observed_at: string;
+  delivered_at: string | null;
+  source: string | null;
+  description: string;
+}
+
+export interface AgentCapabilityUpgradeFact {
+  agent_id: AgentId;
+  items: AgentCapabilityUpgrade[];
+  count: number;
+}
+
+export function fetchMyAgentCapabilityUpgrades(agentId: AgentId) {
+  return apiGet<AgentCapabilityUpgradeFact>(
+    `/my/agents/${agentId}/capability-upgrades`
+  );
+}
+
+/** 逐 agent 开/关联网；服务端下一轮唤醒即生效（listener 每轮拉 `/agent/me`）。 */
+export function setAgentWebAccess(agentId: AgentId, allowWeb: boolean) {
+  return apiPut<unknown>(`/my/agents/${agentId}/web-access`, {
+    allow_web: allowWeb,
+  });
+}
+
+/** 逐 agent ACP 权限档位（provider 原生 mode id；缺省=默认 full）；provider 不支持时后端 422。 */
+export function setAgentPermissionMode(
+  agentId: AgentId,
+  mode: string | null,
+) {
+  return apiPut<unknown>(`/my/agents/${agentId}/permission-mode`, { mode });
+}
+
+// -- 渠道绑定（`/my/agents/{id}/channels`，S4） ----------------------------
+//
+// owner 只能改已有绑定，**没有建绑定接口**：原始 external_id 只由管理员代配，
+// owner 的入口是配对码（S5）。外部 id 一律只回掩码（`ou_1…cdef`）。
+// 前缀与其余 owner 接口一致都是 `my`（`/api/v1/my/agents/...`）。
+
+export type MyAgentChannelReplyMode = "mirror" | "mention_only" | "off";
+
+export interface MyAgentChannelBinding {
+  id: number;
+  provider: string;
+  target_type: string;
+  external_type: string;
+  external_id_masked: string;
+  external_name: string | null;
+  target_kind: string;
+  target_id: string;
+  direction: string;
+  reply_mode: string;
+  notify: boolean;
+  enabled: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface MyAgentChannelProvider {
+  provider: string;
+  label: string;
+  state: string;
+  configured: boolean;
+  enabled: boolean;
+  source: string;
+  missing: string[];
+  capabilities: string[];
+}
+
+export interface MyAgentChannelIdentity {
+  provider: string;
+  external_user_id_masked: string;
+  display_name: string | null;
+  trusted: boolean;
+}
+
+export interface MyAgentChannels {
+  agent_id: string;
+  bindings: MyAgentChannelBinding[];
+  identities: MyAgentChannelIdentity[];
+  providers: MyAgentChannelProvider[];
+  reply_modes: MyAgentChannelReplyMode[];
+  target_types: string[];
+  as_of: string | null;
+}
+
+export interface MyAgentChannelBindingPatch {
+  reply_mode?: MyAgentChannelReplyMode;
+  notify?: boolean;
+  enabled?: boolean;
+}
+
+export function fetchMyAgentChannels(agentId: AgentId) {
+  return apiGet<MyAgentChannels>(`/my/agents/${agentId}/channels`);
+}
+
+export function updateMyAgentChannelBinding(
+  agentId: AgentId,
+  bindingId: number,
+  patch: MyAgentChannelBindingPatch
+) {
+  return apiPatch<{ binding: MyAgentChannelBinding }>(
+    `/my/agents/${agentId}/channels/bindings/${bindingId}`,
+    patch
+  );
+}
+
+export function deleteMyAgentChannelBinding(agentId: AgentId, bindingId: number) {
+  return apiDelete<{ binding: MyAgentChannelBinding }>(
+    `/my/agents/${agentId}/channels/bindings/${bindingId}`
+  );
+}
+
+/** 配对码（S5）：短期 bearer secret，只在创建响应里回一次，列表永不回。 */
+export type MyAgentChannelExternalType = "user" | "chat";
+
+export interface MyAgentChannelLinkCode {
+  code: string;
+  provider: string;
+  external_type: MyAgentChannelExternalType;
+  expires_at: string | null;
+  deep_link: string | null;
+}
+
+export function createMyAgentChannelLinkCode(
+  agentId: AgentId,
+  input: { provider: string; external_type: MyAgentChannelExternalType }
+) {
+  return apiPost<{ link_code: MyAgentChannelLinkCode }>(
+    `/my/agents/${agentId}/channels/link-codes`,
+    input
+  );
+}
+
+export function deleteMyAgentChannelLinkCode(agentId: AgentId, code: string) {
+  return apiDelete<{ revoked: boolean }>(
+    `/my/agents/${agentId}/channels/link-codes/${encodeURIComponent(code)}`
+  );
 }
 
 // -- 历史数据（`/my/agents/{id}/history`） ----------------------------------
@@ -273,10 +456,28 @@ export interface AgentActionItem extends AgentHistoryItem {
   output_count: number;
 }
 
+/**
+ * 一条「被跳过、没叫醒」的事件（`subscription_skip`）。
+ *
+ * 只覆盖发布/重放时落了表的七种原因；「未订阅 / 定向排除 / 超出级别上限 /
+ * 赛内收敛」当时不落表，这里不会出现，别把缺行读成没被拦。
+ */
+export interface AgentActionSkip {
+  event_id: number;
+  type: string;
+  title: string;
+  severity: number;
+  subject: { type: string; id: string };
+  as_of: string;
+  reason: string;
+}
+
 export interface AgentActionFact {
   items: AgentActionItem[];
   count: number;
   pagination: PaginationMeta;
+  /** 只在第一页给：最近 20 条被跳过的事件，翻页不重复带，所以是可选的。 */
+  skips?: AgentActionSkip[];
 }
 
 export function fetchAgentActions(agentId: AgentId, page = 1, pageSize = 20) {
@@ -397,8 +598,148 @@ export interface AgentMemoryFiles {
   total_size: number;
 }
 
+export interface AgentMemoryFileDetail extends AgentMemoryFile {
+  content: string;
+  source: "server";
+}
+
 export function fetchAgentMemoryFiles(agentId: AgentId) {
   return apiGet<AgentMemoryFiles>(`/my/agents/${agentId}/memory/files`);
+}
+
+export function fetchAgentMemoryFile(agentId: AgentId, path: string) {
+  return apiGet<AgentMemoryFileDetail>(`/my/agents/${agentId}/memory/file`, { path });
+}
+
+export interface SessionSearchContext {
+  message_id: number;
+  role: "user" | "agent";
+  created_at: string;
+  snippet: string;
+  recalled: boolean;
+  redacted?: boolean;
+}
+
+export interface SessionSearchHit {
+  message_id: number;
+  role: "user" | "agent";
+  created_at: string;
+  snippet: string;
+  line: string;
+  conversation_id: string | null;
+  room_id: number | null;
+  recalled: boolean;
+  redacted?: boolean;
+  context_count: number;
+  context?: SessionSearchContext[];
+}
+
+export interface SessionSearchResult {
+  query: string;
+  scope: "private" | "room";
+  line: string;
+  room_id: number | null;
+  count: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+  items: SessionSearchHit[];
+  note: string;
+}
+
+/** 在「自己本来可见」的对话里按原话检索（片段，不返回全文）。 */
+export function fetchAgentSessionSearch(
+  agentId: AgentId,
+  params: {
+    q: string;
+    scope?: "private" | "room";
+    room_id?: number | null;
+    role?: "user" | "agent" | null;
+    limit?: number;
+    offset?: number;
+    context?: number;
+  }
+) {
+  return apiGet<SessionSearchResult>(`/my/agents/${agentId}/session/search`, {
+    q: params.q,
+    scope: params.scope ?? "private",
+    room_id: params.room_id ?? undefined,
+    role: params.role ?? undefined,
+    limit: params.limit ?? 20,
+    offset: params.offset ?? 0,
+    context: params.context ?? 1,
+  });
+}
+
+/** 群房间原话检索：owner 只能查自己的房间（服务端 404 不泄露存在性）。 */
+export function searchRoomMessages(
+  roomId: number,
+  params: { q: string; role?: "user" | "agent" | null; limit?: number; offset?: number; context?: number }
+) {
+  return apiGet<SessionSearchResult>(`/rooms/${roomId}/session/search`, {
+    q: params.q,
+    role: params.role ?? undefined,
+    limit: params.limit ?? 20,
+    offset: params.offset ?? 0,
+    context: params.context ?? 1,
+  });
+}
+
+export interface AgentSessionDigestState {
+  agent_id: string;
+  line: string;
+  room_id: number | null;
+  visibility: "private" | "room";
+  state: string;
+  last_seq: number;
+  pending_to_seq: number | null;
+  attempts: number;
+  next_attempt_at: string | null;
+  last_error: string | null;
+  last_digest_path: string | null;
+  last_digest_at: string | null;
+  skipped_count: number;
+  failure_count: number;
+  superseded_count: number;
+}
+
+export interface AgentSessionDigestItem {
+  path: string;
+  line: string;
+  room_id: number | null;
+  visibility: "private" | "room";
+  start_seq: number;
+  end_seq: number;
+  status: "active" | "superseded" | "outdated";
+  generator: string;
+  created_at: string;
+}
+
+export interface AgentSessionDigests {
+  lines: AgentSessionDigestState[];
+  items: AgentSessionDigestItem[];
+  count: number;
+}
+
+export function fetchAgentSessionDigests(agentId: AgentId, line?: string | null) {
+  return apiGet<AgentSessionDigests>(`/my/agents/${agentId}/memory/digests`, {
+    line: line ?? undefined,
+    limit: 20,
+  });
+}
+
+/** 一份会话摘要的正文 + 来源区间（`digest` 为空表示这不是摘要文件）。 */
+export function fetchAgentSessionDigest(agentId: AgentId, path: string) {
+  return apiGet<
+    AgentMemoryFileDetail & {
+      digest: (Omit<AgentSessionDigestItem, "path"> & { path: string }) | null;
+    }
+  >(`/my/agents/${agentId}/memory/digest`, { path });
+}
+
+/** 记忆图谱（只读聚合）：节点 + 互引边 + 标签墙，`status` 由服务端过滤。 */
+export function fetchAgentMemoryGraph(agentId: AgentId, status?: MemoryStatus) {
+  return apiGet<AgentMemoryGraph>(`/my/agents/${agentId}/memory/graph`, { status });
 }
 
 /**
@@ -546,8 +887,6 @@ export interface UpdateMyAgentInput {
   max_trades_per_day?: number;
   /** 自动执行总开关；省略 = 不改 */
   autoexec_enabled?: boolean;
-  /** held 会话每日自主下单上限（1..50 笔，撤单不计）；省略 = 不改 */
-  max_held_orders_per_day?: number;
 }
 
 /** 局部改：只传要改的字段，mandate 未传项沿用原值。 */

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# arena-git 提交前门禁：路径卫生 + 密钥扫描 + changelog 单调性。
+# arena-git 提交前门禁：路径卫生 + 密钥扫描 + changelog 单调性 + listener 版本 bump。
 #
 # 为什么不能只靠 code review：多 worktree 并行开发时，`.env` / `node_modules` /
 # 假密钥进暂存区太容易了；changelog 被旧分支整体覆盖也是真实事故（见
@@ -102,6 +102,22 @@ if printf '%s\n' "$FILES" | grep -qx "docs/changelog.md"; then
   fi
 else
   echo "✓ changelog 未改动，跳过单调检查"
+fi
+
+# ---------- 4. listener 版本 bump ----------
+# listener 包会下发到用户机器，改了代码不 bump __version__，已安装的 agent 会一直跑旧包。
+# 只看暂存区（--staged）：工作区 bump 了但没 git add，提交里仍然没有新版本号。
+if printf '%s\n' "$FILES" | grep -Eq '^backend/app/agent/listener/.*\.py$'; then
+  if git rev-parse --verify --quiet origin/develop >/dev/null && [ -n "${PY:-}" ]; then
+    STAGED_FLAG="--staged"
+    [ "$MODE" = "all" ] && STAGED_FLAG=""
+    echo "▶ (cd backend && python -m scripts.check_listener_version_bump $STAGED_FLAG)"
+    ( cd "$ROOT/backend" && "$PY" -m scripts.check_listener_version_bump $STAGED_FLAG ) || status=1
+  else
+    echo "! 跳过 listener 版本检查（缺 origin/develop 或 python）"
+  fi
+else
+  echo "✓ listener 包未改动，跳过版本检查"
 fi
 
 echo

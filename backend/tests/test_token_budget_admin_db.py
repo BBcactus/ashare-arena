@@ -297,3 +297,59 @@ async def test_overview_lists_agent_with_day_usage_and_limit(fixture: Fixture) -
     # 用量高的排前面：同页里不能出现「有消耗却排在 0 消耗后面」
     totals = [item["total_tokens"] for item in fact["items"]]
     assert totals == sorted(totals, reverse=True)
+
+
+async def test_run_batch_outcomes_marks_terminal_members_unconfirmed(
+    fixture: Fixture,
+) -> None:
+    """已终止唤醒的未确认批成员不能永远显示「待确认」（pending）。"""
+    tag = uuid.uuid4().hex
+    async with session_scope() as session:
+        event_id = int((await session.execute(
+            text(
+                "INSERT INTO event (type, severity, subject_type, subject_id, payload, "
+                "dedupe_key, origin, trace_id, as_of, created_at) "
+                "VALUES ('market.news_flash', 2, 'agent', :subject, '{}'::jsonb, "
+                ":dedupe, 'agent:1', :trace, now(), now()) RETURNING id"
+            ),
+            {
+                "subject": str(fixture.agent_id),
+                "dedupe": f"batch-{tag}",
+                "trace": f"trace-{tag}",
+            },
+        )).scalar_one())
+        wake_id = int((await session.execute(
+            text(
+                "INSERT INTO wake_queue "
+                "(agent_id, event_id, priority, status, item_receipts, created_at) "
+                "VALUES (:aid, :eid, 2, 'queued', true, now()) RETURNING id"
+            ),
+            {"aid": fixture.agent_id, "eid": event_id},
+        )).scalar_one())
+        await session.execute(
+            text(
+                "INSERT INTO news_batch_event (agent_id, event_id, wake_id, outcome) "
+                "VALUES (:aid, :eid, :wid, NULL)"
+            ),
+            {"aid": fixture.agent_id, "eid": event_id, "wid": wake_id},
+        )
+        await session.execute(
+            text("UPDATE run_record SET session_id = :sid WHERE id = :rid"),
+            {"sid": f"wake:{wake_id}", "rid": fixture.unmeasured_run},
+        )
+        await session.commit()
+
+    fact = _fact(await admin_agent_runs(None, fixture.agent_id, page=1, page_size=20))  # type: ignore[arg-type]
+    run = next(item for item in fact["items"] if item["id"] == fixture.unmeasured_run)
+    assert run["batch_outcomes"] == {"pending": 1}
+
+    async with session_scope() as session:
+        await session.execute(
+            text("UPDATE wake_queue SET status = 'dead' WHERE id = :wid"),
+            {"wid": wake_id},
+        )
+        await session.commit()
+
+    fact = _fact(await admin_agent_runs(None, fixture.agent_id, page=1, page_size=20))  # type: ignore[arg-type]
+    run = next(item for item in fact["items"] if item["id"] == fixture.unmeasured_run)
+    assert run["batch_outcomes"] == {"unconfirmed": 1}

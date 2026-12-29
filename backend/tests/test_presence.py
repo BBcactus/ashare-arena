@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -12,6 +13,8 @@ from app.identity.application.presence import (
     heartbeat,
     is_online,
     listener_capability_gap,
+    local_state_summary,
+    normalize_local_state,
     note_claim_listener,
     presence_map,
 )
@@ -25,6 +28,7 @@ class FakeRepo:
         self.version: str = ""
         self.capabilities: list[str] | None = None
         self.skill_version: str = ""
+        self.local_state: dict | None = None
 
     async def touch_channel(
         self,
@@ -36,11 +40,14 @@ class FakeRepo:
         version="",
         capabilities=None,
         skill_version="",
+        local_state=None,
     ):
         self.seen[agent_id] = now
         self.version = version
         self.capabilities = capabilities
         self.skill_version = skill_version
+        if local_state is not None:
+            self.local_state = local_state
 
     async def list_channels(self, agent_ids, *, kind):
         # 真实仓储返回通道行（有 last_seen_at / listener_version / capabilities 属性）
@@ -50,6 +57,7 @@ class FakeRepo:
                 listener_version=self.version,
                 capabilities=self.capabilities,
                 skill_version=self.skill_version or None,
+                local_state=self.local_state,
             )
             for a in agent_ids
             if a in self.seen
@@ -195,3 +203,99 @@ def test_note_claim_listener_forgets_stale_processes() -> None:
         assert note_claim_listener(3, "pid200", now=1000.0 + 301.0) == []
     finally:
         _claimers.clear()
+
+
+# --------------------------------------------------------------------------- item 621：本机只读状态 / 多 listener 可见性
+
+
+def test_normalize_local_state_drops_junk_and_caps() -> None:
+    state = normalize_local_state(
+        {
+            "memory_conflicts": [" MEMORY.md ", "", 3, "MEMORY.md"],
+            "local_tools": [
+                {"name": "a.py", "size": "x"},
+                {"name": ""},
+                "bad",
+                {"name": "b.py", "size": 12.9, "updated_at": " 2026-12-24 "},
+            ],
+            "unknown": "ignored",
+        }
+    )
+    assert state is not None
+    assert state["memory_conflicts"] == ["MEMORY.md"]
+    assert state["local_tools"] == [
+        {"name": "a.py", "size": 0, "updated_at": None},
+        {"name": "b.py", "size": 12, "updated_at": "2026-12-24"},
+    ]
+    assert isinstance(state["reported_at"], str)
+    assert normalize_local_state("bad") is None
+    assert local_state_summary(state)["memory_conflicts"] == ["MEMORY.md"]
+
+
+async def test_heartbeat_persists_local_state_and_keeps_it_when_omitted() -> None:
+    repo = FakeRepo()
+    await heartbeat(
+        repo,
+        agent_id=3,
+        local_state={
+            "memory_conflicts": ["MEMORY.md"],
+            "local_tools": [{"name": "tools/pull.py", "size": 128, "updated_at": "2026-12-24"}],
+        },
+    )
+    mapping = await presence_map(repo, [3])
+    assert mapping[3]["memory_conflicts"] == ["MEMORY.md"]
+    assert mapping[3]["local_tools"] == [
+        {"name": "tools/pull.py", "size": 128, "updated_at": "2026-12-24"}
+    ]
+    assert mapping[3]["local_state_reported_at"] is not None
+
+    # 老 listener 不带 local_state（或字段畸形）→ 保留上一次已知状态，不清空
+    await heartbeat(repo, agent_id=3)
+    assert repo.local_state is not None
+    assert repo.local_state["memory_conflicts"] == ["MEMORY.md"]
+    await heartbeat(repo, agent_id=3, local_state="garbage")
+    assert repo.local_state["memory_conflicts"] == ["MEMORY.md"]
+
+    # 新 listener 明确报空（冲突已合并/删掉 .server.md）→ 清空
+    await heartbeat(repo, agent_id=3, local_state={"memory_conflicts": [], "local_tools": []})
+    mapping = await presence_map(repo, [3])
+    assert mapping[3]["memory_conflicts"] == []
+    assert mapping[3]["local_tools"] == []
+
+
+async def test_presence_map_exposes_recent_listener_conflict() -> None:
+    repo = FakeRepo()
+    await heartbeat(repo, agent_id=3)
+    conflict_at = now_utc() - timedelta(minutes=5)
+    seen_since: list[object] = []
+
+    async def latest_conflicts(agent_ids, *, since):
+        seen_since.append(since)
+        return {3: {"at": conflict_at, "listener": "pid1", "peers": ["pid2"]}}
+
+    repo.latest_listener_conflicts = latest_conflicts  # type: ignore[attr-defined]
+    mapping = await presence_map(repo, [3, 4])
+    assert seen_since and seen_since[0] is not None
+    assert mapping[3]["listener_conflict_peers"] == ["pid2"]
+    assert mapping[3]["listener_conflict_at"] is not None
+    assert mapping[4]["listener_conflict_at"] is None
+    assert mapping[4]["listener_conflict_peers"] == []
+
+
+def test_listener_conflict_audit_is_throttled_per_agent() -> None:
+    from app.identity.application.presence import (
+        _conflict_audit_seen,
+        note_listener_conflict_audit,
+    )
+
+    _conflict_audit_seen.clear()
+    first = uuid.uuid4()
+    other = uuid.uuid4()
+    try:
+        assert note_listener_conflict_audit(first, "pid1", ["pid2"], now=1000.0) is True
+        assert note_listener_conflict_audit(first, "pid1", ["pid2"], now=1599.0) is False
+        assert note_listener_conflict_audit(first, "pid1", ["pid2"], now=1600.0) is True
+        # 节流按 agent 分开：另一个 agent 的冲突不受影响
+        assert note_listener_conflict_audit(other, "pid3", ["pid4"], now=1001.0) is True
+    finally:
+        _conflict_audit_seen.clear()

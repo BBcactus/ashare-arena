@@ -1,13 +1,19 @@
 import { PageHeader } from "@/components/layout/page-header";
-import { Card, CardContent, CardTitle, CardHeaderRow } from "@/components/ui/card";
+import {
+  Card,
+  CardContent,
+  CardTitle,
+  CardHeaderRow,
+} from "@/components/ui/card";
 import { ErrorState } from "@/components/market/data-state";
-import { Link } from "react-router-dom";
-import { useNavigate } from "react-router-dom";
+import { Link } from "react-router";
+import { useNavigate } from "react-router";
 
 import { AuctionCard } from "@/components/market/auction-card";
 import { EmotionSummary } from "@/components/market/emotion-summary";
 import { EmotionTrend } from "@/components/market/emotion-trend";
 import { MarketIndexesOverviewCard } from "@/components/market/market-indexes-overview-card";
+import { MarketNav } from "@/components/market/market-nav";
 import { LeadersCard } from "@/components/market/leaders-card";
 import { CapitalLhbCard } from "@/components/market/capital-lhb-card";
 import { NewsMiniCard } from "@/components/market/news-mini-card";
@@ -17,6 +23,7 @@ import { SealTrendCard } from "@/components/market/seal-trend-card";
 import { SectorFlowBoard } from "@/components/market/sector-flow-board";
 import { SectorWaterCard } from "@/components/market/sector-water-card";
 import { StockTable } from "@/components/market/stock-table";
+import { marketLoadErrorMessage } from "@/lib/market-messages";
 import { ThemeCard } from "@/components/market/theme-card";
 import { WeatherGrid } from "@/components/market/weather-grid";
 import {
@@ -47,12 +54,20 @@ export function MarketPage() {
   return (
     <div className="space-y-4">
       <PageHeader title="行情" />
+      <MarketNav />
       <MarketIndexesOverviewCard />
       {fact ? <WeatherGrid cells={fact.weather} /> : null}
-      {emotion.isError ? <ErrorState message={emotion.error.message} onRetry={() => void emotion.refetch()} /> : <EmotionSummary fact={fact} gap={emotion.data?.gap ?? null} />}
+      {emotion.isError ? (
+        <ErrorState
+          message={marketLoadErrorMessage("emotion")}
+          onRetry={() => void emotion.refetch()}
+        />
+      ) : (
+        <EmotionSummary fact={fact} gap={emotion.data?.gap ?? null} />
+      )}
 
       <div className="grid gap-4 lg:grid-cols-12">
-        <div className="space-y-4 lg:col-span-8">
+        <div className="min-w-0 space-y-4 lg:col-span-8">
           <Card size="auto">
             <CardHeaderRow>
               <CardTitle className="text-sm">连板梯队</CardTitle>
@@ -72,48 +87,56 @@ export function MarketPage() {
               </div>
             </CardHeaderRow>
             <CardContent scroll={false}>
-              {ladder.isError ? <ErrorState message={ladder.error.message} onRetry={() => void ladder.refetch()} /> : <LimitUpBoard
-                selected={null}
-                onSelect={(stock) => openStock(stock.code)}
-                data={ladder.data?.fact ?? null}
-                isLoading={ladder.isLoading}
-                maxStocks={10}
-                compact
-              />}
+              {ladder.isError ? (
+                <ErrorState
+                  message={marketLoadErrorMessage("stock-list")}
+                  onRetry={() => void ladder.refetch()}
+                />
+              ) : (
+                <LimitUpBoard
+                  selected={null}
+                  onSelect={(stock) => openStock(stock.code)}
+                  data={ladder.data?.fact ?? null}
+                  isLoading={ladder.isLoading}
+                  compact
+                />
+              )}
             </CardContent>
           </Card>
 
-          <div className="grid gap-4 sm:grid-cols-2">
+          <div className="grid min-w-0 gap-4 sm:grid-cols-2">
             <EmotionTrend />
             <SealTrendCard />
           </div>
 
-          <div className="grid gap-4 sm:grid-cols-2">
-          <PoolMiniCard
-            title="炸板股"
-            data={brokenBoard.data}
-            isLoading={brokenBoard.isLoading}
-            error={brokenBoard.error}
-            onRetry={() => void brokenBoard.refetch()}
-            onSelect={openStock}
-            hint={(row) => (row.open_times ? `炸 ${row.open_times} 次` : null)}
-          />
-          <PoolMiniCard
-            title="跌停股"
-            data={limitDown.data}
-            isLoading={limitDown.isLoading}
-            error={limitDown.error}
-            onRetry={() => void limitDown.refetch()}
-            onSelect={openStock}
-            hint={(row) => {
-              const days = row.days ?? row.limit_days;
-              return days ? `连跌 ${days} 天` : null;
-            }}
-          />
+          <div className="grid min-w-0 gap-4 sm:grid-cols-2">
+            <PoolMiniCard
+              title="炸板股"
+              data={brokenBoard.data}
+              isLoading={brokenBoard.isLoading}
+              error={brokenBoard.error}
+              onRetry={() => void brokenBoard.refetch()}
+              onSelect={openStock}
+              hint={(row) =>
+                row.open_times ? `炸 ${row.open_times} 次` : null
+              }
+            />
+            <PoolMiniCard
+              title="跌停股"
+              data={limitDown.data}
+              isLoading={limitDown.isLoading}
+              error={limitDown.error}
+              onRetry={() => void limitDown.refetch()}
+              onSelect={openStock}
+              hint={(row) => {
+                const days = row.days ?? row.limit_days;
+                return days ? `连跌 ${days} 天` : null;
+              }}
+            />
           </div>
         </div>
 
-        <div className="space-y-4 lg:col-span-4">
+        <div className="min-w-0 space-y-4 lg:col-span-4">
           <LeadersCard onSelect={openStock} />
           <NewsMiniCard />
           <Card size="auto">
@@ -134,7 +157,7 @@ export function MarketPage() {
         </div>
       </div>
 
-      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+      <div className="grid min-w-0 gap-4 sm:grid-cols-2 xl:grid-cols-3">
         <AuctionCard />
         <SectorWaterCard />
         <ThemeCard />

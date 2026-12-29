@@ -1,9 +1,9 @@
-"""prompt 分层（item 273-S1）：system 11 段一次组装冻结，重建只认 `rebuild_key`。
+"""prompt 分层（item 273-S1）：system 12 段一次组装冻结，重建只认 `rebuild_key`。
 
 这里锁死四件事，任何一条破了都会让在线会话无谓重建（每次约 18 万 token，见
 `docs/design/system-prompt-composition.md` §1）：
 
-1. **system 段** = `PROMPT_SECTION_KEYS` 全部 11 段（role / playbook 也在里面），
+1. **system 段** = `PROMPT_SECTION_KEYS` 全部 12 段（role / playbook 也在里面），
    动态段只剩 `situation` / `owner_notes`——所以 inline 的 static + dynamic == full；
 2. **重建判据换成 `rebuild_fingerprint`**：唤醒来源、事件类型、`access`、brief / 角色文案 /
    打法文案怎么变都不重建（改了只发 `agent.config_changed` 通知）；
@@ -59,7 +59,6 @@ def _ctx(**overrides) -> WakeContext:
         "event_type": "market.limit_up_pool",
         "event_payload": {"batch_id": "turn-run-12"},
         "mandate": MANDATE,
-        "max_held_orders_per_day": 5,
         "now_text": "2026-11-25 09:40 (Asia/Shanghai)",
         "brief": BRIEF,
         "style": "激进短线",
@@ -146,7 +145,6 @@ def test_brief_and_playbook_text_change_does_not_force_rebuild() -> None:
         horizon="3-5 天",
         allowed_playbooks=[],
         forbidden=[],
-        max_held_orders_per_day=1,
         prompt_profile={"playbooks": {"market.limit_up_pool": "## 这一轮怎么打\n\n新文案"}},
     )
 
@@ -196,7 +194,7 @@ def test_owner_and_competition_change_forces_rebuild() -> None:
 
 
 def _full_ctx(**overrides) -> WakeContext:
-    """11 段全出现的上下文：owner / 比赛 / 订阅都有快照（`owner`、`competition` 是条件段）。"""
+    """12 段全出现的上下文：owner / 比赛 / 订阅都有快照（`owner`、`competition` 是条件段）。"""
     base: dict[str, object] = {
         "owner_user_id": 42,
         "owner_name": "阿草",
@@ -221,8 +219,6 @@ def _full_ctx(**overrides) -> WakeContext:
         "playbook_name": "趋势",
         "additional_playbooks": ["低吸"],
         "autoexec_enabled": False,
-        "auto_level": "confirm",
-        "can_write": False,
         "watch_count": 3,
     }
     base.update(overrides)
@@ -234,7 +230,9 @@ def test_static_sections_are_the_full_system_set() -> None:
     static_keys = [section.key for section in split.sections if section.key in STATIC_SECTION_KEYS]
 
     assert static_keys == list(PROMPT_SECTION_KEYS)
-    assert STATIC_SECTION_KEYS <= set(PROMPT_SECTION_KEYS)
+    # 12 段都在静态集里；静态集还多一个条件段 `room`（群聊轮才有，本 fixture 没有）。
+    assert set(PROMPT_SECTION_KEYS) <= STATIC_SECTION_KEYS
+    assert STATIC_SECTION_KEYS - set(PROMPT_SECTION_KEYS) == {"room"}
 
 
 def test_conditional_sections_disappear_without_environment() -> None:
@@ -274,11 +272,11 @@ def test_playbook_follows_event_type() -> None:
 
 
 def test_required_sections_survive_minimal_profile() -> None:
-    """角色档位只挑动态段；system 11 段是硬保留（权限口径与收尾契约不能被配掉）。"""
+    """角色档位只挑动态段；system 12 段是硬保留（权限口径与收尾契约不能被配掉）。"""
     split = split_prompt(_full_ctx(prompt_profile={"sections": ["situation"]}))
     keys = [section.key for section in split.sections]
 
-    assert keys == [*PROMPT_SECTION_KEYS, "situation", "memory"]
+    assert keys == [*PROMPT_SECTION_KEYS, "situation", "current_config", "memory"]
     assert split.static == _static(_full_ctx())
 
 
@@ -321,12 +319,17 @@ def test_resolve_prompt_profile_defaults_and_clamps() -> None:
     default = resolve_prompt_profile({})
     assert default["sections"] == list(PROMPT_SECTION_KEYS) + [
         "situation",
+        "current_config",
         "memory",
+        "scene_memory",
+        "contest_pressure",
+        "recall",
         "market_stream",
         "event_delta",
         "config_delta",
         "capital_delta",
         "owner_notes",
+        "unclosed_actions",
         "handoff",
     ]
     assert default["max_chars"] > 0
@@ -383,7 +386,9 @@ def test_allowed_boards_render_in_role_section() -> None:
     assert "- **允许板块**：主板 / 创业板 / 科创板 / 北交所" in split.full
     role = next(section for section in split.sections if section.key == "role")
     assert "允许板块" in role.text
-    assert "允许板块" not in split.dynamic
+    # 动态「本轮生效配置」只说明「权限、mandate、允许板块不在此段」；具体板块只在 role。
+    assert "允许板块：主板" not in split.dynamic
+    assert "- **允许板块**" not in split.dynamic
 
 
 def test_empty_allowed_boards_default_to_main() -> None:

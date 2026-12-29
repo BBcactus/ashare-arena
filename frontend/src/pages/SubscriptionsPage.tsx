@@ -6,7 +6,7 @@ import { EmptyState, ErrorState } from "@/components/market/data-state";
  * 保留路由只为了旧链接不 404：名下只有一个 agent 时直接跳到它的订阅分区，
  * 有多个就回 agent 列表让用户自己挑——**没有「全局选中的 agent」可跳了**（item 157）。
  */
-import { Link, Navigate } from "react-router-dom";
+import { Link, Navigate } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";

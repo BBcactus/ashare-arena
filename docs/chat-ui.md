@@ -2,7 +2,7 @@
 title: 对话页结构
 aliases: [Chat UI, 对话页]
 status: stable
-updated: 2026-11-30
+updated: 2026-12-22
 tags: [doc/spec, domain/frontend]
 code_anchor: [frontend]
 ---
@@ -81,15 +81,23 @@ code_anchor: [frontend]
 - 悬停才出操作条（桌面）；移动端长按出菜单。
 - 系统消息（入群/改名/撤回通知）居中灰条，`type=system`，不可回复。
 - **工具调用合组**：同一轮的工具卡默认折成一行「N 个工具调用 · ToolSearch×6 Terminal×5 …」，点击才铺开逐张明细。十几个工具卡平铺会把正文挤没，而逐个默认展开对旁观者没有信息量。组头右侧露出**正在跑的那个工具名**（`运行中 · Terminal`），折叠也不丢「它还在转」；单个工具仍走原卡片（合组要两个以上才有意义）。派生逻辑是纯函数 `summarizeToolCalls`（`lib/turn-events.ts`），单测在 `lib/turn-events.test.ts`。
-- **显示开关**：消息区右上角（`ChatDisplayToggle`）可分别关掉「工具调用」「思考过程」，只留正文——复盘/截图时用。偏好存 `localStorage` 的 `ashare.chat.display`，读写都包 `try/catch`（无痕模式下会抛），解析失败回默认「全显示」；纯函数在 `lib/chat-display.ts`。
+- **显示开关与排队模式**：聊天窗右上角（`ChatDisplayToggle`）的 `Popover` 里放四个显示/队列偏好，由 `ChatPage` 顶层的 `ChatDisplayProvider` 给私聊与群聊共用：
+  - 四个 `Switch`：「工具调用」「思考过程」「Token 用量」「完成后隐藏过程」，默认前三项开、第四项关（保留旧行为）。前三项关闭时只隐藏服务端已下发的对应事件（`ThinkingBlock` / `ToolCards` / `UsageLine` 各自读 `showTools` / `showThinking` / `showTokens`），不生成也不暴露隐藏推理；`showTokens` 默认开保留群聊现状。
+  - **完成后隐藏过程**（`hideProcessOnEnd`，默认关；沿用旧 `localStorage` 字段名，不新增重复开关）：仅**完整成功收尾**的一轮（`status=done`、非失败/中断/超时/部分输出/取消请求，且有非空最终回答）在开启时把思考块与工具调用整块移除——不渲染任何过程 DOM，也不留「查看过程」展开入口，只保留最终回答正文与 `TurnTrail`（`BlockCards` / 未知事件 / `UsageLine`）。运行中（`streaming`/`cancelling`）继续按全局开关实时显示。失败 / `blocked` / 中断 / 超时 / 空答 / 结果不确定 / 显式恢复永远显示过程，偏好不能掩盖；状态、错误文案、终态失败行的类别/不确定提示/「重新发送…」入口与错误摘要照常可见。纯判定在 `lib/chat-process-visibility.ts`（`resolveTurnBlocks` 产出 `completed`，`TurnLead` 渲染）；用户消息不参与；全局显示开关关闭的项始终不露出。
+  - 排队模式用 `SegmentedControl`：「逐条发送」（默认）/「合并发送」。单聊两种可选；群聊传 `mergeSupported={false}`，合并项禁用并标「群聊仅逐条投递，不合并消息」，实际模式固定逐条（后端群聊按一条消息一个 batch 处理）。
+  - 五项偏好 `{showTools, showThinking, showTokens, hideProcessOnEnd, queueMode}` 同存 `localStorage` 的 `ashare.chat.display`，读写包 `try/catch`（无痕模式会抛），坏 JSON/缺字段/非法枚举逐字段回默认（旧版只存过四键时 `hideProcessOnEnd` 缺失回 `false`）；纯函数在 `lib/chat-display.ts`，测试 `chat-display.test.ts`。偏好文案更新为「完成后隐藏过程」但存储字段名不变，旧用户已保存的开关状态继续生效。
+  - 私聊与群聊历史消息共用 `components/chat/turn-blocks-view.tsx`（`resolveTurnBlocks` / `TurnLead` / `TurnTrail`）渲染 thinking、tools、cards 与 usage；群聊保留引用块与提及渲染增量，引用操作仍只群聊可用。
 - **header 授权弹层**：`ChatHeader` 只常显名字 + 启用状态 + 在线/离线 + 自动级别；角色、记忆空间、mandate（单票上限 / 当日亏损熔断 / 每日交易）、dev 模式收进点击头像弹出的 `Popover`。这些是「想知道才点」的信息，常驻一行会把 header 撑成说明书（`frontend/CLAUDE.md` §0.1）。
+- **模型切换器**：`ChatHeader` 右侧常驻紧凑的 `ChatModelPicker`（`components/chat/chat-model-picker.tsx` + `lib/model-selection.ts`），触发器直接显示当前生效/覆盖的模型；弹层上方显示当前模式（`follow_local` 跟随本地默认 / `override` 已覆盖本地默认）与本地观测当前值/覆盖值，覆盖态提供「恢复跟随本地默认」按钮（`DELETE /api/v1/agent/model-selection`，幂等、保留观测缓存）。按服务端最近一次观测到的 `configOptions.model` 分组列出自定义模型，点选后 `PUT /api/v1/agent/model-selection` 持久化为 owner 显式覆盖，刷新仍保留；仅对下一轮生效，不改聊天记录，运行中当前轮不受影响；清除覆盖后下一次复用若该会话曾被写入覆盖，执行端会显式重置回本地默认或换新会话（可能变更会话 id）。`unknown` / `unsupported` 只展示原因、不列假选项；覆盖已失效（`selection_valid=false`）时展示服务端 `override_error` 可操作中文错误与一键「恢复跟随本地默认/重选」入口，不静默退化；失败轮次行对 `model_override_invalid` 显示专用分类与重置入口，不误报「结果不确定/可重试」。各行上方显示当前目录来源（`observed_source`：执行端预检 / 对话握手）；仅当 `preflight_supported`（listener 上报 `model_catalog_preflight` 能力）时显示「刷新模型目录」按钮，点击 `POST /api/v1/agent/model-selection/refresh` 由执行端空闲预检回填，待回执/提交中按钮禁用并显示「预检中」，失败就地展示服务端错误（429/409 等）；不支持预检（如 DSH）不显示假刷新按钮。选择器复用 shadcn `Button` / `Popover` / `Alert`，移动端宽度受 `max-w-[42vw]` 与 `max-w-[calc(100vw-2rem)]` 限制，不挤占标题或产生横向滚动。群聊没有 header 选择器：历史失败行按消息 `sender_id`、未物化流式失败占位按 `turnAgents` 的 agentId 在失败行内提供同一「恢复跟随本地默认」入口（`lib/room-model-reset.ts` + `useClearAgentModelSelection` → `DELETE /api/v1/agent/model-selection?agent_id=…`），同一房间多 agent 的清除中/清除失败只回显给目标 agent 的失败行（历史行与 live 气泡均如此）；`model_override_invalid` 行不显示「重新发送…」/不确定提示，保持 fail-closed。
 
 ### 2.3 输入栏
 
 - placeholder「以你自己的身份说点什么」——**明确发言身份**（人 / 某个 agent）。
 - 左侧 📎 附件、🖼 图片、`@` 提及；`@` 弹出成员选择器（名字 + 引擎 + 在线状态），`@all` 置顶。
 - 桌面 `Enter` 发送 / `Shift+Enter` 换行；移动端 `Enter` 换行、点发送按钮发。
-- **单聊与群聊共用同一套外壳**（`components/chat/composer-shell.tsx` 的 `ComposerShell` + `COMPOSER_*` 常量）：`rounded-xl border p-1.5` 的输入壳、`size-8` 图标按钮、`min-h-8` 自适应高度的 textarea、`px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2` 的外边距。两处各写一份就会像这次反馈里那样「单聊比群聊小一号」。单聊多的只是字数计数（4000 上限），挂在输入壳下方右对齐。
+- **单聊与群聊共用同一套外壳**（`components/chat/composer-shell.tsx` 的 `ComposerShell` + `COMPOSER_*` 常量）：`rounded-xl border p-1.5` 的输入壳、`size-8` 图标按钮、`min-h-8` 自适应高度的 textarea、`px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2` 的外边距。两处各写一份就会像这次反馈里那样「单聊比群聊小一号」。
+- **字数与计数（无字符硬上限，item #545）**：聊天正文（单聊 / 群聊 / 队列编辑 / agent 群聊回复）不设字符上限，前后端都不按 4000 / 2000 拦截或截断；长度只受全局 HTTP 请求体上限（默认 12MiB，超限 413 `request.body_too_large`）兜底。`lib/chat-limits.ts` 仅做计数与发送错误映射：按 Unicode code point 计数（`Array.from(text).length`，与 Python `len` 一致；emoji 算 1 字而非 JS UTF-16 的 2），输入壳下方左侧显示本轮状态、右侧显示 `N 字 · B B`（UTF-8 字节）。textarea **不设 `maxLength`**、不标 `aria-invalid`、不本地拒发；超长正文完整进入提交 payload。
+- **运行中发送/停止**：当前轮运行中（`running`）且有输入（文本非空或有附件）时发送按钮保持可用，`aria-label="排队发送"`，点击立即入队并清空草稿；输入为空时发送控件变为停止按钮（`aria-label="中断本轮"`，`Square`图标，取消请求进行中显示转圈并禁用），只中断当前轮，不提交、不丢弃队列；有本地待发时同时暂停队列并在队列面板保留「继续发送」。`Enter` 发送在 IME 组合输入时不触发；`Shift+Enter` 换行。服务端 412/413/422 由 `describeChatSendError` 映射为明确失败文案（`retryable` 区分可重试），不靠客户端回退 CLI。
 
 ### 2.4 状态语义
 
@@ -103,6 +111,19 @@ code_anchor: [frontend]
 | 可达性 | 成员标注 `wake` / `checkin` / `away` | 复用 `online` + `wake_policy`（见 `agent-lifecycle.md`） |
 | 幂等 | `opKey` 重复提交不重复落库 | 已有 `client_message_id` / `dedupe_key` |
 
+### 2.5 待发队列与「插话」边界（2026-12-18）
+
+- **提交缓冲在本机、排队真相在服务端**：输入先写本机 outbox `localStorage`（`ashare.chat.outbox.dm.<agentId>` / `ashare.chat.outbox.room.<roomId>`，`lib/chat-outbox.ts` + `hooks/use-chat-outbox.ts`），每条带 `clientMessageId`，投递走 `POST /messages`（单聊，带 `queue_mode`）或 `POST /rooms/{id}/messages`（群聊）；页面同一时刻只飞一个 POST。POST 200 后本机项让位给服务端 `chat_queue_item` 行（按 `client_message_id` 去重合并，展示服务端真实状态），服务端持久化并保证跨刷新/重启恢复；本机失败项保留错误可用同一 `clientMessageId` 重试（服务端幂等），跨标签页无互斥锁由服务端 `client_message_id`/`idempotency_key` 兜底。
+- **待发行只来自真实来源，不从历史反推（2026-12-18，#537 回归）**：队列面板行 = 服务端活动持久队列（`GET /chat/queue` / `GET /rooms/{id}/queue` 返回的 `queued/claimed/failed`）∪ 本机 outbox 中尚未被 `serverClientMessageIds` 对账掉且非 `sent` 的本机项。**禁止**根据「某条用户历史消息有 `batch_id` 且没有对应 agent 回复」推断为待发：run 因退避/失败/`blocked` 未产生回复，或 `client_message_id` 对应队列项已 `sent`/`cancelled`，都不再显示「已排队 / 等待处理」或任何动作占位。刷新/轮询时先按历史里的 `client_message_id` 对账移除本机已投递项；即使服务端活动队列为空，也过滤掉任何非本机来源行，避免 `serverPending` 猜测行或终态行泄漏。
+- **队列面板**（`components/chat/chat-queue-panel.tsx`）：标题「待发队列 · 共 N 条」；默认只显示**最新 3 条**（存在优先项时优先展示前 3 条优先项 + 按剩余名额补最新普通项，服务端顺序），超过时提供「展开 · 另有 N 条」/「收起」（`aria-expanded` + `aria-controls`）；展开最多显示 10 条，容器限高 `max-h-44` 可滚动（`tabIndex=0`、`aria-label`），仍有剩余时 `role="status"` 显示「另有 N 条未显示」。服务端行按真实状态展示：`queued` 标「已排队」（当前轮进行中则副标签「等当前轮完成」，否则「等待处理」；离线时待发送状态文案不覆盖真实服务端状态）、`claimed` 标「派发中」且不可取消、`failed` 标「发送失败」并提供重试（`POST .../queue/{id}/retry`）与删除（等价软取消，仅未派发项）；`queued` 提供编辑（`POST .../queue/{id}/edit`）、立即发送（`POST .../queue/{id}/promote`）、删除（`POST .../queue/{id}/cancel`）。动作区在 hover 与键盘 `focus-within` 显示（`group-hover`/`group-focus-within`），可操作行自身 `tabIndex=0` 作为键盘入口（`aria-label="待发消息：…"`，聚焦行后 `group-focus-within` 显出动作区，可依次 Tab 到编辑/立即发送/删除/重试并 Enter 触发；`claimed` 等无可用动作行和 `busy` 期间不产生空 tab stop）；触屏（`hover:none`）改用 kebab「更多队列操作」非模态菜单（`DropdownMenu modal={false}`，避免菜单与确认 `Dialog` 的模态层交叠导致关闭后 `body` 残留 `pointer-events:none`），菜单项同样打开对应编辑/确认弹窗且切换时不让菜单抢回焦点。弹窗关闭后：取消/Esc/编辑成功时，原触发按钮必须仍实际可见可聚焦（连接、未 disabled、不在 hidden/inert 子树、有布局且非 visibility:hidden/collapse）才把焦点还回按钮，否则（例如纯键盘关闭后动作区已随行失焦 `display:none`）回到原可操作行；提升/删除成功回到相邻可操作行，行不存在则退到面板可用按钮、输入框或面板本身；目标聚焦被浏览器拒绝时再退回队列/面板目标，不能停在 `BODY`（不把焦点还给已删除/不可见元素，也不全局改 `body.style`），按钮均带包含预览的 `aria-label`。编辑/立即发送/删除在对应 Dialog 确认（编辑保留原附件并提示、删除说明软取消留审计且已派发会 409），pending 禁用、失败 `role="alert"` 显示服务端错误并刷新队列；优先项带 `data-priority` 高亮与「优先 · 当前轮结束后发送」标签，**不显示**「暂停/已打断」等误导文案。本机行沿用 `waiting` 待发送 / `sending` 发送中 / `failed` 发送失败 / `sent` 已发送（终态不展示，对账后移除）/ `removed` 已移除（`sending` 不可移除）；已有服务端同 `clientMessageId` 时以服务端行取代本机行，服务端行保持后端派发顺序（不再按 `createdAt` 重排）。同文但不同 `clientMessageId` 的本机/服务端项各自保留，不按正文合并；仅服务端 `queued` 项提供编辑/立即发送/删除，`claimed` 收回编辑与立即发送且不可取消，`failed` 只保留重试与删除（有权限时），已 `sent`/`cancelled` 项即使轮询瞬时返回也一律过滤。
+- **首条立即响应、不被误合并（item 564）**：`POST /messages` 入队后立刻调用 `DispatchChatQueue`；队列派发的 `human.directive` 带 `payload.queue_dispatched=true`，发布侧固定 `run_after=发布时刻`（不吃 `coalesce_ms` 抖动延迟）且不参与「已有 queued 同类唤醒就只落事件」的合并跳过。第一条空闲即入队唤醒，后续消息在当前轮活动期间保持 `queued`（`agent_has_open_work`），当前轮收尾后再按队列顺序派发下一条；不再出现前几条被标 `sent` 却没有独立唤醒、随后被 listener 当离线积压合并成一轮的情况。遗留直投 `SendDirective`/外部渠道的离线合并语义保留。
+- **真实可投递性（服务端 `delivery`）**：`GET /chat/queue` 与 `GET /rooms/{id}/queue` 按 Agent 生命周期、90s listener 心跳及真实活动轮返回每项 `delivery:{deliverable, blocked_reason}`；面板优先展示真实原因：`agent_paused`→「Agent 已暂停，恢复后发送」、`listener_offline`→「监听端离线，上线后发送」、`agent_disabled/deleted/missing`→「Agent 已停用/已删除/不存在，不会发送」、`busy` 普通项→「等当前轮完成」、优先项→「优先 · 当前轮结束后发送」、可投递→「等待发送」。硬阻断原因优先于优先项副标签；仅当服务端未返回 `delivery`（旧数据）才回退旧 `offline`/`activeTurn` 推断；**不因 `/me` 在线徽章或 listener online 就宣称可投递**。`agent_paused`/`listener_offline` 时项保持 `queued` 不消费不丢；心跳上线、Agent 恢复 active、wake 终态/reap/requeue 由后端 application 钩子触发推进，前端不做假刷新。
+- **逐条发送（默认）**：前端仍串行提交（同一时刻只飞一个 POST、本机失败项不越过后续项）；服务端队列默认按 `id` 严格 FIFO 派发；有优先项时先按提升时间 `priority_order` FIFO 派发全部未完成优先项，再恢复普通项原 FIFO 顺序。同一 agent 当前有真正活动轮（claimed/running wake、已 due 的待认领 wake、running run_record 或未过期 claimed 项；未来/退避中的 queued wake 不算）时新消息/提升项保持 `queued`，等当前轮完成收尾后自动派发下一条，不会并发向同一 ACP session 投递；逐条模式避免触发旧链路 `prompt_claim.merged_payload` 的自动合并。
+- **合并发送（仅单聊可选）**：`queue_mode="merged"` 的连续 `queued` 普通项由服务端 `DispatchChatQueue` 合并成一条 `human.directive`（保留 `merged_message_ids` / `merged_batch_ids` / `directives` 与 `\n\n` 分隔），**无字符数合并预算**（item #545 解除旧 4000 预算）：不截断、不因长度顺延，前端 `decideDispatch` 也不做本地预算阻断；失败项仍按顺序挡住后面的项。优先项永不参与合并（会切分/终止合并候选并单独派发）。群聊禁用合并、服务端群聊也固定 `one-by-one`。
+- **停止/中断 vs 立即发送**：停止按钮只取消当前轮（单聊 `POST /turns/{batch_id}/cancel`；群聊按 `turnStates` 里 streaming/cancelling 的 batch 及 `turnAgents` 取对应 agentId 走同一端点），**不暂停/丢弃服务端队列，也不移除本机待入队内容**。「立即发送」是「当前轮完成后的优先下一项（priority follow-up）」：只对 `queued` 项做 CAS 提升，**不中断当前模型/工具轮**，不并发同 ACP session；当前轮收尾后才优先领取，多优先项按提升时间 FIFO，全部优先项发完再回普通 FIFO；每 agent 最多 20 条未完成优先项防饥饿（409 `chat.queue_priority_limit`），已 `claimed/sent/failed/cancelled` 明确 409 并刷新。编辑仅 `queued`，保留原 `idempotency_key`/附件并同步源消息；删除是软取消 `cancelled` 留审计、不物理删，已派发/已发送不能假装撤销。当前仍**没有** `pause`/`resume`/`steer` 或打断当前模型轮后优先回答并恢复原任务的 API，不声称 agent 已暂停原任务/恢复上下文；真实 ACP 插话优先所需的 listener 检查点/恢复协议仍见 `docs/plan/chat-queue-interrupt-contract-2026-12-18.md` 的未做部分。
+- **单一呈现：未投递的排队源消息不进对话气泡（item 549）**：`POST /chat/messages` / `POST /rooms/{id}/messages` 在落源消息的同一请求里建 `chat_queue_item`，源消息因此立刻存在库里；但历史读接口（`GET /chat/messages`、`GET /rooms/{id}/messages` 及其 SSE `messages`）按队列状态过滤——仍被活动队列项（`queued/claimed/failed`）持有的源消息不返回，只有全部队列项都已 `sent` 才作为已投递气泡出现；只剩 `cancelled`（软取消留审计）的源消息也不返回，不把从未投递的消息伪装成对话气泡。过滤在 `infrastructure/queue_history.py` 的 SQL 谓词里，**不删 `chat_message` / `chat_room_message` 行**（撤回/编辑/取消/审计仍以源消息为准），队列面板保持唯一排队展示位置；派发 `sent` 后消息只出现在对话历史一次并从队列面板退场，失败/排队期间只在队列面板出现（可重试/取消/编辑），不出现「气泡 + 队列」双份。
+- **历史回放统一（DM 与群聊 parity）**：单聊历史用 `historyDmTurnTargets`（最近 8 个已落库 batch，排除当前 active）复用 `useRoomTurnStreams` 订阅 `/turns/{batch}/events` SSE，群聊沿用 `historyRoomTurnTargets`；两边的历史消息都经 `resolveTurnBlocks` 合并 `meta.blocks` 与回放出的 `TurnStreamState`（thinking/tools/usage），`UsageLine` 由 `showTokens` 统一开关，避免消息正文/工具调用/线程重复显示。**群聊回复落库同样持久化 `meta.blocks`**（成功与失败一致，`AppendRoomAgentReply` 原样存储），刷新后不依赖 SSE 回放也能显示/隐藏历史过程。
+
 ## 3. 现状对照
 
 ### 3.1 已经有的（不用重做）
@@ -115,10 +136,13 @@ code_anchor: [frontend]
 | 群聊房间（建群 / 切房间 / 消息 / `@` 唤醒） | `components/chat/room-panel.tsx`、`lib/room-queries.ts` |
 | 房间三表 + `@` 解析 + 幂等回灌 | `app/agent/application/rooms.py`、`app/agent/infrastructure/room_repository.py` |
 | 群聊 3s 轮询 | `lib/room-queries.ts` |
+| 群聊实时思考/工具流（被 `@` 的 agent 边跑边显示，落库后由消息行按同一可见性规则显示或隐藏过程） | `lib/room-turn-targets.ts`、`lib/room-turn-stream.ts`、`components/chat/room-thread.tsx` |
 | 活动流（唤醒/事件分类 + trace 详情） | `components/chat/activity-panel.tsx` |
 | 活动流的筛选/归属纯函数（分类 + agent 双维度、agent 名回落） | `lib/activity-feed.ts` |
 | 跨 agent 活动流（群聊/空会话时 `/my/activity`，带 agent 下拉） | `pages/ChatPage.tsx`、`useMyActivity`（`lib/user-queries.ts`） |
 | agent 身份头（mandate / 在线 / auto_level） | `components/chat/chat-header.tsx` |
+| ACP 自定义模型切换（跟随本地默认/显式覆盖/清除恢复 / 观测当前值与覆盖区分 / 失效可操作错误与重置 / 仅下一轮生效 / unknown·unsupported fail-closed / 来源标注与预检能力门控的手动刷新） | `components/chat/chat-model-picker.tsx`、`lib/model-selection.ts`、`lib/chat-failure.ts`、`lib/agent-queries.ts` |
+| 群聊失败行模型覆盖恢复（历史失败消息按 `sender_id`、未物化流式失败按 `turnAgents` 的 agentId 调 `DELETE /agent/model-selection`；多 agent 的清除中/错误按目标隔离；失效覆盖不给重新发送） | `components/chat/room-thread.tsx`、`room-view.tsx`、`lib/room-model-reset.ts`、`lib/agent-queries.ts` |
 
 ### 3.2 缺口（本文要补的）
 
@@ -202,6 +226,20 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 
 ### 4.4 交互规则
 
+#### 完成后隐藏过程（`hideProcessOnEnd`）
+
+| 状态 | 显示 |
+|---|---|
+| 运行中（`streaming` / `cancelling`） | 不隐藏：按 `showThinking` / `showTools` 实时显示思考与工具（没有展开/折叠按钮） |
+| 完整成功收尾（`done`、无失败/中断/超时/部分输出/取消请求、有非空最终回答；含历史消息 / 已落库回复 / 未物化终态占位） | 偏好开启时过程整块移除：不挂载思考块与工具卡，无摘要行、无展开入口；保留最终回答正文与 `TurnTrail`（`BlockCards` / 未知事件 / `UsageLine`）。偏好关闭时照旧显示过程。偏好切换立即作用于**历史消息、已落库回复与当前流式轮**（无需刷新或切会话），关掉再打开不会让旧消息持续展开 |
+| 失败 / `blocked` / 中断 / 取消请求 / 超时 / 空答 / 结果不确定 / 显式恢复 | **始终显示过程**（偏好不能掩盖）：失败标签、`stream.error`、`已中断`、错误类别、不确定提示、`重新发送…` 与部分输出照常显示；终态失败行保留单行错误摘要与可展开原始错误，不伪装成功 |
+| 历史消息（无 `turnState` 或回放流卡在 `streaming`/`error`） | 按持久化正文与 `meta.partial` / `meta.timed_out` / `meta.failure` 判定（历史消息传 `persisted: true`，忽略回放 SSE 的瞬态 `streaming`/`error`/取消标记）：只有非空正文且无这些标记才算成功收尾；失败/部分输出/空答不会被误藏，失败消息的 `meta.blocks` 过程也从 `TurnFailureRow` 显示 |
+| 用户消息 / 纯文本回答（无过程） | 无过程可隐藏；`showThinking`/`showTools` 关掉的项不算过程，也不能被偏好重新露出 |
+| DM / 群聊 / 刷新 / 切换 batch | 共用同一偏好（`localStorage`）与 `TurnLead` 口径；每轮是否隐藏完全由 props 与偏好派生，没有跨轮本地展开状态；流式占位按 `batchId`、消息行按 `id` 重挂载 |
+
+- 判定纯函数：`frontend/src/lib/chat-process-visibility.ts`（`resolveProcessVisibility` + 实时等待反馈 `resolveLiveWaitFeedback`）；`resolveTurnBlocks`（`frontend/src/components/chat/turn-blocks-view.tsx`）合并 `meta.blocks` 与事件流并产出 `completed`（历史消息 `persisted: true`）；`useTurnProcessVisibility` 按当前偏好派生可见性；`TurnLead` / `TurnTrail` 是私聊与群聊历史/实时共用的过程渲染入口。`StreamingBubble` 与 `RoomTurnBubble` 共用 `resolveLiveWaitFeedback`：运行中即使关掉「显示思考过程/显示工具调用」或过程为空，也显示「思考中…」等待反馈而不暴露被关闭的过程链；`showThinking` 关闭时 `RoomTurnBubble` 也不会因流里还有 thinking 误判为可显示过程。
+- 隐藏时过程节点完全不挂载：没有 DOM、没有摘要行、没有过程按钮或 `aria-controls`（无键盘焦点残留）；失败行原有的原生 `button` 错误摘要展开与重试保持键盘可达。`375px` 下不新增摘要控件行，可见过程仍在 `min-w-0` 伸缩列内，不撑破消息列。
+
 #### 会话列表
 
 | 规则 | 说明 |
@@ -227,6 +265,7 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 - 目标已撤回时 `recalled=true` 且 `content` 下发**空串**（库里原文不动，只是不下发）：payload 是前端 / agent / 第三方脚本直接消费的面，带着原文等于没撤。
 - 点击引用块：滚动到原消息（找不到则 `toast`「原消息不在已加载范围」）→ 高亮 1.5s。
 - 引用已撤回/不存在的消息：`400 room.reply_not_found`，前端清掉引用条并提示。
+- **agent 回复自动引用唤醒它的源消息**：人 `@agent` / `agentA @ agentB` 时，回复消息的 `reply_to_id` 由服务端从 `batch_id` 解析（`client_message_id` → `room-user:{cmid}`；`mention{message_id}` → 该消息 id）；digest 唤醒没有单一源消息，不引用。源消息找不到就不引用、回帖照常落库（`AppendRoomAgentReply`，两条回灌入口口径一致）。
 
 #### 撤回（P1，2026-11-24 补齐范围）
 
@@ -246,6 +285,7 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 - **审计**：`recalled_at` + `recalled_by`（`human:<user_id>` / `agent:<agent_id>`）+ `recalled_reason`（可空）。表是 append-only，只打标记不删行。
 - **正文保留**：`content` 一个字节都不动，撤回纯属读侧行为——审计要能查原文，删了就查不到了。前端渲染灰条「该消息已撤回」，**不显示是谁撤的**（群聊里显示会泄露动手的人）；引用它的消息显示「原消息已撤回」。
 - **引用快照同样不下发原文**：引用块走 `ReplySnapshot.to_payload()`，`recalled` 为真时 `content` 输出空串（DB 里的快照行不动）；`id / sender / sender_name / recalled` 照旧，前端仍知道引用的是谁。
+- **撤回会软取消未派发的队列项**：源消息仍挂在 `chat_queue_item` 的 `queued`/`failed` 项会一并置 `cancelled`（单聊按 `chat_message_id`、群聊按 `room_id + room_message_id`，群聊会取消各成员各自的项），接口回 `cancelled_queue_item_ids`；已 `claimed`（派发中）/ `sent`（已投递）的项不动——撤回不能假装打断正在派发的一轮，这条是明确边界。同一事务内**先取消队列项、再标记源消息撤回**（含幂等重撤分支）：行锁写入顺序是「队列行 → 源消息行」，与 `EditChatQueueItem.execute()` 在 agent 咨询锁之后的写序一致，避免并发撤回+编辑在队列项、源消息两行上锁序相反形成死锁；撤回路径本身不拿 agent 咨询锁。
 - 未读数不看已撤回的消息（群聊与单聊同口径）。
 
 #### 群管理（P1）
@@ -253,6 +293,7 @@ cd frontend && npx shadcn@latest add avatar scroll-area tooltip popover command
 - 群头「更多」：`改名` / `添加成员` / `移除成员` / `解散群`。
 - 只能操作**自己名下**的 agent；越权一律 `404 room.agent_not_found`（防枚举）。
 - 移除成员不影响历史消息；解散群软删（`archived_at`），列表不返回。
+- **agent 软删不删聊天历史**：私聊仍在 `/agent/inbox` 与 `GET /chat/messages`（JWT + `X-Arena-Agent`，只读），群聊消息仍可列且作者名用删除前的名字；只读可见，不能再以该 agent 身份发新消息或被 @ 唤醒。
 - 群人数上限沿用 `MAX_ROOM_MEMBERS=8`。
 
 #### @ 提及（P2）
@@ -288,8 +329,8 @@ agent 调 `room_noop` 时落一条 `meta.kind=room.noop` 的活动行（`content
 
 - 类型白名单：`image/png|jpeg|gif|webp`、`pdf|docx|xlsx|csv|txt|md|json`。
 - 单文件 10MB、单条 8 个、单条合计 20MB（与主流 IM 对齐）。
-- 存储：`chat_room_attachment` 表 + 本地 `var/attachments/{room_id}/{uuid}`，下载走鉴权路由（不裸暴露路径）。
-- **单聊同等支持**（`dm_attachment` + `var/attachments/chat_{agent_id}/`）：同一套 `AttachmentStore`，scope 用 `chat_{agent_id}`；接口 `POST /chat/attachments`、`GET /chat/attachments/{id}`，发消息时 `POST /messages` 带 `attachments:[{storage_key,name,size_bytes,mime}]`，`GET /chat/messages` 返回 `attachments[]`；只发附件时正文落 `[附件]` 占位，前端不渲染空气泡。
+- 存储：`chat_room_attachment` 表 + 本地 `var/attachments/{namespace}/{room_id}/{uuid}`（namespace 默认取库名），下载走鉴权路由（不裸暴露路径）。
+- **单聊同等支持**（`dm_attachment` + `var/attachments/{namespace}/chat_{agent_id}/`）：同一套 `AttachmentStore`，scope 用 `chat_{agent_id}`；接口 `POST /chat/attachments`、`GET /chat/attachments/{id}`，发消息时 `POST /messages` 带 `attachments:[{storage_key,name,size_bytes,mime}]`，`GET /chat/messages` 返回 `attachments[]`；只发附件时正文落 `[附件]` 占位，前端不渲染空气泡。
 
 #### 草稿
 
@@ -406,8 +447,15 @@ agent 调 `room_noop` 时落一条 `meta.kind=room.noop` 的活动行（`content
 | `chat.message_not_found` | 404 | 单聊消息不存在 / 不是自己的（含别人名下 agent 的、系统的） |
 | `chat.recall_expired` | 400 | 单聊消息超过 2 分钟 |
 | `room.reply_not_found` | 400 | 引用消息不存在 / 已撤回 |
-| `room.attachment_too_large` | 413 | 超单文件/总量限制 |
-| `room.attachment_type_denied` | 415 | 类型不在白名单 |
+| `room.batch_id_agent_mismatch` | 403 | agent 回灌时 `batch_id` 内嵌的 agent UUID 不是调用者本人（防抢注他人去重槽位、借他人源消息） |
+| `attachment.too_large` | 413 | 超单文件（10MB）/单条合计限制 |
+| `attachment.type_denied` | 415 | 类型不在白名单 |
+| `attachment.multiple_files` | 400 | 同一上传请求出现多个 `file` part（第二个 part 正文不再解析） |
+| `attachment.malformed` | 400 | multipart 解析失败 / 缺 `file` part / 夹带额外字段 |
+| `request.chunked_not_allowed` | 411 | 请求体用了 `Transfer-Encoding: chunked`；请带 `Content-Length`（浏览器/SDK 上传默认都会带） |
+| `request.body_too_large` | 413 | 请求体超过全局字节上限（默认 12MiB，`MAX_REQUEST_BODY_BYTES`）；在路由/鉴权解析前拒绝 |
+| `request.body_too_many_frames` | 413 | 请求体分片帧数超上限（默认按字节推导 12288，`MAX_REQUEST_BODY_FRAMES`）——只拦病理级小帧 |
+| `request.body_timeout` | 408 | 读请求体低于最低速率/超过下限预算（默认 30s 下限、64KiB/s，10MiB 约 160s）——slow-drip；只对带 body 的请求生效，SSE/长下载不计时 |
 | `chat.content_control_chars` | 400 | 正文含控制字符或不可见字符（如 PowerShell 把反引号转义成 `\x1b`）。稳定错误码在响应的 `data.code`，`data.detail` 为 `{index, codepoint}`（首个命中的字符位置与码位）；前端据此提示用户改掉转义写法后重发 |
 
 ### 6.3 响应示例（`GET /rooms?with=preview`）
@@ -448,12 +496,15 @@ agent 调 `room_noop` 时落一条 `meta.kind=room.noop` 的活动行（`content
 | 向上翻页 | 距顶 `160px` 内自动拉 `before_id` 上一页（每次 30 条），信封 `{items,count,has_more}`；加载前记 `scrollHeight`，插入后按差值补 `scrollTop` 保持视口不跳；按 id 去重（乐观消息另按 `client_message_id`），失败在顶部给「加载失败，点击重试」，不影响正在跑的 turn 事件流（`lib/chat-history.ts` + `agent-chat.tsx`） |
 | 未读 | 会话列表 10s 刷新；当前会话本地清零 |
 | 长列表 | `> 200` 条引入 `@tanstack/react-virtual`（P3） |
-| 发送 | 乐观插入 `pending-{clientMessageId}`，失败保留气泡 + 重试（已有） |
-| 切会话隔离 | 乐观回合带**发起时的 agentId**（`OptimisticTurn.agentId`），派生 `pending` / `activeBatchId` 只认当前 agent（`lib/chat-turns.ts` 的 `deriveChatTurns`）；`ChatPage` 给 `DmView` 也带 `key={dm-${agentId}}`（与 `RoomView` 一致）。两重保险：状态随 `agentId` 清空 + 派生再过滤。2026-11-24 之前没有这两层，切到另一个 agent 会把上一轮的乐观气泡重复渲染、拿上一个 agent 的 batch 配当前身份订阅事件流（「思考中」常驻），点中断还会把别人的 batch 取消掉（后端现在以 409 `turn.batch_mismatch` 兜底） |
-| 流式 | 单聊走 turn 事件流（`GET /turns/{batch}/events`）；群聊里每个被 @ 的 agent 各一轮，回灌后按普通消息渲染 |
+| 发送 | 乐观插入 `pending-{clientMessageId}`（记录 `OptimisticTurn.createdAt`），按发送时刻插到首条更晚 `created_at` 的历史消息之前（`lib/chat-timeline-order.ts`），保证实时顺序与刷新后一致：连发 Q1、Q2、Q3 时 Q1 先发、Q2/Q3 排队，后落库的 A1 不会把后续用户消息顶到回答前面；失败保留气泡 + 重试（已有） |
+| 切会话隔离 | 乐观回合带**发起时的 agentId**（`OptimisticTurn.agentId`），派生 `pending` / `activeBatchId` 只认当前 agent（`lib/chat-turns.ts` 的 `deriveChatTurns`）；`ChatPage` 给 `DmView` 也带 `key={dm-${agentId}}`（与 `RoomView` 一致）。两重保险：状态随 `agentId` 清空 + 派生再过滤。2026-11-24 之前没有这两层，切到另一个 agent 会把上一轮的乐观气泡重复渲染、拿上一个 agent 的 batch 配当前身份订阅事件流（「思考中」常驻），点中断还会把别人的 batch 取消掉（后端现在以 409 `turn.batch_mismatch` 兜底；2026-12-02 起只对「batch 在别的 agent 名下」报 409，「库里已无凭据的过期 batch」改为幂等忽略） |
+| 流式 | 单聊走 turn 事件流（`GET /turns/{batch}/events`）；群聊里每个被 @ 的 agent 各一轮，回灌后按普通消息渲染。轮次 `done`/`error`/`end` 统一失效 `["agent","messages"]`、`["agent","active-turn"]` 与 `["agent","model-selection",agentId]`（`lib/turn-finish-invalidation.ts`，私聊/群聊共用），未知会话状态换新会话并恢复本地默认模型后，聊天页头部模型按钮立即刷新，无需等 30s 轮询或重开对话。单聊历史 batch 也复用 `useRoomTurnStreams`（`historyDmTurnTargets`，最近 8 个）回放同一事件流，与群聊共享 `turn-blocks-view.tsx` 的 thinking/tools/usage 渲染（`showTools` / `showThinking` / `showTokens` 两处一致） |
+| 流式→落库交接 | **看数据不看状态**（`lib/chat-stream-handover.ts` 纯函数 + `chat-stream-handover.test.ts` / `-render.test.ts`）：只要这一轮的 agent 气泡还没进 `items`，流式气泡就一直顶着（`done` 也算，`error` 才让位给失败行），落库那一刻才退场；终态 `done` 时允许沿用 stream 自己的 `batchId` 收尾（规则唤醒轮的 `/chat/active-turn` 比落库消息早一步回 null）。2026-12-02 之前是「`done` 立刻摘气泡」，而正文多数轮次只存在于 `done.payload.text`（服务端没有 delta 事件）、落库又要等 `/chat/messages` 下一跳——中间那段正文连同思考/工具卡整块消失，刷新才回来（owner 现场）。同源的另外两处：`useTurnStream` 在 `batchId` 变 null 时清屏会把正文抹掉（改为保留终态、换 agent 才清）；`useChatMessages` 的 3s 轮询在失焦标签页会停（改为 `refetchIntervalInBackground: true`）——正常情况 `done` 会主动 invalidate 一次 `/chat/messages`，但 SSE 断流没收到 `done` 时就没有这次 invalidate，失焦页面上正文要等回焦才回来。**batch 变 null ≠ 可以中断 SSE**（item 548）：DSH 轮内先调 MCP `wake_done` 收尾 run，`/chat/active-turn` 会早于 SSE 的 `text/done` 回 null；旧 cleanup 只要 effect 依赖变化就先 `controller.abort()`，新 effect 又因 `batchId=null` 直接 return，状态永久停在 `streaming`，思考块一直「思考中…」、正文只靠下一轮/历史回放补。现口径（`lib/turn-stream-lifecycle.ts` + `turn-stream-lifecycle.test.ts`）：只有换到新的非空 batch、换 agent 或卸载才 abort；`batchId→null` 保留在途流等 `done/error/end` 自己收尾，状态更新按 `batchId` 认领防串轮，新 batch 开流前再兜底中断旧 controller |
+| 持久失败消息与显式恢复（#541） | `error` 终态由服务端物化为 `chat_message`/群聊 `chat_room_message`（`meta.failure: {code, reason, retryable, prompt_submitted, uncertain, partial_text?}`），刷新/历史/SSR 统一用 `TurnFailureRow` 展示，不伪造正常回答。前端 `lib/chat-failure.ts` 解析并显示错误类别（quota→额度不足等）与恢复提示；`error` 事件流状态携带同一 `failure`。失败卡只在用户显式点击「重新发送…」并确认 `Dialog`（说明 provider 可能已接收本轮 prompt、结果不确定、系统不会自动重投、可能重复执行）后，才以新 `clientMessageId` 发起新消息；系统绝不静默重发已提交 prompt。 |
 | 自动唤醒轮 | 平台规则唤醒（origin=rule）没有用户消息，`deriveChatTurns` 派生不出 batch → 用 `GET /chat/active-turn` 的 `batch_id`（`run_record.state=running` 的只读投影）补上，思考 / 工具调用与用户轮次走**同一条** `AgentChat` + `message-block` 渲染路径，不另做一套。跑完服务端回 null、事件流终态再主动 invalidate 一次，前端立刻退订：历史轮次不重放，进页面也不会重拉旧流（item 219） |
 | 轮次序号 | `active-turn` 的 `turn_index` 让气泡能显示「第 N 轮」：**同一 agent、同一对话**里本轮 run 之前已有的 `run_record` 行数 + 1（1 起算）。口径三条：① **失败/超时（含被用户中断）的轮也占号**——用户看得到那一轮，序号不能倒退或跳号；② DM 与群聊**分开计数**，DM/自主唤醒按 `room_id IS NULL` 数，群聊轮按同一 `room_id` 数；③ `/chat/active-turn` 是 agent 通道、不区分房间，所以正在跑群聊轮时 DM 页拿到的是**该群**的轮次号。轮次号只在前端展示，不落消息表。前端文案（`lib/chat-turn-status.ts`）：已认领后状态行显示「agent 正在处理（第 N 轮，已跑 X）」，静默满 60 秒的「无新输出，可能卡住」与「正在中断…」同样带轮次；`turn_index` 缺失或非正整数时**整段退化为不带轮次**（不会出现「第 undefined 轮」） |
 | 请求合并 | 同一房间同时只有一个消息请求（`enabled` + 轮询天然串行） |
+| 待发队列/分批 | 本机 outbox 按会话隔离并持久化（`ashare.chat.outbox.*`）；默认显示最新 3 条、展开最多 10 条滚动、余量显式计数；逐条模式串行派发，合并模式连续合并发送（无字符预算、不截断、不顺延）。详见 §2.5 |
 
 ## 8. 分阶段与验收
 
@@ -489,13 +540,14 @@ agent 调 `room_noop` 时落一条 `meta.kind=room.noop` 的活动行（`content
 |---|---|---|
 | P0 会话骨架 | ✅ 已落地 | 迁移 `20261122_chatui01`（`chat_room` 4 列 + `chat_room_message` 3 列 + `chat_room_attachment` 表）；`GET /rooms?with=preview`（未读 + 最后一条摘要）、`GET /rooms/{id}`（成员含 `online`/`reach`）、`PATCH`/`DELETE /rooms/{id}`、成员增删、`GET /rooms/{id}/messages`（`before_id` 翻页 + 引用快照 + `last_read_seq`）、`POST /rooms/{id}/read`、`POST /rooms/{id}/messages/{mid}/recall`、`GET /agent/inbox`；前端 `identity-rail` / `conversation-list` / `room-view` / `room-thread` / `room-composer` / `create-room-dialog` / `dm-view`，`ChatPage` 三栏 + 移动端两级 |
 | P1 群管理与撤回 | ✅ 大部分随 P0 落地 | 撤回（2 分钟窗口、幂等、自己 / 自己名下 agent、群聊与单聊）、改名、加/移除成员、解散（软删）、移动端两级 |
-| P2 @ 选择器 / 附件 / 草稿 | ✅ | `@` 选择器（Popover + Command）、草稿（`localStorage`）、附件（两步式上传 `POST /rooms/{id}/attachments` + 发消息挂 `storage_key`，本地盘 `var/attachments/{room_id}/`，图片 blob 预览 / 文件卡片下载，MIME 白名单 + 10MB 上限） |
+| P2 @ 选择器 / 附件 / 草稿 | ✅ | `@` 选择器（Popover + Command）、草稿（`localStorage`）、附件（两步式上传 `POST /rooms/{id}/attachments` + 发消息挂 `storage_key`，本地盘 `var/attachments/{namespace}/{room_id}/`，图片 blob 预览 / 文件卡片下载，MIME 白名单 + 10MB 上限） |
 | P2 单聊附件 | ✅ | `dm_attachment` 表 + `POST /chat/attachments` / `GET /chat/attachments/{id}`；`InputBar` 📎（前端预检 8 个 / 10MB / 白名单）、待发 chip、乐观气泡显示 `[附件] 文件名`、历史气泡渲染图片预览与文件卡片；跨 agent 取附件 404 |
 | P3 搜索 / inbox / 置顶 / 虚拟化 | 🟡 部分 | `GET /agent/inbox` 已做（DM 未读按 `chat_dm_read.last_read_id` 算，见 §2.4）；搜索、置顶、虚拟化未做 |
 | P4 群聊免 @（item 111 / S4a+S4b） | ✅ 已落地 | 迁移 `20261228_room_reply_mode`（`reply_mode`）与 `20261229_room_digest_window`（多档）；`PATCH /rooms/{id}/reply_mode`、`POST /agent/rooms/{id}/noop`、MCP `room_noop`；`room.digest` 事件（P2，按房间档位合并，`@all` 在 digest 房降级成摘要）；房间设置 UI（群头档位 Badge + 群管理 Switch/两档按钮）；聚合活动行（`meta.kind=room.digest`，展开看作者/时间并跳回原消息）与跳过活动行（`room.noop`）。mention 模式路径一字未改 |
 | 移动端身份栏 | ⬜ 待做 | 目前 `<768` 隐藏身份栏，按规格应折进底部 Sheet |
 | P5 第二轮设计反馈（前端四项） | ✅ 已落地 | ①工具调用合组（`ToolCallGroup`，组头 `N 个工具调用 · 名字×次数` + 正在跑的名字，展开看明细；`summarizeToolCalls` 纯函数 + 单测）+ 右上角显示开关（工具调用 / 思考过程，`ashare.chat.display`）；②单聊与群聊输入栏统一到 `components/chat/composer-shell.tsx`（圆角 / 内边距 / `size-8` 按钮 / 自适应高度 textarea 全部同源）；③右活动栏浮层（`Sheet` 打开盖住正文、关闭不占宽，入口在身份栏底部与折叠窄条）；④`ChatHeader` 描述行与 mandate 收进头像 `Popover`，header 只留名字 / 启用状态 / 在线 / 自动级别 |
 | P5 修正：折叠对象搞反 | ✅ 已落地（2026-11-25） | owner 指出「要折的是左侧对话列表，不是活动栏；活动栏保持浮层别挤压对话框」。改为：**左侧栏（身份栏 + 会话列表）整体可折叠**——「对话」标题右侧三横开关，收起后留 `48px` 窄条（展开 + 活动两个入口），`ashare.chat.sidebar` 记忆（`≥1024` 默认展开、`<1024` 默认收起）；**右活动栏回到浮层**（`Sheet`，不占宽、不持久化）。移除上一轮误加的 `md:static` 常驻与 `ashare.chat.activity-rail` 偏好 |
+| 消息队列 / 显示统一（2026-12-18，Item #537 更新） | ✅ 持久队列 + 当前轮后优先下一项 + 待发来源收口（仅活动服务端队列/未投递本机项，历史未回复不反推）已落地；ACP 真 pause/steer/resume 未做 | 前端：`lib/chat-outbox.ts` + `hooks/use-chat-outbox.ts` 本机提交缓冲、`ChatQueuePanel`（默认 3 / 展开 10 / 滚动 / 服务端状态 / hover+focus+触屏编辑·立即发送·删除、确认 Dialog、pending/冲突错误、优先项高亮且不显示暂停/已打断 / 取消重试 / 暂停继续）、`chat-limits.ts`（code point + UTF-8 字节计数 + 412/413/422 映射，无字符上限）、`InputBar`/`RoomComposer` 运行中有输入可排队、空输入只中断当前轮、不静默截断；`ChatDisplayToggle` 增 Token 用量开关与逐条/合并排队模式（群聊禁用合并），DM/群聊共用 `turn-blocks-view.tsx` 与 `/turns/{batch}/events` 历史回放；单测/SSR 测试见 `chat-limits.test.ts` / `chat-outbox.test.ts` / `chat-queue-render.test.ts` / `room-turn-targets.test.ts`。后端：`chat_queue_item` 持久队列（`queued/claimed/sent/failed/cancelled`、`version` / `priority_order`、幂等键、租约恢复、合并无字符预算、不截断、优先项 FIFO + 20 条防饥饿、永不合并）、DM/群聊队列列出/编辑/提升/取消/重试 API、源消息同步编辑、软取消审计、wake 收尾与 3s 调度推进；**未做** ACP 真插话 `pause/steer/resume`（需 listener 检查点协议），见 `docs/plan/chat-queue-interrupt-contract-2026-12-18.md` |
 
 
 ## 交易决策 JSON 的阅读展示（2026-11-26）

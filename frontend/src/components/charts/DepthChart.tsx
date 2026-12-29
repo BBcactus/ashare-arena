@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import * as echarts from "echarts";
 import type { EChartsOption } from "echarts";
 
+import { depthSummary } from "@/lib/chart-summary";
 import { formatAmount, formatLots, formatPrice } from "@/lib/format";
 import type { Depth, DepthLevel } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -23,7 +24,7 @@ type DisplayMode = "lots" | "amount";
 function buildRows(
   bids: DepthLevel[],
   asks: DepthLevel[],
-  mode: DisplayMode
+  mode: DisplayMode,
 ): DepthRow[] {
   // 买卖档统一从零向右，顶部由卖5到卖1、买1到买5。
   const askRows = [...asks].reverse().map((level, index) => ({
@@ -80,7 +81,7 @@ function buildOption(depth: Depth, mode: DisplayMode): EChartsOption {
         barWidth: "60%",
         label: {
           show: true,
-          position: "right",
+          position: "insideLeft",
           color: tokens.muted,
           fontSize: 10,
           formatter: (params) => formatValue(Number(params.value), mode),
@@ -125,11 +126,17 @@ export function DepthChart({ depth, className }: DepthChartProps) {
 
   return (
     <div className={className}>
-      <div className="mb-2 flex justify-end gap-1" aria-label="盘口显示单位">
-        {([
-          ["lots", "手数"],
-          ["amount", "金额"],
-        ] as const).map(([value, label]) => (
+      <div
+        role="group"
+        aria-label="盘口显示单位"
+        className="mb-2 flex justify-end gap-1"
+      >
+        {(
+          [
+            ["lots", "手数"],
+            ["amount", "金额"],
+          ] as const
+        ).map(([value, label]) => (
           <button
             key={value}
             type="button"
@@ -139,14 +146,19 @@ export function DepthChart({ depth, className }: DepthChartProps) {
               "rounded-md border px-2.5 py-1 text-xs transition-colors",
               mode === value
                 ? "border-primary bg-primary text-primary-foreground"
-                : "border-input bg-background text-muted-foreground hover:bg-accent hover:text-accent-foreground"
+                : "border-input bg-background text-muted-foreground hover:bg-accent hover:text-accent-foreground",
             )}
           >
             {label}
           </button>
         ))}
       </div>
-      <div ref={containerRef} className="h-[260px] w-full sm:h-[300px]" />
+      <div
+        ref={containerRef}
+        role="img"
+        aria-label={depthSummary(depth)}
+        className="h-[260px] w-full sm:h-[300px]"
+      />
     </div>
   );
 }

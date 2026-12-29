@@ -23,9 +23,11 @@ Anthropic 的 `usage.input_tokens` **不含**缓存（实测 claude 2.1.331：`-
 拿不到 usage 时 `measured=False`：`total` 是 0，但**不许当「消耗 0」**——预算侧另按
 `budget.unmeasured_run_tokens` 记一笔估算（见 `budget.py`），展示侧显式写「未计量」。
 """
+
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime
 from typing import Any
 
 
@@ -40,6 +42,11 @@ class TokenUsage:
     measured: bool = False
     #: 数据来源：claude-result / codex-turn / claude-stream-cutoff / 空（未计量）
     source: str = ""
+    #: ACP adapter 实报的上下文窗口快照（used/size）。None = 未提供，不是 0。
+    context_used: int | None = None
+    context_size: int | None = None
+    context_source: str = ""
+    context_updated_at: datetime | None = None
 
     @property
     def total(self) -> int:
@@ -67,10 +74,22 @@ class TokenUsage:
         同一轮里 `message_start` 给 input、`message_delta` 给累计 output、`result` 给终值；
         直接覆盖会把已知的 input 抹成 0，直接相加又会把上下文算很多遍。逐项取大最稳。
         """
+        ctx = {
+            "context_used": other.context_used
+            if other.context_used is not None
+            else self.context_used,
+            "context_size": other.context_size
+            if other.context_size is not None
+            else self.context_size,
+            "context_source": other.context_source or self.context_source,
+            "context_updated_at": other.context_updated_at
+            if other.context_updated_at is not None
+            else self.context_updated_at,
+        }
         if other.measured and not self.measured:
-            return other
+            return replace(other, **ctx)
         if not other.measured:
-            return self
+            return replace(self, **ctx)
         return TokenUsage(
             input=max(self.input, other.input),
             output=max(self.output, other.output),
@@ -78,6 +97,7 @@ class TokenUsage:
             cache_write=max(self.cache_write, other.cache_write),
             measured=True,
             source=other.source or self.source,
+            **ctx,
         )
 
 

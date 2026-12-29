@@ -4,7 +4,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app.agent.listener.market_bulletin import batch_lines
+from app.agent.listener.market_bulletin import (
+    BATCH_CONTEXT_MAX_CHARS,
+    BATCH_RAW_MAX_CHARS,
+    batch_lines,
+)
 from app.marketdata.application.market_feed import publish_market_slot
 from app.marketdata.domain import index_catalog
 from app.marketdata.domain.trading_days import is_trading_day
@@ -39,9 +43,11 @@ def test_batch_outcomes(members, result):
 async def test_one_shared_read_with_projected_modules_and_no_out_of_session_reads(monkeypatch):
     moment = datetime(2026, 11, 27, 10, 15, tzinfo=CN_TZ)
     calendar = SimpleNamespace(is_trading_day=lambda d, today: is_trading_day(d))
+    index_snapshot = ok({"groups": [{"group": "cn", "label": "国内", "items": [
+        {"key": "sh", "name": "上证", "price": 3600.0, "change_pct": 0.01,
+         "as_of": moment.isoformat(), "source": "live", "final": False}]}]}, as_of=moment)
     market = SimpleNamespace(calendar=SimpleNamespace(get_calendar=AsyncMock(return_value=calendar)),
-        index_quote_source=SimpleNamespace(index_quotes=AsyncMock(return_value=[
-            {"name": "上证", "price": 3600, "as_of": moment.isoformat(), "change_pct": 0.01}])),
+        list_indexes=SimpleNamespace(execute=AsyncMock(return_value=index_snapshot)),
         get_market_breadth=SimpleNamespace(execute=AsyncMock(return_value=ok(
             {"limit_up_count": 420, "limit_down_count": None, "broken_board_count": 31, "advancing_count": 3000},
             as_of=moment))),
@@ -60,7 +66,7 @@ async def test_one_shared_read_with_projected_modules_and_no_out_of_session_read
     assert set(items[0].payload["modules"]) == {"indexes", "pools", "breadth"}
     assert items[0].payload["modules"]["pools"]["limit_up_count"] == 420
     assert items[1].payload["modules"]["overseas"]["gap"]
-    assert market.index_quote_source.index_quotes.await_count == market.get_market_breadth.execute.await_count == 1
+    assert market.list_indexes.execute.await_count == market.get_market_breadth.execute.await_count == 1
     for closed in (moment.replace(hour=23), moment.replace(hour=12), moment + timedelta(days=1)):
         assert await publish_market_slot(market, store, closed) == 0
     assert publish.await_count == 2 and store.list_policies.await_count == 1
@@ -95,8 +101,6 @@ async def test_indexes_module_reads_the_same_live_snapshot_as_market_indexes(mon
         calendar=SimpleNamespace(get_calendar=AsyncMock(return_value=SimpleNamespace(
             is_trading_day=lambda d, today: True))),
         list_indexes=SimpleNamespace(execute=AsyncMock(return_value=snapshot)),
-        index_quote_source=SimpleNamespace(
-            index_quotes=AsyncMock(side_effect=AssertionError("不要再用腾讯口径"))),
     )
     store = SimpleNamespace(list_policies=AsyncMock(return_value=[
         WakePolicyRecord(1, [MARKET_FEED], {}, 2, {"market_feed": {"modules": ["indexes"]}}),
@@ -111,7 +115,6 @@ async def test_indexes_module_reads_the_same_live_snapshot_as_market_indexes(mon
     assert [item["key"] for item in module["items"]] == ["sh"]
     assert module["items"][0]["source"] == "live"
     assert module["gap"] == "指数报价覆盖 1/6"
-    market.index_quote_source.index_quotes.assert_not_awaited()
 
 
 def test_render_backlog_keeps_ids_and_range_and_each_news():
@@ -123,3 +126,66 @@ def test_render_backlog_keeps_ids_and_range_and_each_news():
     text = "\n".join(batch_lines(payload))
     assert all(word in text for word in ["#1", "#2", "#3", "标题", "401–420", "涨停 420", "run_id=900"])
     assert "指数快照" not in text
+
+
+def test_batch_lines_render_each_member_type_and_key_info():
+    payload = {
+        "receipt_run_id": 901,
+        "events": [
+            {"event_id": 11, "type": "market.limit_up", "as_of": "2026-12-16T10:01:00+08:00",
+             "data": {"code": "600000", "name": "浦发银行", "price": 10.5, "change_pct": 0.1}},
+            {"event_id": 12, "type": "risk.take_profit", "as_of": "2026-12-16T10:02:00+08:00",
+             "data": {"code": "600000", "return_pct": 0.12, "price": 10.5}},
+            {"event_id": 13, "type": "market.news_flash", "as_of": "2026-12-16T10:03:00+08:00",
+             "data": {"source": "cls", "title": "央行公开市场净投放 2000 亿"}},
+            {"event_id": 14, "type": "market.minute", "as_of": "2026-12-16T10:04:00+08:00",
+             "data": {"modules": {"indexes": {"items": [{"name": "上证指数", "price": 3600}]}}}},
+        ],
+    }
+    text = "\n".join(batch_lines(payload))
+    for word in (
+        "本批 4 条", "run_id=901", "#11", "#12", "#13", "#14",
+        "market.limit_up", "risk.take_profit", "market.news_flash", "market.minute",
+        "浦发银行", "止盈提醒", "央行公开市场净投放 2000 亿", "上证指数",
+    ):
+        assert word in text
+
+
+def test_batch_lines_marks_truncated_payload_with_detail_entry():
+    """单条正文超上限时必须自称「已截断」并给出按 ID 取详情的入口。
+
+    只看半截 JSON 的模型不知道自己漏了字段；当这条事件自己就超预算、批次里没有别的
+    成员能提示它时，这句说明是唯一线索。
+    """
+    payload = {
+        "receipt_run_id": 903,
+        "events": [
+            {"event_id": 21, "type": "market.limit_up",
+             "as_of": "2026-12-16T10:05:00+08:00",
+             "data": {"code": "600000", "blob": "x" * 5000}},
+        ],
+    }
+    text = "\n".join(batch_lines(payload))
+    assert "已截断" in text
+    assert "event_list(event_ids=[21])" in text
+    assert "#21" in text
+    assert "x" * BATCH_RAW_MAX_CHARS not in text
+    assert len(text) < BATCH_CONTEXT_MAX_CHARS
+
+
+def test_batch_lines_context_budget_lists_remaining_ids_explicitly():
+    events = [
+        {"event_id": 100 + index, "type": "market.limit_up",
+         "as_of": f"2026-12-16T10:{index:02d}:00+08:00",
+         "data": {"code": f"600{index:03d}", "name": "名称" * 30, "payload": "x" * 300}}
+        for index in range(40)
+    ]
+    lines = batch_lines({"receipt_run_id": 902, "events": events})
+    text = "\n".join(lines)
+    assert "上下文预算内未展开剩余" in text
+    assert "event_list(event_ids=[...], limit=100)" in text
+    assert "按下面的编号取完整 payload" in text
+    assert len(text) <= BATCH_CONTEXT_MAX_CHARS + 2000
+    # 没展开的成员也必须保留 event_id，不能静默吞掉
+    for event in events:
+        assert f"#{event['event_id']}" in text

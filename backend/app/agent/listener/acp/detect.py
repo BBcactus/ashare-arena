@@ -5,8 +5,10 @@
 `detect_adapter(...) -> {"available", "path", "kind", "version", "reason", "source"}`。
 
 探测顺序（契约，别改顺序）：agent 配置 `acp_command` → 专属环境变量
-（`ARENA_ACP_CLAUDE` / `ARENA_ACP_CODEX`）→ PATH 里的 `claude-agent-acp` / `codex-acp`
-→ 本机约定目录 `~/.arena-runs/acp/`（含 `node_modules/.bin/`）。
+（`ARENA_ACP_CLAUDE` / `ARENA_ACP_CODEX` / `ARENA_ACP_DSH`）→ PATH 里的
+`claude-agent-acp` / `codex-acp` / `dsh` → 本机约定目录 `~/.arena-runs/acp/`
+（含 `node_modules/.bin/`）。DSH 找到可执行文件后固定用 `dsh --profile acp`
+启动官方 ACP v1 adapter，不走 `dsh -p` 聊天 CLI。
 
 显式指了路径却不存在时**不往下找**：用户既然指了路径，落到另一个版本上比报错更难排查。
 """
@@ -22,23 +24,38 @@ from typing import Any
 
 from app.agent.listener.windowless import no_window_kwargs
 
-#: `auto` = 探测得到就 ACP、探测不到/起不来就降级 cli（默认）；`cli` / `acp` 是强制
+#: `auto` = 探测得到就走官方 ACP；普通 CLI 探测不到/起不来时降级 cli（默认），
+#: DSH 例外：它没有聊天 CLI 降级路径，探测失败一律明确报错（见 ACP_ONLY_CLIS）。
+#: `cli` / `acp` 是强制（DSH 拒绝 `cli`）；`native` 是**显式 gated** 的官方 adapter
+#: 路径，缺失/认证失败/协议错一律 fail-closed。
 TRANSPORT_AUTO = "auto"
 TRANSPORT_CLI = "cli"
 TRANSPORT_ACP = "acp"
-TRANSPORTS: tuple[str, ...] = (TRANSPORT_AUTO, TRANSPORT_CLI, TRANSPORT_ACP)
+TRANSPORT_NATIVE = "native"
+TRANSPORTS: tuple[str, ...] = (TRANSPORT_AUTO, TRANSPORT_CLI, TRANSPORT_ACP, TRANSPORT_NATIVE)
 #: 进程级默认传输（agent 配置 `transport` / `--transport` 优先）
 TRANSPORT_ENV = "ARENA_AGENT_TRANSPORT"
 
-#: 每种 CLI 对应的 adapter 可执行文件名与环境变量
+#: 每种 CLI 对应的官方 ACP adapter 可执行文件名与环境变量。
+#: DSH 的官方入口是 `dsh --profile acp`（不是 `dsh -p` 聊天 CLI），参数由
+#: `ACP_ADAPTER_ARGS` 固定追加；配置的 `acp_command` 仍只是可执行文件路径。
 ACP_CLI_NAMES: dict[str, str] = {
     "claude": "claude-agent-acp",
     "codex": "codex-acp",
+    "dsh": "dsh",
+}
+ACP_ADAPTER_ARGS: dict[str, tuple[str, ...]] = {
+    "dsh": ("--profile", "acp"),
 }
 ACP_ENV_VARS: dict[str, str] = {
     "claude": "ARENA_ACP_CLAUDE",
     "codex": "ARENA_ACP_CODEX",
+    "dsh": "ARENA_ACP_DSH",
 }
+#: 只能走官方 ACP、没有聊天 CLI 降级路径的 CLI。DSH 的聊天 CLI（`dsh -p`）不接受
+#: `--profile acp` 的会话语义，误走它只会每轮失败；缺 adapter/启动失败时明确报错，
+#: 不降级、不尝试 npm 安装 adapter（官方 ACP 随 DSH 自带）。
+ACP_ONLY_CLIS: frozenset[str] = frozenset({"dsh"})
 #: 本机约定安装目录（`--acp-command` 也不想记时的兜底）
 ACP_HOME_DIR = Path.home() / ".arena-runs" / "acp"
 
@@ -63,11 +80,17 @@ def resolve_transport(
     raw = (configured or source.get(TRANSPORT_ENV, "") or TRANSPORT_AUTO).strip().lower()
     if raw not in TRANSPORTS:
         raise ValueError(
-            f"未知 transport {raw!r}，可选：auto / cli / acp（--transport 或 {TRANSPORT_ENV}）"
+            f"未知 transport {raw!r}，可选：auto / cli / acp / native"
+            f"（--transport 或 {TRANSPORT_ENV}）"
         )
-    if raw == TRANSPORT_ACP and cli not in ACP_CLI_NAMES:
+    if raw in (TRANSPORT_ACP, TRANSPORT_NATIVE) and cli not in ACP_CLI_NAMES:
         raise ValueError(
-            f"ACP 传输只支持 {', '.join(sorted(ACP_CLI_NAMES))}，当前 cli={cli!r}"
+            f"{raw.upper()} 传输只支持 {', '.join(sorted(ACP_CLI_NAMES))}，当前 cli={cli!r}"
+        )
+    if cli in ACP_ONLY_CLIS and raw == TRANSPORT_CLI:
+        raise ValueError(
+            f"{cli} 只能走官方 ACP（{cli} --profile acp），没有聊天 CLI 降级；"
+            "请去掉 transport=cli（auto / acp / native 均可）"
         )
     return raw
 
@@ -117,7 +140,14 @@ def detect_adapter(
         resolved = _resolve_executable(value, lookup)
         if resolved:
             return _found(result, resolved, origin, label, probe_version, timeout)
-        result["reason"] = f"{label} 指向的 ACP adapter 不存在或不可执行：{value}"
+        if cli in ACP_ONLY_CLIS:
+            result["reason"] = (
+                f"{label} 指向的 {cli} 可执行文件不存在或不可执行：{value}"
+                f"（{cli} 仅支持官方 ACP `{cli} --profile acp`，没有聊天 CLI 降级）；"
+                f"请修正该路径，或用 {env_name} 指向已安装的 {cli}"
+            )
+        else:
+            result["reason"] = f"{label} 指向的 ACP adapter 不存在或不可执行：{value}"
         return result
 
     found = lookup(default_name)
@@ -126,12 +156,25 @@ def detect_adapter(
     for candidate in _home_candidates(default_name, home_dir):
         if candidate.is_file():
             return _found(
-                result, str(candidate), "home", f"约定目录 {candidate.parent}", probe_version, timeout
+                result,
+                str(candidate),
+                "home",
+                f"约定目录 {candidate.parent}",
+                probe_version,
+                timeout,
             )
-    result["reason"] = (
-        f"找不到 ACP adapter {default_name}（查过 agent 配置 acp_command、环境变量 "
-        f"{env_name}、PATH、{home_dir}）"
-    )
+    if cli in ACP_ONLY_CLIS:
+        result["reason"] = (
+            f"找不到 {cli} 可执行文件（查过 agent 配置 acp_command、环境变量 {env_name}、"
+            f"PATH、{home_dir}）；{cli} 仅支持官方 ACP（{cli} --profile acp），"
+            "没有聊天 CLI 降级，也无需通过 npm 安装 adapter——请安装官方 DSH，"
+            f"或用 acp_command / {env_name} 指向 {cli} 可执行文件"
+        )
+    else:
+        result["reason"] = (
+            f"找不到 ACP adapter {default_name}（查过 agent 配置 acp_command、环境变量 "
+            f"{env_name}、PATH、{home_dir}）"
+        )
     return result
 
 
@@ -143,6 +186,11 @@ def resolve_adapter_command(
     if not detection["available"]:
         raise AcpAdapterNotFound(str(detection["reason"]))
     return str(detection["path"])
+
+
+def adapter_argv(cli: str, executable: str) -> tuple[str, ...]:
+    """可执行文件 + 该 CLI 官方 adapter 固定参数（DSH: `--profile acp`）。"""
+    return (executable, *ACP_ADAPTER_ARGS.get(cli, ()))
 
 
 def _found(

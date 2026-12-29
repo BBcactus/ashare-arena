@@ -10,22 +10,30 @@ import test from "node:test";
 
 import {
   AGENT_TABS,
+  MEMORY_VIEWS,
   legacyAgentSearchParams,
   legacyAgentTabRedirect,
   resolveAgentTab,
   resolveDynamicFilter,
   resolveDynamicView,
+  resolveMemoryView,
 } from "./agent-tabs.ts";
 
 test("内容 tab 包含订阅并位于动态之后", () => {
   assert.deepEqual(
     AGENT_TABS.map((tab) => tab.value),
-    ["overview", "dynamic", "subscription", "tools", "memory", "tasks", "outputs"]
+    ["overview", "dynamic", "position", "subscription", "tools", "channels", "memory", "tasks", "outputs"]
   );
+});
+
+test("渠道 tab 直达，和工具同层", () => {
+  assert.equal(resolveAgentTab("channels"), "channels");
+  assert.equal(legacyAgentTabRedirect("channels"), null);
 });
 
 test("新 tab 原样返回，缺省/未知回概览", () => {
   assert.equal(resolveAgentTab("dynamic"), "dynamic");
+  assert.equal(resolveAgentTab("position"), "position");
   assert.equal(resolveAgentTab("subscription"), "subscription");
   assert.equal(resolveAgentTab("tools"), "tools");
   assert.equal(resolveAgentTab("memory"), "memory");
@@ -117,4 +125,17 @@ test("工具链接保留 tab，切换时清除动态视图参数", () => {
     new URLSearchParams("tab=events&view=calendar&filter=notes&keep=1"),
     { tab: "tools" },
   ).toString(), "tab=tools&keep=1");
+});
+
+test("记忆内层同时保留纪律与习惯和会话回忆两个入口", () => {
+  assert.deepEqual(
+    [...MEMORY_VIEWS],
+    ["files", "graph", "discipline", "recall"]
+  );
+  for (const view of MEMORY_VIEWS) {
+    assert.equal(resolveMemoryView(view), view);
+  }
+  assert.equal(resolveMemoryView(null), "files");
+  assert.equal(resolveMemoryView(undefined), "files");
+  assert.equal(resolveMemoryView("bogus"), "files");
 });

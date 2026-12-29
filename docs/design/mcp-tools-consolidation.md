@@ -190,11 +190,11 @@ code_anchor: [backend/app/agent/api/mcp_server.py, backend/app/agent/api/mcp_arg
 
 | 工具 | 参数 | desc | 评级 | 调用 |
 |---|---|---|---|---|
-| `role_update` | name, new_name?, mandate?, allowed_playbooks?, forbidden?, style?, horizon?, tags?, preset_subscriptions?, status? | 262 | A | 5（1 失败：传 `role_id`） |
+| `role_update` | name, new_name?, mandate?, allowed_playbooks?, forbidden?, style?, horizon?, brief?, tags?, preset_subscriptions?, status? | 262 | A | 5（1 失败：传 `role_id`） |
 | `playbook_get` | key | 286 | A | 4（2 失败：传 `playbook_id`） |
 | `role_get` | name | 254 | A | 3（1 失败：传 `role_id`） |
 | `playbook_create` | key, name, template, description? | 439 | A | 2 |
-| `role_create` | name, mandate, allowed_playbooks?, …, preset_subscriptions? | 503 | A | 1 |
+| `role_create` | name, mandate, allowed_playbooks?, …, brief?, … | 503 | A | 1 |
 | `playbook_list` | status?, source? | 274 | A | 1 |
 | `role_list` / `role_delete` / `role_share` / `playbook_update` / `playbook_delete` / `playbook_share` | （见 `mcp_server.py`） | 181–363 | A | 0 |
 

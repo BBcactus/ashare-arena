@@ -37,6 +37,8 @@ class FakeClient:
         self.batches: list[tuple[str, dict]] = []
         #: 平台上用户点了「中断」（`turn_cancel_requested` 的返回值）
         self.cancel_requested = False
+        self.switch_reports: list[dict[str, str]] = []
+        self.consumed_rotates: list[dict[str, Any]] = []
 
     async def turn_state(self, batch_id: str) -> dict[str, bool]:
         return {"cancelled": False, "finished": False}
@@ -64,6 +66,34 @@ class FakeClient:
     async def finish_message(self, message_id: Any) -> None:
         return None
 
+    async def chat_messages(self, limit: int = 8) -> list[dict[str, Any]]:
+        return []
+
+    async def report_session_switch(
+        self,
+        *,
+        reason: str,
+        mode: str = "",
+        transport: str = "",
+        session_id: str = "",
+    ) -> None:
+        self.switch_reports.append(
+            {
+                "reason": reason,
+                "mode": mode,
+                "transport": transport,
+                "session_id": session_id,
+            }
+        )
+
+    async def consume_session_rotate(
+        self, *, request_id: str = "", requested_at: float = 0.0, line: str = ""
+    ) -> dict[str, Any]:
+        self.consumed_rotates.append(
+            {"request_id": request_id, "requested_at": requested_at, "line": line}
+        )
+        return {"consumed": True}
+
     async def cli_session(self, cli: str) -> str:
         return self.session_id
 
@@ -83,10 +113,20 @@ class FakeClient:
         next_at: str | None = None,
         token_used: int = 0,
         usage: dict | None = None,
+        run_id: int | None = None,
+        expected_run_id: int | None = None,
+        attempt_executed: bool = True,
+        failed: bool = False,
+        failure_code: str = "",
+        prompt_submitted: bool = False,
     ) -> None:
         self.done_outcome = outcome
         self.done_summary = summary
         self.done_token_used = token_used
+        self.done_failed = failed
+        self.done_failure_code = failure_code
+        self.done_prompt_submitted = prompt_submitted
+        self.done_attempt_executed = attempt_executed
 
 
 def _ctx(**kwargs) -> WakeContext:
@@ -117,8 +157,20 @@ def _timed_out(session_id: str = "cli-s1", **kwargs: Any) -> RunResult:
     )
 
 
-def _listener(tmp_path: Path, client: FakeClient | None = None) -> Listener:
-    listener = Listener(ListenerConfig(agent_id=AGENT_7, cli="claude", workdir=tmp_path))
+def _listener(
+    tmp_path: Path,
+    client: FakeClient | None = None,
+    *,
+    non_chat_soft_timeout: float = 0.0,
+) -> Listener:
+    listener = Listener(
+        ListenerConfig(
+            agent_id=AGENT_7,
+            cli="claude",
+            workdir=tmp_path,
+            non_chat_soft_timeout=non_chat_soft_timeout,
+        )
+    )
     listener.client = client or FakeClient()
     return listener
 
@@ -741,7 +793,7 @@ async def test_non_chat_soft_timeout_persists_partial_output(
     produced = "半截复盘：已跑完 12 只票，还剩 8 只"
 
     async def fake_run(preset, prompt, *, timeout=0, soft_timeout=None, on_line=None, **kwargs):
-        # 非对话轮（origin=market:limit_up）带默认 300s 软超时
+        # 非对话轮（origin=market:limit_up）显式打开的 300s 软超时
         assert soft_timeout == 300.0
         if on_line is not None:
             await on_line(produced)
@@ -756,7 +808,7 @@ async def test_non_chat_soft_timeout_persists_partial_output(
         )
 
     monkeypatch.setattr(daemon_mod, "run_cli_streaming", fake_run)
-    listener = _listener(tmp_path)
+    listener = _listener(tmp_path, non_chat_soft_timeout=300.0)
     await _patch_context(monkeypatch, listener)  # origin=market:limit_up（非对话轮）
 
     outcome = await listener._run_session(

@@ -8,7 +8,14 @@
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+from datetime import datetime
+from decimal import Decimal
 from enum import StrEnum
+from typing import Any
+from uuid import UUID
+
+from app.shared.kernel.trading_rules import Side
 
 
 class RejectionScope(StrEnum):
@@ -19,18 +26,29 @@ class RejectionScope(StrEnum):
     PLATFORM = "platform"  # 平台风控（可配）：mandate 越权、限额、熔断
 
 
-#: 交易所层拒单码（`docs/risk-control.md` §二 第 4、6 项）
-_MARKET_CODES = frozenset({"risk.bad_qty", "risk.price_out_of_cage"})
+#: 交易所层拒单码（`docs/risk-control.md` §二 第 4、6 项）。
+#: 时段闸（`order.session_closed` / `order.cancel_closed`）由交易所营业时间决定，
+#: 同属「市场不接」：换参数重试没用，要换时间（PR #292 评审 P3-1）。
+_MARKET_CODES = frozenset(
+    {
+        "risk.bad_qty",
+        "risk.price_out_of_cage",
+        "order.session_closed",
+        "order.cancel_closed",
+    }
+)
 
 #: 平台层拒单码前缀（mandate / 熔断 / 会话降权）
-#: `risk.held_` 覆盖 held 会话三道闸：held_session_forbidden（非交易时段）/
-#: held_auction_forbidden（集合竞价）/ held_order_quota_exceeded（每日自主笔数）
+#: `risk.held_` 覆盖 held 非交易时段闸（held_session_forbidden）。竞价窗口禁单码
+#: （held_auction_forbidden，item 478）与每日自主笔数码（held_order_quota_exceeded，
+#: item 480）均已退役；auto_level 档位闸同批退役。
 _PLATFORM_PREFIXES = (
     "risk.mandate.",
     "risk.breaker.",
-    "risk.auto_level.",
     "risk.frozen",
     "risk.held_",
+    # §5.12 风险第 1 行：触发引擎 stale，平台自身保护不可用——不是市场/券商问题
+    "risk.protection_unavailable",
     # item 111 / S2：角色没开交易（非交易角色想开仓）——平台不授权
     "role.",
 )
@@ -45,3 +63,31 @@ def scope_of(code: str | None) -> RejectionScope:
     if code.startswith(_PLATFORM_PREFIXES):
         return RejectionScope.PLATFORM
     return RejectionScope.BROKER
+
+
+@dataclass(slots=True)
+class OrderRejection:
+    """一次被拒的下单尝试（`oms_order_reject` 的领域形态，append-only）。
+
+    这是给 agent 看的**业务回执**；owner 侧的不可变审计仍写 `audit_log`，两边字段用途不同。
+    `price_band` / `counters` / `facts` 是结构化拒因，本片只做落库与查询，不在这里计算。
+    """
+
+    account_id: UUID
+    code: str
+    side: Side
+    price: Decimal
+    qty: int
+    reason_code: str
+    scope: RejectionScope
+    message: str
+    id: int | None = None
+    agent_id: UUID | None = None
+    price_band: dict[str, Any] | None = None
+    counters: list[dict[str, Any]] = field(default_factory=list)
+    facts: dict[str, Any] = field(default_factory=dict)
+    resume: str | None = None
+    session_access: str | None = None
+    session_id: str | None = None
+    trace_id: str | None = None
+    created_at: datetime | None = None

@@ -16,6 +16,9 @@
   5 个百分点）。用差不用比值：基准收益接近 0 时比值会炸成天文数字，差永远可解释。
 - **分位** = 同一窗口 + 同一基准下，全市场（或指定板块内）有效 RS 的经验 CDF：
   `count(rs_i <= rs) / N`，取值 0..1；`rank` 是 RS 降序位次（1 = 最强），与排序方向无关。
+- **盘中实时**（item 490）：连续竞价且实时源新鲜时，`close_T` 取实时价、指数基准取实时
+  点位；锚点仍取历史日线。没有实时价的停牌股回退最后一根日线并标 `stale`，**不参与**
+  板块等权、分位与位次。盘后/非交易时段/实时源不可用一律保持日线截面。
 - 缺值一律 `None`（进 gap），绝不填 0。
 """
 
@@ -48,6 +51,9 @@ class WindowCloses:
     trade_date: date
     ingested_at: datetime
     closes: Mapping[int, PRICE | None]
+    #: 实时截面里该股没有可用实时价（停牌/上游未返回），`close_now` 回退最后一根日线。
+    #: 日线截面恒为 False；实时截面里 stale 行不参与板块等权、分位与位次。
+    stale: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +63,10 @@ class WindowClosesSnapshot:
     trade_date: date
     anchors: Mapping[int, date]
     rows: list[WindowCloses]
+    #: True = 盘中实时截面（`close_now` 是实时价，`trade_date` 是当天）；False = 日线截面。
+    realtime: bool = False
+    #: 实时截面的报价时点（全市场最晚的 as_of）；日线截面为 None。
+    as_of: datetime | None = None
 
 
 def normalize_windows(windows: Iterable[int]) -> tuple[int, ...]:

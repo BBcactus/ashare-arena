@@ -194,7 +194,7 @@ def sqlite_session(tmp_path):
             text(
                 "CREATE TABLE run_record ("
                 "id BIGINT PRIMARY KEY, agent_id CHAR(32) NOT NULL, "
-                "session_id VARCHAR(128) NOT NULL)"
+                "session_id VARCHAR(128) NOT NULL, trigger_event_id BIGINT)"
             )
         )
     session = Session(engine)

@@ -13,7 +13,7 @@ SQL（4 条），区间过滤走各自的 `(agent_id, 时间)` 索引。
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from uuid import UUID
 
@@ -33,8 +33,14 @@ from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.identity.infrastructure.models import Agent as AgentRow
 from app.shared.events.domain.render import first_sentence, render_event, render_wake
 from app.shared.events.infrastructure.models import Event, RunRecord, WakeQueue
-from app.shared.kernel.time import to_cn
-from app.trading.infrastructure.models import AccountEquityDaily, AgentAccountBinding
+from app.shared.kernel.time import combine_cn, to_cn
+from app.trading.infrastructure.models import (
+    AccountEquityDaily,
+    AgentAccountBinding,
+    CapitalAccount,
+    OmsPosition,
+    OmsTrade,
+)
 
 #: 人直接下的指令（listener / 对话页），这种唤醒一定是值得上日历的事。
 HUMAN_ORIGIN_PREFIX = "human"
@@ -441,3 +447,74 @@ class SqlCalendarRepository:
             )
             for row in rows
         ]
+
+
+    async def portfolio_for_day(self, agent_ids: list[UUID], day: date) -> dict:
+        from app.agent.application.calendar import pnl_payload
+        from app.agent.application.calendar_portfolio import day_trade_summary, replay_holdings
+        from app.marketdata.domain.trading_days import day_flags, previous_trading_day
+        from app.marketdata.infrastructure.models import KlineDaily, Security
+        from app.shared.kernel.time import now_cn, trade_date_of
+
+        is_trading = day_flags(day, day)[0][1]
+        valuation_day = day if is_trading else previous_trading_day(day)
+        prior_day = previous_trading_day(valuation_day)
+        cutoff = combine_cn(day + timedelta(days=1), time.min)
+        account_ids = await self.account_ids_of_agents(agent_ids)
+        if not account_ids:
+            return {"date": day.isoformat(), "valuation_date": valuation_day.isoformat(), "accounts": [], "gaps": [], "source": "历史成交重放 + 日线收盘价 + 日终权益快照"}
+        historical_snapshot = select(AccountEquityDaily.account_id).where(
+            AccountEquityDaily.trade_date == valuation_day
+        )
+        accounts = (await self.session.execute(select(CapitalAccount).where(CapitalAccount.id.in_(account_ids), or_(CapitalAccount.created_at < cutoff, CapitalAccount.id.in_(historical_snapshot))).order_by(CapitalAccount.creation_order))).scalars().all()
+        ids = [account.id for account in accounts]
+        # 全成交仅用于重放并校验当下库存，不把当前持仓数量放到历史日期。
+        trades = (await self.session.execute(select(OmsTrade).where(OmsTrade.account_id.in_(ids)).order_by(OmsTrade.traded_at, OmsTrade.id))).scalars().all()
+        holdings, gaps = replay_holdings([trade for trade in trades if trade.traded_at < cutoff])
+        all_holdings, _ = replay_holdings(trades)
+        day_trades = day_trade_summary(trades, day)
+        actual = (await self.session.execute(select(OmsPosition).where(OmsPosition.account_id.in_(ids)))).scalars().all()
+        actual_qty = {(row.account_id, row.code): row.qty_total for row in actual}
+        inconsistent = {key[0] for key in set(all_holdings) | set(actual_qty) if all_holdings.get(key, (0,))[0] != actual_qty.get(key, 0)}
+        codes = sorted({code for (_, code), (qty, _) in holdings.items() if qty > 0})
+        prices = (await self.session.execute(select(KlineDaily.code, KlineDaily.close).where(KlineDaily.code.in_(codes), KlineDaily.trade_date == valuation_day))).all() if codes else []
+        price_map = dict(prices)
+        named_codes = sorted(set(codes) | {row["code"] for rows in day_trades.values() for row in rows})
+        names = dict((await self.session.execute(select(Security.code, Security.name).where(Security.code.in_(named_codes)))).all()) if named_codes else {}
+        snapshots = (await self.session.execute(select(AccountEquityDaily).where(AccountEquityDaily.account_id.in_(ids), AccountEquityDaily.trade_date.in_([valuation_day, prior_day])))).scalars().all()
+        snapshot_map = {(row.account_id, row.trade_date): row for row in snapshots}
+        rows = []
+        today = trade_date_of(now_cn())
+        for account in accounts:
+            snapshot = snapshot_map.get((account.id, valuation_day))
+            before = snapshot_map.get((account.id, prior_day))
+            account_gaps = []
+            reliable = account.id not in inconsistent and not replay_holdings([trade for trade in trades if trade.account_id == account.id])[1]
+            if not reliable:
+                account_gaps.append("成交记录与库存不一致，历史持仓明细暂不可用")
+            positions = []
+            if reliable:
+                for (account_id, code), (qty, cost) in holdings.items():
+                    if account_id != account.id or qty <= 0:
+                        continue
+                    close = price_map.get(code)
+                    market_value = (close * qty).quantize(Decimal("0.01")) if close is not None else None
+                    floating = ((close - cost) * qty).quantize(Decimal("0.01")) if close is not None else None
+                    positions.append({"code": code, "name": names.get(code), "qty": qty, "cost_price": str(cost), "close_price": str(close) if close is not None else None, "market_value": str(market_value) if market_value is not None else None, "unrealized_pnl": str(floating) if floating is not None else None, "unrealized_pct": float((close - cost) / cost) if close is not None and cost > 0 else None})
+                    if close is None:
+                        account_gaps.append(f"{code} 缺少 {valuation_day} 收盘价")
+            opened = to_cn(account.created_at).date() if getattr(account, "created_at", None) else None
+            opening_zero = before is None and opened is not None and prior_day < opened <= valuation_day
+            pnl = pnl_payload(before.equity_close if before else Decimal(0), snapshot.equity_close, snapshot.net_flow) if snapshot and (before or opening_zero) else None
+            if snapshot is None:
+                account_gaps.append("当日尚未生成收盘权益快照" if day == today else "该日没有权益快照")
+            elif before is None and not opening_zero:
+                account_gaps.append("缺少上一交易日权益，无法计算当日收益")
+            activity = [{**row, "name": names.get(row["code"])} for row in day_trades.get(account.id, [])]
+            rows.append({"account_id": str(account.id), "name": account.name, "source": account.source, "equity_close": str(snapshot.equity_close) if snapshot else None, "cash_close": str(snapshot.cash_close) if snapshot else None, "market_value": str(snapshot.equity_close - snapshot.cash_close) if snapshot else None, "pnl": pnl, "positions": positions if reliable else None, "trades": activity, "gaps": account_gaps})
+        return {"date": day.isoformat(), "valuation_date": valuation_day.isoformat(), "accounts": rows, "gaps": gaps, "source": "当前绑定账户；持仓按历史成交重放，价格取指定交易日不复权收盘价；收益取日终权益快照"}
+
+
+    async def account_openings(self, account_ids):
+        rows = (await self.session.execute(select(CapitalAccount.id, CapitalAccount.created_at).where(CapitalAccount.id.in_(account_ids)))).all()
+        return {row.id: to_cn(row.created_at).date() for row in rows}

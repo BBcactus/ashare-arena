@@ -6,7 +6,11 @@
  * 不能再单独成行，否则一次判断会在列表里出现两遍。
  */
 import type { DynamicFilter } from "@/lib/agent-tabs";
-import type { AgentActionItem, AgentNoteItem } from "@/lib/user-auth";
+import type {
+  AgentActionItem,
+  AgentActionSkip,
+  AgentNoteItem,
+} from "@/lib/user-auth";
 
 export interface DynamicRunRow {
   kind: "run";
@@ -20,7 +24,18 @@ export interface DynamicNoteRow {
   note: AgentNoteItem;
 }
 
-export type DynamicRow = DynamicRunRow | DynamicNoteRow;
+/**
+ * 「没叫醒」的一行：事件来了、这个 agent 被拦在门外。
+ *
+ * 和 run 行并列放在流水里，读者才能看出「同一段时间里它醒过几轮、漏过几次」。
+ */
+export interface DynamicSkipRow {
+  kind: "skip";
+  at: string;
+  skip: AgentActionSkip;
+}
+
+export type DynamicRow = DynamicRunRow | DynamicNoteRow | DynamicSkipRow;
 
 export interface DynamicDay {
   date: string;
@@ -43,17 +58,31 @@ function outputNoteIds(runs: AgentActionItem[]): Set<string> {
   return ids;
 }
 
-/** run 与 note 合成一条倒序流水；被 run 挂过的 note 不再单独出现。 */
+/**
+ * run / note / skip 合成一条倒序流水。
+ *
+ * - 被 run 挂过的 note 不再单独出现（一次判断不列两遍）；
+ * - 已经醒过的事件不再出「没叫醒」行（后来的重放可能补上了）。
+ */
 export function mergeDynamicRows(
   runs: AgentActionItem[],
-  notes: AgentNoteItem[]
+  notes: AgentNoteItem[],
+  skips: AgentActionSkip[] = []
 ): DynamicRow[] {
   const attached = outputNoteIds(runs);
+  const woken = new Set(
+    runs
+      .map((run) => run.event_id)
+      .filter((id): id is number => typeof id === "number")
+  );
   const rows: DynamicRow[] = [
     ...runs.map((run): DynamicRunRow => ({ kind: "run", at: run.at, run })),
     ...notes
       .filter((note) => !attached.has(String(note.note_id)))
       .map((note): DynamicNoteRow => ({ kind: "note", at: note.created_at, note })),
+    ...skips
+      .filter((skip) => !woken.has(skip.event_id))
+      .map((skip): DynamicSkipRow => ({ kind: "skip", at: skip.as_of, skip })),
   ];
   return rows.sort((a, b) => (a.at === b.at ? 0 : a.at < b.at ? 1 : -1));
 }
@@ -106,8 +135,10 @@ export function runMatchesFilter(
   filter: DynamicFilter
 ): boolean {
   if (filter === "all") return true;
-  const eventType = run.event_type;
-  if (!eventType) return false;
+  return run.event_type ? eventTypeMatches(run.event_type, filter) : false;
+}
+
+function eventTypeMatches(eventType: string, filter: DynamicFilter): boolean {
   return filter.endsWith(".*")
     ? eventType.startsWith(filter.slice(0, -1))
     : eventType === filter;
@@ -118,10 +149,12 @@ export function filterDynamicRows(
   filter: DynamicFilter
 ): DynamicRow[] {
   if (filter === "all") return rows;
-  // 独立 note 无事件类型，仅在「全部」保留；其余按 run 的 event_type 过滤
-  return rows.filter(
-    (row) => row.kind === "run" && runMatchesFilter(row.run, filter)
-  );
+  // 独立 note 无事件类型，仅在「全部」保留；run 与 skip 按各自的事件类型过滤
+  return rows.filter((row) => {
+    if (row.kind === "run") return runMatchesFilter(row.run, filter);
+    if (row.kind === "skip") return eventTypeMatches(row.skip.type, filter);
+    return false;
+  });
 }
 
 const BEIJING_DATE = new Intl.DateTimeFormat("en-CA", {

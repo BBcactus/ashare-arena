@@ -321,3 +321,19 @@ async def test_tencent_kline_raises_when_both_hosts_fail():
     finally:
         await client.aclose()
     assert "主备均不可用" in str(excinfo.value)
+
+
+async def test_eastmoney_business_rejection_is_a_gap_without_retry():
+    requests = []
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json={"rc": 102, "data": None})
+    adapter = object.__new__(EastmoneyAdapter)
+    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    adapter._retries, adapter._timeout, adapter._raw = 3, 5, None
+    try:
+        with pytest.raises(DataUnavailable, match="rc=102"):
+            await adapter._get_json("https://push2his.eastmoney.com/api/qt/stock/kline/get", {}, endpoint="stock/kline/get")
+    finally:
+        await adapter._client.aclose()
+    assert len(requests) == 1

@@ -26,6 +26,9 @@ DEFAULT_SUBSCRIPTIONS: tuple[str, ...] = tuple(
             "trading.order_partial",
             "trading.order_rejected",
             "trading.order_cancelled",
+            # 触发结果（执行链 §8.4）：不默认订，新 agent 就不知道「条件触发了、子单成没成」，
+            # 只能靠 order_query(kind=triggers) 轮询。
+            "trading.order_triggered",
             "agent.agenda_due",
             # 任务板（item 111 / S5）：只订「收到任务」，不订「任务回执」——发起方下次唤醒
             # 用 task_list 读状态，避免每条 accept/decline 再唤醒一次（100 条任务=100 次风暴）。
@@ -41,6 +44,9 @@ DEFAULT_SUBSCRIPTIONS: tuple[str, ...] = tuple(
             # 资金变化（item 273-S2b）：本金池分配/撤回、比赛入金/报名费/奖金/退款。P1 定向事件，
             # 只投给钱变了的那一个 agent；退订等于「不想知道自己的钱」，所以默认订。
             "trading.capital_changed",
+            # 09:25 开盘竞价结算：只投给在这只票上挂了竞价单的账户（payload.account_id），
+            # 默认订——开盘价与「我的竞价单成没成」是当日第一笔交易事实。
+            "trading.auction_settled",
             "human.directive",
         ]
     )

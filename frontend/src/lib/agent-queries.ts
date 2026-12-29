@@ -1,3 +1,5 @@
+import { newUuid } from "@/lib/uuid";
+import type { MyWatchItem } from "@/lib/agent-types";
 import type { AgentId } from "@/lib/identity-ids";
 /**
  * agent 查询/变更定义（TanStack Query）：身份 / 对话 / 自选。
@@ -7,14 +9,19 @@ import type { AgentId } from "@/lib/identity-ids";
  * 省略 = 不属于任何 agent，查询直接不发（`enabled: agentId != null`）。
  * 没有「全局选中的 agent」兜底——以前那个兜底会让 `awu-alpha` 的账户读到 `awu-beta` 的持仓（item 154）。
  */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { apiDelete, apiGet, apiPost, apiPut, apiUpload } from "@/lib/api";
+import { apiDelete, apiGet, apiPatch, apiPost, apiPut, apiUpload } from "@/lib/api";
+import type { QueueMode } from "@/lib/chat-display";
+import type { ServerQueueItemFact } from "@/lib/chat-outbox";
 import type { UploadedAttachment } from "@/lib/room-types";
+import type { ToolResult } from "@/lib/types";
 import type {
   AcpReuseResult,
   AcpSessionListResult,
+  ModelSelectionResult,
+  SessionPolicyResult,
   ActivityCategory,
   ActivityFact,
   ActiveTurnResult,
@@ -42,7 +49,8 @@ import {
   oldestMessageId,
 } from "@/lib/chat-history";
 import { streamTurnEvents } from "@/lib/turn-stream";
-import type { ToolResult } from "@/lib/types";
+import { shouldAbortTurnStreamOnCleanup } from "@/lib/turn-stream-lifecycle";
+import { invalidateTurnFinishedQueries } from "@/lib/turn-finish-invalidation";
 
 export type { TurnStreamState } from "@/lib/turn-events";
 
@@ -85,6 +93,11 @@ export function useChatMessages(limit = INITIAL_PAGE_SIZE, agentId: AgentId | nu
       apiGet<ChatMessagesResult>("/chat/messages", { limit }, { agentId }),
     enabled: agentId != null,
     refetchInterval: 3000,
+    // 后台标签页照常轮询：这条查询是「流式气泡 → 落库气泡」交接的落地端
+    // （见 `lib/chat-stream-handover.ts`）。正常情况 `done` 会主动 invalidate 一次，
+    // 但 SSE 断流、没收到 `done` 的那一轮不会——TanStack 默认又在窗口失焦时停掉
+    // refetchInterval，人切去终端看 agent，正文就再没人接住，只能刷新页面才回来。
+    refetchIntervalInBackground: true,
   });
 }
 
@@ -104,6 +117,146 @@ export function useActiveTurn(agentId: AgentId | null) {
   });
 }
 
+export interface ChatQueueListFact {
+  items: ServerQueueItemFact[];
+  count: number;
+}
+
+export interface ChatQueueActionFact {
+  item: ServerQueueItemFact;
+  cancelled?: boolean;
+  queued?: boolean;
+  edited?: boolean;
+  promoted?: boolean;
+  priority_order?: number | null;
+  attachments_kept?: number;
+  reason?: string;
+  dispatched?: boolean;
+  dispatch_reason?: string;
+  dispatch?: unknown;
+}
+
+/**
+ * 单聊服务端持久队列（3s 轮询）：只反映真实排队/派发/失败状态。
+ * 不是 pause/steer/interrupt 接口；当前轮结束时 listener 的 wake_done 与
+ * 后端 3s 调度任务会派发下一项。
+ */
+export function useChatQueue(agentId: AgentId | null) {
+  return useQuery({
+    queryKey: ["agent", "queue", agentId],
+    queryFn: async () => {
+      const data = await apiGet<ToolResult<ChatQueueListFact>>(
+        "/chat/queue",
+        { limit: 100 },
+        { agentId }
+      );
+      return data.fact;
+    },
+    enabled: agentId != null,
+    refetchInterval: 3000,
+    refetchIntervalInBackground: true,
+  });
+}
+
+/** 取消一条未派发的队列项（queued/failed）；claimed/sent 返回 409。 */
+export function useCancelChatQueueItem(agentId: AgentId | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (itemId: number) =>
+      apiPost<ToolResult<ChatQueueActionFact>>(
+        `/chat/queue/${itemId}/cancel`,
+        {},
+        { agentId }
+      ),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["agent", "queue", agentId] });
+      void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
+      void qc.invalidateQueries({ queryKey: ["agent", "active-turn"] });
+    },
+  });
+}
+
+/** 仅 failed 项可重试；复用原 client_message_id，服务端幂等不重复投递。 */
+export function useRetryChatQueueItem(agentId: AgentId | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (itemId: number) =>
+      apiPost<ToolResult<ChatQueueActionFact>>(
+        `/chat/queue/${itemId}/retry`,
+        {},
+        { agentId }
+      ),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["agent", "queue", agentId] });
+      void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
+      void qc.invalidateQueries({ queryKey: ["agent", "active-turn"] });
+    },
+  });
+}
+
+/**
+ * 编辑仍在排队的单聊消息：带 `expected_version` 做乐观并发 CAS，
+ * 成功后原队列项 id/幂等键/附件保留，不生成第二条消息。
+ */
+export function useEditChatQueueItem(agentId: AgentId | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      itemId,
+      content,
+      expectedVersion,
+    }: {
+      itemId: number;
+      content: string;
+      expectedVersion: number;
+    }) =>
+      apiPost<ToolResult<ChatQueueActionFact>>(
+        `/chat/queue/${itemId}/edit`,
+        { content, expected_version: expectedVersion },
+        { agentId }
+      ),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["agent", "queue", agentId] });
+      void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
+    },
+    onError: () => {
+      void qc.invalidateQueries({ queryKey: ["agent", "queue", agentId] });
+      void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
+    },
+  });
+}
+
+/**
+ * 「立即发送」：仅把 queued 项提升为当前轮结束后的优先下一项，
+ * 不中断当前 model/tool turn，也不是 ACP pause/steer/resume。
+ */
+export function usePromoteChatQueueItem(agentId: AgentId | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      itemId,
+      expectedVersion,
+    }: {
+      itemId: number;
+      expectedVersion?: number;
+    }) =>
+      apiPost<ToolResult<ChatQueueActionFact>>(
+        `/chat/queue/${itemId}/promote`,
+        expectedVersion == null ? {} : { expected_version: expectedVersion },
+        { agentId }
+      ),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["agent", "queue", agentId] });
+      void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
+      void qc.invalidateQueries({ queryKey: ["agent", "active-turn"] });
+    },
+    onError: () => {
+      void qc.invalidateQueries({ queryKey: ["agent", "queue", agentId] });
+      void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
+    },
+  });
+}
+
 /** 撤回单聊消息：自己发的 / 自己名下 agent 发的，2 分钟内（后端 `chat.recall_expired`）。 */
 export function useRecallChatMessage(agentId: AgentId | null) {
   const qc = useQueryClient();
@@ -120,6 +273,8 @@ export function useRecallChatMessage(agentId: AgentId | null) {
 export interface OptimisticTurn {
   clientMessageId: string;
   batchId: string;
+  /** 本地创建待发项的时刻（毫秒）：用于和后来落库的历史消息按真实时序落位 */
+  createdAt?: number;
   /** 这一轮发给了哪个 agent（发起时捕获）：切会话后旧回合不能算到新 agent 头上 */
   agentId: AgentId | null;
   content: string;
@@ -145,12 +300,9 @@ export function useUploadChatAttachment(agentId?: AgentId | null) {
   });
 }
 
-/** 前端幂等键（老浏览器 / 非 https 环境没有 randomUUID）。 */
+/** 前端幂等键（老浏览器 / 非 https 环境没有 randomUUID，见 `lib/uuid.ts`）。 */
 export function newClientMessageId(): string {
-  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
-    return crypto.randomUUID();
-  }
-  return `c-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  return newUuid();
 }
 
 /**
@@ -201,12 +353,14 @@ export function useAgentChat(limit = INITIAL_PAGE_SIZE, agentId: AgentId | null)
       clientMessageId: string;
       agentId: AgentId | null;
       attachments?: UploadedAttachment[];
+      queueMode?: QueueMode;
     }) =>
       apiPost<ToolResult<SendMessageResult>>(
         "/messages",
         {
           content: input.content,
           client_message_id: input.clientMessageId,
+          queue_mode: input.queueMode,
           attachments: (input.attachments ?? []).map((item) => ({
             storage_key: item.storage_key,
             name: item.name,
@@ -227,6 +381,7 @@ export function useAgentChat(limit = INITIAL_PAGE_SIZE, agentId: AgentId | null)
         )
       );
       void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
+      void qc.invalidateQueries({ queryKey: ["agent", "queue"] });
     },
     onError: (error, input) => {
       setTurns((prev) =>
@@ -250,6 +405,7 @@ export function useAgentChat(limit = INITIAL_PAGE_SIZE, agentId: AgentId | null)
       {
         clientMessageId,
         batchId: `turn-${clientMessageId}`,
+        createdAt: Date.now(),
         agentId: turnAgentId,
         content: trimmed,
         attachments: files,
@@ -263,6 +419,26 @@ export function useAgentChat(limit = INITIAL_PAGE_SIZE, agentId: AgentId | null)
       attachments: files,
     });
     return clientMessageId;
+  };
+
+  /** 队列投递用：同一 clientMessageId 重试幂等，返回 deduped/batch 供对账。 */
+  const sendNow = async (input: {
+    content: string;
+    clientMessageId: string;
+    attachments?: UploadedAttachment[];
+    queueMode?: QueueMode;
+  }): Promise<{ deduped?: boolean; batchId?: string }> => {
+    const data = await send.mutateAsync({
+      content: input.content,
+      clientMessageId: input.clientMessageId,
+      agentId,
+      attachments: input.attachments,
+      queueMode: input.queueMode,
+    });
+    return {
+      deduped: data.fact?.deduped,
+      batchId: data.fact?.batch_id,
+    };
   };
 
   const retry = (clientMessageId: string) => {
@@ -318,6 +494,7 @@ export function useAgentChat(limit = INITIAL_PAGE_SIZE, agentId: AgentId | null)
     pending,
     activeBatchId,
     submit,
+    sendNow,
     retry,
     sending: send.isPending,
     loadOlder,
@@ -332,6 +509,14 @@ export function useAgentChat(limit = INITIAL_PAGE_SIZE, agentId: AgentId | null)
  *
  * 状态怎么变全在 `applyTurnEvent`（纯函数，`turn-events.test.ts` 覆盖）；
  * 这里只负责「换 batch 重订 / 卸载中断 / 终态刷新消息列表」。
+ *
+ * **不要把 `activeBatchId` 变 `null` 当成「可以中断 SSE」**：DSH 轮内会先调
+ * MCP `wake_done` 收尾 run，`/chat/active-turn` 轮询会比 SSE 的 `text/done`
+ * 早一步回 `null`（item 548）。旧实现只要 effect 依赖变了就先 cleanup
+ * `controller.abort()`，新 effect 又因 `batchId === null` 直接 return——既没开新流
+ * 也把正在收尾的旧流砍了，状态永久停在 `streaming`（思考一直显示「思考中…」）。
+ * 现在只有「换到新的非空 batch / 换 agent / 卸载」才 abort；`batchId → null`
+ * 保留在途流，让 `done/error/end` 自己收尾（状态更新按 batchId 认领，避免串轮）。
  */
 export function useTurnStream(
   batchId: string | null,
@@ -339,36 +524,81 @@ export function useTurnStream(
 ): TurnStreamState {
   const qc = useQueryClient();
   const [state, setState] = useState<TurnStreamState>(IDLE_TURN);
+  // 换 agent 必须清屏：下面「batch 变空时保留终态」会把上一轮正文留在状态里，
+  // 不清就会画到另一个 agent 的会话上。
+  const streamAgentRef = useRef<AgentId | null>(agentId);
+  const controllerRef = useRef<AbortController | null>(null);
+  const latestBatchRef = useRef<string | null>(batchId);
+  const latestAgentRef = useRef<AgentId | null>(agentId);
+  latestBatchRef.current = batchId;
+  latestAgentRef.current = agentId;
+  useEffect(() => {
+    if (streamAgentRef.current === agentId) return;
+    streamAgentRef.current = agentId;
+    controllerRef.current?.abort();
+    controllerRef.current = null;
+    setState(IDLE_TURN);
+  }, [agentId]);
+
+  // 真正卸载（含切会话/切页）才无条件断开：batchId=null 后旧流仍在收尾时也要能停掉
+  useEffect(
+    () => () => {
+      controllerRef.current?.abort();
+      controllerRef.current = null;
+    },
+    []
+  );
 
   useEffect(() => {
     if (!batchId) {
-      setState(IDLE_TURN);
+      // 轮次结束（`/chat/active-turn` 回 null，或本地 batch 退场）**不清屏**：
+      // 正文可能还只在 `stream.text` 里，落库消息没到时要靠它顶着，
+      // 交接口径见 `lib/chat-stream-handover.ts`。
       return;
     }
+    // 上一轮流是在 batchId=null 期间保留的（cleanup 没有 abort）：新轮开始前
+    // 补一次中断，保证同一时刻只有一条订阅。
+    controllerRef.current?.abort();
     const controller = new AbortController();
+    controllerRef.current = controller;
     setState(createTurnState(batchId, Date.now()));
 
+    const ownsState = (prev: TurnStreamState) => prev.batchId === batchId;
     void streamTurnEvents(batchId, {
       signal: controller.signal,
       agentId,
       onEvent: (event) => {
-        setState((prev) => applyTurnEvent(prev, event, Date.now()));
+        setState((prev) =>
+          ownsState(prev) ? applyTurnEvent(prev, event, Date.now()) : prev
+        );
         if (event.kind === "done" || event.kind === "error") {
-          void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
-          // 终态到了就把「正在跑」也刷新掉：规则唤醒结束后立刻退订，不等下一次轮询
-          void qc.invalidateQueries({ queryKey: ["agent", "active-turn"] });
+          // 终态刷新消息 / 活跃轮次 / 模型选择：轮内换会话并恢复本地默认模型后，
+          // 头部模型按钮要立刻拿到新 observed_current（item 561）
+          invalidateTurnFinishedQueries(qc, agentId);
         }
       },
     }).catch((error: unknown) => {
       if (controller.signal.aborted) return;
       setState((prev) =>
-        prev.status === "done"
+        !ownsState(prev) || prev.status === "done"
           ? prev
           : { ...prev, status: "error", error: (error as Error).message }
       );
+      invalidateTurnFinishedQueries(qc, agentId);
     });
 
-    return () => controller.abort();
+    return () => {
+      // cleanup 先于新 effect 执行：此时 latest* 已是本次渲染后的新值。
+      // batch 变 null（DSH wake_done 早收尾）不是换轮，保留在途流等它自己 done；
+      // 换到另一个非空 batch、换 agent、或组件卸载才中断。
+      const shouldAbort = shouldAbortTurnStreamOnCleanup(
+        { batchId, agentId },
+        { batchId: latestBatchRef.current, agentId: latestAgentRef.current }
+      );
+      if (!shouldAbort) return;
+      if (controllerRef.current === controller) controllerRef.current = null;
+      controller.abort();
+    };
   }, [agentId, batchId, qc]);
 
   return state;
@@ -386,18 +616,23 @@ export function useCancelTurn(agentId: AgentId | null) {
       ),
     onSuccess: () => {
       // 事件流会把 cancel 推回来；顺手刷新一轮确保状态同步
-      void qc.invalidateQueries({ queryKey: ["agent", "messages"] });
-      void qc.invalidateQueries({ queryKey: ["agent", "active-turn"] });
+      invalidateTurnFinishedQueries(qc, agentId);
     },
   });
 }
 
-/** 自选清单（`source` 省略 = 用户 + agent 全部）。用户页看全部 agent 用 `useMyWatchlist`。 */
-export function useMyWatchlist(agentId?: AgentId | null) {
+/**
+ * 自选清单（`source` 省略 = 用户 + agent 全部）。用户页看全部 agent 用 `useMyWatchlist`。
+ * 默认只拉未过期项；`includeExpired` 由页面「隐藏已过期」开关关闭时传入，含过期项回看。
+ */
+export function useMyWatchlist(agentId?: AgentId | null, includeExpired = false) {
   return useQuery({
-    queryKey: ["watch", "mine", agentId ?? "all"],
+    queryKey: ["watch", "mine", agentId ?? "all", includeExpired ? "all" : "active"],
     queryFn: () =>
-      apiGet<MyWatchlistResult>("/my/watchlist", { agent_id: agentId ?? undefined }),
+      apiGet<MyWatchlistResult>("/my/watchlist", {
+        agent_id: agentId ?? undefined,
+        include_expired: includeExpired ? true : undefined,
+      }),
     refetchInterval: 15_000,
   });
 }
@@ -510,7 +745,7 @@ export function useAcpSessions(agentId: AgentId | null, enabled = true) {
   return useQuery({
     queryKey: ["agent", "acp-sessions", agentId],
     queryFn: () =>
-      apiGet<AcpSessionListResult>("/chat/acp-sessions", undefined, { agentId }),
+      apiGet<ToolResult<AcpSessionListResult>>("/chat/acp-sessions", undefined, { agentId }),
     enabled: agentId != null && enabled,
     staleTime: 5_000,
   });
@@ -521,7 +756,7 @@ export function useAcpReuse(agentId: AgentId | null) {
   return useQuery({
     queryKey: ["agent", "acp-reuse", agentId],
     queryFn: () =>
-      apiGet<AcpReuseResult>("/chat/acp-reuse", undefined, { agentId }),
+      apiGet<ToolResult<AcpReuseResult>>("/chat/acp-reuse", undefined, { agentId }).then((result) => result.fact!),
     enabled: agentId != null,
     staleTime: 60_000,
   });
@@ -532,9 +767,123 @@ export function useSetAcpReuse(agentId: AgentId) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (enabled: boolean) =>
-      apiPut<AcpReuseResult>("/chat/acp-reuse", { enabled }, { agentId }),
+      apiPut<ToolResult<AcpReuseResult>>("/chat/acp-reuse", { enabled }, { agentId }).then((result) => result.fact!),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["agent", "acp-reuse", agentId] });
+    },
+  });
+}
+
+/** 有效会话策略 + 最近一次换会话原因；与 listener 读同一份配置。 */
+export function useSessionPolicy(agentId: AgentId | null) {
+  return useQuery({
+    queryKey: ["agent", "session-policy", agentId],
+    queryFn: () =>
+      apiGet<ToolResult<SessionPolicyResult>>("/agent/session-policy", undefined, { agentId }).then(
+        (result) => result.fact!,
+      ),
+    enabled: agentId != null,
+    staleTime: 30_000,
+  });
+}
+
+/** 改策略只影响下一轮；复用开关在另一份配置里，这里一并刷新有效态。 */
+export function useSetSessionPolicy(agentId: AgentId) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (policy: Partial<SessionPolicyResult["policy"]>) =>
+      apiPut<ToolResult<SessionPolicyResult>>("/agent/session-policy", policy, { agentId }).then(
+        (result) => result.fact!,
+      ),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["agent", "session-policy", agentId] });
+      void qc.invalidateQueries({ queryKey: ["agent", "acp-reuse", agentId] });
+    },
+  });
+}
+
+/** ACP 自定义模型选择 + 最近一次执行端握手观测到的广告目录（逐 agent，独立于会话）。 */
+export function useModelSelection(agentId: AgentId | null) {
+  return useQuery({
+    queryKey: ["agent", "model-selection", agentId],
+    queryFn: () =>
+      apiGet<ToolResult<ModelSelectionResult>>("/agent/model-selection", undefined, {
+        agentId,
+      }).then((result) => result.fact!),
+    enabled: agentId != null,
+    staleTime: 15_000,
+    // 执行端每轮握手会上报目录/当前值：轮询让「下一轮生效」能收敛到实际运行值
+    refetchInterval: 30_000,
+  });
+}
+
+/** 切换模型：只改后续轮次配置，不动会话映射、不改已发出的消息。 */
+export function useSetModelSelection(agentId: AgentId) {
+  const qc = useQueryClient();
+  const key = ["agent", "model-selection", agentId];
+  return useMutation({
+    mutationFn: (value: string) =>
+      apiPut<ToolResult<ModelSelectionResult>>(
+        "/agent/model-selection",
+        { value },
+        { agentId },
+      ).then((result) => result.fact!),
+    onSuccess: (data) => {
+      qc.setQueryData(key, data);
+      void qc.invalidateQueries({ queryKey: key });
+    },
+  });
+}
+
+/** 清除模型覆盖，恢复跟随本地默认（幂等）；只清 selected_value，不动观测缓存。 */
+export function useClearModelSelection(agentId: AgentId | null) {
+  const qc = useQueryClient();
+  const key = ["agent", "model-selection", agentId];
+  return useMutation({
+    mutationFn: () =>
+      apiDelete<ToolResult<ModelSelectionResult>>("/agent/model-selection", undefined, {
+        agentId,
+      }).then((result) => result.fact!),
+    onSuccess: (data) => {
+      qc.setQueryData(key, data);
+      void qc.invalidateQueries({ queryKey: key });
+    },
+  });
+}
+
+/**
+ * 群聊失败行等多 agent 场景：按调用参数清除目标 agent 的模型覆盖（幂等；只清 selected_value）。
+ * 固定 agent 的私聊头/选择器继续用 `useClearModelSelection(agentId)`。
+ */
+export function useClearAgentModelSelection() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (agentId: AgentId) =>
+      apiDelete<ToolResult<ModelSelectionResult>>("/agent/model-selection", undefined, {
+        agentId,
+      }).then((result) => result.fact!),
+    onSuccess: (data, agentId) => {
+      const key = ["agent", "model-selection", agentId];
+      qc.setQueryData(key, data);
+      void qc.invalidateQueries({ queryKey: key });
+    },
+  });
+}
+
+/** 手动刷新模型目录：登记预检请求，listener 下一拍心跳执行，结果经轮询自动回填。 */
+export function useRefreshModelSelection(agentId: AgentId) {
+  const qc = useQueryClient();
+  const key = ["agent", "model-selection", agentId];
+  return useMutation({
+    mutationFn: () =>
+      apiPost<ToolResult<ModelSelectionResult>>(
+        "/agent/model-selection/refresh",
+        {},
+        { agentId },
+      ).then((result) => result.fact!),
+    onSuccess: (data) => {
+      qc.setQueryData(key, data);
+      void qc.invalidateQueries({ queryKey: key });
     },
   });
 }
@@ -548,6 +897,17 @@ export function useSetAcpReuse(agentId: AgentId) {
 export function useRunChatCommand(agentId: AgentId | null) {
   return useMutation({
     mutationFn: (text: string) =>
-      apiPost<ChatCommandResult>("/chat/commands", { text }, { agentId }),
+      apiPost<ToolResult<ChatCommandResult>>("/chat/commands", { text }, { agentId }),
   });
+}
+
+
+export function useAddPersonalWatch() {
+ const qc = useQueryClient(); return useMutation({ mutationFn: (input: Omit<AddWatchInput, "agentId">) => apiPost<ToolResult<MyWatchItem>>("/my/watchlist", input), onSuccess: () => { void qc.invalidateQueries({ queryKey: ["watch"] }); } });
+}
+export function useUpdateOwnerWatch() {
+ const qc = useQueryClient(); return useMutation({ mutationFn: ({ id, ...input }: { id: number; note?: string; agent_id?: AgentId | null }) => apiPatch<ToolResult<MyWatchItem>>(`/my/watchlist/${id}`, input), onSuccess: () => { void qc.invalidateQueries({ queryKey: ["watch"] }); } });
+}
+export function useDeleteOwnerWatch() {
+ const qc = useQueryClient(); return useMutation({ mutationFn: (id: number) => apiDelete(`/my/watchlist/${id}`), onSuccess: () => { void qc.invalidateQueries({ queryKey: ["watch"] }); } });
 }

@@ -79,7 +79,13 @@ test("run 与 note 合成倒序流水，被 run 挂过的 note 不单独成行",
 
   assert.equal(rows.length, 3);
   assert.deepEqual(
-    rows.map((row) => (row.kind === "note" ? `note-${row.note.note_id}` : `run-${row.run.detail.run_id}`)),
+    rows.map((row) =>
+      row.kind === "note"
+        ? `note-${row.note.note_id}`
+        : row.kind === "skip"
+          ? `skip-${row.skip.event_id}`
+          : `run-${row.run.detail.run_id}`
+    ),
     ["note-8", "run-1", "run-2"]
   );
 });
@@ -140,4 +146,57 @@ test("日期按北京时间分组，跨午夜不串天", () => {
   );
   assert.equal(days[0].rows.length, 1);
   assert.equal(days[1].rows.length, 1);
+});
+
+test("被跳过的事件混进同一条流水，已醒过的不再出「未叫醒」行", () => {
+  const rows = mergeDynamicRows(
+    [run({ event_id: 5, at: "2026-11-23T10:00:00+08:00" })],
+    [],
+    [
+      {
+        event_id: 5,
+        type: "market.news_flash",
+        title: "已醒",
+        severity: 2,
+        subject: { type: "market", id: "news" },
+        as_of: "2026-11-23T10:00:00+08:00",
+        reason: "wake_cooldown",
+      },
+      {
+        event_id: 6,
+        type: "market.quote",
+        title: "没叫醒",
+        severity: 2,
+        subject: { type: "stock", id: "600000" },
+        as_of: "2026-11-23T11:00:00+08:00",
+        reason: "quiet_hours",
+      },
+    ]
+  );
+
+  assert.deepEqual(
+    rows.map((row) => (row.kind === "skip" ? row.skip.event_id : row.kind)),
+    [6, "run"]
+  );
+});
+
+test("档位过滤对 skip 行同样生效", () => {
+  const rows = mergeDynamicRows(
+    [],
+    [],
+    [
+      {
+        event_id: 7,
+        type: "market.news_flash",
+        title: "资讯",
+        severity: 2,
+        subject: { type: "market", id: "news" },
+        as_of: "2026-11-23T10:00:00+08:00",
+        reason: "coalesced",
+      },
+    ]
+  );
+
+  assert.equal(filterDynamicRows(rows, "market.*").length, 1);
+  assert.equal(filterDynamicRows(rows, "risk.*").length, 0);
 });

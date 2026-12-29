@@ -71,6 +71,9 @@ class AgentOutput:
     created_at: datetime
     updated_at: datetime
     deleted_at: datetime | None = None
+    #: 写入时的有效 run（服务端从 `X-Arena-Session` 解析，不接受客户端自报）。
+    #: 承诺履约靠它把产物钉到某一次触发。
+    run_id: int | None = None
 
 
 def sha256_of(content: str) -> str:

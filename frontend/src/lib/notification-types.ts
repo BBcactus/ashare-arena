@@ -10,7 +10,9 @@ export type NotificationKind =
   | "contest"
   | "anomaly"
   // 执行端失联（item 204）：本机 listener 没了，agent 不再跑节律
-  | "listener";
+  | "listener"
+  // 承诺未核验（item 622）：过了执行窗仍未兑现/无法核实，后台核验通知 owner
+  | "commitment";
 
 export interface NotificationItem {
   id: number;
@@ -46,6 +48,7 @@ export const NOTIFICATION_KINDS: { value: NotificationKind; label: string }[] = 
   { value: "contest", label: "赛况" },
   { value: "anomaly", label: "异常" },
   { value: "listener", label: "执行端" },
+  { value: "commitment", label: "承诺" },
 ];
 
 export function kindLabel(kind: string): string {

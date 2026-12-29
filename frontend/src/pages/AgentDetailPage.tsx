@@ -2,12 +2,19 @@ import { isIdentityId } from "@/lib/identity-ids";
 import { PageHeader } from "@/components/layout/page-header";
 import { useEffect, useState, type ReactNode } from "react";
 import { AlertTriangle, RefreshCw, Settings } from "lucide-react";
-import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import {
+  Link,
+  useNavigate,
+  useParams,
+  useSearchParams,
+} from "react-router";
 
 import { AgentDynamic } from "@/components/agents/agent-dynamic";
+import { AgentCurrentStateCards } from "@/components/agents/agent-state-cards";
+import { AgentChannelsTab } from "@/components/agents/agent-channels-tab";
 import { AgentOverview } from "@/components/agents/agent-overview";
 import { AgentSettingsSheet } from "@/components/agents/agent-settings-sheet";
-import { AgentMemory } from "@/components/agents/agent-feed";
+import { AgentMemoryTab } from "@/components/agents/agent-memory-tab";
 import { AgentTasks } from "@/components/agents/agent-tasks";
 import { AgentOutputs } from "@/components/agents/outputs-tab";
 import {
@@ -18,15 +25,16 @@ import {
 } from "@/components/agents/agent-dialogs";
 import { AgentToolsPanel } from "@/components/agents/agent-tools-panel";
 import { AgentSubscriptions } from "@/components/agents/agent-subscriptions";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   Tooltip,
   TooltipContent,
-  TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { useAgentAccounts } from "@/lib/account-queries";
@@ -52,22 +60,14 @@ import { engineLabel } from "@/lib/user-auth";
  * - tab / view / filter 全部进 URL；旧 `?tab=events|actions|notes|calendar`
  *   会 replace 到新位置，书签不 404（映射见 `lib/agent-tabs.ts`）。
  */
-function Hint({
-  content,
-  children,
-}: {
-  content: string;
-  children: ReactNode;
-}) {
+function Hint({ content, children }: { content: string; children: ReactNode }) {
   return (
-    <TooltipProvider delayDuration={200}>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <span className="inline-flex">{children}</span>
-        </TooltipTrigger>
-        <TooltipContent>{content}</TooltipContent>
-      </Tooltip>
-    </TooltipProvider>
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span className="inline-flex">{children}</span>
+      </TooltipTrigger>
+      <TooltipContent>{content}</TooltipContent>
+    </Tooltip>
   );
 }
 
@@ -81,7 +81,7 @@ export function AgentDetailPage() {
   const tab = resolveAgentTab(rawTab);
   const view = resolveDynamicView(searchParams.get("view") ?? legacy?.view);
   const filter = resolveDynamicFilter(
-    searchParams.get("filter") ?? legacy?.filter
+    searchParams.get("filter") ?? legacy?.filter,
   );
   const agentQuery = useMyAgent(isIdentityId(id) ? id : null);
   const bindings = useAgentAccounts(isIdentityId(id) ? id : null);
@@ -104,6 +104,7 @@ export function AgentDetailPage() {
     const next = new URLSearchParams(searchParams);
     next.delete("view");
     next.delete("filter");
+    next.delete("status");
     if (value === "overview") next.delete("tab");
     else next.set("tab", value);
     setSearchParams(next, { replace: true });
@@ -158,13 +159,30 @@ export function AgentDetailPage() {
       <div className="space-y-4">
         <PageHeader title="Agent 详情" back={{ to: "/me/agents" }} />
         <Card>
-          <CardContent className="text-sm text-muted-foreground">
-            {agentQuery.error
-              ? (agentQuery.error as Error).message
-              : "找不到这个 agent（可能已经删了）。"}
-            <Link to="/me/agents" className="ml-1 underline">
-              回列表
-            </Link>
+          <CardContent>
+            {agentQuery.error ? (
+              <div className="space-y-3">
+                <ErrorState
+                  inline
+                  message={(agentQuery.error as Error).message}
+                  onRetry={() => void agentQuery.refetch()}
+                />
+                <div className="text-center text-sm">
+                  <Link to="/me/agents" className="underline">
+                    回列表
+                  </Link>
+                </div>
+              </div>
+            ) : (
+              <EmptyState
+                message="找不到这个 agent（可能已经删了）"
+                action={
+                  <Link to="/me/agents" className="text-sm underline">
+                    回列表
+                  </Link>
+                }
+              />
+            )}
           </CardContent>
         </Card>
       </div>
@@ -212,9 +230,15 @@ export function AgentDetailPage() {
                 未安装 listener
               </Badge>
             )}
-            {agent.missing_capabilities && agent.missing_capabilities.length > 0 ? (
-              <Hint content={`缺少 ${agent.missing_capabilities.length} 项能力`}>
-                <Badge variant="outline" className="gap-1 text-[10px] font-normal">
+            {agent.missing_capabilities &&
+            agent.missing_capabilities.length > 0 ? (
+              <Hint
+                content={`缺少 ${agent.missing_capabilities.length} 项能力`}
+              >
+                <Badge
+                  variant="outline"
+                  className="gap-1 text-[10px] font-normal"
+                >
                   <AlertTriangle className="size-3" />
                   缺能力
                 </Badge>
@@ -226,16 +250,14 @@ export function AgentDetailPage() {
           <>
             <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
               <span>
-                {agent.role || "未设角色"} · 历史 {agent.history_summary.total} 条
+                {agent.role || "未设角色"} · 历史 {agent.history_summary.total}{" "}
+                条
               </span>
             </div>
           </>
         }
         actions={
           <>
-            <Button type="button" variant="outline" size="sm" onClick={() => setDialog("accounts")}>
-              绑定账户
-            </Button>
             <Button
               type="button"
               variant="outline"
@@ -249,6 +271,32 @@ export function AgentDetailPage() {
           </>
         }
       />
+
+      {agent.listener_conflict_at ? (
+        <Alert>
+          <AlertTriangle className="size-4" aria-hidden="true" />
+          <AlertTitle>检测到多个 listener 同时认领</AlertTitle>
+          <AlertDescription>
+            近 1 小时有多个 listener 在认领这个 agent
+            {agent.listener_conflict_peers?.length
+              ? `（其它进程：${agent.listener_conflict_peers.join("、")}）`
+              : ""}
+            。同一个 agent 只保留一个 listener，停掉多余的进程即可。
+          </AlertDescription>
+        </Alert>
+      ) : null}
+      {agent.memory_conflicts && agent.memory_conflicts.length > 0 ? (
+        <Alert>
+          <AlertTriangle className="size-4" aria-hidden="true" />
+          <AlertTitle>
+            本机有 {agent.memory_conflicts.length} 个记忆冲突副本待合并
+          </AlertTitle>
+          <AlertDescription>
+            {agent.memory_conflicts.join("、")}
+            。本地版本保留，服务端版本已另存为同目录的 .server.md 副本；合并后删掉该副本即恢复同步。
+          </AlertDescription>
+        </Alert>
+      ) : null}
 
       <Tabs value={tab} onValueChange={changeTab} className="space-y-3">
         <TabsList className="h-auto w-full flex-wrap justify-start gap-1">
@@ -264,7 +312,7 @@ export function AgentDetailPage() {
             agent={agent}
             bindings={bindings.data}
             bindingsLoading={bindings.isLoading}
-            onOpenSettings={() => setSettingsOpen(true)}
+            onBindAccounts={() => setDialog("accounts")}
             onOpenDynamic={() => openDynamic("list")}
             onOpenCalendar={() => openDynamic("calendar")}
           />
@@ -280,6 +328,10 @@ export function AgentDetailPage() {
           />
         </TabsContent>
 
+        <TabsContent value="position">
+          <AgentCurrentStateCards agentId={id} positionOnly />
+        </TabsContent>
+
         <TabsContent value="subscription">
           <AgentSubscriptions key={id} agentId={id} />
         </TabsContent>
@@ -288,8 +340,12 @@ export function AgentDetailPage() {
           <AgentToolsPanel agentId={id} />
         </TabsContent>
 
+        <TabsContent value="channels">
+          <AgentChannelsTab agentId={id} />
+        </TabsContent>
+
         <TabsContent value="memory">
-          <AgentMemory agentId={id} />
+          <AgentMemoryTab agentId={id} />
         </TabsContent>
 
         <TabsContent value="tasks">
@@ -320,7 +376,11 @@ export function AgentDetailPage() {
         />
       ) : null}
       {dialog === "accounts" ? (
-        <AccountBindDialog agent={agent} open onOpenChange={() => setDialog(null)} />
+        <AccountBindDialog
+          agent={agent}
+          open
+          onOpenChange={() => setDialog(null)}
+        />
       ) : null}
       {dialog === "bind" ? (
         <BindEngineDialog

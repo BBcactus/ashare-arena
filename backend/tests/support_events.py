@@ -22,6 +22,16 @@ class RecordingSubscriptionSkips:
         for agent_id, reason in reasons.items():
             self.subscription_skips[(agent_id, event_id)] = reason
 
+    async def count_subscription_skips_since(
+        self, agent_id: Any, since: Any, *, reason: str
+    ) -> int:
+        # 假实现没有事件时间戳：只记已经发生的跳过（同一天内调用方自行翻页）。
+        return sum(
+            1
+            for (aid, _event_id), recorded in self.subscription_skips.items()
+            if aid == agent_id and recorded == reason
+        )
+
 
 class RecordingEventStore:
     """只实现 `append` 的事件存储替身，事件按顺序落在 `appended` 里。"""

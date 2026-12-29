@@ -1,8 +1,10 @@
 """历史数据一键回补：个股日线（`kline_daily`）。
 
 本项目的历史行情**不随仓库分发**，初次部署由部署方自己从东财回补（见 `docs/data-bootstrap.md`）。
-这个脚本就是那个入口：`--years 3` 拉最近三年的日线，`ON CONFLICT DO NOTHING` 只补缺，
-所以**可以随时 Ctrl-C，重跑只补没写进去的部分**。
+这个脚本就是那个入口：`--years 3` 拉最近三年的日线，写入走 `upsert_kline_daily`
+（`ON CONFLICT (code, trade_date) DO UPDATE ... WHERE amount IS NULL`）：只补缺、
+只回填已有行里为 NULL 的成交额，不覆盖已存在的 OHLC/volume，所以**可以随时 Ctrl-C，
+重跑只补没写进去的部分**。
 
 用法（在 `backend/` 下）：
 
@@ -12,6 +14,12 @@
 
 全市场 5900 只、一只一个请求、默认 0.9s 节流，跑完约 1.5–2 小时；某个代码失败只记 gap，
 不中断整轮。日常增量不靠这个脚本：`main.py` 里 15:10 的 `kline-daily` 定时任务会补当日。
+
+**旧伤库修复**：2026-12-02 之前的版本在收盘后会把当日快照写成每只票唯一一行，历史缺口
+从此被永久排除在逐只回补之外。本脚本默认 `--force`：**不看 `latest`**，整个 universe 每只
+都逐只重拉 `[beg, end]`（写入按 `(code, trade_date)` 幂等，重拉不重复）。这是一次性修复，
+会重拉全市场（约 1–2 小时）；日常增量/排查可用 `--no-force` 保留「只差当天由快照补」的优化。
+中途被 Ctrl-C 或单次预算截断后，重跑会**从队列头重新开始**（不记忆进度），已写的行幂等跳过。
 """
 from __future__ import annotations
 
@@ -50,6 +58,16 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dry-run", action="store_true", help="只打印请求量与预估耗时，不发请求")
     parser.add_argument(
         "--throttle", type=float, default=DEFAULT_THROTTLE, help=f"单只节流秒数，默认 {DEFAULT_THROTTLE}"
+    )
+    parser.add_argument(
+        "--force",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "强制逐只回补（默认开）：不看库内 latest，整个 universe 每只都重拉 [beg, end]，"
+            "用于修复「每只只有当天一行」的旧伤库；写入按 (code, trade_date) 幂等。"
+            "排查/日常增量用 --no-force 保留「只差当天由快照补」的优化"
+        ),
     )
     args = parser.parse_args(argv)
     if args.years < 1:
@@ -110,7 +128,11 @@ async def _run(args: argparse.Namespace) -> int:
     await container.start()
     try:
         result = await container.collect_daily_kline.execute(
-            beg=beg, end=end, codes=codes
+            beg=beg,
+            end=end,
+            codes=codes,
+            throttle=args.throttle,
+            force=args.force,
         )
     finally:
         await container.stop()

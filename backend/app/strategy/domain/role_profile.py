@@ -146,7 +146,7 @@ _RUN_PROFILE_KEYS = frozenset(_BASE_RUN_PROFILE)
 _BUDGET_KEYS = frozenset({"max_tokens_per_day", "max_runs_per_day", "max_cost_per_day_cny"})
 _OUTPUT_CONTRACT_KEYS = frozenset({"deliverable", "format", "sections", "requires_evidence"})
 
-#: 默认启用的 prompt 段。system 11 段由 listener 强制保留，动态段由本轮数据决定是否渲染。
+#: 默认启用的 prompt 段。system 12 段由 listener 强制保留，动态段由本轮数据决定是否渲染。
 _PROMPT_SECTIONS: tuple[str, ...] = (
     "platform",
     "who",
@@ -155,6 +155,7 @@ _PROMPT_SECTIONS: tuple[str, ...] = (
     "role",
     "playbook",
     "capabilities",
+    "workspace",
     "tools",
     "subscriptions",
     "config",
@@ -200,7 +201,8 @@ def default_capabilities(kind: str) -> list[str]:
 
     **默认不含 `strategy.config`**（owner 配置面：角色/打法/比赛/派活/本金池工具）：
     交易角色默认 `*`，而 `*` 也不覆盖它——owner 要开就在角色 capabilities 里显式写
-    `strategy.config`。见 `docs/role-kinds.md` §二与 `agent/domain/tool_capabilities.py`。
+    `strategy.config`。item 436（工具全放开）后它不再决定工具可见性，只是能力词表里的
+    兼容值；见 `docs/role-kinds.md` §二。
     """
     return [CAP_ALL] if kind == KIND_TRADING else list(READ_CAPABILITIES) + [CAP_STRATEGY_WRITE]
 

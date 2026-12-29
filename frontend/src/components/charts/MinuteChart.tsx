@@ -7,9 +7,10 @@
  */
 import { useState } from "react";
 import { formatPrice, toNumber } from "@/lib/format";
-import { formatBeijingDate, formatBeijingTime } from "@/lib/time";
+import { formatBeijingDate, formatBeijingMonthDay, formatBeijingTime } from "@/lib/time";
 import type { MinuteBarItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { minuteDaySegments } from "@/lib/minute-chart";
 
 import { DOWN_COLOR, MA_COLORS, UP_COLOR } from "./chart-theme";
 
@@ -26,7 +27,9 @@ const SLOT_MINUTES: number[] = (() => {
   return out;
 })();
 
-const SLOT_INDEX = new Map(SLOT_MINUTES.map((minute, index) => [minute, index]));
+const SLOT_INDEX = new Map(
+  SLOT_MINUTES.map((minute, index) => [minute, index]),
+);
 const LAST_SLOT = SLOT_MINUTES.length - 1;
 
 const TIME_TICKS = [
@@ -85,18 +88,32 @@ interface MinuteChartProps {
   continuous?: boolean;
 }
 
-export function MinuteChart({ bars, prevClose, className, continuous = false }: MinuteChartProps) {
+export function MinuteChart({
+  bars,
+  prevClose,
+  className,
+  continuous = false,
+}: MinuteChartProps) {
   const [hovered, setHovered] = useState<Point | null>(null);
   const points = toPoints(bars, continuous);
   if (points.length === 0) return null;
 
   const prev = toNumber(prevClose);
   const x = (index: number) => (index / LAST_SLOT) * W;
+  const days = continuous ? minuteDaySegments(points) : [];
+  const dayBoundaries = days.flatMap((day) => day.boundary === null ? [] : [day.boundary]);
 
   // 均价 = 累计成交额 / 累计成交量；amount 缺失时用 close × volume 兜底（口径写进 evidence）。
   let cumAmount = 0;
   let cumVolume = 0;
+  let averageDay = "";
   const avgPoints = points.map((point) => {
+    const day = formatBeijingDate(point.time);
+    if (continuous && averageDay !== day) {
+      cumAmount = 0;
+      cumVolume = 0;
+    }
+    averageDay = day;
     cumAmount += point.amount ?? point.close * point.volume;
     cumVolume += point.volume;
     return {
@@ -105,36 +122,41 @@ export function MinuteChart({ bars, prevClose, className, continuous = false }: 
     };
   });
 
-  const values = [...points.map((p) => p.close), ...avgPoints.map((p) => p.avg)];
-  let lo: number;
-  let hi: number;
-  if (prev !== null) {
-    // 以昨收为中轴上下对称：涨跌幅一眼可读，基准线永远在中间。
-    const deviation =
-      Math.max(...values.map((value) => Math.abs(value - prev))) ||
-      Math.abs(prev) * 0.005 ||
-      0.01;
-    lo = prev - deviation;
-    hi = prev + deviation;
-  } else {
-    const min = Math.min(...values);
-    const max = Math.max(...values);
-    const padding = (max - min) * 0.05 || Math.abs(max || 1) * 0.01;
-    lo = min - padding;
-    hi = max + padding;
-  }
+  const prices = points.map((p) => p.close);
+  const min = Math.min(
+    ...prices,
+    ...bars.map((b) => Number(b.low)).filter((v) => v > 0),
+  );
+  const max = Math.max(
+    ...prices,
+    ...bars.map((b) => Number(b.high)).filter((v) => v > 0),
+  );
+  // 指数成交量和成交额不一定同单位；异常均价不能拉大价格轴。
+  const validAverages = avgPoints.map((p) => ({
+    ...p,
+    avg: p.avg >= min && p.avg <= max ? p.avg : null,
+  }));
+  const padding = Math.max((max - min) * 0.08, max * 0.0002, 0.01);
+  const lo = min - padding;
+  const hi = max + padding;
   const y = (value: number) => PRICE_H - ((value - lo) / (hi - lo)) * PRICE_H;
 
   const path = (series: { index: number; value: number }[]) =>
     series
       .map(
         (point, i) =>
-          `${i === 0 ? "M" : "L"}${x(point.index).toFixed(2)},${y(point.value).toFixed(2)}`
+          `${i === 0 || dayBoundaries.some((boundary) => series[i - 1].index < boundary && point.index > boundary) ? "M" : "L"}${x(point.index).toFixed(2)},${y(point.value).toFixed(2)}`,
       )
       .join(" ");
 
-  const pricePath = path(points.map((p) => ({ index: p.index, value: p.close })));
-  const avgPath = path(avgPoints.map((p) => ({ index: p.index, value: p.avg })));
+  const pricePath = path(
+    points.map((p) => ({ index: p.index, value: p.close })),
+  );
+  const avgPath = path(
+    validAverages
+      .filter((p) => p.avg !== null)
+      .map((p) => ({ index: p.index, value: p.avg! })),
+  );
 
   const maxVolume = Math.max(...points.map((p) => p.volume), 1);
   const barWidth = Math.max(1.2, W / SLOT_MINUTES.length - 0.8);
@@ -146,11 +168,7 @@ export function MinuteChart({ bars, prevClose, className, continuous = false }: 
     return { ...point, rising };
   });
   const timeTicks = continuous
-    ? [
-        { index: 0, label: formatBeijingDate(points[0].time) },
-        { index: LAST_SLOT / 2, label: formatBeijingDate(points[Math.floor(points.length / 2)].time) },
-        { index: LAST_SLOT, label: formatBeijingDate(points[points.length - 1].time) },
-      ]
+    ? days.map((day) => ({ index: day.center, label: formatBeijingMonthDay(day.time) }))
     : TIME_TICKS;
 
   return (
@@ -160,9 +178,17 @@ export function MinuteChart({ bars, prevClose, className, continuous = false }: 
           className="relative h-[200px] w-full touch-pan-y sm:h-[240px]"
           onPointerMove={(event) => {
             const bounds = event.currentTarget.getBoundingClientRect();
-            const target = Math.max(0, Math.min(LAST_SLOT, ((event.clientX - bounds.left) / bounds.width) * LAST_SLOT));
+            const target = Math.max(
+              0,
+              Math.min(
+                LAST_SLOT,
+                ((event.clientX - bounds.left) / bounds.width) * LAST_SLOT,
+              ),
+            );
             const nearest = points.reduce((best, point) =>
-              Math.abs(point.index - target) < Math.abs(best.index - target) ? point : best
+              Math.abs(point.index - target) < Math.abs(best.index - target)
+                ? point
+                : best,
             );
             setHovered(nearest);
           }}
@@ -187,7 +213,12 @@ export function MinuteChart({ bars, prevClose, className, continuous = false }: 
                 vectorEffect="non-scaling-stroke"
               />
             ))}
-            {prev !== null ? (
+            {dayBoundaries.map((boundary) => (
+              <line key={boundary} x1={x(boundary)} x2={x(boundary)} y1={0} y2={PRICE_H}
+                data-day-boundary className="stroke-muted-foreground/40" strokeWidth={1}
+                strokeDasharray="4 4" vectorEffect="non-scaling-stroke" />
+            ))}
+            {prev !== null && prev >= lo && prev <= hi ? (
               <line
                 x1={0}
                 x2={W}
@@ -215,14 +246,40 @@ export function MinuteChart({ bars, prevClose, className, continuous = false }: 
             />
             {hovered ? (
               <>
-                <line x1={x(hovered.index)} x2={x(hovered.index)} y1={0} y2={PRICE_H} className="stroke-foreground/50" strokeWidth={1} strokeDasharray="3 3" vectorEffect="non-scaling-stroke" />
-                <circle cx={x(hovered.index)} cy={y(hovered.close)} r={4} className="fill-background stroke-foreground" strokeWidth={2} vectorEffect="non-scaling-stroke" />
+                <line
+                  x1={x(hovered.index)}
+                  x2={x(hovered.index)}
+                  y1={0}
+                  y2={PRICE_H}
+                  className="stroke-foreground/50"
+                  strokeWidth={1}
+                  strokeDasharray="3 3"
+                  vectorEffect="non-scaling-stroke"
+                />
+                <circle
+                  cx={x(hovered.index)}
+                  cy={y(hovered.close)}
+                  r={4}
+                  className="fill-background stroke-foreground"
+                  strokeWidth={2}
+                  vectorEffect="non-scaling-stroke"
+                />
               </>
             ) : null}
           </svg>
           {hovered ? (
-            <div className="pointer-events-none absolute top-1 z-10 rounded-md border bg-popover px-2 py-1 text-[11px] leading-4 text-popover-foreground shadow-sm" style={{ left: `${Math.max(12, Math.min(88, (hovered.index / LAST_SLOT) * 100))}%`, transform: "translateX(-50%)" }}>
-              <div>{continuous ? `${formatBeijingDate(hovered.time)} ${formatBeijingTime(hovered.time)}` : formatBeijingTime(hovered.time)}</div>
+            <div
+              className="pointer-events-none absolute top-1 z-10 rounded-md border bg-popover px-2 py-1 text-[11px] leading-4 text-popover-foreground shadow-sm"
+              style={{
+                left: `${Math.max(12, Math.min(88, (hovered.index / LAST_SLOT) * 100))}%`,
+                transform: "translateX(-50%)",
+              }}
+            >
+              <div>
+                {continuous
+                  ? `${formatBeijingDate(hovered.time)} ${formatBeijingTime(hovered.time)}`
+                  : formatBeijingTime(hovered.time)}
+              </div>
               <div>价格 {formatPrice(hovered.close)}</div>
               <div>成交量 {hovered.volume.toLocaleString("zh-CN")}</div>
             </div>
@@ -257,12 +314,17 @@ export function MinuteChart({ bars, prevClose, className, continuous = false }: 
                 />
               );
             })}
+            {dayBoundaries.map((boundary) => (
+              <line key={boundary} x1={x(boundary)} x2={x(boundary)} y1={0} y2={VOL_H}
+                data-day-boundary className="stroke-muted-foreground/40" strokeWidth={1}
+                strokeDasharray="4 4" vectorEffect="non-scaling-stroke" />
+            ))}
           </svg>
         </div>
         <div className="w-11 shrink-0" />
       </div>
 
-      <div className="relative h-4 text-[10px] tabular-nums text-muted-foreground">
+      <div className="mr-12 relative h-4 text-[10px] tabular-nums text-muted-foreground">
         {timeTicks.map((tick, i) => (
           <span
             key={tick.label}
@@ -270,9 +332,9 @@ export function MinuteChart({ bars, prevClose, className, continuous = false }: 
             style={{
               left: `${(tick.index / LAST_SLOT) * 100}%`,
               transform:
-                i === 0
+                continuous ? undefined : i === 0
                   ? "translateX(0)"
-                  : i === TIME_TICKS.length - 1
+                  : i === timeTicks.length - 1
                     ? "translateX(-100%)"
                     : undefined,
             }}

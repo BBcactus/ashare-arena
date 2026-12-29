@@ -9,6 +9,8 @@ interface DataCardRow {
   code: string;
   title: ReactNode;
   fields: { label: string; value: ReactNode; className?: string }[];
+  /** Extra controls (for example a "process" button); callers stop propagation. */
+  actions?: ReactNode;
 }
 
 /** Mobile counterpart to market tables; callers own data and query states. */
@@ -48,6 +50,9 @@ export function MobileDataCards({ rows, onSelect }: {
                 </div>
               ))}
             </dl>
+            {row.actions ? (
+              <div className="mt-3 flex justify-end">{row.actions}</div>
+            ) : null}
           </CardContent>
         </Card>
       ))}

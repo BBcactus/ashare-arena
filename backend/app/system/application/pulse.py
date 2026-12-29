@@ -221,7 +221,12 @@ class PulseEngine:
         return out
 
     async def _mark_to_market(self, quotes: dict[str, dict]) -> int:
-        """按最新行情刷新持仓 `last_price`（缺价就跳过，不拿 0 顶）。"""
+        """按最新行情刷新持仓 `last_price`（缺价就跳过，不拿 0 顶）。
+
+        只做定向 `UPDATE last_price`（item 88 P1-4）：`save_position` 是整行绝对写，
+        巡检读到的持仓对象在「读 → 写」之间可能已被撮合成交改过 `qty_total/cost_price`，
+        整行回写会把成交结果抹掉。盯市只该动价格这一列。
+        """
         if not quotes:
             return 0
         marked = 0
@@ -234,8 +239,9 @@ class PulseEngine:
                     price = dec(row.get("price"))
                     if price <= 0 or price == pos.last_price:
                         continue
-                    pos.last_price = price
-                    await repo.save_position(pos)
+                    await repo.update_position_last_price(
+                        pos.account_id, pos.code, price
+                    )
                     marked += 1
             if marked:
                 await repo.commit()

@@ -201,10 +201,14 @@ async def test_seed_presets_is_idempotent() -> None:
     await seed_presets(session)
 
     assert session.commits == 2
-    assert len(session.statements) == 4
-    assert [_sql(statement) for statement in session.statements[2:]] == first
+    assert len(session.statements) == 6
+    assert [_sql(statement) for statement in session.statements[3:]] == first
     assert "ON CONFLICT (key) DO NOTHING" in first[0]
-    assert "ON CONFLICT (name) DO NOTHING" in first[1]
+    # 补预设打法时同步写 v1 版本快照：幂等/并发由 ON CONFLICT DO NOTHING 兜底，不覆盖已有版本
+    assert "INSERT INTO playbook_version" in first[1]
+    assert "FROM playbook" in first[1]
+    assert "ON CONFLICT (playbook_key, version) DO NOTHING" in first[1]
+    assert "ON CONFLICT (name) DO NOTHING" in first[2]
     # 同一次 seed 内不重复插入（9 个 key 各自一次）
     assert first[0].count("%(key_m") == 9
 

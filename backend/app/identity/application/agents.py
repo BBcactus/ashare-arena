@@ -15,6 +15,7 @@ from decimal import Decimal
 from uuid import UUID
 
 from app.core.config import settings
+from app.identity.domain.agent_name import DuplicateAgentNameError, agent_name_taken
 from app.identity.domain.models import (
     AccessLevel,
     Agent,
@@ -40,7 +41,13 @@ from app.shared.events.domain.config_diff import config_changed_event
 from app.shared.events.domain.defaults import DEFAULT_SUBSCRIPTIONS
 from app.shared.events.domain.models import NewEvent, WakePolicyRecord
 from app.shared.events.domain.ports import EventStorePort
-from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound
+from app.shared.kernel.errors import (
+    Conflict,
+    Forbidden,
+    InvalidArgument,
+    NotFound,
+    Unauthorized,
+)
 from app.shared.kernel.time import now_utc
 
 # 默认订阅的定义已移到 `app.shared.events.domain.defaults`（re-export 见上方 import）。
@@ -83,6 +90,53 @@ def hash_secret(secret: str) -> str:
 APIKEY_PREFIX = "zt_"
 
 
+def agent_access_block_reason(agent: Agent) -> str | None:
+    """apikey 通道的身份闸：返回阻止该 agent 使用凭据的错误码，可用时返回 None。
+
+    `disabled` 是管理员停用/删除的终态（`docs/my-agent.md` §7）：既有 key 不批量吊销，
+    但认证层一律拒绝。软删（`deleted_at` 非空）走更具体的 `agent.deleted`。
+    **`paused` 不在这里**：暂停只停唤醒，凭据与工具调用照旧。
+
+    判定顺序固定 **deleted 优先**：软删会把 `status` 一并落成 `disabled`，两个条件
+    同时命中时错误码必须稳定为 `agent.deleted`（终态更具体），先判 `deleted_at`
+    保证这一点。
+    """
+    if agent.deleted_at is not None:
+        return "agent.deleted"
+    if agent.status == AgentStatus.DISABLED:
+        return "agent.disabled"
+    return None
+
+
+def raise_agent_access_blocked(agent: Agent) -> None:
+    """用户 JWT / agent 作用域路径的阻断：命中停用/软删抛 403（不是 401）。
+
+    为什么是 403：前端 `frontend/src/lib/api.ts` 对 401 清登录态（`readEnvelope`），
+    把「agent 被停用」报成 401 会把用户踢回登录页——凭据本身没坏，坏的是所选
+    agent 的可用性。401 只留给凭据无效（apikey 失效、JWT 过期/吊销）。
+    apikey 认证入口仍走 401（`Authenticate`），那是凭证通道自己的语义。
+    """
+    reason = agent_access_block_reason(agent)
+    if reason == "agent.deleted":
+        raise Forbidden("agent 已删除，不能执行该操作", code=reason)
+    if reason == "agent.disabled":
+        raise Forbidden("agent 已停用，不能执行该操作", code=reason)
+
+
+def _ensure_agent_can_issue_credential(agent: Agent, *, what: str = "apikey") -> None:
+    """签发凭据（apikey / 配对码）前的同一道闸。
+
+    停用拒签 409 `agent.disabled`；软删按 item 141 口径 404 `agent.not_owned`。
+    两个签发入口不共用它会分叉成「apikey 拒、配对码还能发」——配对码换出的正是
+    apikey，等于绕开 apikey 的闸。
+    """
+    reason = agent_access_block_reason(agent)
+    if reason == "agent.deleted":
+        raise NotFound("agent 不存在", code="agent.not_owned")
+    if reason == "agent.disabled":
+        raise Conflict(f"agent 已停用，不能签发{what}", code="agent.disabled")
+
+
 def new_secret(prefix: str = "") -> str:
     return f"{prefix}{secrets.token_urlsafe(32)}"
 
@@ -109,7 +163,6 @@ class CreateAgent:
         max_gross_pct: float | None = None,
         max_daily_loss_pct: float | None = None,
         max_trades_per_day: int | None = None,
-        max_held_orders_per_day: int | None = None,
         auto_level: str = AutoLevel.L2.value,
         memory_namespace: str | None = None,
         owner_user_id: UUID | None = None,
@@ -129,6 +182,11 @@ class CreateAgent:
                 code="agent.playbook_not_found",
                 detail={"playbook_id": playbook_id},
             )
+        # 重名预检：名字在**活着的 agent**之间全库唯一（`uq_agent_name_active`），
+        # 不限 owner。软删让出名字，同名可以重建（索引只约束 `deleted_at IS NULL`）。
+        # 预检与 INSERT 之间仍有并发窗口，唯一索引是最后一道闸（见 create_agent 的兜底）。
+        if await self.repo.is_agent_name_taken(name):
+            raise agent_name_taken(name)
         # 显式值 > 角色 mandate > settings 兜底。角色 mandate 里写 0 等于没写
         # （风控不接受 0 上限），所以用 `or` 而不是 `is not None`。
         max_position_pct = (
@@ -157,30 +215,27 @@ class CreateAgent:
             max_daily_loss_pct=_to_decimal(max_daily_loss_pct),
             max_trades_per_day=int(max_trades_per_day),
         )
-        # 每日自主下单笔数不在 mandate 里（它是「平台唤醒能下几笔」，不是账户授权），
-        # 挂在 agent 上；不跟随角色模板，只有显式值或 settings 兜底。
-        held_quota = (
-            max_held_orders_per_day
-            if max_held_orders_per_day is not None
-            else settings.default_max_held_orders_per_day
-        )
         principal = await self.repo.create_principal(
             kind=PrincipalKind.AGENT.value, display_name=name
         )
-        agent = await self.repo.create_agent(
-            principal_id=principal.id,
-            name=name,
-            role=role,
-            max_position_pct=float(mandate.max_position_pct),
-            max_gross_pct=float(mandate.max_gross_pct),
-            max_daily_loss_pct=float(mandate.max_daily_loss_pct),
-            max_trades_per_day=mandate.max_trades_per_day,
-            max_held_orders_per_day=held_quota,
-            auto_level=auto_level,
-            memory_namespace=memory_namespace or f"agent.{name}",
-            playbook_id=playbook_id,
-            owner_user_id=owner_user_id,
-        )
+        try:
+            agent = await self.repo.create_agent(
+                principal_id=principal.id,
+                name=name,
+                role=role,
+                max_position_pct=float(mandate.max_position_pct),
+                max_gross_pct=float(mandate.max_gross_pct),
+                max_daily_loss_pct=float(mandate.max_daily_loss_pct),
+                max_trades_per_day=mandate.max_trades_per_day,
+                auto_level=auto_level,
+                memory_namespace=memory_namespace or f"agent.{name}",
+                playbook_id=playbook_id,
+                owner_user_id=owner_user_id,
+            )
+        except DuplicateAgentNameError:
+            # 并发同名：预检时还没有，INSERT 撞了唯一索引。对外与串行重名同一个 409；
+            # repository 已回滚（同事务的 principal 不留孤儿）。
+            raise agent_name_taken(name) from None
         await self.events.upsert_policy(
             WakePolicyRecord(
                 agent_id=agent.id,
@@ -194,6 +249,53 @@ class CreateAgent:
         )
         await self.repo.commit()
         return agent
+
+
+async def _owner_credential_version(
+    repo: IdentityRepositoryPort, owner_user_id: UUID | None
+) -> int | None:
+    """agent 归属用户当前的 `credential_version`（agent 凭据水位）。
+
+    平台 agent（`owner_user_id IS NULL`，owner 通道签发的公共 agent）没有用户水位，
+    固定按 0；归属用户已被删除时返回 None，由调用方按「凭据已失效」处理。
+    """
+    if owner_user_id is None:
+        return 0
+    owner = await repo.get_user_by_id(owner_user_id)
+    return None if owner is None else owner.credential_version
+
+
+async def apikey_identity_block(
+    repo: IdentityRepositoryPort,
+    key: ApiKey | None,
+    agent: Agent | None,
+    *,
+    now: datetime,
+) -> str | None:
+    """apikey 当前能否继续代表 agent：可用返回 None，否则返回错误码。
+
+    `Authenticate`（换身份）与 SSE 长连接复查共用这一处，key 有效性、agent 终态与
+    owner 水位规则都只写一份，避免两套实现以后分叉：
+
+    - key 不存在 / 非 active / 已过期 → `auth.apikey_invalid` / `auth.apikey_expired`
+      （认证方按「凭证坏了」处理，SSE 复查按收流处理）；
+    - agent 终态（#343：deleted 优先 → disabled，`paused` 不拦）；
+    - owner 的 `credential_version` 与签发时不一致 → `auth.apikey_stale`；平台 agent
+      （`owner_user_id IS NULL`）没有用户水位，按 0 比对。
+    """
+    if key is None or key.status != ApiKeyStatus.ACTIVE:
+        return "auth.apikey_invalid"
+    if key.expires_at is not None and key.expires_at <= now:
+        return "auth.apikey_expired"
+    if agent is None:
+        return "agent.deleted"
+    block = agent_access_block_reason(agent)
+    if block is not None:
+        return block
+    owner_version = await _owner_credential_version(repo, agent.owner_user_id)
+    if owner_version is None or key.user_credential_version != owner_version:
+        return "auth.apikey_stale"
+    return None
 
 
 @dataclass(slots=True)
@@ -211,16 +313,24 @@ class IssuePairingCode:
         now: datetime | None = None,
     ) -> tuple[str, PairingCode]:
         now = now or now_utc()
-        agent = await self.repo.get_agent(agent_id)
+        # 与删除同一把 agent 行锁：删除进行中时不插新码，否则删除作废旧码之后还可能
+        # 多出一条「未兑换」的死码（虽然它已换不回凭据，但会让库里状态自相矛盾）。
+        agent = await self.repo.get_agent_for_update(agent_id)
         if agent is None:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
+        # 与 `IssueApiKey` 同一道闸：配对码换出的就是 apikey，停用 agent 两边都要拒
+        # （deleted → 404 `agent.not_owned`、disabled → 409 `agent.disabled`），
+        # 否则「停用即全停」只挡住直发、挡不住绕过。
+        _ensure_agent_can_issue_credential(agent, what="配对码")
         plain = new_secret("pair_")
+        owner_version = await _owner_credential_version(self.repo, agent.owner_user_id)
         code = await self.repo.create_pairing_code(
             principal_id=agent.principal_id,
             agent_id=agent.id,
             code_hash=hash_secret(plain),
             expires_at=now + timedelta(hours=ttl_hours),
             engine=engine,
+            user_credential_version=owner_version or 0,
         )
         await self.repo.commit()
         return plain, code
@@ -250,9 +360,28 @@ class ExchangePairingCode:
             raise Forbidden("配对码已过期")
         if pairing.agent_id is None:
             raise Forbidden("配对码未绑定 agent")
-        agent = await self.repo.get_agent(pairing.agent_id)
+        # 先锁 agent 行、再占码：与 DeleteAgent 取锁顺序一致（agent 行 → pairing_code
+        # 行），避免兑换与删除互相等锁成死锁。锁住后读到的 `deleted_at` 是删除方
+        # **已提交**的终态，交错时兑换要么排在删除之前做完（随后被删除吊销），要么
+        # 排在删除之后直接 404——不会在吊销之后又新建一把可用 key。
+        agent = await self.repo.get_agent_for_update(pairing.agent_id)
         if agent is None:
-            raise NotFound("agent 不存在")
+            # 硬删后行已不在；软删/停用由 `_ensure_agent_can_issue_credential` 统一判。
+            raise NotFound("agent 不存在", code="agent.not_owned")
+        _ensure_agent_can_issue_credential(agent)
+        # 口令重置（默认轮换 agent 凭据）会把 owner 的 `credential_version` +1：
+        # 重置前签发、尚未兑换的码一并失效。版本比对放在原子占码之前，失败不烧码。
+        owner_version = await _owner_credential_version(self.repo, agent.owner_user_id)
+        if owner_version is None or pairing.user_credential_version != owner_version:
+            raise Forbidden(
+                "配对码已失效（口令已重置），请重新签发",
+                code="auth.pairing_code_stale",
+            )
+        # 原子闸：先查后写在并发下会 TOCTOU（6 路同时兑换全部成功）。
+        # `claim_pairing_code` 是 `UPDATE ... WHERE used_at IS NULL RETURNING`，
+        # 只有第一个请求能拿到；其余一律按「已使用」拒绝。
+        if not await self.repo.claim_pairing_code(pairing.id, now):
+            raise Forbidden("配对码已使用")
         # 换引擎：配对码指定了新引擎时，先吊销旧引擎的凭据再发新 key，
         # 保证同一 agent 同时只有一个执行端在线（记忆/笔记不动）。
         engine = pairing.engine
@@ -266,8 +395,8 @@ class ExchangePairingCode:
             key_hash=hash_secret(plain),
             name=name,
             expires_at=now + timedelta(days=ttl_days),
+            user_credential_version=owner_version,
         )
-        await self.repo.mark_pairing_used(pairing.id, now)
         if engine is not None:
             updated = await self.repo.set_agent_engine(agent.id, engine, now)
             agent = updated or agent
@@ -290,15 +419,20 @@ class IssueApiKey:
         now: datetime | None = None,
     ) -> tuple[str, ApiKey]:
         now = now or now_utc()
-        agent = await self.repo.get_agent(agent_id)
+        # 与删除同一把行锁：删除吊销之后（同一事务内）不能再补一把 key，否则删除
+        # 提交后软删 agent 名下会留一把可用的凭据。
+        agent = await self.repo.get_agent_for_update(agent_id)
         if agent is None:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
+        _ensure_agent_can_issue_credential(agent)
         plain = new_secret(APIKEY_PREFIX)
+        owner_version = await _owner_credential_version(self.repo, agent.owner_user_id)
         api_key = await self.repo.create_api_key(
             principal_id=agent.principal_id,
             key_hash=hash_secret(plain),
             name=name,
             expires_at=now + timedelta(days=ttl_days),
+            user_credential_version=owner_version or 0,
         )
         await self.repo.commit()
         return plain, api_key
@@ -324,12 +458,13 @@ class RevokeApiKey:
             last_used_at=key.last_used_at,
             created_at=key.created_at,
             revoked_at=now,
+            user_credential_version=key.user_credential_version,
         )
 
 
 @dataclass(slots=True)
 class Authenticate:
-    """apikey → 身份。任一环节不满足都返回 None（由调用方决定 401 文案）。"""
+    """apikey → 身份。key 本身无效/过期返回 None；agent 停用/删除抛 401 带明确错误码。"""
 
     repo: IdentityRepositoryPort
     touch: bool = True
@@ -339,18 +474,39 @@ class Authenticate:
             return None
         now = now or now_utc()
         key = await self.repo.get_api_key_by_hash(hash_secret(plain_key))
-        if key is None or key.status != ApiKeyStatus.ACTIVE:
-            return None
-        if key.expires_at is not None and key.expires_at <= now:
+        if key is None:
             return None
         principal = await self.repo.get_principal(key.principal_id)
         agent = await self.repo.get_agent_by_principal(key.principal_id)
         if principal is None or agent is None:
             return None
+        # 停用/软删是终态：key 本身还有效也要拒绝，错误码带明确原因（删除优先）。
+        # 这里**不再返回 None**——「key 坏了」与「agent 被停了」对调用方是两种
+        # 完全不同的处置（前者换 key，后者重新接入），统一走这一个闸。
+        # 判据与 SSE 复查共用 `apikey_identity_block`，两处不会各自漂移。
+        problem = await apikey_identity_block(self.repo, key, agent, now=now)
+        if problem in ("auth.apikey_invalid", "auth.apikey_expired"):
+            return None
+        if problem == "agent.deleted":
+            raise Unauthorized("agent 已删除，apikey 不可用", code=problem)
+        if problem == "agent.disabled":
+            raise Unauthorized("agent 已停用，apikey 不可用", code=problem)
+        if problem is not None:
+            raise Unauthorized(
+                "口令已重置，该 apikey 已失效，请重新签发", code=problem
+            )
         if self.touch:
             await self.repo.touch_api_key(key.id, now)
             await self.repo.commit()
-        return AgentIdentity(principal=principal, agent=agent, api_key_id=key.id)
+        return AgentIdentity(
+            principal=principal,
+            agent=agent,
+            api_key_id=key.id,
+            auth_user_id=agent.owner_user_id,
+            auth_version=(
+                key.user_credential_version if agent.owner_user_id is not None else None
+            ),
+        )
 
 
 #: update 的「没传这个字段」哨兵：与显式传 None（清空 playbook 绑定）区分开。
@@ -408,7 +564,6 @@ class UpdateAgentProfile:
         max_gross_pct: float | None = None,
         max_daily_loss_pct: float | None = None,
         max_trades_per_day: int | None = None,
-        max_held_orders_per_day: int | None = None,
         autoexec_enabled: bool | None = None,
         commit: bool = True,
     ) -> AgentProfileUpdate:
@@ -417,14 +572,6 @@ class UpdateAgentProfile:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
         if name is not None and not name.strip():
             raise InvalidArgument("agent name 必填")
-        if max_held_orders_per_day is not None and not 1 <= max_held_orders_per_day <= 50:
-            # 接口层已用 ge/le 挡过一遍；用例层再挡，是因为 MCP / 内部任务也可能走到这里，
-            # 而这条路一旦放进 0 或负数，held 闸（used >= quota）当天会变成「一律拒单」。
-            raise InvalidArgument(
-                "max_held_orders_per_day 必须是 1..50 的整数（要禁止自主下单请关 autoexec_enabled）",
-                code="agent.held_quota_invalid",
-                detail={"max_held_orders_per_day": max_held_orders_per_day},
-            )
         if playbook_id is not _UNSET and playbook_id is not None:
             exists = self.catalog is not None and await self.catalog.playbook_exists(
                 int(playbook_id)  # type: ignore[arg-type]
@@ -502,27 +649,30 @@ class UpdateAgentProfile:
             and role is None
             and mandate is None
             and autoexec_enabled is None
-            and max_held_orders_per_day is None
             and playbook_id is _UNSET
             and additional is None
         ):
             return AgentProfileUpdate(agent=agent, warnings=tuple(warnings))
-        updated = await self.repo.update_agent_profile(
-            agent_id,
-            name=name.strip() if name is not None else None,
-            role=role,
-            mandate=mandate,
-            autoexec_enabled=autoexec_enabled,
-            max_held_orders_per_day=max_held_orders_per_day,
-            **(
-                {
-                    "playbook_id": playbook_id,
-                    "clear_playbook": playbook_id is None,
-                }
-                if playbook_id is not _UNSET
-                else {}
-            ),
-        )
+        updated = None
+        try:
+            updated = await self.repo.update_agent_profile(
+                agent_id,
+                name=name.strip() if name is not None else None,
+                role=role,
+                mandate=mandate,
+                autoexec_enabled=autoexec_enabled,
+                **(
+                    {
+                        "playbook_id": playbook_id,
+                        "clear_playbook": playbook_id is None,
+                    }
+                    if playbook_id is not _UNSET
+                    else {}
+                ),
+            )
+        except DuplicateAgentNameError:
+            # 改成别人活着的名字：与创建重名同一个 409，不是 500。
+            raise agent_name_taken(name.strip() if name is not None else "") from None
         if additional is not None:
             await self.repo.replace_additional_playbooks(agent_id, additional)
         after_agent = (
@@ -583,7 +733,6 @@ class UpdateAgentProfile:
             "mandate.max_gross_pct": mandate.max_gross_pct,
             "mandate.max_daily_loss_pct": mandate.max_daily_loss_pct,
             "mandate.max_trades_per_day": mandate.max_trades_per_day,
-            "max_held_orders_per_day": agent.max_held_orders_per_day,
             "autoexec_enabled": agent.autoexec_enabled,
             "auto_level": str(agent.auto_level),
             "owner_user_id": agent.owner_user_id,
@@ -714,6 +863,10 @@ class SetAgentStatus:
 
     - `disabled` 是删除（`DELETE /my/agents/{id}`）的终态，用户端不能经这里进入：
       进入 disabled 会吊销凭据、清 engine，那是不可逆的「删」，不是「停」。
+      **已经是 disabled 的 agent 也不能经这里离开终态**（与管理员通道
+      `agent/application/admin_agent_ops.py::UpdateAgentStatus` 同一个错误码
+      `agent.status_terminal`）——否则停用只挡到 owner 想起来点「恢复」为止，
+      同一把旧 key 立刻复活，与 `docs/my-agent.md` §7「停用不可逆」矛盾。
     - `paused` 的语义是**不再被唤醒**：认领/推送两侧按 `agent.status` 过滤
       （`shared/events/api/routes.py`），已进队列的事件不丢，恢复后照常补送。
     - 账号、记忆、笔记、计划、历史、比赛报名都不动——暂停的是「醒来的权利」。
@@ -731,9 +884,17 @@ class SetAgentStatus:
                 detail={"status": target.value},
             )
         now = now or now_utc()
-        agent = await self.repo.get_agent(agent_id)
+        # 锁行后再判现状：并发下「管理员停用」与「owner 恢复」不能各自基于旧快照
+        # 改写对方的结果（PR #344 复评 P3）。锁在 commit 时释放。
+        agent = await self.repo.get_agent_for_update(agent_id)
         if agent is None:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
+        if agent.status == AgentStatus.DISABLED:
+            raise Conflict(
+                "agent 已停用（终态），不能改回任何状态；要恢复请重新接入",
+                code="agent.status_terminal",
+                detail={"status": agent.status.value},
+            )
         if agent.status == target:
             return agent  # 幂等：重复点「暂停」不重复记账
         previous = agent.status
@@ -770,7 +931,11 @@ class UnbindEngine:
         self, *, agent_id: UUID, reason: str = "owner_unbind", now: datetime | None = None
     ) -> tuple[Agent, int]:
         now = now or now_utc()
-        agent = await self.repo.get_agent(agent_id)
+        # 锁序约定：先 agent 行、再 apikey 行（与 DeleteAgent / IssueApiKey 一致）。
+        # 反序（先 get_agent + revoke、再 set_agent_engine 去锁 agent）会与 DeleteAgent
+        # 形成 ABBA：解绑持有 apikey 行等 agent，删除持有 agent 行等 apikey →
+        # PostgreSQL `deadlock detected`，被中止的是删除侧的 revoke。
+        agent = await self.repo.get_agent_for_update(agent_id)
         if agent is None:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
         revoked = 0
@@ -853,7 +1018,9 @@ class DeleteAgent:
 
     async def execute(self, *, agent_id: UUID, now: datetime | None = None) -> DeleteAgentResult:
         now = now or now_utc()
-        agent = await self.repo.get_agent(agent_id)
+        # 从第一句就读锁：删除、兑换、owner 发 key 三条路径都先锁 agent 行，保证
+        # 「删除吊销凭据」与本事务内的后续写入之间没有并发兑换插进来。
+        agent = await self.repo.get_agent_for_update(agent_id)
         if agent is None:
             raise NotFound("agent 不存在", detail={"agent_id": agent_id})
         if agent.deleted_at is not None:
@@ -869,6 +1036,8 @@ class DeleteAgent:
         for key in await self.repo.list_api_keys(agent.principal_id):
             if key.status == ApiKeyStatus.ACTIVE:
                 await self.repo.revoke_api_key(key.id, now)
+        # 软删是终态：未兑换的配对码一并作废，否则旧码能把删掉的 agent 换回可用 apikey。
+        await self.repo.invalidate_pairing_codes(agent_id, now)
         await self.repo.set_agent_engine(agent_id, None, None)
 
         report = await self.purge.inspect(agent_id)

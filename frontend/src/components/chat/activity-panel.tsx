@@ -56,7 +56,7 @@ const KIND_META: Record<
 > = {
   wake: { label: "唤醒", icon: BellRing, className: "text-primary" },
   event: { label: "事件", icon: Radio, className: "text-amber-600" },
-  note: { label: "笔记", icon: StickyNote, className: "text-up" },
+  note: { label: "笔记", icon: StickyNote, className: "text-info" },
   plan: { label: "计划", icon: ListTodo, className: "text-foreground" },
   agenda: { label: "议程", icon: CalendarClock, className: "text-muted-foreground" },
 };

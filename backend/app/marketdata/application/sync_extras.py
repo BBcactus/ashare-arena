@@ -13,6 +13,7 @@ from datetime import time as dt_time
 from typing import Protocol
 
 from app.marketdata.application.emotion import GetEmotion
+from app.marketdata.application.sync import gather_cancel_siblings
 from app.marketdata.domain import index_catalog
 from app.marketdata.domain.models import (
     DtStock,
@@ -28,6 +29,7 @@ from app.marketdata.domain.ports import (
     MinutePort,
     SyncRepository,
 )
+from app.marketdata.domain.source_health import current_source
 from app.shared.kernel.errors import DataUnavailable, InvalidArgument
 from app.shared.kernel.result import ToolResult, missing, ok
 from app.shared.kernel.time import CN_TZ, combine_cn, now_cn, now_utc, trade_date_of
@@ -35,10 +37,11 @@ from app.shared.kernel.trading_rules import is_stock_code
 
 logger = logging.getLogger(__name__)
 
-# 封单快照的四个时点（10:00 / 11:00 / 14:30 / 15:00）
+# 封单快照的五个时点（10:00 / 11:00 / 13:30 / 14:30 / 15:00）
 SEAL_SLOTS: tuple[tuple[str, dt_time], ...] = (
     ("10:00", dt_time(10, 0)),
     ("11:00", dt_time(11, 0)),
+    ("13:30", dt_time(13, 30)),
     ("14:30", dt_time(14, 30)),
     ("15:00", dt_time(15, 0)),
 )
@@ -115,7 +118,10 @@ class SyncEmotion:
         board = self._emotion.last_board
         if board is None:  # 防御：正常路径一定已赋值
             return missing("情绪计算未产出中间对象", as_of=ingested_at)
-        written = await self._repo.upsert_emotion(board, ingested_at=ingested_at)
+        # 派生表：情绪由三池 + 前一日库内数据算出，不直接来自任何上游源。
+        written = await self._repo.upsert_emotion(
+            board, ingested_at=ingested_at, source="derived"
+        )
         await self._repo.commit()
         return ok(
             {
@@ -123,7 +129,7 @@ class SyncEmotion:
                 "sentiment": board.sentiment,
                 "written": written,
             },
-            evidence="三池全量 + 前一日 emotion_daily 环比",
+            evidence="三池全量 + 前一日 emotion_daily 环比；source=derived",
             as_of=ingested_at,
         )
 
@@ -181,7 +187,10 @@ class SyncStockFlows:
                 "missing": [code for code in wanted if code not in rows][:20],
             },
             gap="；".join(gaps) or None,
-            evidence="东财 ulist.np/get（f62/f184/f66/f69/f72/f75/f84/f87）",
+            evidence=(
+                "东财 ulist.np/get（f62/f184/f66/f69/f72/f75/f84/f87）；"
+                f"source={current_source() or 'eastmoney'}"
+            ),
             as_of=ingested_at,
         )
 
@@ -210,10 +219,14 @@ class SyncStockThemes:
         try:
             rows = await self._port.get_stock_themes(wanted, concurrency=concurrency)
         except (DataUnavailable, InvalidArgument) as exc:
-            logger.warning("sync:themes 取数失败：%s", exc)
-            return missing(f"题材标签取数失败：{exc}", as_of=ingested_at)
+            logger.warning("sync:themes 取数失败，改用本地涨停原因兜底：%s", exc)
+            return await self._fallback_from_reasons(
+                target, ingested_at=ingested_at, reason=str(exc)
+            )
         if not rows:
-            return missing("题材标签全部取数失败", as_of=ingested_at)
+            return await self._fallback_from_reasons(
+                target, ingested_at=ingested_at, reason="题材标签全部取数失败"
+            )
         written = await self._repo.upsert_stock_themes(
             target, list(rows.values()), ingested_at=ingested_at
         )
@@ -230,7 +243,44 @@ class SyncStockThemes:
                 "skipped": len(dropped),
                 "missing": len(wanted) - len(rows),
             },
-            evidence="东财 stock/get（f57/f58/f100/f128/f129）",
+            evidence=(
+                "东财 stock/get（f57/f58/f100/f128/f129）；"
+                f"source={current_source() or 'eastmoney'}"
+            ),
+            as_of=ingested_at,
+        )
+
+    async def _fallback_from_reasons(
+        self, target: date, *, ingested_at, reason: str
+    ) -> ToolResult:
+        """东财题材不可用时，用当天已落库的涨停原因（同花顺）重建题材榜。
+
+        题材榜的口径本来就是「当日涨停股各自挂什么题材」，涨停原因就是这个问题的
+        现成答案；东财封禁期间（2026-11-27 起 intermittently all_sources_failed）
+        题材页整片空白，就是这个兜底要解决的问题。本地也没有涨停原因（盘前/数据未采）
+        时仍然按缺数上报，不假装成功。
+        """
+        try:
+            written = await self._repo.rebuild_stock_themes_from_reasons(
+                target, ingested_at=ingested_at
+            )
+        except Exception as exc:  # noqa: BLE001 - 兜底失败仍按缺数上报
+            logger.warning("sync:themes 涨停原因兜底失败：%s", exc)
+            return missing(f"题材标签取数失败：{reason}", as_of=ingested_at)
+        if not written:
+            return missing(f"题材标签取数失败：{reason}", as_of=ingested_at)
+        themes_written = await self._repo.rebuild_theme_daily(
+            target, ingested_at=ingested_at
+        )
+        await self._repo.commit()
+        return ok(
+            {
+                "trade_date": target.isoformat(),
+                "written": written,
+                "themes": themes_written,
+                "fallback": "ths_reason",
+            },
+            evidence=f"同花顺涨停原因（zt_reason.tags）兜底；东财题材不可用：{reason}",
             as_of=ingested_at,
         )
 
@@ -258,6 +308,10 @@ class SyncMinuteBars:
             return missing("没有需要采集分钟线的股票（自选里只有指数/涨跌家数等非个股目标）")
         ingested_at = now_utc()
         semaphore = asyncio.Semaphore(max(1, concurrency))
+        # 取数并发（上游逐只请求，并发是必要性能），写库在共享 session 上串行：
+        # `SqlSyncRepository` 与调用方共用同一个 `AsyncSession`，SQLAlchemy 不允许并发
+        # `execute`；单只只有一条 replace，串行化对整轮耗时影响可忽略。
+        write_lock = asyncio.Lock()
         written = 0
         failed: list[str] = []
         skipped: list[str] = list(dropped)
@@ -280,11 +334,14 @@ class SyncMinuteBars:
                 if not bars:
                     failed.append(code)
                     return
-                written += await self._repo.replace_kline_minute(
-                    code, target, bars, ingested_at=ingested_at
-                )
+                async with write_lock:
+                    written += await self._repo.replace_kline_minute(
+                        code, target, bars, ingested_at=ingested_at
+                    )
 
-        await asyncio.gather(*(_one(code) for code in wanted))
+        # 写库异常（DB 断连等）时立刻取消兄弟任务并等全部收尾，外层 rollback/close
+        # 之后不会再有协程写库（见 `gather_cancel_siblings`）。
+        await gather_cancel_siblings([_one(code) for code in wanted])
         await self._repo.commit()
         if written == 0:
             return missing("分钟线全部取数失败（非交易日或上游限流）", as_of=ingested_at)
@@ -299,7 +356,12 @@ class SyncMinuteBars:
             if skipped
             else None
         )
-        return ToolResult(fact=fact, gap=gap, evidence="东财 kline/get klt=5", as_of=ingested_at)
+        return ToolResult(
+            fact=fact,
+            gap=gap,
+            evidence=f"分时 5 分钟线；source={current_source() or 'unknown'}",
+            as_of=ingested_at,
+        )
 
 
 class SyncSealSnapshot:
@@ -416,11 +478,36 @@ class SyncOverseasKline:
         self._repo = repo
 
     async def execute(
-        self, secids: Sequence[tuple[str, str]] = OVERSEAS_SECIDS, *, count: int = 520
+        self,
+        secids: Sequence[tuple[str, str]] = OVERSEAS_SECIDS,
+        *,
+        count: int = 520,
+        only_due: bool = False,
+        now: datetime | None = None,
     ) -> ToolResult:
+        """采外盘日线。
+
+        `only_due=True` 时只采「自己市场收盘后还没采过」的标的（调度器按 00:40 /
+        05:30 / 14:40 / 16:40 / 09:05 五个时点各跑一次，每个市场只命中自己那一拍）；
+        CLI 手动跑默认全量，方便补历史。
+        """
         ingested_at = now_utc()
         written: dict[str, int] = {}
         gaps: list[str] = []
+        if only_due:
+            ingested = await self._repo.overseas_ingested_at()
+            secids = index_catalog.due_overseas_secids(
+                secids, ingested, now or now_cn()
+            )
+            if not secids:
+                return ok(
+                    {"written": {}, "skipped": "各市场收盘后均已采过"},
+                    evidence=(
+                        "外盘日线按各市场本地收盘采集；"
+                        f"source={current_source() or 'unknown'}"
+                    ),
+                    as_of=ingested_at,
+                )
         for secid, _name in secids:
             try:
                 bars = await self._port.get_overseas_kline(secid, count=count)
@@ -447,6 +534,9 @@ class SyncOverseasKline:
             return missing("；".join(gaps) or "外盘全部缺失", as_of=ingested_at)
         return ok(
             {"written": written, "gaps": gaps},
-            evidence="东财 push2his kline/get（外盘 secid），涨跌幅按 close 自算",
+            evidence=(
+                "外盘指数日线（涨跌幅按 close 自算）；"
+                f"source={current_source() or 'unknown'}"
+            ),
             as_of=ingested_at,
         )

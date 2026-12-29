@@ -19,6 +19,7 @@ from app.identity.application.users import MIN_PASSWORD_LEN, RegisterUser
 from app.identity.domain.models import UserAccount
 from app.identity.domain.password import hash_password
 from app.identity.domain.ports import IdentityRepositoryPort
+from app.identity.domain.throttle import AuthThrottlePort, user_login_username_key
 from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
 
 USER_STATUSES = ("active", "disabled")
@@ -37,6 +38,7 @@ class PasswordReset:
     user: UserAccount
     password: str
     generated: bool
+    agent_credentials_revoked: bool = True
 
 
 @dataclass(slots=True)
@@ -65,7 +67,13 @@ class CreateUser:
 class ResetUserPassword:
     repo: IdentityRepositoryPort
 
-    async def execute(self, user_id: UUID, *, password: str | None = None) -> PasswordReset:
+    async def execute(
+        self,
+        user_id: UUID,
+        *,
+        password: str | None = None,
+        revoke_agent_credentials: bool = True,
+    ) -> PasswordReset:
         user = await self.repo.get_user_by_id(user_id)
         if user is None:
             raise NotFound("用户不存在", code="user.not_found")
@@ -77,8 +85,19 @@ class ResetUserPassword:
                 f"口令至少 {MIN_PASSWORD_LEN} 位", code="user.weak_password"
             )
         await self.repo.update_user_password(user.id, password_hash=hash_password(plain))
+        # 改口令总是踢掉用户会话：token_version +1（与密码更新同一事务），旧 JWT / SSE 立即失效。
+        await self.repo.bump_user_token_version(user.id)
+        if revoke_agent_credentials:
+            # 默认全量轮换：该用户名下所有 apikey 与未兑换配对码一并失效。
+            # 显式保留时只动 token_version，agent 凭据继续可用。
+            await self.repo.bump_user_credential_version(user.id)
         await self.repo.commit()
-        return PasswordReset(user=user, password=plain, generated=generated)
+        return PasswordReset(
+            user=user,
+            password=plain,
+            generated=generated,
+            agent_credentials_revoked=revoke_agent_credentials,
+        )
 
 
 @dataclass(slots=True)
@@ -94,6 +113,26 @@ class SetUserStatus:
         user = await self.repo.update_user_status(user_id, status=status)
         if user is None:
             raise NotFound("用户不存在", code="user.not_found")
+        await self.repo.commit()
+        return user
+
+
+@dataclass(slots=True)
+class UnlockUser:
+    """管理员解除用户登录锁定（评审 P2-5：账号维度锁定的 DoS 恢复路径）。
+
+    只清 `user-login:username:<name>`；来源 IP 维度的锁属于攻击者 IP，随窗口
+    自然到期（合法用户自己的 IP 通常没有失败记录）。写 `admin.user.unlock` 审计。
+    """
+
+    repo: IdentityRepositoryPort
+    throttle: AuthThrottlePort
+
+    async def execute(self, user_id: UUID) -> UserAccount:
+        user = await self.repo.get_user_by_id(user_id)
+        if user is None:
+            raise NotFound("用户不存在", code="user.not_found")
+        await self.throttle.clear(user_login_username_key(user.username))
         await self.repo.commit()
         return user
 
@@ -205,6 +244,7 @@ __all__ = [
     "PasswordReset",
     "ResetUserPassword",
     "SetUserStatus",
+    "UnlockUser",
     "UpdateUserProfile",
     "UserFootprint",
     "UserPurgePort",

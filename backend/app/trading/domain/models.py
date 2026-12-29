@@ -6,7 +6,8 @@
 口径（docs/data-model.md §5、docs/account-ledger.md）：
 - `available_cash = cash - frozen_cash`（挂单买入先冻结，成交按实际价扣）
 - `sellable_qty = qty_available - frozen_qty`（T+1 决定 `qty_available`，挂单卖出冻结 `frozen_qty`）
-- 订单状态只有 `submitted → partial → filled / cancelled`，拒单在前置检查，不入队
+- 订单状态只有 `submitted → partial → filled / cancelled / expired`，拒单在前置检查，不入队
+- 终态行不得留在竞价池：`auction_pending=true ⇒ status 在途`（`Order.enter_terminal`）
 """
 
 from __future__ import annotations
@@ -64,6 +65,9 @@ class LedgerType(StrEnum):
     # 按最新价折算清仓（退赛/取消报名收口，item 373）：现金 ↔ 持仓的内部转换，
     # 不是真实成交（无对手方、不计佣金印花），所以不叫 sell，也不算出入金。
     LIQUIDATE = "liquidate"
+    # 运维清零已归档账户余额（item 385 起由脚本写流水）：余额消失不是交易亏损，
+    # 必须算「资金流出」，否则日终净出入金为 0，日历会把清零当成 -100% 的当日亏损。
+    WRITEOFF = "writeoff"
 
 
 # --------------------------------------------------------------------------- 账户
@@ -274,6 +278,30 @@ class Order:
     queued_at: datetime | None = None  # 首次入队时刻
     queue_ref_volume: int | None = None  # 上一轮的累计成交量基准（差分出区间成交）
     queue_ref_seal: int | None = None  # 上一轮的封单量基准（差分出撤单让位）
+    # 最近一次撮合尝试被跳过的原因码（roadmap #17）：`book.stale` / `quote.missing`
+    # 等与 `docs/trading-engine.md` §八 gap 全表同口径；`None` = 没在跳过。
+    # 数据可用的轮次刷新旧原因（本轮仍成立的持久化 gap 保留）；终态由 `enter_terminal` 清空。
+    last_match_skip: str | None = None
+    last_match_at: datetime | None = None  # 该状态最近一次写入/清除的撮合轮时刻
+    # 执行链增量（docs/design/execution-chain.md §4.2）：只做归因/排序，不参与账务。
+    origin: str = "agent"  # agent|risk_trigger|conditional|replace|admin|liquidation
+    parent_trigger_id: int | None = None  # 子单指回 oms_order_trigger.id
+    replaces_order_id: int | None = None  # 改单：旧订单 id
+    replaced_by_order_id: int | None = None  # 改单：旧单被哪张新单替换（旧单指向新单）
+    priority: int = 100  # 撮合排序：保护子单 10、条件子单 50、普通单 100
+    # 开盘集合竞价挂单（09:15–09:30 下的 full 单）：09:25 由 `SettleOpenAuction`
+    # 按真实开盘价一次性撮合；09:30 后必须清标记，连续竞价不再看它。
+    auction_pending: bool = False
+    # 策略试验预算归属（item 635）：由试验预算约束下单时写入，随单不可变；
+    # 账户主打法/普通单为 None。执行端只做约束校验与成交归属，不改变账务。
+    trial_budget_id: int | None = None
+    playbook_key: str | None = None
+    playbook_version: int | None = None
+    # 策略模拟盘归属（item 641 S3）：由策略执行守卫下单时写入，随单不可变；
+    # SELL 与 OCO 保护子单继承同版本，成交后按版本归属 `strategy_fill`。
+    strategy_rule_id: int | None = None
+    strategy_version_id: int | None = None
+    strategy_signal_id: int | None = None
 
     @property
     def remaining_qty(self) -> int:
@@ -302,15 +330,60 @@ class Order:
         if self.side is not Side.BUY or self.qty <= 0:
             return ZERO
         filled = self.filled_qty if filled_qty is None else filled_qty
-        filled = max(0, min(self.qty, filled))
-        if filled >= self.qty:
-            return ZERO
-        left = Decimal(self.qty - filled)
-        reserved = self.price * left + self.est_fee * left / Decimal(self.qty)
-        return money(reserved)
+        return buy_frozen_remaining(
+            price=self.price, qty=self.qty, est_fee=self.est_fee, filled_qty=filled
+        )
 
     def frozen_remaining(self) -> Decimal:
         return money(self.frozen_target(self.filled_qty))
+
+    def enter_terminal(self, status: OrderStatus, *, at: datetime) -> None:
+        """把委托从**在途**推进到终态：置状态 + 盖对应终态时间戳 + 退出竞价池。
+
+        不变式（Orca 跟踪项 107）：**`auction_pending=true ⇒ status 在途`**
+        （submitted / partial）。竞价池（部分索引 `ix_oms_order_auction_pending`、
+        09:25 结算入口）只收在途委托；终态行留着标记，agent 就会收到
+        「已撤但还在竞价池」这种自相矛盾的回执，索引也持续吃终态行、选择性只降不升。
+        撮合与结算一律按 `status` 过滤，漏清不改账务，所以这条只能靠
+        「终态转换只有一个入口」来守——别在调用处散写 `order.status = OrderStatus.X`
+        （守卫见 `tests/test_trading_auction_pending_terminal.py`）。
+
+        来源契约：只接受**在途**来源。终态→终态抛 `order.status_not_open`——
+        重复调用不得把终态时间戳覆盖成更晚的值，换终态不得产出「status=filled
+        且 cancelled_at 有值」这类矛盾行。调用方仍须在账户锁 + 行锁内先复检在途，
+        这里只是契约兜底，不承担并发控制（PR #309 评审 P3-1）。
+
+        目标契约：非终态直接抛错——`partial` 之后还要继续吃单，它的
+        `auction_pending` 是业务状态（09:25 结算按它选单），静默清掉等于把竞价单
+        踢出池子。未来新增终态必须先在这里补时间戳口径，否则抛
+        `order.terminal_status_unhandled`，不允许静默落成 `expired_at`（评审 P3-2）。
+        """
+        if not status.is_terminal:
+            raise InvalidArgument(
+                f"终态转换只接受 filled / cancelled / expired，收到 {status}",
+                code="order.status_not_terminal",
+            )
+        if not self.status.is_open:
+            raise Conflict(
+                f"只有在途委托（submitted / partial）能进终态，当前 {self.status}",
+                code="order.status_not_open",
+            )
+        if status is OrderStatus.FILLED:
+            self.filled_at = at
+        elif status is OrderStatus.CANCELLED:
+            self.cancelled_at = at
+        elif status is OrderStatus.EXPIRED:
+            self.expired_at = at
+        else:  # 三个已知终态都没命中：在写任何字段之前显式报错，不许静默盖 expired_at
+            raise InvalidArgument(
+                f"终态 {status} 没有定义时间戳口径，enter_terminal 缺对应分支",
+                code="order.terminal_status_unhandled",
+            )
+        self.status = status
+        self.auction_pending = False
+        # 终态不再等待撮合，跳过原因没有意义（roadmap #17）。
+        self.last_match_skip = None
+        self.last_match_at = None
 
     def to_payload(self) -> dict:
         return {
@@ -332,7 +405,107 @@ class Order:
             "expired_at": self.expired_at,
             "queue_ahead": self.queue_ahead,
             "queued_at": self.queued_at,
+            "last_match_skip": self.last_match_skip,
+            "last_match_at": self.last_match_at,
+            # 执行链 §4.2：归因与排序字段（只读展示，不参与账务）
+            "origin": self.origin,
+            "parent_trigger_id": self.parent_trigger_id,
+            "replaces_order_id": self.replaces_order_id,
+            "replaced_by_order_id": self.replaced_by_order_id,
+            "priority": self.priority,
+            "auction_pending": self.auction_pending,
+            "trial_budget_id": self.trial_budget_id,
+            "playbook_key": self.playbook_key,
+            "playbook_version": self.playbook_version,
         }
+
+
+def buy_frozen_remaining(
+    *,
+    price: Decimal,
+    qty: int,
+    est_fee: Decimal,
+    filled_qty: int,
+) -> Decimal:
+    """买单在累计成交 `filled_qty` 后仍应冻结的金额（望远镜法的纯函数形态）。
+
+    `target(0) = 限价×数量 + 预估费`，`target(qty) = 0`；每笔成交解冻
+    `target(after) - target(before)`，最后正好清零。改单差额复用它，保证
+    新单的冻结与撮合逐笔解冻使用同一口径。
+    """
+    if qty <= 0:
+        return ZERO
+    filled = max(0, min(qty, filled_qty))
+    if filled >= qty:
+        return ZERO
+    left = Decimal(qty - filled)
+    reserved = price * left + est_fee * left / Decimal(qty)
+    return money(reserved)
+
+
+def buy_replace_frozen_delta(
+    *,
+    old_price: Decimal,
+    old_qty: int,
+    old_filled_qty: int,
+    old_est_fee: Decimal,
+    new_price: Decimal,
+    new_qty: int,
+    new_est_fee: Decimal,
+) -> Decimal:
+    """改买单的现金冻结差额 = 新单剩余冻结 − 旧单剩余冻结（纯函数）。
+
+    新单继承旧单累计成交，因此新旧两张单都用同一个 `filled_qty` 计算剩余冻结。
+    `delta > 0` 需要额外可用资金，`delta < 0` 解冻差额。
+    """
+    old_frozen = buy_frozen_remaining(
+        price=old_price, qty=old_qty, est_fee=old_est_fee, filled_qty=old_filled_qty
+    )
+    new_frozen = buy_frozen_remaining(
+        price=new_price, qty=new_qty, est_fee=new_est_fee, filled_qty=old_filled_qty
+    )
+    return money(new_frozen - old_frozen)
+
+
+def sell_replace_frozen_qty_delta(
+    *, old_qty: int, old_filled_qty: int, new_qty: int
+) -> int:
+    """改卖单的持仓冻结差额 = 新剩余 − 旧剩余（纯函数，单位：股）。
+
+    新单继承旧单累计成交 `filled_qty`；两者剩余相减后成交抵消，等价于
+    `new_qty - old_qty`，但保留逐步计算让「已成交不重复冻结」一目了然。
+    """
+    filled = max(0, min(old_qty, old_filled_qty))
+    new_remaining = new_qty - filled
+    old_remaining = old_qty - filled
+    return new_remaining - old_remaining
+
+
+def replace_delta(
+    side: Side,
+    *,
+    old_price: Decimal,
+    old_qty: int,
+    old_filled_qty: int,
+    old_est_fee: Decimal,
+    new_price: Decimal,
+    new_qty: int,
+    new_est_fee: Decimal,
+) -> Decimal | int:
+    """改单冻结差额统一入口（买单返回资金差额，卖单返回持仓数量差额）。"""
+    if side is Side.BUY:
+        return buy_replace_frozen_delta(
+            old_price=old_price,
+            old_qty=old_qty,
+            old_filled_qty=old_filled_qty,
+            old_est_fee=old_est_fee,
+            new_price=new_price,
+            new_qty=new_qty,
+            new_est_fee=new_est_fee,
+        )
+    return sell_replace_frozen_qty_delta(
+        old_qty=old_qty, old_filled_qty=old_filled_qty, new_qty=new_qty
+    )
 
 
 # --------------------------------------------------------------------------- 成交 / 流水
@@ -350,6 +523,11 @@ class Trade:
     fee: Fee
     id: int | None = None
     traded_at: datetime | None = None
+    #: `continuous`（连续竞价五档吃单）/ `open_auction`（09:25 开盘价一次性撮合）。
+    #: 开盘竞价成交同一订单只允许一笔（唯一索引 `uq_oms_trade_open_auction_order`）。
+    match_type: str = "continuous"
+    #: 卖出成交相对成本的已实现盈亏（费用已扣；由撮合结算按成本价计算，item 635 试验预算用）。
+    realized_pnl: Decimal = ZERO
 
     def to_payload(self) -> dict:
         return {
@@ -365,7 +543,44 @@ class Trade:
             "stamp_tax": self.fee.stamp_tax,
             "transfer_fee": self.fee.transfer_fee,
             "traded_at": self.traded_at,
+            "match_type": self.match_type,
+            "realized_pnl": self.realized_pnl,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class AuctionSnapshot:
+    """`auction_daily` 的一条竞价结果：开盘价 + 竞价量额。
+
+    量额允许缺失（旧行没有这两列 / 上游没返回），缺就是 `None`——不能当 0
+    写进事件，否则 agent 会把「没采到」读成「没人参与竞价」。
+    """
+
+    price: Decimal
+    volume: int | None = None
+    amount: Decimal | None = None
+
+
+@dataclass(slots=True)
+class AuctionSettlement:
+    """开盘集合竞价结算台账：`(trade_date, code)` 一条，保幂等与可追溯。
+
+    `status="settled"` 表示该票当日已按开盘价结算过；`status="gap"` 表示拿不到
+    开盘价（auction_daily 与实时行情都缺），本片按 D3=A 跳过不猜——09:30 的
+    matcher 兜底会把 `auction_pending` 清掉、让这些单转连续竞价。
+    """
+
+    trade_date: date
+    code: str
+    auction_price: Decimal | None
+    status: str  # settled | gap
+    source: str = ""  # auction_daily | quote
+    filled_orders: int = 0
+    filled_qty: int = 0
+    gap: str = ""
+    id: int | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
 
 
 @dataclass(slots=True)
@@ -427,6 +642,9 @@ class QuoteView:
     # 当日累计成交量（股）：贴板排队用「本轮累计量 − 上轮累计量」推算区间成交。
     # 数据源没给就是 None（不当 0——那会让队列原地不动还看不出原因）。
     volume: int | None = None
+    #: 这条行情是哪个数据源给的（eastmoney/tencent/sina…）。事故复盘要能回答
+    #: 「当时喂给引擎的是谁的哪条数据」——只记 as_of 复不原串号。
+    source: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -484,6 +702,8 @@ class MatchSummary:
     # 贴板排队的逐单进度（queue_ahead / 本轮推进量 / 区间成交量），便于 agent 与
     # 后台看出「在队里，前面还有 N 股」。不进 skipped（那是 gap 计数）。
     queue_progress: list[dict] = field(default_factory=list)
+    # 触发引擎本轮结果（scanned/fired/blocked/errors），进 task_run 与 health
+    triggers: dict = field(default_factory=dict)
 
     def skip(self, reason: str) -> None:
         self.skipped[reason] = self.skipped.get(reason, 0) + 1

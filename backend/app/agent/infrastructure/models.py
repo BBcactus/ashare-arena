@@ -4,8 +4,10 @@ from __future__ import annotations
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
+from typing import Any
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     Date,
@@ -20,6 +22,7 @@ from sqlalchemy import (
     func,
     text,
 )
+from sqlalchemy import text as sa_text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -49,12 +52,91 @@ class Desk(Base):
     )
 
 
+class AgentCommitment(Base):
+    """一条明确承诺的父记录（承诺履约链路，`docs/design/agent-proactive-memory.md`）。
+
+    子行是 `agenda_item` 的**具体一次**（一次承诺一行；每交易日承诺每个交易日一行）。
+    只有父记录 + 持久化 agenda 回执同时存在，才允许对用户说「已安排」；只写文件 / 口头
+    答应 / 预览都没有这个父记录。判定逻辑在 `agent/domain/commitment.py`，这里只存事实。
+    """
+
+    __tablename__ = "agent_commitment"
+    __table_args__ = (
+        Index("ix_agent_commitment_agent_due", "agent_id", "due_at"),
+        Index("ix_agent_commitment_agent_owner", "agent_id", "owner_user_id"),
+        CheckConstraint(
+            "cadence_weekday IS NULL OR (cadence_weekday BETWEEN 1 AND 7)",
+            name="cadence_weekday",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    #: 创建时的归属用户快照；NULL = 平台公共 agent。
+    owner_user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    room_id: Mapped[int | None] = mapped_column(Integer)
+    title: Mapped[str] = mapped_column(TEXT, nullable=False)
+    cadence: Mapped[str] = mapped_column(TEXT, nullable=False)
+    #: 仅 weekly 承诺使用：ISO 周几（1=周一…7=周日，北京时间）；其它节奏为 NULL。
+    cadence_weekday: Mapped[int | None] = mapped_column(SMALLINT)
+    #: 一次性 = 触发时刻；每交易日 = 首日日期 + 每日时刻；周度 = 生效锚点 + 周期时刻（北京时间解释）。
+    due_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    execution_window_seconds: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("3600")
+    )
+    required_tools: Mapped[list] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    required_artifacts: Mapped[list] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    data_window_start: Mapped[datetime | None] = mapped_column(TZ)
+    data_window_end: Mapped[datetime | None] = mapped_column(TZ)
+    source_message_id: Mapped[int | None] = mapped_column(ID)
+    reply_message_id: Mapped[int | None] = mapped_column(ID)
+    created_by: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'agent'"))
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+    canceled_at: Mapped[datetime | None] = mapped_column(TZ)
+    superseded_by: Mapped[str | None] = mapped_column(TEXT)
+    superseded_at: Mapped[datetime | None] = mapped_column(TZ)
+
+
+class AgentReadOnlyTool(Base):
+    """owner 授权的自建只读工具**引用**（只存名字，不存命令 / 脚本 / URL）。"""
+
+    __tablename__ = "agent_readonly_tool"
+    __table_args__ = (
+        UniqueConstraint("agent_id", "name", name="uq_agent_readonly_tool_agent_name"),
+        Index("ix_agent_readonly_tool_agent", "agent_id"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    owner_user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    label: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    revoked_at: Mapped[datetime | None] = mapped_column(TZ)
+
+
 class AgendaItem(Base):
     """议程：到点要回答的问题（唤醒来源之一）。"""
 
     __tablename__ = "agenda_item"
     __table_args__ = (
         Index("ix_agenda_item_agent_due", "agent_id", "status", "due_at"),
+        # 同一承诺同一次触发只能有一行：并发派发 / 重启 / 重复请求由数据库兜底。
+        Index(
+            "uq_agenda_item_commitment_due",
+            "commitment_id",
+            "due_at",
+            unique=True,
+            postgresql_where=text("commitment_id IS NOT NULL"),
+        ),
+        Index("ix_agenda_item_commitment", "commitment_id"),
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
@@ -71,6 +153,18 @@ class AgendaItem(Base):
     body: Mapped[str | None] = mapped_column(TEXT)
     result_note_id: Mapped[int | None] = mapped_column(ID)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    #: 非空 = 这条议程是某条承诺的一次实例；普通议程恒 NULL，行为完全不变。
+    commitment_id: Mapped[str | None] = mapped_column(TEXT)
+    #: dispatcher 实际投出的事件 id；NULL + 已过期 = 确知没有可重放的唤醒。
+    trigger_event_id: Mapped[int | None] = mapped_column(ID)
+    dispatched_at: Mapped[datetime | None] = mapped_column(TZ)
+    #: 逾期未关闭时的再提醒计数（首次到点派发不计）与最近提醒时刻。
+    overdue_reminder_count: Mapped[int] = mapped_column(
+        SMALLINT, nullable=False, server_default=text("0")
+    )
+    last_overdue_reminded_at: Mapped[datetime | None] = mapped_column(TZ)
+    #: 系统自动收尾时刻（非 agent 显式 agenda_done）：不产生完成声明，仍由后台核验通知。
+    auto_closed_at: Mapped[datetime | None] = mapped_column(TZ)
 
 
 class Note(Base):
@@ -165,6 +259,69 @@ class ChatMessage(Base):
     recalled_reason: Mapped[str | None] = mapped_column(TEXT, nullable=True)
 
 
+class ChatQueueItemRow(Base):
+    """持久化对话队列（`docs/plan/chat-queue-interrupt-contract-2026-12-18.md` §2）。
+
+    单聊/群聊共用一张表：``scope`` 区分、``agent_id`` 归属；每一行对应「一条用户消息
+    对一个 agent 的一次投递」。状态机 ``queued → claimed → sent``，失败 ``failed``，
+    用户取消 ``cancelled``；``claimed`` 租约过期由 dispatcher 回收，保证服务重启恢复。
+    唯一键 ``idempotency_key`` 让同 ``client_message_id`` 重试不产生第二条队列项/
+    第二次事件副作用。
+    """
+
+    __tablename__ = "chat_queue_item"
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_chat_queue_item_idempotency"),
+        Index("ix_chat_queue_agent_status_id", "agent_id", "status", "id"),
+        Index("ix_chat_queue_scope_room_status_id", "scope", "room_id", "status", "id"),
+        Index(
+            "uq_chat_queue_priority_order",
+            "agent_id",
+            "priority_order",
+            unique=True,
+            postgresql_where=text("priority_order IS NOT NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    scope: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'dm'"))
+    room_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    idempotency_key: Mapped[str] = mapped_column(TEXT, nullable=False)
+    client_message_id: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    chat_message_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    room_message_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    content: Mapped[str] = mapped_column(TEXT, nullable=False)
+    payload: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
+    attachments: Mapped[list] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    queue_mode: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'one-by-one'"))
+    status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'queued'"))
+    batch_id: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    dispatch_batch_id: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    event_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    origin: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'human'"))
+    trace_id: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    error_code: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    attempts: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
+    lease_until: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+    sent_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    cancelled_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    #: 乐观并发版本：编辑/提升/状态变更都 +1，CAS 用（item 537）
+    version: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default=text("0")
+    )
+    #: 提升顺序号（同一 agent 单调递增，None=普通队列项）；只影响当前轮结束后的领取顺序
+    priority_order: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+
 class AgentConversation(Base):
     """人机对话的容器：每个 agent 一行，持有 turn 事件的单调序号。"""
 
@@ -183,6 +340,53 @@ class AgentConversation(Base):
     acp_reuse_enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("true")
     )
+    #: 会话策略（`docs/design/agent-proactive-memory.md` §2.8）：
+    #: `{mode: continuous|daily|idle, idle_minutes, rotate_tokens, handoff_turns}`。
+    #: 复用开关仍走 `acp_reuse_enabled`（老字段保留兼容），这里只管「何时重建」。
+    session_policy: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    #: listener 上报的最近一次换会话原因：`{at, reason, mode, transport, session_id}`。
+    #: 只写短原因，不复制 prompt/私聊正文；用户端与 Admin 用它回答「为什么换了」。
+    session_last_switch: Mapped[dict | None] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class AgentModelSelection(Base):
+    """逐 agent 的 ACP 模型选择，独立于会话记录（`cli_sessions`）与 session id。
+
+    - `selected_value`：owner 显式选择的 ACP `model` select 值（不透明字符串）；
+    - `config_options` / `config_options_observed` / `observed_at`：最近一次 listener
+      从执行端握手观测到的广告目录与是否真的返回了 `configOptions`（三态依据）；
+    - 选择不改会话映射、不触发重建，由 listener 在后续轮的
+      `session/set_config_option` 发到执行端。
+    """
+
+    __tablename__ = "agent_model_selection"
+
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    selected_value: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    config_options: Mapped[list] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    config_options_observed: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    observed_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    observed_transport: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("''")
+    )
+    observed_cli: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    #: 观测来源（item 551）：`turn_session` / `preflight_session_options`；旧行为空串。
+    observed_source: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("''")
+    )
+    #: 手动刷新预检请求时间/确认时间（item 551）：请求 > 确认即 pending，由 listener 心跳领取。
+    refresh_requested_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    refresh_acked_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now(), onupdate=func.now()
@@ -221,11 +425,14 @@ class WatchItem(Base):
     __table_args__ = (
         UniqueConstraint("agent_id", "code", "source", name="uq_watch_item_owner"),
         Index("ix_watch_item_agent_source", "agent_id", "source"),
+        CheckConstraint("agent_id IS NOT NULL OR owner_user_id IS NOT NULL", name="watch_has_owner"),
+        Index("uq_watch_personal_owner_code", "owner_user_id", "code", unique=True, postgresql_where=text("agent_id IS NULL")),
         CheckConstraint("on_trigger in ('every','once')", name="on_trigger"),
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
-    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    agent_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    owner_user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     code: Mapped[str] = mapped_column(TEXT, nullable=False)
     name: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
     source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'user'"))
@@ -297,7 +504,18 @@ class ChatRoomMessage(Base):
     """房间消息（append-only）：user / agent / system 三方共用一个流。"""
 
     __tablename__ = "chat_room_message"
-    __table_args__ = (Index("ix_chat_room_message_room", "room_id", "id"),)
+    __table_args__ = (
+        Index("ix_chat_room_message_room", "room_id", "id"),
+        # 去重幂等的最终防线（审计 P1-1）：应用层 check-then-insert 在并发下会重复落库，
+        # 同 (room_id, dedupe_key) 只允许一条；`append_message` 撞索引时回查返回旧消息
+        Index(
+            "ux_chat_room_message_dedupe",
+            "room_id",
+            text("(meta ->> 'dedupe_key')"),
+            unique=True,
+            postgresql_where=text("meta ? 'dedupe_key'"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
     room_id: Mapped[int] = mapped_column(ID, nullable=False)
@@ -545,10 +763,14 @@ class AgentOutput(Base):
         CheckConstraint("version >= 1", name="version_positive"),
         CheckConstraint("size_bytes >= 0", name="size_bytes_non_negative"),
         Index("ix_agent_output_agent_created", "agent_id", "created_at"),
+        Index("ix_agent_output_run", "run_id"),
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
     agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    #: 写入时的有效 run（由 `X-Arena-Session` 服务端解析，不接受客户端自报）；
+    #: 承诺履约用它把产物钉到某一次触发，不靠时间接近或同名文件。
+    run_id: Mapped[int | None] = mapped_column(ID)
     #: `diary | plan_review | daily_review | research | note`（domain 层校验）。
     kind: Mapped[str] = mapped_column(TEXT, nullable=False)
     title: Mapped[str] = mapped_column(TEXT, nullable=False)
@@ -577,3 +799,222 @@ class AgentOutput(Base):
         TZ, nullable=False, server_default=func.now()
     )
     deleted_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+
+
+class ScreenRequest(Base):
+    """选股请求（链路 A 的状态机与幂等载体）。
+
+    设计：`docs/design/stock-screener-design.md` §6.4。不塞 `chat_message.meta`：
+    异步往返需要 `pending` 状态、TTL 扫描与 `client_request_id` 幂等，聊天表是
+    append-only 消息，混入会污染未读/撤回/群聊语义。`parsed` 存整份结构化结果
+    （query + conditions + unparsed + confidence + note + responded_at），
+    `parse_error` 存 rejected/failed 的原因摘要。`expired` 只能由服务端扫描写入。
+    """
+
+    __tablename__ = "screen_request"
+    __table_args__ = (
+        UniqueConstraint("request_id", name="uq_screen_request_request_id"),
+        CheckConstraint(
+            "status in ('pending','parsed','rejected','expired','failed')",
+            name="ck_screen_request_status",
+        ),
+        Index(
+            "ux_screen_request_client",
+            "user_id",
+            "client_request_id",
+            unique=True,
+            postgresql_where=text("client_request_id IS NOT NULL"),
+        ),
+        Index("ix_screen_request_agent_created", "agent_id", desc("created_at")),
+        Index(
+            "ix_screen_request_pending",
+            "status",
+            "expires_at",
+            postgresql_where=text("status = 'pending'"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    request_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    question: Mapped[str] = mapped_column(TEXT, nullable=False)
+    client_request_id: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    status: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'pending'")
+    )
+    parsed: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    parse_error: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    wake_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    event_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+
+
+class AgentSessionDigest(Base):
+    """每条会话线一行的摘要水位与任务状态（`docs/design/agent-proactive-memory.md` §8）。
+
+    这是**任务状态**，不是记忆表：摘要正文仍写 `agent_memory_file`（`memory/session/**`），
+    这里只记「摘要到哪了、下一次该从哪开始、上次为什么失败」。一条线 = 私聊（`line=''`）
+    或一个群房间（`line='room:<id>'`）；群聊按房间分线，水不共享。
+
+    - `last_seq`：已成功摘要到哪条 seq（水位）；`pending_to_seq`：已登记但未完成的区间上界。
+    - `state`：`pending` / `running` / `failed` / `idle`；`lease_until` 防两个 worker 重复跑。
+    - 失败不丢水位：`attempts` / `next_attempt_at` / `last_error` 供 Admin 展示与重试。
+    """
+
+    __tablename__ = "agent_session_digest"
+    __table_args__ = (
+        UniqueConstraint("agent_id", "line", name="uq_agent_session_digest_agent_line"),
+        Index("ix_agent_session_digest_due", "state", "next_attempt_at"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    #: 空串 = 私聊主线；`room:<id>` = 某个群聊。
+    line: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    room_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    visibility: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'private'")
+    )
+    last_seq: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    pending_to_seq: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    state: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'idle'")
+    )
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    next_attempt_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    lease_until: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    last_digest_path: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    last_digest_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    last_dedupe_key: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    skipped_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    failure_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    superseded_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class AgentSessionDigestItem(Base):
+    """一份已落库的会话摘要（一个消息区间一行），对应 `memory/session/<file>.md`。
+
+    单独建表只是为了查得动（按线/区间/状态），正文与主题快照同一份：摘要文件也写进
+    `agent_memory_file`，owner 侧文件视图与版本语义与其它记忆一致。`dedupe_key` 唯一，
+    保证同一区间重投/重启只产生一条；新摘要覆盖时旧行标 `superseded` 而不是删除。
+    """
+
+    __tablename__ = "agent_session_digest_item"
+    __table_args__ = (
+        UniqueConstraint("dedupe_key", name="uq_agent_session_digest_item_dedupe"),
+        Index("ix_agent_session_digest_item_line", "agent_id", "line", desc("end_seq")),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    line: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    room_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    visibility: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'private'")
+    )
+    start_seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    end_seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    path: Mapped[str] = mapped_column(TEXT, nullable=False)
+    #: 摘要正文（与 `agent_memory_file` 同步写；这里留一份便于按区间直接查）。
+    content: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    status: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'active'")
+    )
+    generator: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'structural'")
+    )
+    dedupe_key: Mapped[str] = mapped_column(TEXT, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class AgentUtteranceAction(Base):
+    """平台从 agent 回复/产出中规则抽取的「话语动作」台账（未结承诺/判断/触发/自我要求）。
+
+    不是业务事实源：承诺经 `promise_add` 登记后仍落 `agent_commitment`；这里只保证
+    「说过但未闭环」在下一轮固定出现在 prompt 里，且 wake_done 收尾可核验。
+    """
+
+    __tablename__ = "agent_utterance_action"
+    __table_args__ = (
+        UniqueConstraint(
+            "agent_id", "dedup_key", name="uq_agent_utterance_action_dedup"
+        ),
+        Index(
+            "ix_agent_utterance_action_open",
+            "agent_id",
+            "status",
+            "kind",
+            "created_at",
+        ),
+        Index(
+            "ix_agent_utterance_action_message",
+            "agent_id",
+            "source_message_id",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    source_message_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    source_kind: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=sa_text("'reply'"))
+    kind: Mapped[str] = mapped_column(TEXT, nullable=False)
+    text: Mapped[str] = mapped_column(TEXT, nullable=False)
+    status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=sa_text("'open'"))
+    dedup_key: Mapped[str] = mapped_column(TEXT, nullable=False)
+    due_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    verify_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    converted_kind: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    converted_id: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    resolution_note: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, server_default=sa_text("'{}'::jsonb"))
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+
+
+class AgentContextDelivery(Base):
+    """上下文投递账本：同一 provider session 内，同一块材料（记忆索引/场景记忆等）只发一次快照。
+
+    键 = (agent_id, context_session_id, item_kind, item_key, version_hash)。换会话或
+    版本变化→ 新行；同会话同版本再出现→ 平台可只发 delta（不再整块重发）。
+    """
+
+    __tablename__ = "agent_context_delivery"
+    __table_args__ = (
+        UniqueConstraint(
+            "agent_id",
+            "context_session_id",
+            "item_kind",
+            "item_key",
+            "version_hash",
+            name="uq_agent_context_delivery",
+        ),
+        Index(
+            "ix_agent_context_delivery_agent",
+            "agent_id",
+            "context_session_id",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    context_session_id: Mapped[str] = mapped_column(TEXT, nullable=False)
+    item_kind: Mapped[str] = mapped_column(TEXT, nullable=False)
+    item_key: Mapped[str] = mapped_column(TEXT, nullable=False)
+    version_hash: Mapped[str] = mapped_column(TEXT, nullable=False)
+    delivered_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())

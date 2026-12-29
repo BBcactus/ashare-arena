@@ -6,7 +6,7 @@ import type { AgentId } from "@/lib/identity-ids";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { apiGet, apiPatch, apiPost, apiPut } from "@/lib/api";
-import type { ActivityFact } from "@/lib/agent-types";
+import type { ActivityCategory, ActivityFact } from "@/lib/agent-types";
 import { useAuthStore } from "@/lib/auth-storage";
 import type { PaginationMeta } from "@/lib/types";
 import {
@@ -18,7 +18,11 @@ import {
   fetchAgentEvents,
   fetchAgentHistory,
   fetchAgentMemory,
+  fetchAgentMemoryFile,
   fetchAgentMemoryFiles,
+  fetchAgentSessionDigest,
+  fetchAgentSessionDigests,
+  fetchAgentSessionSearch,
   fetchAgentNotes,
   fetchConnect,
   fetchListenerStatus,
@@ -29,14 +33,16 @@ import {
   issueMyKey,
   issuePairingCode,
   revokeMyKey,
+  setAgentPermissionMode,
+  setAgentWebAccess,
   setMyAgentStatus,
   unbindMyAgent,
   updateMyAgent,
   type AgentEngine,
   type AgentListFact,
+  type LocalToolInfo,
   type MyAgentFilter,
-  type UpdateMyAgentInput,
-} from "@/lib/user-auth";
+  type UpdateMyAgentInput, fetchMyAgentCapabilityUpgrades,} from "@/lib/user-auth";
 
 export function useSession() {
   return useAuthStore((state) => state.token);
@@ -94,6 +100,18 @@ export function useMyAgent(agentId: AgentId | null) {
   });
 }
 
+/** 平台能力升级记录（只读；空列表 = 尚无升级记录）。 */
+export function useAgentCapabilityUpgrades(agentId: AgentId | null) {
+  const token = useSession();
+  return useQuery({
+    queryKey: ["user", "agent", agentId, "capability-upgrades"],
+    queryFn: () => fetchMyAgentCapabilityUpgrades(agentId!),
+    enabled: Boolean(token) && agentId != null,
+    retry: false,
+    staleTime: 30_000,
+  });
+}
+
 /** 历史时间线（运行账 + 事件，后端分页、时间倒序）。 */
 export function useAgentHistory(agentId: AgentId | null, page = 1, pageSize = 20) {
   const token = useSession();
@@ -146,15 +164,17 @@ export function useMyActivity(
   page = 1,
   pageSize = 50,
   enabled = true,
+  category: ActivityCategory | null = null,
 ) {
   const token = useSession();
   return useQuery({
-    queryKey: ["user", "activity", agentId, page, pageSize],
+    queryKey: ["user", "activity", agentId, page, pageSize, category],
     queryFn: () =>
       apiGet<MyActivityFact>("/my/activity", {
         page,
         page_size: pageSize,
         agent_id: agentId,
+        category,
       }),
     enabled: Boolean(token) && enabled,
     retry: false,
@@ -207,6 +227,62 @@ export function useAgentMemoryFiles(agentId: AgentId | null) {
     enabled: Boolean(token) && agentId != null,
     retry: false,
     staleTime: 15_000,
+  });
+}
+
+/** 打开预览才读正文，路径和 agent 同时进入缓存键，切文件不复用旧正文。 */
+export function useAgentMemoryFile(agentId: AgentId | null, path: string | null) {
+  const token = useSession();
+  return useQuery({
+    queryKey: ["user", "agent", agentId, "memory", "file", path],
+    queryFn: () => fetchAgentMemoryFile(agentId!, path!),
+    enabled: Boolean(token) && agentId != null && path != null,
+    retry: false,
+    staleTime: 0,
+  });
+}
+
+/** 会话原话检索：空查询不发请求；同一关键词 + 过滤条件走缓存，避免抖手重复打。 */
+export function useAgentSessionSearch(
+  agentId: AgentId | null,
+  params: { q: string; scope?: "private" | "room"; room_id?: number | null }
+) {
+  const token = useSession();
+  const q = params.q.trim();
+  return useQuery({
+    queryKey: ["user", "agent", agentId, "session", "search", q, params.scope, params.room_id],
+    queryFn: () =>
+      fetchAgentSessionSearch(agentId!, {
+        q,
+        scope: params.scope,
+        room_id: params.room_id,
+      }),
+    enabled: Boolean(token) && agentId != null && q.length > 0,
+    retry: false,
+    staleTime: 5_000,
+  });
+}
+
+/** 会话摘要水位与索引（不含正文；正文点开才取）。 */
+export function useAgentSessionDigests(agentId: AgentId | null) {
+  const token = useSession();
+  return useQuery({
+    queryKey: ["user", "agent", agentId, "session", "digests"],
+    queryFn: () => fetchAgentSessionDigests(agentId!),
+    enabled: Boolean(token) && agentId != null,
+    retry: false,
+    staleTime: 15_000,
+  });
+}
+
+export function useAgentSessionDigest(agentId: AgentId | null, path: string | null) {
+  const token = useSession();
+  return useQuery({
+    queryKey: ["user", "agent", agentId, "session", "digest", path],
+    queryFn: () => fetchAgentSessionDigest(agentId!, path!),
+    enabled: Boolean(token) && agentId != null && path != null,
+    retry: false,
+    staleTime: 0,
   });
 }
 
@@ -318,6 +394,47 @@ function useInvalidateAgents() {
   };
 }
 
+/** 逐 agent 开/关联网（片 D）。开关值在详情里，所以只失效列表与详情。 */
+export function useSetAgentWebAccess() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      agentId,
+      allowWeb,
+    }: {
+      agentId: AgentId;
+      allowWeb: boolean;
+    }) => setAgentWebAccess(agentId, allowWeb),
+    onSuccess: (_data, { agentId }) => {
+      void qc.invalidateQueries({ queryKey: ["user", "agents"] });
+      void qc.invalidateQueries({
+        queryKey: ["user", "agent", agentId],
+        exact: true,
+      });
+    },
+  });
+}
+
+export function useSetAgentPermissionMode() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      agentId,
+      mode,
+    }: {
+      agentId: AgentId;
+      mode: string | null;
+    }) => setAgentPermissionMode(agentId, mode),
+    onSuccess: (_data, { agentId }) => {
+      void qc.invalidateQueries({ queryKey: ["user", "agents"] });
+      void qc.invalidateQueries({
+        queryKey: ["user", "agent", agentId],
+        exact: true,
+      });
+    },
+  });
+}
+
 /** 改名 / 改 mandate：只改传了的字段，记忆与历史不动。 */
 export function useUpdateMyAgent() {
   const qc = useQueryClient();
@@ -425,11 +542,10 @@ export function useMarkDmRead() {
   });
 }
 
+/** 工具项（工具全放开 · S4）：没有 `capability` / `visible`——所有工具都可见。 */
 export interface MyAgentTool {
   name: string;
   description: string;
-  capability: string;
-  visible: boolean;
 }
 
 export interface MyAgentTools {
@@ -438,12 +554,14 @@ export interface MyAgentTools {
   trading_enabled: boolean;
   capabilities: string[];
   capabilities_source: "agent" | "role";
-  strategy_config_granted: boolean;
-  counts: { registered: number; visible: number; hidden: number };
+  counts: { registered: number };
   tools: MyAgentTool[];
+  /** item 621：listener 心跳上报的本机自建工具清单（只读；不执行、不上传内容）。 */
+  local_tools?: LocalToolInfo[];
+  local_tools_reported_at?: string | null;
 }
 
-/** 属主只读工具清单；可见性由后端判定，本页不提供能力写入口。 */
+/** 属主只读工具清单；可见性不再分栏，本页不提供能力写入口。 */
 export function useMyAgentTools(agentId: AgentId | null) {
   const token = useSession();
   return useQuery({
@@ -585,6 +703,7 @@ export interface SubscriptionDelivery {
   queued_at: string | null;
   claimed_at: string | null;
   skip_reason: string | null;
+  backlog_delivered_at?: string | null;
   news_batch_size: number;
   event_receipt?: { outcome: string; summary: string } | null;
   run_after: string | null;

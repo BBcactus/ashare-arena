@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from uuid import UUID
 
@@ -33,12 +33,19 @@ from sqlalchemy import (
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.selectable import TableClause
 
-from app.shared.kernel.time import CN_TZ
+from app.shared.kernel.lhb import (
+    INVESTOR_CATEGORY_BOARD_REASON_MARKER,
+    INVESTOR_CATEGORY_SEAT_CODES,
+    INVESTOR_CATEGORY_SEAT_NAMES,
+)
+from app.shared.kernel.time import CN_TZ, combine_cn
 from app.system.domain.data_health import (
     TABLE_SPECS,
     AccountArchiveFacts,
+    InvestorCategorySeatRecord,
     OrphanAccountRef,
     SectorFlowReconSnapshot,
+    SourceGap,
     TableSpec,
     TableStat,
     TaskRunSnapshot,
@@ -51,6 +58,21 @@ _DATE_COLUMNS = {
     for spec in TABLE_SPECS
     if spec.date_column in ("trade_date", "us_date")
 }
+
+
+#: 采集缺口行（P3，storage 在 marketdata 域）；只读未解决行，按最后出现时间排序。
+_GAP_TABLE = table(
+    "market_data_gap",
+    column("trade_date", Date()),
+    column("data_point"),
+    column("code"),
+    column("source"),
+    column("error_type"),
+    column("attempts"),
+    column("first_seen_at", DateTime(timezone=True)),
+    column("last_seen_at", DateTime(timezone=True)),
+    column("resolved_at", DateTime(timezone=True)),
+)
 
 
 def health_table(name: str, *columns: str) -> TableClause:
@@ -87,6 +109,13 @@ def table_stats_statement(specs: Sequence[TableSpec] = TABLE_SPECS) -> Select:
 def count_on_statement(spec: TableSpec, day: date) -> Select:
     target = health_table(spec.table, spec.date_column)
     column_ = target.c[spec.date_column]
+    if spec.date_column == "ingested_at":
+        # 入库时间按**北京自然日**归日：`timestamptz = date` 会被隐式转成当天零点 UTC，
+        # 「北京 12-02 00:30」（=UTC 12-01 16:30）就数不进来。与 task_run 的口径一致。
+        start = combine_cn(day, time.min)
+        return select(func.count()).select_from(target).where(
+            column_ >= start, column_ < start + timedelta(days=1)
+        )
     return select(func.count()).select_from(target).where(column_ == day)
 
 
@@ -178,13 +207,93 @@ def sector_flow_recon_statement(days: int) -> Select:
 
 
 # ---------------------------------------------------------------------------
+# LHB 投资者分类行 code 巡检：窗口内「严重异常」榜记录的席位里是否仍有已知分类 code
+# （表在 marketdata 域，这里只读判据相关的四列 + 席位两列，不 import 对端 ORM）。
+# ---------------------------------------------------------------------------
+
+_LHB_RECORD_HEALTH = table(
+    "lhb_record",
+    column("trade_date", Date),
+    column("trade_id", Text),
+    column("code", Text),
+    column("reason", Text),
+)
+_LHB_SEAT_HEALTH = table(
+    "lhb_seat",
+    column("trade_date", Date),
+    column("trade_id", Text),
+    column("seat_code", Text),
+    column("seat_name", Text),
+)
+
+
+def investor_category_seat_statement(lookback: int, *, until: date) -> Select:
+    """最近 `lookback` 个 LHB 交易日内「严重异常」榜记录的分类行核对（每条记录一行）。
+
+    窗口按 `lhb_record` 出现过的**交易日**倒序取（不是自然日）：LHB 不发榜的日期
+    不在窗口内，稀疏事件也能回看到最近 N 次发布。
+
+    `until` 是窗口的**上界**（调用方传最近交易日）：没有它，一条未来日期的脏行
+    （如误写 2027-01-01）会把 DISTINCT trade_date 的倒序前 N 个整体锚到未来，
+    窗口内真实的严重异常记录被挤出去、巡检静默不报（评审 P2，`tests/test_admin_data_health.py`
+    的 `future_dirty_row_does_not_anchor_window` 锁住）。`GetDataHealth` 的 `expected`
+    来自交易日历 `latest_on_or_before`，日历为空/过界会在取日历时抛 `NoTradingDayError`
+    并由用例层转 `DataUnavailable`——所以生产路径上 `until` 恒为具体交易日；若将来
+    把签名放宽为可空，**必须选择「跳过巡检」而不是退回无上限**，无上限就是本参数
+    修掉的那个 bug。
+
+    `reason` 用 LIKE 圈定严重异常榜——这类榜的席位按上游口径就是投资者分类行，
+    是「本该出现分类 code」的记录。席位计数用相关子查询（不 GROUP BY）：一条记录
+    在 `lhb_seat` 的 0 行 / 分类行数量都要如实返回，交给 domain 判。
+    """
+    record = _LHB_RECORD_HEALTH
+    seat = _LHB_SEAT_HEALTH
+    recent_days = (
+        select(record.c.trade_date)
+        .distinct()
+        .where(record.c.trade_date <= until)
+        .order_by(record.c.trade_date.desc())
+        .limit(max(int(lookback), 1))
+        .scalar_subquery()
+    )
+    same_record = (seat.c.trade_date == record.c.trade_date) & (
+        seat.c.trade_id == record.c.trade_id
+    )
+
+    def _seat_count(*conditions) -> Select:
+        return select(func.count()).select_from(seat).where(same_record, *conditions)
+
+    return (
+        select(
+            record.c.trade_date,
+            record.c.trade_id,
+            record.c.code,
+            _seat_count().scalar_subquery().label("seat_rows"),
+            _seat_count(
+                seat.c.seat_code.in_(tuple(INVESTOR_CATEGORY_SEAT_CODES))
+            ).scalar_subquery().label("category_code_rows"),
+            _seat_count(
+                seat.c.seat_name.in_(tuple(INVESTOR_CATEGORY_SEAT_NAMES))
+            ).scalar_subquery().label("category_name_rows"),
+        )
+        .where(
+            record.c.reason.contains(INVESTOR_CATEGORY_BOARD_REASON_MARKER),
+            record.c.trade_date.in_(recent_days),
+        )
+        .order_by(record.c.trade_date, record.c.trade_id)
+    )
+
+
+# ---------------------------------------------------------------------------
 # 孤儿：全部 NOT EXISTS。`LEFT JOIN ... IS NULL` 在子表有重复行时会重复计数。
 # ---------------------------------------------------------------------------
 
 _PRINCIPAL = health_table("principal", "id")
 _USER_ACCOUNT = health_table("user_account", "principal_id")
 _AGENT = health_table("agent", "id", "principal_id")
-_CAPITAL_ACCOUNT = health_table("capital_account", "id", "principal_id", "cash")
+_CAPITAL_ACCOUNT = health_table(
+    "capital_account", "id", "principal_id", "cash", "archived_at"
+)
 _USER_CAPITAL = health_table("user_capital", "id", "principal_id")
 _WAKE_POLICY = health_table("wake_policy", "agent_id")
 _OMS_POSITION = health_table("oms_position", "code")
@@ -237,10 +346,15 @@ def principal_total_statement() -> Select:
 
 
 def capital_account_orphan_statement() -> Select:
+    # 已归档的孤儿账户不再计入：归档动作只写 `archived_at`（不删行），如果这里不过滤，
+    # 管理员每点一次「归档」都只是把同一批账户再标一次，异常和按钮永远挂在那儿。
     return (
         select(func.count())
         .select_from(_CAPITAL_ACCOUNT)
-        .where(_CAPITAL_ACCOUNT_MISSING_PRINCIPAL)
+        .where(
+            _CAPITAL_ACCOUNT_MISSING_PRINCIPAL,
+            _CAPITAL_ACCOUNT.c.archived_at.is_(None),
+        )
     )
 
 
@@ -252,7 +366,10 @@ def capital_account_orphan_rows_statement(limit: int) -> Select:
             _CAPITAL_ACCOUNT.c.cash,
         )
         .select_from(_CAPITAL_ACCOUNT)
-        .where(_CAPITAL_ACCOUNT_MISSING_PRINCIPAL)
+        .where(
+            _CAPITAL_ACCOUNT_MISSING_PRINCIPAL,
+            _CAPITAL_ACCOUNT.c.archived_at.is_(None),
+        )
         .order_by(_CAPITAL_ACCOUNT.c.id)
         .limit(limit)
     )
@@ -481,6 +598,72 @@ class SqlDataHealthRepository:
             if row.trade_date is not None
         )
 
+    async def open_source_gaps(
+        self, *, since: date, until: date
+    ) -> tuple[SourceGap, ...]:
+        """`[since, until]` 内仍未解决的采集缺口。
+
+        按区间而不是单日查：16:25 那次跑过收盘、或进程不在到次日才补跑时，
+        当天的缺口在次日及以后仍要可见（`market_data_gap` 只有 resolved_at 才消失）。
+        """
+        gap = _GAP_TABLE
+        statement = (
+            select(
+                gap.c.trade_date,
+                gap.c.data_point,
+                gap.c.code,
+                gap.c.source,
+                gap.c.error_type,
+                gap.c.attempts,
+                gap.c.first_seen_at,
+                gap.c.last_seen_at,
+            )
+            .where(
+                gap.c.trade_date >= since,
+                gap.c.trade_date <= until,
+                gap.c.resolved_at.is_(None),
+            )
+            .order_by(gap.c.last_seen_at.desc())
+            .limit(500)
+        )
+        rows = (await self.session.execute(statement)).all()
+        return tuple(
+            SourceGap(
+                trade_date=_as_date(row.trade_date) or until,
+                data_point=str(row.data_point),
+                code=str(row.code or ""),
+                source=str(row.source or ""),
+                error_type=str(row.error_type),
+                attempts=int(row.attempts or 1),
+                first_seen_at=row.first_seen_at,
+                last_seen_at=row.last_seen_at,
+            )
+            for row in rows
+        )
+
+
+    async def investor_category_seat_records(
+        self, lookback: int, *, until: date
+    ) -> tuple[InvestorCategorySeatRecord, ...]:
+        """窗口内严重异常榜记录的席位分类行核对事实（只读，不写任何东西）。"""
+        rows = (
+            await self.session.execute(
+                investor_category_seat_statement(lookback, until=until)
+            )
+        ).all()
+        return tuple(
+            InvestorCategorySeatRecord(
+                trade_date=_as_date(row.trade_date),
+                trade_id=str(row.trade_id),
+                code=str(row.code),
+                seat_rows=int(row.seat_rows or 0),
+                category_code_rows=int(row.category_code_rows or 0),
+                category_name_rows=int(row.category_name_rows or 0),
+            )
+            for row in rows
+            if row.trade_date is not None
+        )
+
 
 def _as_date(value: object) -> date | None:
     """把驱动返回的 date / datetime / 字符串统一成 `date`（入库时间按北京时间取日）。"""
@@ -507,6 +690,7 @@ __all__ = [
     "count_on_statement",
     "count_rows_statement",
     "health_table",
+    "investor_category_seat_statement",
     "oms_position_orphan_statement",
     "open_positions_statement",
     "principal_orphan_statement",

@@ -158,6 +158,45 @@ def test_step_five_asks_owner_for_init_config() -> None:
     assert "subscribe_list" in text and "account_query" in text
 
 
+def test_step_five_covers_automation_boundaries() -> None:
+    """自动化交易边界必须写清：开法、单位、原生 OCO 只限买单、提醒链不等于自动平仓。"""
+    text = render_install_md(BASE, "claude")
+
+    assert "### 5.4 自动化交易" in text
+    assert "### 5.5 收尾" in text
+    assert "risk.autoexec_disabled" in text
+    assert "autoexec_enabled" in text and "没有额外额度" in text
+    assert "都是 **ratio**" in text and "`0.03` 就是 3%" in text
+    assert "原生 OCO" in text
+    assert "BUY** 可以带 `protect`" in text
+    assert "只唤醒 agent" in text and "不等于 `protect` 的自动平仓" in text
+    assert "watch_create" in text and "30 秒" in text
+
+
+def test_step_six_self_check_probes() -> None:
+    """装完自证：进程 / 数据库 / listener 三个探针，都得在文档里。"""
+    text = render_install_md(BASE, "claude")
+
+    assert "### 6.1 装完先自证" in text
+    assert "/health" in text
+    assert "/api/v1/market/index-snapshot" in text
+    assert "`online=true`" in text
+    assert "last_seen_at" in text and "listener_version" in text
+    assert "missing_capabilities" in text
+
+
+def test_skill_md_documents_automation_boundaries() -> None:
+    """agent 侧 skill 要与 install.md 对齐，不能只讲怎么下单、不讲边界。"""
+    text = SKILL_PATH.read_text(encoding="utf-8")
+
+    assert "## 自动化交易" in text
+    assert "risk.autoexec_disabled" in text
+    assert "0.03=3%" in text
+    assert "原生 OCO" in text
+    assert "不等于 `protect` 的自动平仓" in text
+    assert "watch_create" in text
+
+
 def test_other_engines_use_their_own_ask_tool() -> None:
     """不是所有客户端都有 AskUserQuestion：别把 Claude Code 的工具栏写进 Codex 文档。"""
     codex = render_install_md(BASE, "codex")
@@ -229,6 +268,27 @@ def test_listener_doc_persists_key_and_uses_agent_id() -> None:
     assert "setx" not in text
 
 
+def test_pairing_step_persists_key_without_a_second_import() -> None:
+    """第 1 步换码即落盘：再让 agent 手工复制一次 key 就是「二次导入」（item 391）。
+
+    旧文档先 `curl` 换码、把明文 key 交给用户，再在安装命令与 MCP 配置里各粘一遍；
+    现在换码命令自己写 key 文件，后续步骤只认文件。
+    """
+    text = render_install_md(BASE, "claude")
+
+    assert "-Action pair -PairCode <配对码>" in text
+    assert "--action pair --pair-code <配对码>" in text
+    # 换码响应里的 key 不进上下文：文档不再要求把明文传进安装命令
+    assert "-ApiKey <apikey>" not in text
+    assert "--api-key <apikey>" not in text
+    # 第 1 步（换码落盘）必须排在讲「记住 apikey」之前
+    assert text.index("## 1. 连接") < text.index("-Action pair -PairCode")
+    assert text.index("-Action pair -PairCode") < text.index("## 2. 记住 apikey")
+    # 多 agent 同机：各用自己的配对码，不共享明文
+    assert "--action pair --pair-code <配对码-A>" in text
+    assert "--action pair --pair-code <配对码-B>" in text
+
+
 def test_docs_do_not_ask_agents_to_set_env_vars() -> None:
     # 安装器把 key 写进 workdir/api-key（0600），listener 用 --api-key-file 读；
     # 环境变量这套不再支持，文档里不能出现任何一处。
@@ -296,11 +356,28 @@ def test_acp_section_documents_transport_switch() -> None:
 
 
 def test_engines_without_adapter_go_straight_to_cli() -> None:
-    for engine in ("qwen", "dsh", "opencode"):
+    for engine in ("qwen", "opencode"):
         text = render_install_md(BASE, engine)  # type: ignore[arg-type]
         assert "### 4.1 传输：直接走 cli" in text
         assert "没有 ACP adapter" in text
         assert "npm i -g @agentclientprotocol" not in text
+
+
+def test_dsh_install_doc_uses_official_acp_without_cli_fallback() -> None:
+    """DSH 不允许回退 dsh -p：文档必须写清官方 ACP、无需 npm、缺 dsh 阻断。"""
+    text = render_install_md(BASE, "dsh")
+
+    assert "### 4.1 传输：官方 ACP（`dsh --profile acp`，随 DSH 自带，无聊天 CLI 降级）" in text
+    assert "dsh --profile acp" in text
+    assert "ARENA_ACP_DSH" in text
+    assert "没有聊天 CLI 降级" in text
+    assert "不会再改跑 `dsh -p`" in text
+    assert "不再显示「降级 cli」" in text
+    assert "npm i -g @" not in text and "npm install --prefix" not in text
+    assert "--cli dsh" in text
+    assert "0.3.0-rc.4" in text
+    # 其它引擎（qwen/opencode）仍保持直接走 cli 的旧文档
+    assert "没有 ACP adapter" in render_install_md(BASE, "qwen")  # type: ignore[arg-type]
 
 
 # -- 路由 -------------------------------------------------------------------------

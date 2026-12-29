@@ -1,13 +1,18 @@
-"""`*_bak_*` 备份表的 autogenerate 豁免（item 230 / 2c）。
+"""autogenerate 过滤器：`*_bak_*` 备份表与声明式分区子表的豁免（item 230 / 2c / 101）。
 
 备份表是**数据**不是 schema：它只存在于开发库，模型里没有，autogenerate 会把它
-报成 `remove_table`。豁免规则必须窄——只认表名里的 `_bak_` 中缀，不碰任何正常表。
+报成 `remove_table`。分区子表是 `PARTITION OF` 的派生物：列形状跟随父表，metadata
+只登记父表。两类豁免规则都必须窄——备份表只认 `_bak_` 中缀，分区子表只认 env.py
+从 `pg_inherits` + `pg_class.relispartition` 反射出来的实际清单，不碰任何正常表，
+也不掩盖「分区父表未登记」的漂移。
 """
 from __future__ import annotations
 
 import ast
 import pathlib
+from collections.abc import Iterator
 
+import pytest
 from sqlalchemy import (
     CheckConstraint,
     Column,
@@ -22,11 +27,23 @@ from sqlalchemy import (
 from app.shared.infra.autogenerate_filters import (
     autogenerate_include_object,
     is_backup_table_name,
+    is_partition_child_table,
+    set_partition_child_tables,
 )
 
 ENV_PY = pathlib.Path(__file__).resolve().parents[1] / "alembic" / "env.py"
 
 BAK_TABLE = "margin_north_daily_bak_20261124"
+
+PARTITION_CHILD = "fact_indicator_daily_2026"
+PARTITION_PARENT = "fact_indicator_daily"
+
+
+@pytest.fixture(autouse=True)
+def _reset_partition_filter() -> Iterator[None]:
+    """分区子表清单是进程级注入的，用例结束后复位，避免泄漏到其它用例。"""
+    yield
+    set_partition_child_tables(())
 
 
 def _table(name: str, metadata: MetaData | None = None) -> Table:
@@ -127,6 +144,38 @@ def test_unbound_column_and_other_object_types_are_kept() -> None:
     assert _included(object(), "whatever", "schema") is True
 
 
+# ---- 分区子表（item 101） ----------------------------------------------
+
+
+def test_partition_child_is_exempt_only_after_registration() -> None:
+    """未注入清单时照常参与 diff（父表漏登记时子表不能替它挡枪）。"""
+    table = _table(PARTITION_CHILD)
+    assert _included(table, PARTITION_CHILD, "table") is True
+
+    set_partition_child_tables([PARTITION_CHILD])
+    assert is_partition_child_table(PARTITION_CHILD)
+    assert _included(table, PARTITION_CHILD, "table") is False
+    # 子对象跟着父表一起豁免（分区索引如 `*_pkey` 也挂在子表上）。
+    assert _included(table.c.id, "id", "column") is False
+    index = Index(f"ix_{PARTITION_CHILD}_id", table.c.id)
+    assert _included(index, index.name, "index") is False
+
+
+def test_partition_filter_does_not_hide_unregistered_parent() -> None:
+    """只跳子表：父表不在 metadata 时仍然是 remove_table 漂移。"""
+    set_partition_child_tables([PARTITION_CHILD])
+    assert _included(_table(PARTITION_CHILD), PARTITION_CHILD, "table") is False
+    assert _included(_table(PARTITION_PARENT), PARTITION_PARENT, "table") is True
+
+
+def test_partition_filter_depends_on_reflected_names_not_prefixes() -> None:
+    """同名前缀但没被库反射为分区的表不豁免（不能按名字一刀切）。"""
+    set_partition_child_tables([PARTITION_CHILD])
+    lookalike = "fact_indicator_daily_2028"
+    assert is_partition_child_table(lookalike) is False
+    assert _included(_table(lookalike), lookalike, "table") is True
+
+
 # ---- env.py 接线 -------------------------------------------------------
 
 
@@ -149,3 +198,11 @@ def test_env_passes_include_object_to_every_context_configure() -> None:
         assert isinstance(value, ast.Name) and value.id == "autogenerate_include_object", (
             f"env.py 第 {call.lineno} 行的 include_object 不是 autogenerate_include_object"
         )
+
+
+def test_env_reflects_partition_children_from_catalog() -> None:
+    """分区子表清单必须来自库（pg_inherits + relispartition），不是静态名字表。"""
+    source = ENV_PY.read_text(encoding="utf-8")
+    assert "set_partition_child_tables" in source
+    assert "pg_inherits" in source
+    assert "relispartition" in source

@@ -1,8 +1,9 @@
 import { PageHeader } from "@/components/layout/page-header";
-import { EmptyState } from "@/components/market/data-state";
+import { MarketNav } from "@/components/market/market-nav";
+import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Link, useSearchParams } from "react-router-dom";
-import { ChevronLeft, ChevronRight } from "lucide-react";
+import { Link, useSearchParams } from "react-router";
+import { ChevronLeft, ChevronRight, ExternalLink } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -15,6 +16,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import type { NewsItem } from "@/lib/types";
 import { useNewsList, useNewsStats } from "@/lib/queries";
 import { formatDate, formatTime } from "@/lib/format";
+import { marketLoadErrorMessage } from "@/lib/market-messages";
 import {
   beijingToday,
   formatBeijingDate,
@@ -89,6 +91,20 @@ function isImportant(item: NewsItem): boolean {
   );
 }
 
+/** 平台分级只渲染 P0/P1；P2 是绝大多数资讯的默认档，渲染出来只是噪音。 */
+const NEWS_SEVERITY: Record<number, { label: string; title: string; tone: string }> = {
+  0: {
+    label: "P0",
+    title: "P0 重大资讯（平台分级）",
+    tone: "border-transparent bg-destructive/10 text-destructive",
+  },
+  1: {
+    label: "P1",
+    title: "P1 重要资讯（平台分级）",
+    tone: "border-transparent bg-amber-500/10 text-amber-600",
+  },
+};
+
 /** 在本地正午做日期加减，避开时区/夏令时导致的前后一天错位。 */
 function shiftDay(iso: string, delta: number): string {
   const [year, month, day] = iso.split("-").map(Number);
@@ -116,6 +132,7 @@ function NewsRow({
   const summary = contentSummary(item);
   const stocks = item.topics?.stocks ?? [];
   const sectors = item.topics?.sectors ?? [];
+  const severity = item.severity == null ? null : NEWS_SEVERITY[item.severity];
 
   return (
     <div className="flex gap-3 border-b px-4 py-3 last:border-b-0">
@@ -127,6 +144,14 @@ function NewsRow({
           <Badge className={cn("h-5 px-1.5 text-[10px] font-medium", meta.tone)}>
             {meta.label}
           </Badge>
+          {severity ? (
+            <Badge
+              className={cn("h-5 px-1.5 text-[10px] font-medium", severity.tone)}
+              title={severity.title}
+            >
+              {severity.label}
+            </Badge>
+          ) : null}
           {isImportant(item) ? (
             <Badge
               variant="outline"
@@ -136,7 +161,23 @@ function NewsRow({
             </Badge>
           ) : null}
         </div>
-        <h3 className="mt-1 text-sm font-semibold leading-snug">{item.title}</h3>
+        <h3 className="mt-1 text-sm font-semibold leading-snug">
+          {item.url ? (
+            <a
+              href={item.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              title="打开原文"
+              aria-label={`${item.title}（新窗口打开原文）`}
+              className="inline-flex items-baseline gap-1 hover:text-primary hover:underline"
+            >
+              {item.title}
+              <ExternalLink className="size-3 shrink-0 text-muted-foreground" aria-hidden />
+            </a>
+          ) : (
+            item.title
+          )}
+        </h3>
         {summary ? (
           <p className="mt-1 line-clamp-3 text-xs leading-relaxed text-muted-foreground">
             {summary}
@@ -324,19 +365,29 @@ export function NewsPage() {
       : date
         ? "该日暂无资讯"
         : "采集还没写入，稍后再取";
+  // 只清「搜索 / 题材 / 日期」，不动来源与每页条数：那些是用户的浏览上下文。
+  const clearFilters = () => {
+    selectTopic("");
+    if (q) setSearch("");
+    if (date) selectDate("");
+  };
+  const hasFilters = Boolean(q || topic || date);
 
   return (
     <div className="space-y-4">
-      <PageHeader title="资讯" back={{ to: "/market" }} />
+      <PageHeader
+        title="资讯"
+        back={{ to: "/market" }}
+        badges={
+          <Badge variant="secondary" className="tabular-nums">
+            共 {totalCount} 条
+          </Badge>
+        }
+      />
+      <MarketNav />
       <Card>
         <CardHeaderRow>
           <div className="space-y-1">
-            <CardTitle className="flex items-center gap-2">
-              资讯
-              <Badge variant="secondary" className="tabular-nums">
-                共 {totalCount} 条
-              </Badge>
-            </CardTitle>
             <div className="text-xs text-muted-foreground">
               {sourceLabel}
               {asOf ? ` · ${formatDate(asOf)} ${formatTime(asOf)} 更新` : ""}
@@ -465,46 +516,43 @@ export function NewsPage() {
       </Card>
 
       <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_240px]">
-        <Card className="order-2 lg:order-1">
+        <Card className="order-1 lg:order-1">
           {news.isLoading ? (
             <div className="space-y-3 p-4">
               {Array.from({ length: 6 }).map((_, index) => (
                 <Skeleton key={index} className="h-16 w-full" />
               ))}
             </div>
-          ) : news.isError ? (
-            <div className="flex flex-col items-center gap-2 py-16 text-xs text-muted-foreground">
-              <span>
-                {news.error instanceof Error ? news.error.message : "资讯没取到"}
-              </span>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => void news.refetch()}
-              >
-                重试
-              </Button>
+          ) : news.isError && visibleGroups.length === 0 ? (
+            <div className="p-4">
+              <ErrorState
+                message={
+                  marketLoadErrorMessage("news")
+                }
+                onRetry={() => void news.refetch()}
+              />
             </div>
           ) : visibleGroups.length === 0 ? (
-            <div className="flex flex-col items-center gap-2 py-16 text-xs text-muted-foreground">
-              <span>{emptyMessage}</span>
-              {q || topic || date ? (
-                <Button
-                  variant="link"
-                  size="sm"
-                  className="h-auto p-0 text-xs"
-                  onClick={() => {
-                    selectTopic("");
-                    if (q) setSearch("");
-                    if (date) selectDate("");
-                  }}
-                >
-                  清除筛选
-                </Button>
-              ) : null}
+            <div className="p-4">
+              <EmptyState
+                message={emptyMessage}
+                // 不带筛选的「采集还没写入」不该出现「清除筛选」这个假出口。
+                onClear={hasFilters ? clearFilters : undefined}
+              />
             </div>
           ) : (
             <div>
+              {news.isError ? (
+                <div className="px-4 pt-3">
+                  <ErrorState
+                    inline
+                    message={`刷新失败，下面仍是上次的结果：${
+                      marketLoadErrorMessage("news")
+                    }`}
+                    onRetry={() => void news.refetch()}
+                  />
+                </div>
+              ) : null}
               {visibleGroups.map((group) => (
                 <section key={group.key}>
                   <div className="sticky top-14 z-10 flex items-baseline gap-2 border-b bg-card px-4 py-2">
@@ -542,7 +590,7 @@ export function NewsPage() {
           ) : null}
         </Card>
 
-        <div className="order-1 h-fit space-y-4 lg:order-2 lg:sticky lg:top-[72px] lg:self-start">
+        <div className="order-2 h-fit space-y-4 lg:order-2 lg:sticky lg:top-[72px] lg:self-start">
           <Card>
             <CardHeaderRow>
               <CardTitle className="text-sm">题材榜</CardTitle>

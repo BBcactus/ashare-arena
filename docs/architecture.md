@@ -2,7 +2,7 @@
 title: 架构设计
 aliases: [Architecture, 架构]
 status: stable
-updated: 2026-11-25
+updated: 2026-12-10
 tags: [doc/reference, domain/shared]
 code_anchor: [backend/app]
 ---
@@ -110,7 +110,7 @@ POST /orders ──► 前置风控(7项，拒单不入队) ──► insert oms
 
 - 撤单 = 订单状态机的状态迁移（`submitted/partial → cancelled`），前提是未成交。
 - **委托队列 = `oms_order` 表里 `submitted`/`partial` 的订单集合**，不是消息队列；撮合器轮询这张表。
-- 订单只有 4 种状态：`submitted`/`partial`/`filled`/`cancelled`，**没有 `rejected`**——风控拒单在前置发生，拒单不入队。
+- 订单只有 5 种状态：`submitted`/`partial`/`filled`/`cancelled`/`expired`，**没有 `rejected`**——风控拒单在前置发生，拒单不入队（只发 `trading.order_rejected` 事件）。
 - `arq` 队列只用于「数据采集、agent 长任务」，**不用于委托撮合**。
 - 模拟盘真实性依赖：五档盘口加权均价成交、部分成交、T+1、涨跌停封死不硬撮、缺盘口只跳过不成交——而非简单 buy/sell 记账。
 
@@ -162,7 +162,7 @@ Claude Code / Claude Desktop / Codex
         │
   认证中间件 ──► 校验 apikey ──► 解析出 agent ──► 注入请求上下文
         │                                        │
-        └──► 工具：查行情/查持仓/下单/撤单/订阅/回测/读信号  ◄─ 绑定的账户
+        └──► 工具：查行情/查持仓/下单/撤单/订阅/读信号  ◄─ 绑定的账户
 ```
 
 - 认证落在 `identity` 领域：apikey 签发/吊销、agent 注册、配额（限流/成本）。

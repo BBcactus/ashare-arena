@@ -2,7 +2,7 @@
 title: 随机主动唤醒（非静默时段让 agent 自己起来看盘）
 aliases: [random-proactive-wake, 随机唤醒, 主动看盘, proactive glance]
 status: draft
-updated: 2026-11-27
+updated: 2026-12-02
 tags: [domain/agent, domain/identity, doc/design, doc/wake]
 code_anchor: [backend/app/main.py, backend/app/system/application/scheduler.py, backend/app/shared/events/application/publish.py, backend/app/shared/events/domain/catalog.py, backend/app/identity/application/agents.py, backend/app/agent/application/watch_evaluator.py, backend/app/identity/application/listener_watch.py]
 ---
@@ -15,7 +15,7 @@ owner 需求：
 
 > 增加非静默时段随机唤醒种子？自己醒来看看或者 SILENT。不然不在计划或者事件唤醒永远不会主动？真人会偶尔打开看看盘，会主动发现异动。
 
-**一句话结论：在服务端已有的 `DataScheduler` 上再挂一个 interval job `proactive-glance`（默认 60 秒一拍），每拍按「每人每分钟 p = 1 − e^(−60/5400) ≈ 1.1%」的指数到达过程独立抽签，抽中的人在连续竞价时段内被投一条新的 P2 事件 `agent.proactive_glance` 叫醒；每日硬上限 3 次（对齐 `MAX_SELF_TRIGGERS_PER_DAY`）、最小间隔 30 分钟、有未收尾唤醒就不叫；「静默」不新增字段，直接用既有的 `wake_policy.budget.quiet_hours`（装死到 15:30 = `quiet_hours=[9,15]`）+ 退订该事件类型两种方式；不建新表、不加 MCP 工具、不改 listener。**
+**一句话结论：在服务端已有的 `DataScheduler` 上再挂一个 interval job `proactive-glance`（默认 60 秒一拍），每拍按「每人每分钟 p = 1 − e^(−60/5400) ≈ 1.1%」的指数到达过程独立抽签，抽中的人在连续竞价时段内被投一条新的 P2 事件 `agent.proactive_glance` 叫醒；每日上限默认 3 次（`PROACTIVE_GLANCE_DAILY_CAP` 可调，对齐 `MAX_SELF_TRIGGERS_PER_DAY`）、最小间隔 30 分钟、有未收尾唤醒就不叫；「静默」不新增字段，直接用既有的 `wake_policy.budget.quiet_hours`（装死到 15:30 = `quiet_hours=[9,15]`）+ 退订该事件类型两种方式；不建新表、不加 MCP 工具、不改 listener。**
 
 三段依据：
 
@@ -160,11 +160,11 @@ skip 原因码：closed（非交易日）/ off_session（非连续竞价）/ win
 
 ### D5 上限与防刷：三道，最紧的是服务端常量
 
-**定案：日硬上限 `PROACTIVE_GLANCE_MAX_PER_DAY = 3`（代码常量，不进 budget）+ 最小间隔 `30min` + 有未收尾唤醒就不叫。**
+**定案：日上限 `MAX_PER_DAY = 3`（默认值，服务端 `PROACTIVE_GLANCE_DAILY_CAP` 可调，不进 budget）+ 最小间隔 `30min` + 有未收尾唤醒就不叫。**
 
 | 闸 | 值 | 依据/来源 | 谁能改 |
 |---|---|---|---|
-| 每 agent 每日硬上限 | 3 | 对齐 `MAX_SELF_TRIGGERS_PER_DAY = 3`（`backend/app/agent/application/wake.py`）的防自激思路 | 只有改代码/发版 |
+| 每 agent 每日上限 | 3（默认） | 对齐 `MAX_SELF_TRIGGERS_PER_DAY = 3`（`backend/app/agent/application/wake.py`）的防自激思路 | owner 改 `PROACTIVE_GLANCE_DAILY_CAP`；agent 不可写 |
 | 最小间隔 | 30 分钟 | 取当日/最近一条 `agent.proactive_glance` 的 `created_at` 比 | 代码 |
 | 有未收尾唤醒就跳过 | any queued/claimed/running | 新增 port 方法 `has_any_pending_wake`（见 §7） | 代码 |
 | 同类型未认领合并 | 1 条 | `publish.py:321` `has_pending_wake` | 代码 |
@@ -324,10 +324,11 @@ class ProactiveGlance:
 |---|---|---|---|---|
 | `proactive_glance_enabled` | bool | `True` | `PROACTIVE_GLANCE_ENABLED` | 总开关 |
 | `proactive_glance_interval_seconds` | float | `60.0` | `PROACTIVE_GLANCE_INTERVAL_SECONDS` | 抽签节拍 |
+| `proactive_glance_daily_cap` | int | `3` | `PROACTIVE_GLANCE_DAILY_CAP` | 每 agent 每日上限（持仓日想更高频可调大） |
 | `proactive_glance_mean_interval_minutes` | float | `90.0` | `PROACTIVE_GLANCE_MEAN_INTERVAL_MINUTES` | 指数到达的均值（期望 2.4 次/日） |
 | `proactive_glance_salt` | str | `""` | `PROACTIVE_GLANCE_SALT` | 种子盐；空 → 进程启动 `secrets.token_hex(16)` |
 
-不放进 Settings 的两项（免得被 env 调松）：`MAX_PER_DAY = 3`、`MIN_GAP_MINUTES = 30` 留在用例模块常量里。
+不放进 Settings 的只有 `MIN_GAP_MINUTES = 30`（最小间隔留在用例模块常量里）。日上限 `MAX_PER_DAY = 3` 是**默认值**，owner 可用 `PROACTIVE_GLANCE_DAILY_CAP` 覆盖；它仍不进 budget——agent 自己写不了。
 
 job 名 `proactive-glance` 会自然出现在 `scheduler.status()["interval_jobs"]`（`scheduler.py:262-268`），后台「数据接口」页与暂停/恢复（`scheduler.py:296-300` `resume_interval`）自动可用，无需另登记。
 
@@ -416,7 +417,7 @@ def downgrade() -> None:
 ### 8.1 `docs/event-catalog.md` 的 `agent` 段新行
 
 ```
-| `agent.proactive_glance` | 主动看盘 | P2 | 非静默时段平台随机抽签叫醒（服务端 `proactive-glance` 节律，默认 60s 一拍、平均 90 分钟一次、每日 ≤3 次） | `{agent_id, target_agent_id, kind, reason, as_of, daily_used, daily_cap, mean_interval_minutes}` | 该 agent（**默认订阅**；退订=长期静默） | `proactive_glance:{agent_id}:{as_of:%Y%m%dT%H%M%S}` |
+| `agent.proactive_glance` | 主动看盘 | P2 | 非静默时段平台随机抽签叫醒（服务端 `proactive-glance` 节律，默认 60s 一拍、平均 90 分钟一次、每日 ≤ 服务端配置（默认 3）） | `{agent_id, target_agent_id, kind, reason, as_of, daily_used, daily_cap, mean_interval_minutes}` | 该 agent（**默认订阅**；退订=长期静默） | `proactive_glance:{agent_id}:{as_of:%Y%m%dT%H%M%S}` |
 ```
 
 并在该段脚注加一段口径（与任务板脚注同风格）：
@@ -448,7 +449,7 @@ def downgrade() -> None:
 7. 抽中且全通过 → 发布的事件字段齐全：`type/severity=2/subject_type="agent"/subject_id/origin="scheduler"/dedupe_key` 格式；payload **不含** `salt`/`slot`/`p`。
 8. 某 agent 抛异常 → `failed += 1`，其它 agent 照常（隔离）。
 9. `publish` 返回 `woken_agents=[]`（被订阅/静默挡掉）→ `sent` 不增，`stats` 仍返回（不打挂节律）。
-10. 常量守卫：`MAX_PER_DAY == 3`、且断言 `budget` 里没有同名键（防止有人后来把它做成可配）。
+10. 默认值守卫：`MAX_PER_DAY == 3`、`Settings.proactive_glance_daily_cap` 默认 3、且断言 `budget` 里没有同名键（频率只能由 owner 从服务端调，agent 不可写）。
 
 再跑门禁：
 
@@ -489,6 +490,6 @@ cd backend && python -m scripts.check_changelog_monotonic
 
 ## 12. 开放问题（不影响开工，实现时按注释留口）
 
-1. 首延迟 20 / 尾部 10 / 均值 90 / 上限 3 这组默认值，需要跑一周真实比赛后按「agent 随机醒来的产出率（有无 note/议程/计划变化）」再调；`MAX_PER_DAY` 保持常量（改代码而非配置）。
+1. 首延迟 20 / 尾部 10 / 均值 90 / 上限 3 这组默认值，需要跑一周真实比赛后按「agent 随机醒来的产出率（有无 note/议程/计划变化）」再调；均值与日上限已是服务端配置（`PROACTIVE_GLANCE_MEAN_INTERVAL_MINUTES` / `PROACTIVE_GLANCE_DAILY_CAP`），调参不用改代码。
 2. 是否要「当天已命中 2 次且上次产出为空就自动降频」——属于自适应节律，当前不做。
 3. 是否要 owner 级开关（`/admin` 按 agent 关掉随机唤醒）——`quiet_hours` 已可表达，暂不做 UI。

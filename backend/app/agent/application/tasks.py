@@ -12,7 +12,7 @@
 3. **权限不随任务走**：这里只写任务与事件，不碰 `run_record.access`，也不改目标
    agent 的 mandate / autoexec。任务通知的 origin 是 `agent:{id}`，发布层给出的会话
    授权仍是 `held`（见 `shared/events/domain/models.py::access_for_origin`）——被派活的
-   agent 下单仍要过自己的 autoexec / access / auto_level 三闸。
+   agent 下单仍要过 autoexec 总开关、交易时段与账户 mandate。
 """
 from __future__ import annotations
 
@@ -31,12 +31,13 @@ from app.agent.domain.models import (
     task_can_transition,
 )
 from app.agent.domain.ports import AgentTaskRepositoryPort
+from app.shared.events.domain.catalog import TASK_ASSIGNED_TYPE
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound, RateLimited
 from app.shared.kernel.time import combine_cn, now_utc, to_cn, to_utc, trade_date_of
 
 #: 定向任务派发（目标 agent 默认订阅；P2，走预算闸）
-TASK_ASSIGNED_EVENT = "agent.task_assigned"
+TASK_ASSIGNED_EVENT = TASK_ASSIGNED_TYPE
 #: 回执（接受/拒绝/完成），投回发起方；**不默认订阅**，靠 task_list 读状态
 TASK_STATUS_EVENT = "agent.task_status"
 
@@ -308,6 +309,39 @@ class ListTasks:
             "count": len(items),
             "total": total,
             "box": clean_box,
+            "status": clean_status.value if clean_status else None,
+        }
+
+
+@dataclass(slots=True)
+class ListAllTasks:
+    """管理后台任务板：跨 agent 读全部任务（只读，不做归属校验）。
+
+    与 `ListTasks` 分开：那个按 agent 的收/发箱读，是 agent 自己的视角；
+    后台要的是「平台里谁派给谁、回执到哪一步」，没有 box 概念。
+    """
+
+    repo: AgentTaskRepositoryPort
+
+    async def execute(
+        self,
+        *,
+        status: AgentTaskStatus | str | None = None,
+        q: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict:
+        clean_status = _check_status(status)
+        items, total = await self.repo.list_all_tasks(
+            status=clean_status,
+            q=(q or "").strip() or None,
+            limit=limit,
+            offset=offset,
+        )
+        return {
+            "items": [item.to_payload() for item in items],
+            "count": len(items),
+            "total": total,
             "status": clean_status.value if clean_status else None,
         }
 

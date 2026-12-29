@@ -6,12 +6,14 @@ import { JsonBlock } from "@/components/agents/agent-record-sheet";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { labelOf, WAKE_STATUS_LABEL } from "@/lib/labels";
+import { gateReasonLabel, quietBacklogDeliveryLabel } from "@/lib/wake-labels";
 import { formatBeijingTime } from "@/lib/time";
 import {
   useSubscriptionDeliveries, useUpdateSubscriptionType,
@@ -23,16 +25,6 @@ const FEED_MODULES = [
   ["overseas", "外盘指数（日线）"], ["news", "资讯快讯"],
 ] as const;
 const OUTCOME: Record<string, string> = { acted: "有动作", noop: "无动作", blocked: "受阻", partial: "部分完成", expired: "行情已过期" };
-
-const SKIP_REASON: Record<string, string> = {
-  wake_cooldown: "唤醒冷却中",
-  coalesced: "同类唤醒已排队",
-  quiet_hours: "静默时段",
-  wake_budget: "已达每日唤醒上限",
-  token_budget: "已达 Token 上限",
-  reflow: "自发事件回流保护",
-  enqueue_conflict: "已存在唤醒记录",
-};
 
 function intervalLabel(seconds: number) {
   if (seconds === 0) return "无冷却";
@@ -46,7 +38,9 @@ function timestamp(value: string) {
 function DeliveryRow({ item }: { item: SubscriptionDelivery }) {
   const status = item.wake_status
     ? labelOf(WAKE_STATUS_LABEL, item.wake_status)
-    : labelOf(SKIP_REASON, item.skip_reason ?? "未单独唤醒");
+    : item.skip_reason
+      ? gateReasonLabel(item.skip_reason)
+      : "未单独唤醒";
   return (
     <details className="group border-b last:border-0">
       <summary className="flex cursor-pointer list-none items-start gap-2 rounded-sm py-3">
@@ -64,7 +58,11 @@ function DeliveryRow({ item }: { item: SubscriptionDelivery }) {
         {item.news_batch_size > 0 && <p>同批事件 {item.news_batch_size} 条{item.wake_status === "queued" && item.run_after && ` · 最早投递 ${timestamp(item.run_after)}`}</p>}
         {item.event_receipt && <p>本条结果 · {labelOf(OUTCOME, item.event_receipt.outcome)} {item.event_receipt.summary}</p>}
         {item.claimed_at && <p>认领 {timestamp(item.claimed_at)}</p>}
-        {item.skip_reason && <p>发布时未单独唤醒 · {labelOf(SKIP_REASON, item.skip_reason)}</p>}
+        {item.skip_reason && item.skip_reason === "quiet_hours" ? (
+          <p>{quietBacklogDeliveryLabel(item.backlog_delivered_at, timestamp)}</p>
+        ) : (
+          item.skip_reason && <p>发布时未单独唤醒 · {gateReasonLabel(item.skip_reason)}</p>
+        )}
         <JsonBlock value={item.payload} />
       </div>
     </details>
@@ -160,7 +158,7 @@ export function SubscriptionDetail({ agentId, item, data, coverage, onClose }: {
               </div>
               <div className="grid gap-2 sm:grid-cols-2">{FEED_MODULES.map(([key, name]) =>
                 <label key={key} className="flex items-center gap-2 rounded-md border px-3 py-2 text-sm">
-                  <input type="checkbox" checked={modules.includes(key)} onChange={(e) =>
+                  <Checkbox checked={modules.includes(key)} onChange={(e) =>
                     setModules(e.target.checked ? [...modules, key] : modules.filter((k) => k !== key))} />
                   {name}
                 </label>)}</div>

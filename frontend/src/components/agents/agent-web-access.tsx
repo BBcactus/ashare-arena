@@ -1,39 +1,57 @@
-import { Globe, Lock } from "lucide-react";
+import { Globe } from "lucide-react";
+import { useEffect, useState } from "react";
 
-import { Badge } from "@/components/ui/badge";
+import { Switch } from "@/components/ui/switch";
+import type { AgentId } from "@/lib/identity-ids";
+import { useSetAgentWebAccess } from "@/lib/user-queries";
 
 /**
- * 主动 web 访问（出网总闸）：**全局配置**，不是 per-agent 能力，所以这里只读。
+ * 这个 agent 的联网开关（片 D）。
  *
- * 口径在 `backend/app/agent/domain/web_gate.py`（`agent.allow_web`，缺省关）：
- * 出网是部署/安全边界，管理员在管理端配置中心统一开关，所有 agent 一起生效。
- * 用户端没有写入口——这里不给假开关，只显示当前值并说明去哪儿改。
+ * 口径在 `backend/app/agent/domain/web_gate.py`：每个 agent 一行配置（scope=agent id），
+ * 新 agent 默认开；关闭只断 WebSearch / WebFetch，本机读写/命令照常。
+ *
+ * 开关只决定「能不能出网」，**不放宽服务端的目标级 SSRF 检查**（内网 / 云元数据仍拒）
+ * 也**不绕过出网审计**——所以这里不写「打开后无限制」之类会让用户误判风险的话。
  */
-export function AgentWebAccess({ allowWeb }: { allowWeb?: boolean }) {
-  const known = typeof allowWeb === "boolean";
-  const on = allowWeb === true;
+export function AgentWebAccess({
+  agentId,
+  allowWeb,
+}: {
+  agentId: AgentId;
+  allowWeb?: boolean;
+}) {
+  const mutation = useSetAgentWebAccess();
+  // 本地草稿让开关随手点随手动；查询失效把服务端值刷回来后清掉。
+  const [draft, setDraft] = useState<boolean | null>(null);
+  useEffect(() => {
+    setDraft(null);
+  }, [allowWeb]);
+  const on = draft ?? allowWeb === true;
 
   return (
-    <div className="space-y-2 rounded-md border p-3">
-      <div className="flex items-center justify-between gap-3">
+    <div className="flex items-center justify-between gap-3 rounded-md border p-3">
+      <div className="min-w-0">
         <div className="flex items-center gap-2">
           <Globe className="size-4 text-muted-foreground" aria-hidden />
-          <span className="text-sm font-medium">主动 web 访问</span>
-          <Badge
-            variant={on ? "secondary" : "outline"}
-            className="text-[10px] font-normal"
-          >
-            {known ? (on ? "开" : "关") : "未知"}
-          </Badge>
+          <span className="text-sm font-medium">联网</span>
         </div>
-        <Lock className="size-4 text-muted-foreground" aria-label="只读" />
+        <p className="mt-1 text-[11px] text-muted-foreground">
+          只放行公网地址；内网与云元数据由服务端拦截，每次出网留审计。
+        </p>
       </div>
-      <p className="text-[11px] text-muted-foreground">
-        {on
-          ? "已允许联网（WebSearch / WebFetch）。"
-          : "联网已关闭，WebSearch / WebFetch 调不通。"}
-        全局开关，由管理员在配置中心统一调整。
-      </p>
+      <Switch
+        checked={on}
+        disabled={mutation.isPending}
+        onCheckedChange={(next) => {
+          setDraft(next);
+          mutation.mutate(
+            { agentId, allowWeb: next },
+            { onError: () => setDraft(null) },
+          );
+        }}
+        aria-label="联网"
+      />
     </div>
   );
 }

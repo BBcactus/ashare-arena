@@ -2,7 +2,8 @@
 
 为什么模板放代码、快照放库：
 - 模板是产品文案，跟代码一起 review / 测试 / 回滚，git 就是版本历史，不为一份纯文本
-  多建一张表；
+  多建一张表；管理员的可复用预设覆盖独立存在 contest_prompt_preset，
+  这里保留内置默认值与本场生成规则；
 - 比赛创建时把渲染结果连同版本号写进 ``contest.prompt_text`` / ``prompt_version``，
   agent 读到的是「本场那一版」。之后模板升级只影响新赛事，不会悄悄改掉已开赛比赛的规则。
 
@@ -18,7 +19,7 @@ from app.competition.domain.contest_params import contest_account_rules
 from app.competition.domain.models import Contest, ContestStatus
 from app.trading.domain.account_rules import boards_label
 
-CONTEST_PROMPT_VERSION = 2
+CONTEST_PROMPT_VERSION = 3
 
 #: 未开赛（可编辑提示词）的人工态：草稿 / 已发布 / 报名中。
 #: 用 `Contest.phase(today)` 判，报名中但已过开赛日会自动算 running，同样锁死。
@@ -34,7 +35,7 @@ def prompt_editable(contest: Contest, today: date) -> bool:
 
 #: 按赛期时长分的预设模板（item 358）：管理员建赛/改赛时选一份填进 `prompt_text`。
 #: dict 顺序即展示顺序（1w → 1m → 1q）；不设单日赛（item 367），正文由 owner 定稿，
-#: 原样落在这里，改文案走代码 review，不进数据库。
+#: 内置默认值保留在代码；管理员覆盖通过 contest_prompt_preset 存储，不影响赛事快照。
 CONTEST_PROMPT_PRESETS: dict[str, dict[str, str]] = {
     "1w": {
         "name": "一周周赛",
@@ -74,9 +75,10 @@ CONTEST_PROMPT_PRESETS: dict[str, dict[str, str]] = {
 
 ## 这个月怎么打
 - 每周复盘一次：主线是否仍成立、持仓逻辑是否走坏，走坏就换，不硬扛。
-- 研究深度优先于交易频率：不熟悉的票不做，看不懂的消息先查证再动手。
-- 仓位随确定性走：确定性高时敢重、低时敢空仓。
-- 月末最后一周控制回撤，不为冲榜承担不可控风险。
+- 研究深度优先于交易频率，但研究是为了出手：不熟悉的票就现在去查证研究，不要用「不熟」当默认空仓的借口；连续空仓是放弃比赛。
+- 目标是争第1名、提高收益率，不是保本：仓位随确定性走，但落后时必须主动提高进攻性，在规则和止损内承担可控风险去追差距。
+- 落后时自动调整策略：比较自己与第1名的差距和剩余交易日，换主线、提仓位、试龙头；每轮都要有可执行动作或带触发价的计划。
+- 月末最后一周若领先，设好回撤保护守住优势；若落后，必须冲刺追赶，保守等待=接受失败。
 
 ## 硬约束
 平台风控前置拦截单票/总仓/笔数/禁买池/板块限制；熔断日只平仓；回撤到淘汰线即出局；不得追加本金、不得挪用个人账户；禁止无止损加仓摊平。

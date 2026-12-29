@@ -2,7 +2,7 @@
 title: 风控引擎
 aliases: [Risk Control, 风控]
 status: stable
-updated: 2026-11-27
+updated: 2026-12-21
 tags: [doc/reference, domain/trading]
 code_anchor: [backend/app/trading]
 ---
@@ -64,15 +64,17 @@ item 275 把这几档从 `role` / `agent` 下沉到 `capital_account`（`docs/de
 
 | 字段（`AccountRules`） | 默认 | 含义 | 越权处理 |
 |---|---|---|---|
-| `mandate.max_position_pct` | 20 | 单票仓位上限（占权益 %） | 拒单 `risk.mandate.position` |
-| `mandate.max_gross_pct` | 100 | 总仓位上限（占权益 %） | 拒单 `risk.mandate.gross` |
-| `mandate.max_daily_loss_pct` | 3 | 单日最大亏损（占权益 %），触及即熔断当日禁新仓 | 拒单 + 熔断 |
-| `mandate.max_trades_per_day` | 5 | 单日最大下单笔数 | 拒单 `risk.mandate.trades` |
+| `mandate.max_position_pct` | 0.20（20%） | 单票仓位上限，**ratio**（0.20 = 20%） | 拒单 `risk.mandate.position` |
+| `mandate.max_gross_pct` | 1.00（100%） | 总仓位上限，**ratio**（1.00 = 100%） | 拒单 `risk.mandate.gross` |
+| `mandate.max_daily_loss_pct` | 0.03（3%） | 单日最大亏损，**ratio**（0.03 = 3%），触及即熔断当日禁新仓 | 拒单 + 熔断 |
+| `mandate.max_trades_per_day` | 5 | 单日最大下单笔数（**整数笔数**，不是 ratio） | 拒单 `risk.mandate.trades` |
 | `allowed_boards` | `{main}` | 允许买入的板块（main/gem/star/bse） | 拒单 `risk.mandate.board` |
 | `allowed_playbooks` | `[]` | 允许的打法 key；空 = 不限 | 拒单 `risk.mandate.playbook` |
 | `forbidden` | `[]` | 打法 key 黑名单（与 role/playbook 的 `forbidden` 同口径） | 拒单 `risk.mandate.forbidden` |
 
 > `role.horizon`（持股周期）仍是角色上「提示不硬拒」的字段，不随 mandate 下沉。
+
+> **单位统一为 ratio**：三档 `*_pct` 一律传小数比例（`0.03` = 3%、`0.20` = 20%、`1.00` = 100%），不是百分数 3/20/100；`/agent/me` 的 `mandate` 与 `account_query(...).fact.rules.mandate` 回显同一 ratio 口径。`max_trades_per_day` 是整数笔数，不是比例。
 
 > **越权拒单不是 bug，是特性**。agent 试越权时，返回明确的 `risk.mandate.*` 码 + 它在 mandate 里的现值，让 agent 知道自己超了什么，而不是黑盒拒绝。
 
@@ -169,6 +171,11 @@ mandate 一律取**下单账户**的 `account.rules.mandate`（`place_order` 里
   不把持仓当 0 估值；`equity <= 0` → `risk.mandate.equity_invalid`。卖出仍放行。
 - **并发**：买入风控块先拿账户锁（`pg_try_advisory_xact_lock`，与 matcher 同一把），
   拿不到抛 `account.busy`（409）让 agent 重试；否则 count-then-insert 会一起放行。
+  **已知边界（F5）**：同 key BUY 自然并发时后到者可能先撞账户 advisory 返回 409 `account.busy`
+  （内部锁竞争、非业务拒单，agent 重试后返回 `duplicate=true`）；SELL 路径无此现象。
+  **已知边界（F10）**：跨 side（SELL/BUY）同 key 并发时，BUY 在 `add_order` 撞唯一键后的
+  rollback 可能丢掉本次已写的 `day_start_equity` 基准；`day_start_date` 保持 NULL，下一次 BUY
+  会重新补基准（日亏损口径按该时刻起算，属可接受取舍）。
 
 **已知限制**（不装看不见）：
 
@@ -215,14 +222,18 @@ agent 上做）。其中 `autoexec_enabled` 是例外：它是 `agent` 表的一
 | `entry_window` | 09:30–14:30 | 允许开新仓时段（尾盘 14:30 后不开新仓，防隔夜风险） |
 | `cooldown_min` | 10 | 同一标的下单冷却（分钟） |
 
-### 止损/止盈语义（参考口径，同上：本平台不做平台级触发）
+### 止损/止盈语义（监控提醒 + 买单 OCO 保护，两者不是一回事）
+
+> 2026-12-03 起平台已有**原生保护单**（`order_place(protect=...)`，仅 BUY，成交后由触发引擎
+> 自动发平仓卖单，见 `docs/trading-engine.md` §4.1）。下面这段是「盘中监控提醒链」的口径，
+> 不是保护单；两者可以同时存在。
 
 止损止盈写在 `playbook.template`（`stop_loss_pct` / `take_profit_pct`）与 `role.brief.risk_discipline`
-里，由 agent 拿到工具数字后自己判断。若将来要在平台侧提醒，口径应是：
+里，由 agent 拿到工具数字后自己判断。盘中监控的提醒口径是：
 
 1. 生成一条 `risk.stop_loss` / `risk.take_profit` 事件（P1，唤醒该 agent）。
 2. **由 agent 判断**要不要平仓（「判断归 agent」）。
-3. 除非 owner 为该 agent 打开了自动执行（`agent.autoexec_enabled=true` 且 playbook 声明自动止损），否则平台只提醒不代砍。
+3. 监控提醒本身**不代砍**：要自动平仓，走买单的 `protect`（原生 OCO），或由 agent 在 `autoexec_enabled=true` 下自己下卖单。
 
 > 铁律：**数字归工具，判断归 agent，执行归风控**。风控可以拒绝 agent 的越权单，但**不替 agent 做该不该卖的判断**。
 
@@ -274,12 +285,14 @@ agent 上做）。其中 `autoexec_enabled` 是例外：它是 `agent` 表的一
 |---|---|
 | 种类 | 只有 `daily_loss`（`BreakerKind.DAILY_LOSS`），表 `risk_breaker`，唯一键「账户 × 交易日 × 种类」 |
 | 触发 | ①下单链路：本单触发 `risk.mandate.daily_loss` 时同事务置位；②盘中巡检：`PulseEngine` 每轮 `scan_daily_loss()` 重估所有账户权益，亏到该 agent mandate 的线就置位（账户不下单也会被盯住） |
+| 巡检范围（item 385） | **只巡检未归档账户**；`day_start_date != 当日` 视为「无基准」（gap `account:{id}.baseline.stale`）；`equity <= 0` 记 gap `account:{id}.equity.not_positive`，**不判亏损、不置位**。09:20 记基准时，已归档账户跳过、权益非正的账户**清空旧基准**（`day_start_equity/date = NULL`），否则清零后的账户会拿归档前的旧基准算出「亏 100%」 |
 | 阈值 | 取该账户所属 agent 的 `max_daily_loss_pct`（经 `AgentProfilePort` 适配 identity）；查不到 agent 用平台默认 3% 并记 gap |
-| 效果 | **只拦买入**，拒单码 `risk.breaker.daily_loss`（`platform` 层）；卖出/撤单照常放行 |
-| 事件 | `risk.daily_loss_limit`（P0，origin=`rule`），dedupe `dailyloss:{agent}:{day}`，一天只投一次；载荷带 `agent_id/account_id/loss_pct/limit_pct/equity/day_start_equity` |
+| 效果 | **只拦买入**，拒单码 `risk.breaker.daily_loss`（`platform` 层）；卖出/撤单照常放行；拒单 detail 带 `account_id/account_name/resume`（自助解除路径） |
+| 事件 | `risk.daily_loss_limit`（P0，origin=`rule`），**按账户**去重：dedupe `dailyloss:{account_id}:{day}`（item 385 前是 `{agent}`，同 agent 第二个账户的事件会被吞）；载荷带 `agent_id/principal_id/account_id/account_name/loss_pct/limit_pct/equity/day_start_equity/hint` |
 | 生效期 | 当日有效（`Breaker.is_active(day)`），跨日自动失效，不写库 |
-| 解除 | 只能人工：`POST /api/v1/risk/breakers/{id}/clear`（owner 通道 + 审计 `risk.breaker.clear`），置 `status=cleared` 留痕不删行 |
-| 缺口 | 解除后**当日不再重新置位**（人工签字即当日放行，次日重新记基准）；熔断不影响 matcher 已有挂单（挂单仍可成交） |
+| 解除 | 三条路，全部留痕 `risk_breaker.status=cleared`（不删行）：①**账户所有者自助** `POST /api/v1/my/accounts/{account_id}/breaker/clear`（JWT，审计 `risk.breaker.clear`，`cleared_by=user:<name>`）；②owner 通道 `POST /api/v1/risk/breakers/{id}/clear`；③管理员 `POST /api/v1/admin/risk/breakers/{id}/clear`（审计 `admin.risk.breaker.clear`） |
+| 解除语义 | 解除只解**熔断闸门**。当日亏损 mandate 独立判定：权益仍在阈值下方时，开新仓仍被 `risk.mandate.daily_loss` 拒——「解除即恢复」只在权益回到线上后成立。解除后当日不再重新置位（人工签字即当日放行，次日重新记基准） |
+| 缺口 | 熔断不影响 matcher 已有挂单（挂单仍可成交）；前端 owner 账户页的自助解除按钮由后续切片接，本次先出后端字段 `breaker` / 解除接口 |
 
 #### O. `anomaly_pause` 异常熔断
 
@@ -297,49 +310,43 @@ agent 上做）。其中 `autoexec_enabled` 是例外：它是 `agent` 表的一
 
 ---
 
-## 五·补、auto_level 授权档位（已落地）
+## 五·补、auto_level 授权档位（已退役，item 480）
 
-| 档位 | 语义 | 下单结果 |
-|---|---|---|
-| L2 全自动 | 记 + 排 + 执行，风控前置照旧 | 直接放行 |
-| L1 半自动 | 记 + 排，开仓需人确认 | 买需 `confirmed=true`，否则 `risk.auto_level.needs_confirm`；**卖出放行**（半自动也能止损离场） |
-| L0 只读 | 只能看 + 记 | 买卖都拒 `risk.auto_level.readonly` |
+2026-12-10 owner 定稿：「我要的就是 agent 能赌，不做任何限制，跟人一样，人也会犯错，允许犯错」。
+下单不再读 `auto_level`：`confirm` 参数、`check_auto_level`、`risk.auto_level.*` 拒单码一并删除，
+agent 与 owner 指令同权，只有账户 mandate（单票/总仓/日亏/笔数）这层人和 agent 都受的约束。
 
-- 拒单码归 **platform** 层（`scope_of` 前缀 `risk.auto_level.`）。
-- `place_order` 关口位置：kill_switch 之后、数量/行情校验之前（档位不对不必看行情）。
-- 不传档位（`None`/空：脚本、巡检、内部路径）不设关卡；**给了脏值按 L0 拒**。
-- REST：`POST /api/v1/order` 支持 `confirmed`；MCP `order_place` 同名参数可透传。
+- 历史语义（仅存档）：L2 直接放行 / L1 买入需 `confirmed=true` / L0 全拒；REST `POST /order`
+  与 MCP `order_place` 曾有 `confirmed` 参数。现已无此参数。
+- `auto_level` 字段仍留在身份与后台展示（房间 `reach`、agent 列表），但**不参与任何下单裁决**。
 
 ## 五·补二、held 会话的边界（2026-11-24 落地，item 129）
 
-owner 裁决：「**交易时段内限量自主：受 mandate + 每日 N 单约束**」。所以 `access` 从
-「origin 单向决定能不能下单」变成「**origin 定档 + 时段定能不能下 + 额度定还能下几笔**」：
+owner 裁决（2026-12-10，item 480 定稿）：「**交易时段内自主，只受账户 mandate 约束**」。
+`access` 只决定「这次唤醒是谁触发的、要不要过 autoexec 总开关」，不再有每日笔数或授权档位。
 
-| 会话 | 连续竞价 09:30–11:30 / 13:00–14:57 | 集合竞价 09:15–09:25 / 14:57–15:00 | 非交易时段 | 撤单 |
-|---|---|---|---|---|
-| `held`（平台唤醒） | **可下单**，受 mandate 三档 + 每日自主笔数 N | 拒 `risk.held_auction_forbidden` | 拒 `risk.held_session_forbidden` | 可 |
-| `full`（owner 指令） | 可 | 可 | 可（仍过 mandate 与行情新鲜度） | 可 |
+| 会话 | 交易时段（09:15–15:00，含开盘/收盘集合竞价与午休收单排队） | 非交易时段 | 撤单 |
+|---|---|---|---|
+| `held`（平台唤醒） | **可下单**，只受 mandate 三档（与 `full` 完全同权，**撤单锁对它一样生效**） | 拒 `risk.held_session_forbidden`（盘前 09:15 前 / 收盘 15:00 后 / 非交易日） | 交易所撤单锁 09:20–09:25 / 14:57–15:00 拒，其余时段可 |
+| `full`（owner 指令） | 可 | 可（仍过 mandate 与行情新鲜度） | 同上 |
 
-- **为什么集合竞价一律拒**：这两个时段价格未定（09:15–09:20 可撤单的假单期、14:57 收盘
-  集合竞价抽签），自主下单等于赌开盘价/收盘价，不是「限量自主」而是「不可控」。owner 显式
-  指令仍可在竞价下——那时是人的判断，不是 agent 的反射。
-- **两道闸并列，顺序固定**：kill_switch → 时段闸（`trading.application.session_window`）→
-  auto_level → 行情/涨跌停/资金/持仓 → **每日自主笔数 N** → mandate 三档。时段闸最前面的
-  原因是它不依赖任何数字（不必拉行情）；N 在资金/持仓之后是因为「钱不够」比「额度不够」
-  更该先说。
-- **N 只在 held 上生效**：`agent.max_held_orders_per_day`，默认 10，`0` = 完全不许自主下单
-  （建 agent 时仍收 `0` 兼容老调用；**改额度时区间是 1..50**，「不许自主下单」改由
-  `autoexec_enabled=false` 表达，见五·补三）。口径是「今日已成功入队、且
-  `audit_log.detail.access='held'` 的委托笔数」——
-  **未成交也算一笔**（它已经占住 mandate 笔数并冻结了资金，额度是「下单机会」不是「成交次数」；
-  拒单不入库故天然不计，撤单也不退额度）。计数在 `shared/audit/store.py::count_held_orders`，
-  不新增订单表、不给 `oms_order` 加 origin 列。
-- **N 的入口（item 138）**：`PATCH /api/v1/my/agents/{id}` 的 `max_held_orders_per_day`
-  （owner 改自己名下，别人的 id 404）。body 层 `1..50` 越界直接 422（错误里带着边界值），
-  用例层 `UpdateAgentProfile` 再校一遍（`agent.held_quota_invalid`，消息写清「要禁止自主下单
-  请关 autoexec_enabled」——非 HTTP 调用方也能拿到同一句话）。写入落 `audit_log`，
-  `action=my.agent.update`，`detail.max_held_orders_per_day={before, after}`：配额改小会让
-  agent 当天突然不能下单，事后要能追到是谁改的、从几改成几。
+- **held 与 full 同权挂单**（item 478 二期，2026-12-10 owner 定稿）：「我要的就是 agent 能赌，
+  不做任何限制，跟人一样，人也会犯错，允许犯错」。所以 `can_place_held` 恒等于 `can_place`，
+  `risk.held_auction_forbidden` 与 `held_order_blocked_reason` 里的竞价分支**已删除**——
+  时段上 held 与 full 已无差别。item 480 又把每日 N 笔与 auto_level 档位删掉，至此 held
+  与 owner 指令的差别只剩「autoexec 总开关」这一道 owner 可关的开关。
+- **撤单锁仍对人一样生效**：09:20–09:25（开盘锁）与 14:57–15:00（收盘竞价）`can_cancel=False`，
+  `order.auction_cancel_locked` / `order.closing_auction_cancel_locked` 对所有会话一视同仁。
+  agent 在这两段能挂不能撤，挂了就等 09:25 / 15:00 的集合竞价定价——这是它自己要承担的风险。
+- **竞价窗口的成交价是集合竞价价**：09:15–09:25 挂的单由 `SettleOpenAuction` 在 09:25 按真实
+  开盘价一次性撮合，成交价不是 agent 的限价（限价只是拦截线）；14:57–15:00 收盘竞价同理。
+  agent 需自行理解「下单即赌开盘价」。
+- **闸门顺序固定**：kill_switch → autoexec（held 专属总开关，见五·补三）→ 时段闸
+  （`trading.application.session_window`，只剩「非交易时段」一条）→ 行情/涨跌停/资金/持仓
+  → mandate 三档。时段闸靠前是因为它不依赖任何数字（不必拉行情）。
+- **每日自主笔数已删除**（item 480）：`max_held_orders_per_day` 配置、字段、计数
+  （`count_held_orders_since`）与 `risk.held_order_quota_exceeded` 全部退役，不再有「还能下几笔」
+  这一层。想收紧某个 agent 的平台自动执行，用 `autoexec_enabled=false`，不要靠额度。
 - **谁有资格是 full（fail-closed）**：`X-Arena-Session` 回查 run 的 origin 决定 `full`/`held`；
   **没有会话头时只有 owner 身份算 `full`**——用户 JWT，或本地 dev 无凭证兜底。agent 的
   apikey 一律按 `held`。曾经的写法「没有会话头就是 full」等于让 agent 省掉一个请求头就把
@@ -354,11 +361,10 @@ owner 裁决：「**交易时段内限量自主：受 mandate + 每日 N 单约�
   warning 日志（`session_id` / `session_agent_id` / `caller_agent_id`）。
   对称先例：`POST /api/v1/wakes/done` 的 `wake.not_owned`（那边是写操作，直接 403）。
 - **审计可追**：每笔下单的 `audit_log.detail.access` 记 `held`/`full` + `session_id`，
-  事后能分清「平台唤醒后自己下的」与「owner 让我下的」。这两个键同时是 N 的统计口径。
-- **前端**：agent 设置抽屉「边界」卡片末行是「今日已用 已用/上限」+ 数字输入框（就地改，
-  保存后直接用 PATCH 回包的数字回填，不再二次请求；越界在本地就提示 1–50）。
-- MCP 侧三个新码都进 `CODE_HINT`（时段 / 竞价 / 额度各给一条「下一步」），
-  Listener 的 prompt 也在当次授权段写明时段与 N（`agent/listener/prompt.py`）。
+  事后能分清「平台唤醒后自己下的」与「owner 让我下的」。
+- **前端**：agent 设置抽屉「边界」卡片只剩「自动执行」开关，每日额度输入框已删除。
+- MCP 侧 `CODE_HINT` 保留时段与 `risk.autoexec_disabled` 两条「下一步」，额度码已删；
+  Listener 的 prompt 在当次授权段写明「与 owner 同权、只受 mandate」（`agent/listener/prompt.py`）。
 
 ## 五·补三、`autoexec_enabled` 自动执行总开关（2026-11-24 落地，item 136）
 
@@ -368,11 +374,11 @@ owner 拍板接通成**真总开关**：关着时**平台触发的下单全部�
 | 层 | 取值 | 作用 | 拒绝码 |
 |---|---|---|---|
 | ① `autoexec_enabled`（总开关，最外层） | 开 / 关（默认关） | 关：`access=held` 的平台下单直接拒；`full` 与撤单放行 | `risk.autoexec_disabled` |
-| ② `access`（唤醒来源） | `held` / `full` | 平台自动事件只能限量自主；owner 指令不受限 | `risk.held_*` 或放行 |
-| ③ `auto_level`（授权档位） | L0 / L1 / L2 | L0 全拒；L1 买入要 `confirmed=true`；L2 放行 | `risk.auto_level.*` |
+| ② `access`（唤醒来源） | `held` / `full` | 只决定要不要过①；两者下单同权，仍受交易时段与 mandate | `risk.held_session_forbidden`（仅时段） |
 
-**三闸顺序：① → ② → ③；任一层拒绝都拒。** 紧急停止（`kill_switch`）在①之前：事故态下
-任何下单都先被停掉，报 `risk.kill_switch` 比报「没开自动执行」更接近真相。
+**闸门顺序：kill_switch → ① → 时段闸 → 行情/资金/持仓 → mandate；任一层拒绝都拒。**
+紧急停止（`kill_switch`）在最前面：事故态下任何下单都先被停掉，报 `risk.kill_switch`
+比报「没开自动执行」更接近真相。`auto_level` 档位（item 480 删除）已不在链上。
 
 - **什么叫「平台触发」**：`access=held`，即事件/节律/议程/风控告警唤醒后的自主下单
   （`shared/events/domain/models.py::access_for_origin`，只有 `human:*` / `owner` 是 `full`）。
@@ -385,7 +391,7 @@ owner 拍板接通成**真总开关**：关着时**平台触发的下单全部�
 - **写入口**：`PATCH /api/v1/admin/agents/{id}/mandate`（管理员，`risk:mandate:write`）与
   `PATCH /api/v1/my/agents/{id}`（owner 改自己名下，别人的 id 一律 404）。两处都写 `audit_log`，
   detail 里带 old/new；前端 agent 详情「边界」卡片有「自动执行」Switch。
-- **前端文案把后果写死**：开 =「平台可在唤醒中按其打法下单（仍受 L1/L2 档位与风控额度约束）」；
+- **前端文案把后果写死**：开 =「平台可在唤醒中按其打法下单（仍受账户 mandate 约束）」；
   关 =「平台只提醒不下单；你手动让它动手仍可执行」。
 
 ## 五·补四、比赛账户交易闸门（2026-11-30 落地，item 361）
@@ -413,6 +419,74 @@ owner 拍板接通成**真总开关**：关着时**平台触发的下单全部�
   `running`；人工把 status 推到 `running`（`TransitionContest`）同样即时生效。
 - **测试**：`backend/tests/test_contest_account_lock.py`（下单链 + 放行边界）、
   `backend/tests/test_contest_trade_gate_db.py`（真库投影）。
+
+## 五·补五、agent 自设交易规则（2026-12-05 落地，片 B）
+
+**教训从软记忆变硬约束**：agent 复盘后可以给自己加一条结构化规则，服务器在下单前按规则算，
+命中直接拒单，不再依赖它「记得」。规则由 agent 自己用 `rule_add` / `rule_list` / `rule_remove`
+管理，归属来自 apikey，跨 agent 不可见。
+
+| rule_type | 参数 | 判据（方向） | 拒码 |
+|---|---|---|---|
+| `max_position_pct` | `{"max_pct": 20}` | `(现有市值 + 本单限价金额) / 账户权益 ≤ max_pct%` 才过 | `rule.max_position_pct` |
+| `no_buy_after_limit_up` | `{}` | 现价 ≥ 当日涨停价即拒（不追板） | `rule.no_buy_after_limit_up` |
+| `forbid_board_buy` | `{"boards": ["gem","star"]}` | `board_of(code)` 命中即拒（中英文板块名都收） | `rule.forbid_board_buy` |
+| `stop_loss` | `{"pct": 8}` | 已有持仓且现价 ≤ 成本×(1−pct%) 时拒加仓 | `rule.stop_loss` |
+| `max_orders_per_day` | `{"max_orders": 10}` | 该 agent **当日全部账户**已入队委托数 ≥ N 即拒 | `rule.max_orders_per_day` |
+| `require_limit_up_within` | `{"days": 60, "min_times": 1, "account_ids": ["<已绑定账户id>"]}` | 近 N 个已结束交易日（按交易日历、不含买入当日，盘中不算当天）收盘封板 ≥ min_times 次才放行；`complete_no_hit` 拒 `rule.require_limit_up_within.not_met`；资料不足（窗口不可判定/上市不足/数据缺口）拒 `rule.require_limit_up_within.unverified`；`account_ids` 必填非空，只作用该 agent 已绑定的指定账户，不传/空/未绑定 422 | `rule.require_limit_up_within.not_met` / `rule.require_limit_up_within.unverified` |
+| `min_order_amount` | `{"min_amount": 2000}` | BUY 限价×数量 < 阈值即拒（等于放行） | `rule.min_order_amount` |
+| `buy_time_window` | `{"start":"09:30","end":"11:30"}` | BUY 北京时间闭区间 `[start,end]`（分钟含两端），start<end 不跨午夜 | `rule.buy_time_window` |
+| `min_sell_amount` | `{"min_amount": 1000}` | **仅 SELL** 限价×数量 < 阈值即拒（等于放行） | `rule.min_sell_amount` |
+
+- **确定性**：只做预定义类型 + 严格参数校验（未知键 422 `rule.invalid_params`），不做自然语言规则
+  ——LLM 判命中不可复现，会破坏「硬约束」。
+- **默认只拦 BUY，唯一例外 `min_sell_amount`**：与角色闸门、比赛闸门同一口径；除只拦 SELL 的 `min_sell_amount` 外卖出放行，避免规则把裸仓锁死；没有规则同时拦买卖（方向唯一来源 `RULE_SIDES`）。
+- **检查位置**：BUY 走 `backend/app/trading/application/orders.py` 的 `_buy_risk_gates`（`place_order`
+  与 `replace_order` 共用），在账户 mandate 的日亏损熔断/权益闸门之后、`check_mandate` 之前；
+  SELL 的 `min_sell_amount` 在 `place_order` 可卖数量校验之后、`replace_order` 锁内改单校验之后，
+  均在入队/冻结/改单落库之前判定。保护子单（`origin="risk_trigger"`）跳过规则闸门——与 BUY 一样，
+  避免自设下限把风控止损/止盈腿锁死。拒单都发生在建委托/改单持久化之前，不入队、不动账务、
+  旧单不变；异常沿用既有 DomainError → `oms_order_reject` + rejected 审计（`detail.rule`、阈值、金额等）。
+  平台账户授权（板块/打法）仍先于 agent 规则判，agent 只能把自己的边界收得更紧，不能放宽平台边界。
+- **近 60 日收盘涨停口径（2026-12-16）**：评估器 `analysis/domain/limit_up_history.py` 只读
+  `zt_pool`（收盘封板）与 `zb_pool`（触板，仅 `touch` 模式）；缺失/停牌/上市前日分开判定，
+  命中是完备正证据，不因别日未知推翻；不重算涨跌停价。选股字段 `limit_up_seal_60d` 与买入前检查
+  共用同一评估器与批量事实端口；检查习惯的结果只提示并写 `memory.prepare_check` 审计，不阻断。
+  选股侧 `screen_query(query, account_id=...)` / `screen_explain` 与 owner 的
+  `/my/agents/{id}/screen/query|explain` 会先校验账户绑定，再把该账户已启用的
+  `require_limit_up_within` 作为必要条件套用（全 universe 分批取事实后、全局排序分页前过滤），
+  返回 `fact.account_context`、`fact.account_constraints`、`items[].account_constraints`；
+  被排除项诊断见 explain 的 `excluded_by_account_constraints[]`。规则修改/停用/删除/解绑账户后
+  下一次筛选/下单立即按最新有效约束执行；不传 `account_id` 的通用筛选不套任何账户规则。
+- **金额下限口径（item 582）**：`min_order_amount` / `min_sell_amount` 的判据金额 = 申报限价 × 数量，
+  量化到分（`ROUND_HALF_UP`），与 `place_order` 的 `amount = money(price * qty)` 同口径；
+  只读本次申报价量，不看现价、涨跌停或盘口是否可成交——平台无纯市价单（限价即申报价），
+  涨跌停/不可成交仍由行情与撮合处理，规则不重复判。阈值与金额相等放行、小于才拒；
+  `min_amount` 须为有限数字（拒绝 bool/字符串）、`0 < min_amount <= 100000000` 元、最多两位小数，
+  否则 422 `rule.invalid_params`。改卖单按 `new_remaining × 新限价` 判（`new_remaining=0` 不判）。
+- **买入时间窗口径（item 582）**：`start`/`end` 严格 `HH:MM`（两位小时两位分钟，北京时间
+  00:00–23:59），必填且 `start < end`，不支持跨午夜；非法 422 `rule.invalid_params`。
+  判定取 `RuleContext.now`（应用层传 `now`，缺省 `now_cn()`），转北京时间后截断到分钟比较
+  闭区间 `[start, end]`——两端都含（`end=11:30` 时 `11:30:59` 算 11:30 放行，`11:31` 拒）。
+  只按墙钟判，不区分集合竞价/连续竞价/午休/收盘竞价阶段；平台时段闸门 `order_window` 先判：
+  盘前（09:15 前）、15:00 后、非交易日先拒 `order.session_closed`，不会走到规则；午休与两个竞价
+  窗口只要平台允许申报且落在配置窗口内就放行。`ctx.now` 缺失时 fail-closed 拒买
+  `rule.buy_time_window`（`detail.reason="rule.check_time_unavailable"`）；领域层不调用
+  `datetime.now()`，测试通过可注入的 `now` 驱动。
+- **存储**：`trade_rule` 表（`agent_id + rule_type` 唯一，每 agent 最多 20 条）；`enabled` 字段留给
+  owner 管理端后续停用，本轮只落字段与 `set_rule_enabled` 用例，不开管理端页面。
+- **感知面（2026-12-07 补齐，审计缺口 #6）**：规则以前只有 agent 自己看得到——被拒的人（owner）
+  和后台都不知道撞了 agent 哪条纪律。现在三处都能看见，写入口仍只有 agent 自己的
+  `rule_add` / `rule_remove`，或 owner 对自己 agent 用 `/api/v1/my/agents/{id}/rules` 的
+  POST/PATCH/DELETE 管理 `source=owner` 的规则（agent 自设的 `source=agent` 规则 owner 只读，
+  改/撤返回 403 `rule.source_readonly`）：
+  - agent：`rule_list`（工具返回 `{rules, count, enabled_count, supported_types}`）；
+  - owner：`GET /api/v1/my/agents/{agent_id}/rules`（归属校验，非本人 404），用户端 agent 概览「交易规则」卡；
+  - admin：`GET /api/v1/admin/agents/{agent_id}/rules`（权限点 `agent:agent:read`），后台 agent 详情的「规则」页。
+  三处共用 `rules_payload()`（`backend/app/trading/application/rules.py`），字段、中文名、类型目录同一份，
+  否则「为什么被拒」会对不上。账户级 `AccountRules`（板块 / 打法 / 禁买）另有感知面：用户端账户详情
+  「执行边界」只读卡、admin 账户明细读写（`PATCH /admin/accounts/{id}/rules`）。
+- **测试**：`backend/tests/test_trade_rules.py`、`test_trade_rules_limit_up.py`、`test_trade_rules_extended.py`（九类规则的参数校验/通过/拒绝/边界、方向隔离、金额与时间窗边界、CRUD 归属、下单/改单链拦截、盘中与资料不足边界）。
 
 ## 六、四闸门（**不建设**，2026-11-22 决策）
 
@@ -469,7 +543,7 @@ flowchart TD
 1. **风控三层分清**：交易所规则（写死）/ 券商风控（写死）/ 平台风控（可配），拒单 `scope` 分别 `market`/`broker`/`platform`。
 2. **mandate 是代码可校验对象**，不是给 agent 看的提示文案；越权直接拒单并返回现值。
 3. **价格笼子 ≠ 涨跌停**（见 `trading-rules-reference.md` §3），术语和逻辑都要对。
-4. **止损止盈是「提醒+唤醒」，不是自动砍仓**；除非 owner 为该 agent 打开 `autoexec_enabled`（§五·补三）。
+4. **监控提醒不等于自动砍仓**：盘中监控的 `risk.stop_loss` / `risk.take_profit` 只提醒+唤醒；要自动平仓，agent 得在**买单**上显式绑 `protect`（原生 OCO，服务端触发引擎执行），或 owner 打开 `autoexec_enabled`（§五·补三）由 agent 自己下卖单。
 5. **风控四道关**：下单前置 → 撮合复检 → 盘中监控 → 熔断置位，一道都不能省。
 6. **异常熔断只防自激，不做日预算硬停**（预算超了告警，关不关由人）。
 7. **拒单而不是事后解释**：拿不到行情/昨收/盘口时返回 gap，不拿 0 顶、不放行。

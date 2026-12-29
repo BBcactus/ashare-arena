@@ -93,6 +93,8 @@ def test_package_top_level_is_the_skill_directory() -> None:
         "references/wake-flow.md",
         "references/session.md",
         "references/memory.md",
+        "references/memory-flow.md",
+        "references/memory-recall.md",
         "references/playbooks.md",
         "scripts/install-listener.ps1",
         "scripts/install-listener.sh",
@@ -168,16 +170,88 @@ def test_packaged_account_instructions_match_owner_tools_and_risk_rules() -> Non
     assert "角色决定 mandate" not in _read("references/playbooks.md")
 
 
+def test_packaged_references_use_full_open_tool_wording() -> None:
+    """工具全放开（item 436）：技能包是 agent 的常驻说明书，不能再写「默认不可见」那套旧口径。
+
+    S1 删掉了「按角色能力裁剪工具清单」整层，S2 把 prompt 与技能包的旧口径收口成
+    「全部可见、开箱即用」。这条负向断言防止后续改文档/切片时把旧说法带回来——
+    agent 在 prompt 里看到全量工具、却在技能包里读到「不可见」会怀疑工具坏了。
+    """
+    index = _read("references/tools-index.md")
+    assert "默认可见" in index, "tools-index.md 应写明「85 个注册工具对所有 agent 默认可见」"
+
+    stale = ("默认不可见", "owner 配置面", "strategy.config", "不在你的工具清单")
+    for name in (*TOOL_REF_FILES, "references/playbooks.md"):
+        text = _read(name)
+        for phrase in stale:
+            assert phrase not in text, f"{name} 还残留旧可见性口径：{phrase}"
+
+
 def test_every_reference_stays_within_the_size_budget() -> None:
     for path in TOOL_REF_FILES + (
         "references/trading-discipline.md",
         "references/wake-flow.md",
         "references/session.md",
         "references/memory.md",
+        "references/memory-flow.md",
+        "references/memory-recall.md",
         "references/playbooks.md",
     ):
         size = len(_read(path).encode("utf-8"))
         assert size <= REFERENCE_SIZE_BUDGET, f"{path} {size} 字节，超 10KB 预算"
+
+
+def test_memory_reference_covers_the_four_tables() -> None:
+    """§3 的四张表是 agent 自省的前提；docs 改标题时不能让它静默漏掉。"""
+    text = _read("references/memory.md")
+
+    for marker in (
+        "desk（工作台）",
+        "note（笔记）",
+        "plan（计划）",
+        "agenda_item（议程）",
+        "agent_memory_file（文件快照）",
+    ):
+        assert marker in text, f"references/memory.md 缺 §3 的表：{marker}"
+    assert len(text.encode("utf-8")) <= REFERENCE_SIZE_BUDGET
+
+
+def test_memory_recall_reference_covers_original_quotes_and_digests() -> None:
+    text = _read("references/memory-recall.md")
+    for marker in (
+        "session_search",
+        "memory_search",
+        "source=session",
+        "redacted",
+        "本来可见",
+        "历史材料",
+        "不引向量",
+    ):
+        assert marker in text, f"references/memory-recall.md 缺：{marker}"
+    assert len(text.encode("utf-8")) <= REFERENCE_SIZE_BUDGET
+
+
+def test_memory_flow_reference_covers_flow_and_loss_boundary() -> None:
+    """§4/§5/§6/§7 都要被摘到；缺任一节都会静默变成半份。
+
+    `SKILL.md` 承诺 memory-flow 讲「客户端丢了什么」，所以 §5 的四小节标题与 §7 的
+    「保留两份」口径都要在，防止后续改文档标题时静默漏摘。
+    """
+    text = _read("references/memory-flow.md")
+
+    for marker in (
+        "一轮唤醒里记忆怎么流动",
+        "换机器、换客户端、换 agent 会丢什么",
+        "同一个 agent，换电脑 / 重装 listener",
+        "换成一个新 agent",
+        "一个用户多个 agent",
+        "同一个 agent 换 CLI",
+        "记忆的边界",
+        "prompt 只有索引",
+        "冲突：保留两份，谁也不覆盖",
+    ):
+        assert marker in text, f"references/memory-flow.md 缺：{marker}"
+    assert len(text.encode("utf-8")) <= REFERENCE_SIZE_BUDGET
 
 
 def test_references_are_not_empty() -> None:
@@ -186,6 +260,8 @@ def test_references_are_not_empty() -> None:
         "wake-flow.md",
         "session.md",
         "memory.md",
+        "memory-flow.md",
+        "memory-recall.md",
         "playbooks.md",
     ):
         assert len(_read(f"references/{name}").strip()) > 500, name

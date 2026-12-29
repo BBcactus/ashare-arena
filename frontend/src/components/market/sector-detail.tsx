@@ -6,11 +6,18 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { Sparkline } from "@/components/market/sparkline";
+import { useSectorMemberQuotes } from "@/lib/queries";
+import { SectorShareChart } from "@/components/market/sector-share-chart";
 import { chipSmClass } from "@/components/ui/badge";
 import { CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { changeClass, formatAmount, formatRatioPct, toNumber } from "@/lib/format";
-import type { SectorProfileFact } from "@/lib/types";
+import {
+  changeClass,
+  formatAmount,
+  formatPrice,
+  formatRatioPct,
+  toNumber,
+} from "@/lib/format";
+import type { Quote, SectorProfileFact } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 /** 板块详情（紧凑版）：概况 + 占比走势 + 资金 + 成分股。 */
@@ -22,10 +29,17 @@ export function SectorDetail({
   onOpenStock: (code: string) => void;
 }) {
   const board = fact.board;
-  const shares = fact.history
-    .map((point) => toNumber(point.share))
-    .filter((value): value is number => value !== null);
+  // 分层加载：只有详情打开、且处于交易时段才补实时价；盘后直接用库里的日线字段。
+  const liveQuotes = useSectorMemberQuotes(fact.members.map((member) => member.code));
+  const quotesByCode = new Map<string, Quote>(
+    (liveQuotes.data?.fact?.items ?? []).map((quote) => [quote.code, quote] as const)
+  );
   const flows = fact.flow.slice(-20);
+  const local = fact.history_source === "local_members_daily";
+  const history = local ? fact.local_history ?? [] : fact.history;
+  const shares = history.map((point) => toNumber(point.share)).filter((value): value is number => value != null);
+  const average = local ? (shares.length ? shares.reduce((a, b) => a + b, 0) / shares.length : null) : fact.share_window.avg ?? null;
+  const lastShare = local ? history[history.length - 1]?.share : fact.share_window.last;
   const metrics: Array<{ label: string; value: string; tone?: string }> = [
     { label: "成交额", value: formatAmount(board.amount) },
     { label: "占比", value: formatRatioPct(board.share, 2, false) },
@@ -33,8 +47,8 @@ export function SectorDetail({
     { label: "水位", value: board.share && fact.share_window.avg ? `${(Number(board.share) / fact.share_window.avg).toFixed(2)}x` : "—" },
     { label: "主力净流入", value: formatAmount(board.main_net), tone: changeClass(board.main_net) },
     { label: "涨跌幅", value: formatRatioPct(board.change_pct), tone: changeClass(board.change_pct) },
-    { label: "涨停", value: board.zt_count ? `${board.zt_count} 家` : "—" },
-    { label: "数据日", value: board.trade_date },
+    { label: "涨停", value: board.zt_count != null ? `${board.zt_count} 家` : "—" },
+    { label: "数据日", value: board.trade_date ?? "—" },
   ];
   return (
     <>
@@ -60,12 +74,10 @@ export function SectorDetail({
 
         <div className="rounded-md border p-2">
           <div className="mb-1 flex items-center justify-between text-[10px] text-muted-foreground">
-            <span>近 {shares.length} 日成交额占比</span>
-            <span>最新 {formatRatioPct(fact.share_window.last, 2, false)}</span>
+            <span>近 {history.length} 日成交额占比 · {local ? "同日成分聚合" : "上游快照"}</span>
+            <span>最新 {formatRatioPct(lastShare, 2, false)}</span>
           </div>
-          <div className="text-primary">
-            <Sparkline values={shares} height={54} className="h-[54px]" />
-          </div>
+          <SectorShareChart history={history} average={average} />
         </div>
 
         {flows.length > 0 ? (
@@ -93,37 +105,63 @@ export function SectorDetail({
 
         <div>
           <div className="mb-1 flex items-center justify-between text-[10px] text-muted-foreground">
-            <span>成分股 {fact.member_count} 只</span>
+            <span>
+              成分股 {fact.member_count} 只
+              {quotesByCode.size > 0 ? ` · 实时价 ${quotesByCode.size} 只` : ""}
+            </span>
             <span>按代码排序</span>
           </div>
           <div className="max-h-[320px] overflow-auto rounded-md border">
-            <Table className="min-w-[420px]">
-              <TableHeader className="sticky top-0 bg-background">
+            <Table className="min-w-[520px]">
+              <TableHeader className="sticky top-0 z-10 bg-muted/40 backdrop-blur">
                 <TableRow>
-                  <TableHead className="h-7 px-2 text-[11px]">代码</TableHead>
-                  <TableHead className="h-7 px-2 text-[11px]">名称</TableHead>
-                  <TableHead className="h-7 px-2 text-right tabular-nums text-[11px]">换手</TableHead>
+                  <TableHead className="text-left">代码</TableHead>
+                  <TableHead className="text-left">名称</TableHead>
+                  <TableHead className="text-right">现价</TableHead>
+                  <TableHead className="text-right">涨跌幅</TableHead>
+                  <TableHead className="text-right">换手</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {fact.members.map((member) => (
-                  <TableRow
-                    key={member.code}
-                    className="cursor-pointer"
-                    onClick={() => onOpenStock(member.code)}
-                  >
-                    <TableCell className="px-2 py-1 text-[11px] tabular-nums">{member.code}</TableCell>
-                    <TableCell className="px-2 py-1 text-[11px]">{member.name}</TableCell>
-                    <TableCell className="px-2 py-1 text-right text-[11px] tabular-nums">
-                      {member.turnover_pct == null
-                        ? "—"
-                        : formatRatioPct(member.turnover_pct, 2, false)}
-                    </TableCell>
-                  </TableRow>
-                ))}
+                {fact.members.map((member) => {
+                  const quote = quotesByCode.get(member.code) ?? null;
+                  const price = quote?.price ?? member.price ?? null;
+                  const changePct = quote?.change_pct ?? member.change_pct ?? null;
+                  const stale = !quote && (member.stale || member.quote_missing);
+                  return (
+                    <TableRow
+                      key={member.code}
+                      className="cursor-pointer"
+                      onClick={() => onOpenStock(member.code)}
+                    >
+                      <TableCell className="tabular-nums">{member.code}</TableCell>
+                      <TableCell>{member.name}</TableCell>
+                      <TableCell
+                        className={cn("text-right tabular-nums", changeClass(changePct))}
+                        title={
+                          stale
+                            ? `末根日线 ${member.trade_date ?? "—"}，非板块最新交易日`
+                            : undefined
+                        }
+                      >
+                        {formatPrice(price)}
+                        {stale ? <span className="ml-0.5 text-muted-foreground">*</span> : null}
+                      </TableCell>
+                      <TableCell className={cn("text-right tabular-nums", changeClass(changePct))}>
+                        {formatRatioPct(changePct)}
+                      </TableCell>
+                      <TableCell className="text-right tabular-nums text-muted-foreground">
+                        {formatRatioPct(member.turnover_pct, 2, false)}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
               </TableBody>
             </Table>
           </div>
+          <p className="mt-1 text-[10px] text-muted-foreground">
+            交易时段显示实时价（5s），盘后为最近一根日线；带 * 的为该股最后一根日线早于板块最新交易日（停牌或采集滞后）。
+          </p>
         </div>
         {fact.notes && fact.notes.length > 0 ? (
           <p className="text-[10px] text-muted-foreground">{fact.notes.join("；")}</p>

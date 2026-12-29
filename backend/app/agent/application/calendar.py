@@ -176,6 +176,7 @@ class GetCalendar:
             account_ids, start=span_start, end=trading_days[-1]
         )
         index = {(point.account_id, point.trade_date): point for point in points}
+        openings = await self.equity.account_openings(account_ids) if hasattr(self.equity, "account_openings") else {}
 
         today = trade_date_of(now_cn())
         pnl_by_day: dict[date, dict[str, Any]] = {}
@@ -185,13 +186,21 @@ class GetCalendar:
             closes: dict[UUID, EquityPoint] = {}
             prev_closes: dict[UUID, EquityPoint] = {}
             for account_id in account_ids:
+                opened = openings.get(account_id)
                 current = index.get((account_id, day))
+                # 历史导入的快照比账户元数据更早时，以实际快照为准。
+                if current is None and opened is not None and day < opened:
+                    continue
                 before = index.get((account_id, prev))
+                if before is None and opened is not None and prev < opened <= day:
+                    before = EquityPoint(account_id=account_id, trade_date=prev, equity_close=Decimal(0), net_flow=Decimal(0))
                 if current is None or before is None:
                     break
                 closes[account_id] = current
                 prev_closes[account_id] = before
             else:
+                if not closes:
+                    continue
                 pnl_by_day[day] = pnl_payload(
                     prev_equity=sum((p.equity_close for p in prev_closes.values()), Decimal(0)),
                     equity_close=sum((p.equity_close for p in closes.values()), Decimal(0)),

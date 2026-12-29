@@ -133,21 +133,31 @@ def test_run_sync_hands_source_kline_port_to_sync_index_kline(monkeypatch) -> No
     assert captured["port"] is not container.kline_port
 
 
-def test_container_exposes_unwrapped_source_ports() -> None:
-    """读优先端口还在（读接口用），但每个都有一个不读本库的源端口配对。"""
+async def test_container_exposes_unwrapped_source_ports() -> None:
+    """读优先端口还在（读接口用），但每个都有一个不读本库的源端口配对。
 
-    async def run() -> None:
-        container = MarketDataContainer(Settings(em_edge_enabled=False))
-        await container.start()
-        try:
-            assert isinstance(container.kline_port, LockedFirstKline)
-            assert not isinstance(container.source_kline_port, LockedFirstKline)
-            assert container.source_snapshot_port is container.primary
-            assert container.source_emotion is not container.get_emotion
-        finally:
-            await container.stop()
-
-    asyncio.run(run())
+    **必须是 async（会话循环）**：`container.start()` 里 `_load_health()` 会经
+    `session_scope()` 读源健康快照与目录启用状态，用的是全局 engine 的连接池。
+    同步 `asyncio.run(...)` 在临时循环里建连，循环关掉后连接退回池中，后面的真库
+    用例把它取出就炸 `RuntimeError: Event loop is closed`（实测本文件跑完 →
+    `test_token_budget_admin_db.py` 首个用例 setup ERROR）。与 pyproject 的
+    「测试统一会话循环」约定保持一致。
+    """
+    container = MarketDataContainer(
+        Settings(source_routing_mode="legacy", em_edge_enabled=False)
+    )
+    await container.start()
+    try:
+        assert isinstance(container.kline_port, LockedFirstKline)
+        assert not isinstance(container.source_kline_port, LockedFirstKline)
+        # 源端口统一套 SwitchablePort（后台可切源）：legacy 侧仍是裸主源同对象
+        assert container.source_snapshot_port._legacy is container.primary
+        # P5.5 批量专用端口：legacy 下同样是裸主源，由 sync_runner 交用例前补记源代理
+        assert container.source_minute_port._legacy is container.primary
+        assert container.source_overseas_port._legacy is container.primary
+        assert container.source_emotion is not container.get_emotion
+    finally:
+        await container.stop()
 
 
 def test_sync_index_kline_writes_todays_bar_even_when_db_only_has_old_ones() -> None:
@@ -291,6 +301,12 @@ class _History:
     async def successful_results_since(self, *, since: datetime) -> dict[str, Any]:
         return {}
 
+    async def successful_result_variants(self, *, since, task_names):
+        return {name: [] for name in task_names}
+
+    async def attempt_times_since(self, *, since, task_names):
+        return {name: [] for name in task_names}
+
 
 def test_daily_kline_budget_stops_and_task_run_finishes_ok() -> None:
     """预算耗尽：任务正常结束（task_run 记 ok），已拉到的落库，result.stopped="budget"。"""
@@ -332,3 +348,70 @@ def test_daily_kline_budget_stops_and_task_run_finishes_ok() -> None:
     # 预算在第一次取数前就用尽：一只都没拉
     assert source.calls == []
     assert KLINE_TASK_BUDGET_SECONDS > 0
+
+
+class _GapSpy:
+    def __init__(self) -> None:
+        self.records: list[dict[str, Any]] = []
+        self.resolved: list[dict[str, Any]] = []
+
+    async def record(self, **kwargs: Any) -> bool:
+        self.records.append(kwargs)
+        return True
+
+    async def resolve(self, **kwargs: Any) -> int:
+        self.resolved.append(kwargs)
+        return 1
+
+
+def _run_sync_with_gap(monkeypatch, result) -> _GapSpy:
+    class _SpySyncIndexKline:
+        def __init__(self, port: Any, repo: Any) -> None:
+            pass
+
+        async def execute(self, index: str, **kwargs: Any):
+            return result
+
+    monkeypatch.setattr(sync_runner, "SyncIndexKline", _SpySyncIndexKline)
+    monkeypatch.setattr(sync_runner, "SqlSyncRepository", lambda session: object())
+    container = _FakeContainer()
+    container.gap_recorder = _GapSpy()
+
+    @asynccontextmanager
+    async def scope():
+        yield object()
+
+    asyncio.run(
+        sync_runner.run_sync(
+            container, ["index"], session_scope=scope, indexes=("sh",)
+        )
+    )
+    return container.gap_recorder
+
+
+def test_run_sync_records_gap_for_failed_task(monkeypatch) -> None:
+    from app.shared.kernel.result import missing
+
+    # 纯超时文案（不含「所有源均失败」）：分类顺序改后，canonical 全源失败文案优先于
+    # timeout marker，混写「请求超时：所有源均失败」会归 all_sources_failed（见
+    # test_gap_domain）。这里只验证 run_sync 把单源超时写成 timeout 缺口。
+    spy = _run_sync_with_gap(
+        monkeypatch,
+        missing("请求超时 timeout", evidence="spy", as_of=now_cn()),
+    )
+
+    assert len(spy.records) == 1
+    record = spy.records[0]
+    assert record["data_point"] == "index:sh"
+    assert record["error_type"] == "timeout"
+    assert spy.resolved == []
+
+
+def test_run_sync_resolves_gap_for_successful_task(monkeypatch) -> None:
+    spy = _run_sync_with_gap(
+        monkeypatch,
+        ok({"index": "sh"}, evidence="spy", as_of=now_cn()),
+    )
+
+    assert spy.records == []
+    assert spy.resolved[0]["data_point"] == "index:sh"

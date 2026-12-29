@@ -2,7 +2,7 @@
 title: Agent Bridge 桥接层
 aliases: [Agent Bridge, 桥接层]
 status: stable
-updated: 2026-11-23
+updated: 2026-12-25
 tags: [doc/reference, domain/agent]
 code_anchor: [backend/app/agent, backend/app/identity]
 ---
@@ -44,6 +44,7 @@ agent 的接入由 agent **自己完成**，人不手动配 MCP。流程：
 - **apikey**：长效凭据，日常 MCP 调用用它（`Authorization: Bearer <apikey>`）。
 - **接入提示语**：一段固定文本，告诉 agent「去哪个 URL、拿什么、怎么配」，agent 自主执行。
 - **Skill**：平台的交易规则说明（术语表/打法/风控/时点语义），agent 接入后每次交易前读它。
+- **对外地址与安装链路**：接入文档、安装脚本与运行包均由服务端按受控 `public_base` 渲染（`PUBLIC_BASE_URL` 优先，否则只接受 `PUBLIC_ALLOWED_HOSTS` 白名单命中的 Host；不反射任意请求 Host；白名单/`PUBLIC_BASE_URL` 非法在非 dev 启动期拒绝）。安装脚本下载运行包后先按 `/api/v1/listener/package/manifest` 校验版本、大小与 sha256 再解压；listener 自更新同样先取清单校验。`--base-url` / `-BaseUrl` 做严格 URL 校验（拒绝 userinfo、空白/控制字符、引号与路径穿越），运行包版本号只接受 `x.y.z` 三段数字；生产应启用 HTTPS（`docs/deployment.md` §二·补·2）。
 
 ## 2. 核心接口
 
@@ -79,6 +80,7 @@ start ──► running ──► done(正常) / timeout(超时代关) / crashed
 - `wake.done(summary, next_at)` 必须给 outcome（`acted/noop/blocked/partial`；`partial` = 单轮跑到角色档位上限被中止、断点已落盘，既不是跑完也不是失败，不污染失败率）；**没调 → 到该任务类型的超时上限后系统代关记 timeout**（分档：agent 会话默认 6 小时，见 §5 存活判定），唤醒按退避回队重试而不是直接进死信。
 - `wake.done` 只带 `session_id`（= `wake:{id}`），一个 session 在重投下会有**多条** `run_record`。服务端取的是**当前那条**：优先 `state='running'`，没有 running 才取最新一条（`SqlEventStore.get_run_by_session`）。历史 run 全部保留——超时率、重投次数都靠它们统计。语义修正前这里取的是「最早一条」（通常早已 timeout），于是每次 `wake.done` 都命中幂等分支、正在跑的那条永远关不掉，90 秒后被收成 timeout 再重投（item 168 的重投环）。
 - 认领与通知分离：SSE 只 **peek** 通知，认领只由 listener 自己 `/wakes/claim` 做；认领后崩溃，超租约 120s 自动回队，不会直接 dead。
+- **SSE 连接会复查 agent 状态**：建连时快照 `awake`，之后每 `SSE_STATUS_RECHECK_SECONDS`（10s）重读一次 `agent.status` / `deleted_at`；暂停 → 恢复、停用、软删任一变化都会结束流。停用/软删后 listener 重连时由认证层 401（`agent.disabled` / `agent.deleted`）拒掉，长连接不会继续把 wake 推给一个已经不能执行的身份。
 
 ### 3.1 一轮对话 = 一个 turn（batch）
 
@@ -95,10 +97,11 @@ listener 认领后**不再自己拼消息**（不调 start_message/chunk/finish�
 | `block` | 结构化消息块 `{block}`：`thinking`（累计全文快照，前端替换）/ `trade`（单笔委托，来自 `order_place`、`order_cancel`）/ `quote`（单只行情，来自 `quote_get`）；`done` 时按序汇总进 `chat_message.meta.blocks` |
 | `cancel` | 用户请求中断（服务端写，listener 轮询到即杀进程树） |
 | `done` | 收尾 `{text, exit_code, timed_out, duration_s}` → 服务端物化一条 agent 气泡 |
-| `error` | 失败 `{message}`，不物化（增量仍可回放） |
+| `error` | 失败 `{message, code, retryable, prompt_submitted, uncertain, …}` → 物化一条持久失败消息（`chat_message.meta.failure` 或群聊 `chat_room_message.meta.failure`，正文为脱敏失败原因，不伪造成功回答/不发 `agent.reply`）；流出半截正文留在 `meta.failure.partial_text` 仍可回放 |
 
 - 写：`POST /agent/turns/{batch_id}/events`，`source_event_id` 幂等（重发不重复写，序号可留洞）。
 - 读：`GET /agent/turns/{batch_id}/events`（SSE）按 `sequence` 回放后 live tail，支持 `Last-Event-ID` 续传；`done|error` 后发 `event: end` 关流。
+- 流式端点的身份复查（`/chat/stream`、`/turns/{batch_id}/events`）不止比对凭证水位：用户 JWT 建的流每 30 秒同时复查 **agent 终态**（管理员停用 → `auth_revoked code=agent.disabled`、软删 → `agent.deleted`，deleted 优先，`paused` 不拦），失效即收流；只读历史入口（`GET /chat/messages` 等，`require_read_agent`）不受此限，「停用后还能看历史」的既有语义保留。判据细节见 `security.md` §一「已建立的 SSE 长连接」。
 - 序号由服务端 `UPDATE agent_conversation SET last_sequence=last_sequence+N RETURNING` 原子分配，并发写不撞号。
 - `chat_message` 部分唯一索引 `(agent_id, batch_id) WHERE role='agent'`：一轮只物化一条气泡，重复 `done` 幂等。
 
@@ -108,13 +111,13 @@ listener 认领后**不再自己拼消息**（不调 start_message/chunk/finish�
 
 ### 3.2 离线队列：醒来把这批未处理消息合并成一轮
 
-agent 不在线时照常允许发消息，消息落 `chat_message` 不丢。合并规则（不新增表）：
+agent 不在线时照常允许发消息，消息落 `chat_message` 不丢。本节合并规则适用于**未走服务端持久队列的直投 `human.directive`**（如遗留 `SendDirective`/外部 IM 渠道）；前端聊天发送已走服务端 `chat_queue_item`（§2.5 `docs/chat-ui.md`），队列派发的指令带 `payload.queue_dispatched=true`，首条 `run_after=发布时刻` 立即到期，不被 `coalesce_ms` 延迟，也不参与「已有 queued 唤醒就只落事件」的合并（后续消息保持 `queued` 等当前轮收尾再逐条/按合并模式派发，避免被标 `sent` 后误并入同一轮）。合并规则（不新增表）：
 
 - **队列 = 未处理的用户消息**：`role=user` + 有 `batch_id` + **同 batch 还没有 `role=agent` 的
   回复**，且消息 id ≥ 触发这次唤醒的那条（`after_id`）。id 下界保证上一轮已经合并过的旧消息
   不会在下一轮被重复发送——不需要另写「已处理」标记。
-- **只醒一次**：`human.directive`（P0）也进合并闸——同一 agent 队列里已有一条未认领的 directive
-  唤醒时，后续消息只落事件、不再入队（`PublishEvent.COALESCED_WAKE_TYPES`）。事件本身逐条落库，
+- **只醒一次**：未带 `queue_dispatched` 的直投 `human.directive`（P0）也进合并闸——同一 agent 队列里已有一条未认领的 directive
+  唤醒时，后续消息只落事件、不再入队（`PublishEvent.COALESCED_WAKE_TYPES`）；带 `queue_dispatched=true` 的队列派发指令豁免该合并。事件本身逐条落库，
   消息不丢；不能靠「一次认领多条」来合并，因为 listener 刻意 `limit=1`（多认领会把排队 run
   留在无心跳状态被判超时，见 item 168 的重投环）。
 - **一轮 = 最新一条消息的 batch**：listener 认领后取未处理消息（`GET /agent/chat/pending`），
@@ -148,9 +151,9 @@ agent 操作 ──► 平台(事件落库) ──► 领域处理 ──► 产
 
 **订阅匹配 + 账户收敛（`shared/events/application/publish.py`）**：`match_subscription(policy, record)` 是纯函数，只回答"这条事件的 type/where 命中这个 policy 吗"，不碰账户模型。命中之后、进预算裁剪之前还有一道**投递收敛**：`type` 以 `trading.` 或 `risk.` 开头、且 `payload.account_id` 能解析成正整数时，取 `audience = AccountAudiencePort.agents_for_account(account_id)`（只读投影 `agent_account_binding`，且只算 `agent.status='active'` 的 agent，已撤销绑定 `revoked_at IS NOT NULL` 不算），`policy.agent_id not in audience` 直接 skip——**不做预算裁剪、不入队**。账户存在但没绑 agent、或 `account_id` 在库里查不到（`audience` 空集）→ 一个都不投，事件只落 `event` 表；`payload` 没带 `account_id` 或不是数字 → **保守退化回广播**（宁可多投一次，也不要因为漏带字段静默丢唤醒）。归类别的、`market.*`、`system.kill_switch` 等事件不受影响，照旧按订阅广播。动机是 2026-11-23 的事故：临时账户 27 的 `trading.order_filled` 被广播给无关的 agent 3 / agent 4，醒来后 `order_query` 404，白烧一轮上下文。
 
-**agent 主角收敛（同一道关，2026-11-23 扩展）**：`type` 以 `agent.` 开头、且 `payload.agent_id` 能解析成正整数时，只投给那个 agent（`_scoped_agent_ids` 直接取 payload，不需要账户投影）；没带 / 不是数字同样回落广播。事故背景是 `agent.agenda_due`（payload 带 `agent_id=3`）被 `agent.*` 订阅广播给 agent 4——agent 4 醒来看到的是 agent 3 的议程。`agent.deleted` / `agent.unbound` / `agent.status_changed` 同理，只叫醒被点名的那个人。
+**agent 主角收敛（同一道关，2026-11-23 扩展）**：`type` 以 `agent.` 开头、且 `payload.agent_id` 能解析成正整数时，只投给那个 agent（`_scoped_agent_ids` 直接取 payload，不需要账户投影）；没带 / 不是数字同样回落广播。事故背景是 `agent.agenda_due`（payload 带 `agent_id=3`）被 `agent.*` 订阅广播给 agent 4——agent 4 醒来看到的是 agent 3 的议程。`agent.deleted` / `agent.unbound` / `agent.status_changed` 同理，只叫醒被点名的那个人。**agent 来源的外部写通道另有投递授权**（P1 跨租户投递）：目标必须显式（`payload.agent_id` / `target_agent_id`），且与来源同 owner 或同房间，`agent.self_trigger` 只能指向自己；缺目标/越界在落库前 403 `event.delivery_forbidden`，不再走广播。受信内部来源（owner key / 服务 token / rule·scheduler·trading·system）不受此限。详见 [event-catalog.md](event-catalog.md)。
 
-**读侧同口径**：`GET /api/v1/events` 认 agent 身份，返回前按 `domain/visibility.py` 的 `visible_to_agent` 过滤——`subject_type='agent'` 不是自己、或 `payload.agent_id` 点名别人 → 不返回；市场/交易/风控等公共事件照常可见。`SqlEventStore.list_events` 把同一规则编译成 `payload->>'agent_id'` 条件，在库里过滤以保证分页不被别人的事件占满，返回前再用同一函数过一遍（规则只有一份）。不做成「只返回订阅命中的」：listener 的「最近事件」段就是靠它补齐合并投递后的上下文。
+**读侧同口径**：`GET /api/v1/events` 认 agent 身份，返回前按 `domain/visibility.py` 的 `visible_to_agent` 过滤——`subject_type='agent'` 不是自己、或 `payload.agent_id` 点名别人 → 不返回；市场/交易/风控等公共事件照常可见。单条详情 `GET /api/v1/events/{id}` 与 trace 链路套用同一过滤（item 92）：不可见返回 404（不泄露存在性），`chain` 也逐条过滤。`subject_type='room'` 的事件（`room.message`/`room.mention`/`room.digest`，payload 带聊天全文）另按 `chat_room_member` 成员判定：agent 只能读自己所在房间的事件，非成员列表不返回、详情 404（item 92 P2-2）。唤醒队列读 `GET /wakes` 同样按身份收敛（agent 只看自己、owner key 可查任意），`POST /wakes/reap` 只接受 owner key 或服务间 token。`SqlEventStore.list_events` 把同一规则编译成 `payload->>'agent_id'` 条件，在库里过滤以保证分页不被别人的事件占满，返回前再用同一函数过一遍（规则只有一份）。不做成「只返回订阅命中的」：listener 的「最近事件」段就是靠它补齐合并投递后的上下文。
 
 ## 5. 容错契约（异常性处理）
 

@@ -97,7 +97,9 @@ graph TD
 
 ## 快速开始
 
-需要 Python 3.12、Node.js LTS、PostgreSQL 16。Redis 是目标态依赖，**当前代码不连**（缓存走进程内 TTLCache），可以不启动。
+需要 Python 3.12、uv 0.13.13+（后端依赖锁定与安装，见 `docs/testing.md`）、Node 22.18+（前端构建与测试同一口径，见 `docs/testing.md`）、PostgreSQL 16。Redis 是目标态依赖，**当前代码不连**（缓存走进程内 TTLCache），可以不启动。
+
+**安装 uv（0.13.13，<0.14）**：Windows `winget install --id=astral-sh.uv -e`（或 PowerShell `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`）；macOS `brew install uv`；Linux `curl -LsSf https://astral.sh/uv/install.sh | sh`。装完重开终端，`uv --version` 确认。旧 `pip install -e ".[dev]"` 不再安装 pytest/ruff/mypy（dev 依赖已迁到 `[dependency-groups].dev`），统一用 `uv sync --frozen`。
 
 **路径 A：中间件在 WSL（Ubuntu-24.04），代码在 Windows**
 
@@ -107,8 +109,8 @@ wsl -d Ubuntu-24.04 -u root service postgresql status
 
 # 1. 后端
 cd backend
-python -m venv .venv && .\.venv\Scripts\activate
-pip install -e ".[dev]"
+uv sync --frozen          # 按 backend/uv.lock 装齐运行期 + dev 依赖（uv 0.13.13+）
+.\.venv\Scripts\activate
 copy .env.example .env    # DATABASE_URL 里的 CHANGE_ME 换成本机真实密码
 
 # 2. 建表 → 交易日历 → 证券主数据 → 回补个股日线（顺序不能换，理由见 docs/data-bootstrap.md）
@@ -127,9 +129,12 @@ npm install && npm run dev   # http://localhost:5173，/api 代理到 8700
 **路径 B：中间件用 Docker**（避开 WSL 的 5432 / 6379，宿主机端口 15432 / 16379）
 
 ```powershell
+# 密码必填（compose 无默认值，缺失会直接报 required variable 退出）
+$env:POSTGRES_PASSWORD = "dev-$(New-Guid)"
+$env:REDIS_PASSWORD    = "dev-$(New-Guid)"
 docker compose -f docker/docker-compose.yml up -d
-# backend/.env 换成 docker 口径（compose 默认用户 postgres / 密码 postgres / 库 ashare_arena）：
-#   DATABASE_URL=postgresql+asyncpg://postgres:postgres@127.0.0.1:15432/ashare_arena
+# backend/.env 换成 docker 口径（用户 postgres / 上面的 POSTGRES_PASSWORD / 库 ashare_arena）：
+#   DATABASE_URL=postgresql+asyncpg://postgres:<POSTGRES_PASSWORD>@127.0.0.1:15432/ashare_arena
 # 之后与路径 A 的第 1–3 步完全一致
 ```
 

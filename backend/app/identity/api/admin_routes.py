@@ -7,6 +7,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, Field
 
+from app.core.auth_config import admin_cookie_secure_effective
 from app.core.config import settings
 from app.identity.api.admin_deps import AdminDep, admin_auth_policy, require_csrf
 from app.identity.application.admin_auth import (
@@ -20,11 +21,19 @@ from app.identity.application.admin_auth import (
 )
 from app.identity.domain.admin import AdminPrincipal, AdminSession, AdminUser
 from app.identity.infrastructure.admin_repository import SqlAdminRepository
+from app.identity.infrastructure.throttle import SqlAuthThrottle
+from app.shared.audit.context import (
+    client_ip as audit_client_ip,
+)
+from app.shared.audit.context import (
+    rate_limit_client_ip,
+)
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.errors import DomainError
+from app.shared.kernel.proxy_trust import trusts_forwarded_headers
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.time import now_utc, to_beijing_iso
 
@@ -34,7 +43,13 @@ router = APIRouter(
     dependencies=[Depends(reject_unknown_query_params)],
 )
 
-COOKIE_PATH = "/api/v1/admin"
+#: 后台会话 Cookie 的 Path 必须同时覆盖 `/api/v1/admin/*` 与管理后台要调的策略接口
+#: `/api/v1/strategy/*`（item 618：旧值 `/api/v1/admin` 导致浏览器不带 Cookie）。
+#: 其他业务接口不使用 admin 会话；`/api/v1` 是所有后台需要携带 Cookie 的接口的最小公共前缀。
+COOKIE_PATH = "/api/v1"
+#: 旧版 Cookie 路径（item 618 之前签发）。过渡期登录/登出/改密顺手删掉，避免同名
+#: Cookie 在两个 Path 下并存。
+LEGACY_COOKIE_PATHS = ("/api/v1/admin",)
 
 
 class LoginBody(BaseModel):
@@ -48,7 +63,25 @@ class ChangePasswordBody(BaseModel):
 
 
 def _client_ip(request: Request) -> str | None:
-    return request.client.host if request.client else None
+    """审计/会话用客户端 IP：与 `shared.audit.context.client_ip` 同一口径。
+
+    只在请求来自 `TRUSTED_PROXY_CIDRS` 内的代理时看 `X-Forwarded-For`，且从右往左
+    跳过可信代理地址，取第一个非可信地址（不是最左，最左可被客户端自带伪造）。
+    """
+    return audit_client_ip(
+        request, trust_proxy_headers=trusts_forwarded_headers(request)
+    )
+
+
+def _throttle_ip(request: Request) -> str | None:
+    """认证限流用客户端 IP：与审计共用同一函数（右→左跳过可信代理）。
+
+    与审计不再分「最左/最右」两套口径：最左可被客户端伪造，最右在前层代理追加时
+    是所有用户共用的代理地址（限流桶塌缩）。
+    """
+    return rate_limit_client_ip(
+        request, trust_proxy_headers=trusts_forwarded_headers(request)
+    )
 
 
 def _user_payload(user: AdminUser) -> dict:
@@ -83,14 +116,19 @@ def _set_session_cookie(response: Response, token: str) -> None:
         value=token,
         max_age=int(settings.admin_session_hours * 3600),
         httponly=True,
-        secure=settings.admin_cookie_secure,
+        # 非 dev 留空时由 PUBLIC_BASE_URL=https:// 推导；显式 false 非 dev 启动期已拒绝
+        secure=admin_cookie_secure_effective(settings),
         samesite="strict",
         path=COOKIE_PATH,
     )
+    for legacy_path in LEGACY_COOKIE_PATHS:
+        response.delete_cookie(key=settings.admin_cookie_name, path=legacy_path)
 
 
 def _clear_session_cookie(response: Response) -> None:
     response.delete_cookie(key=settings.admin_cookie_name, path=COOKIE_PATH)
+    for legacy_path in LEGACY_COOKIE_PATHS:
+        response.delete_cookie(key=settings.admin_cookie_name, path=legacy_path)
 
 
 def _principal_payload(principal: AdminPrincipal) -> dict:
@@ -105,31 +143,51 @@ def _principal_payload(principal: AdminPrincipal) -> dict:
     }
 
 
-@router.post("/auth/login")
+@router.post("/auth/login", dependencies=[Depends(require_csrf)])
 async def login(body: LoginBody, request: Request, response: Response):
     """账号密码登录：签发 httpOnly Cookie，明文 token 只在响应头里出现。"""
-    require_csrf(request)
     policy = admin_auth_policy()
     result: LoginResult
     async with session_scope() as session:
         repo = SqlAdminRepository(session)
         try:
-            result = await LoginAdmin(repo).execute(
+            result = await LoginAdmin(
+                repo,
+                SqlAuthThrottle(
+                    session,
+                    retention_hours=settings.auth_throttle_retention_hours,
+                    cleanup_interval_seconds=(
+                        settings.auth_throttle_cleanup_interval_seconds
+                    ),
+                    cleanup_batch_size=settings.auth_throttle_cleanup_batch_size,
+                    cleanup_max_batches=settings.auth_throttle_cleanup_max_batches,
+                ),
+            ).execute(
                 username=body.username,
                 password=body.password,
                 ip=_client_ip(request),
                 user_agent=request.headers.get("user-agent"),
                 policy=policy,
+                throttle_ip=_throttle_ip(request),
             )
         except DomainError as exc:
             await audit_record(
                 session,
                 AuditRecord(
                     actor_type="admin",
-                    actor_id=str(exc.detail.get("admin_user_id") or body.username.strip().lower()),
+                    actor_id=str(
+                        getattr(exc, "audit_actor_id", None)
+                        or body.username.strip().lower()
+                    ),
                     action="admin.login.failed",
                     result="rejected",
-                    detail={"username": body.username, "reason": exc.code, **exc.detail},
+                    detail={
+                        "username": body.username,
+                        # `audit_reason` 是用例内部属性（如停用账号的 "disabled"），
+                        # 只进审计；HTTP 响应用户看不到（对外统一 401 文案，BF2）。
+                        "reason": getattr(exc, "audit_reason", None) or exc.code,
+                        **exc.detail,
+                    },
                 ),
             )
             await session.commit()
@@ -165,10 +223,9 @@ async def login(body: LoginBody, request: Request, response: Response):
     )
 
 
-@router.post("/auth/logout")
+@router.post("/auth/logout", dependencies=[Depends(require_csrf)])
 async def logout(request: Request, response: Response):
     """登出：撤销当前会话并清 Cookie；会话已失效也返回成功（幂等）。"""
-    require_csrf(request)
     token = request.cookies.get(settings.admin_cookie_name)
     if token:
         async with session_scope() as session:

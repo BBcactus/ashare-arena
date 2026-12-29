@@ -8,7 +8,7 @@
    方法体里的 docstring 写明了返回值、单位和口径；照着东财/腾讯适配器对照实现。
 3. **声明请求头**（可选）：如果接口需要特定 UA/Referer，在类上写
    `DEFAULT_HEADERS = {...}`，容器建 httpx client 时会用它。
-4. **注册**：内置源写进 `registry.py` 的 `SOURCE_FACTORIES`；第三方源不用改代码，
+4. **注册**：内置源写进 `app/marketdata/domain/source_catalog.py` 的 `BUILTIN_SOURCES`；第三方源不用改代码，
    在 `.env` 里配
    `MARKETDATA_SOURCE_PLUGINS="my_source=my_pkg.my_source:MySourceAdapter"`，
    再把 `MARKETDATA_SOURCE=my_source`。
@@ -51,9 +51,13 @@ from app.marketdata.domain.models import (
     SectorFlowPoint,
     SectorMember,
     SecurityMaster,
+    SecurityStatusSnapshot,
+    SecurityStatusSyncResult,
     SecuritySyncResult,
     SprintStock,
     StockExtras,
+    StockStatusHistoryResult,
+    StockStatusObservation,
     ZbStock,
     ZtReason,
     ZtStock,
@@ -71,11 +75,13 @@ from app.marketdata.domain.ports import (
     QuotePort,
     RankingPort,
     SecurityMasterPort,
+    SecurityStatusPort,
     StockProfilePort,
     SyncRepository,
     TradingCalendarPort,
     ZtReasonPort,
 )
+from app.marketdata.domain.quote_partitions import QuotePartition
 from app.shared.infra.calendar import TradingCalendar
 
 #: 全部 Port，conformance 测试按这张表逐个核对方法是否实现。
@@ -85,6 +91,7 @@ PROTOCOLS = (
     StockProfilePort,
     RankingPort,
     SecurityMasterPort,
+    SecurityStatusPort,
     DepthPort,
     DepthBatchPort,
     KlinePort,
@@ -197,6 +204,17 @@ class TemplateAdapter:
         不实现：`securities` 无写入源 → 换手率分母与新股上市日都拿不到。
         """
         raise _todo("get_security_master")
+
+    # ---- SecurityStatusPort：盘前 ST 快照 ------------------------------------
+
+    async def get_security_status(self) -> SecurityStatusSnapshot:
+        """风险警示板 ST 快照（`fs=m:0+f:4,m:1+f:4`，~100–200 只）。
+
+        返回：`rows` 是命中票；`complete` 只在 `tc` 与返回条数一致时为 True。
+        口径：ST 判断看名称含 ST/*ST，不看板块；`complete=False` 时上层只置 true、不清 false。
+        不实现：盘前 ST 变更只能在 15:06 全量 refresh 时生效。
+        """
+        raise _todo("get_security_status")
 
     # ---- DepthPort / DepthBatchPort：五档盘口 --------------------------------
 
@@ -376,6 +394,15 @@ class TemplateAdapter:
         """写板块日快照。返回写入行数；口径同 `upsert_pools`。"""
         raise _todo("upsert_sector_daily")
 
+    async def refresh_sector_daily_metrics(
+        self, trade_date: date, *, kinds: Sequence[str] | None = None
+    ) -> dict[str, int]:
+        """回填板块日派生列（rank_pct/crowd/share_delta/main_net/zt_count）。
+
+        返回 `{kind: 更新行数}`；幂等。只读源适配器不落库，采集任务会改用配置的库源。
+        """
+        raise _todo("refresh_sector_daily_metrics")
+
     async def upsert_index_kline(
         self, index: str, bars: Sequence, *, ingested_at: datetime
     ) -> int:
@@ -412,6 +439,24 @@ class TemplateAdapter:
     async def delete_sector_flow_ticks_before(self, cutoff: date) -> int:
         """删除 trade_date < cutoff 的盘中逐只快照。返回删除行数；重跑幂等（删 0 行）。"""
         raise _todo("delete_sector_flow_ticks_before")
+
+    async def delete_auction_frames_before(self, cutoff: date) -> int:
+        """删除 trade_date < cutoff 的竞价过程帧。返回删除行数；重跑幂等（删 0 行）。"""
+        raise _todo("delete_auction_frames_before")
+
+    async def list_quote_partitions(self) -> list[QuotePartition]:
+        """当前 schema 下 `quote_tick` / `quote_book` 的全部分区子表。"""
+        raise _todo("list_quote_partitions")
+
+    async def drop_quote_partition(self, table: str, name: str) -> None:
+        """`DROP TABLE` 一个已校验的日分区（调用方负责保留期/交易日判断）。"""
+        raise _todo("drop_quote_partition")
+
+    async def delete_sector_member_snapshots_before(
+        self, cutoff: date, *, batch_dates: int = 1
+    ) -> tuple[int, int]:
+        """整日删除 ≤ batch_dates 个 snapshot_date < cutoff 的快照批次；返回 (明细行数, 批次行数)。"""
+        raise _todo("delete_sector_member_snapshots_before")
 
     async def sector_daily_latest(self, *, kind: str) -> date | None:
         """该 kind 已收盘定格的最近交易日（`sector_daily` 有数据的最新 `trade_date`）。
@@ -453,6 +498,10 @@ class TemplateAdapter:
         """整体替换板块成分。返回写入行数；先删后插，保留最新成分。"""
         raise _todo("replace_sector_members")
 
+    async def rebuild_sector_daily_local(self, start: date, end: date, *, ingested_at: datetime, apply: bool = True) -> dict:
+        """用同日成分快照补算独立水位；不覆盖官方 sector_daily。"""
+        raise _todo("rebuild_sector_daily_local")
+
     async def list_sector_codes(self, kind: str | None = None) -> list[str]:
         """列出已入库的板块代码；`kind` 为空表示全部。无数据返回 `[]`。"""
         raise _todo("list_sector_codes")
@@ -465,11 +514,38 @@ class TemplateAdapter:
         """该交易日是否已有龙虎榜（采集窗口 17:00–20:00 轮询据此停手）。"""
         raise _todo("lhb_landed")
 
+    async def has_trade_data(self, data_point: str, trade_date: date) -> bool:
+        """该数据点在 `trade_date` 是否已有有效落库行（缺口收口用）。"""
+        raise _todo("has_trade_data")
+
     async def replace_lhb(
         self, trade_date: date, details: Sequence, *, ingested_at: datetime
     ) -> tuple[int, int]:
-        """整体替换某日龙虎榜。返回 (明细数, 席位数)。"""
+        """整体替换 `trade_date` 当天的龙虎榜，返回 (明细数, 席位数)。
+
+        只有 `trade_date` 是本批完整覆盖的交易日，才整日先删后插；明细里混进来的其它
+        交易日只按 `(trade_date, trade_id)` 精确替换，不整日删（口径同 `replace_lhb_derived`）。
+        本批没有目标日明细时跳过整日删并记 `no_target_rows` warning；`SyncLhb` 对派生层
+        `replace_lhb_derived` 用同一守卫（跳过重写、保留既有派生行）。
+        """
         raise _todo("replace_lhb")
+
+    async def replace_lhb_derived(
+        self,
+        trade_date: date,
+        *,
+        stock_stats: Sequence,
+        market_stat: Any,
+        orgs: Sequence,
+        ingested_at: datetime,
+    ) -> tuple[int, int]:
+        """只重写 `trade_date` 的派生统计（个股 / 市场 / 营业部），返回 (个股统计行数, 营业部行数)。
+
+        与 `replace_lhb` 同一目标日口径：调用方（`SyncLhb`）只对本批完整覆盖的目标日
+        调用，顺带日不写不删。`stock_stats` 按归一 code、`orgs` 按归一 `(code, 席位名)`
+        去重后分块写；`market_stat` 为 None 时不写市场行。
+        """
+        raise _todo("replace_lhb_derived")
 
     async def latest_lhb_trade_date(self) -> date | None:
         """最近一个有龙虎榜的交易日；没有数据返回 None。"""
@@ -513,6 +589,12 @@ class TemplateAdapter:
         """写涨停原因。返回写入行数；按 (trade_date, code) 幂等。"""
         raise _todo("upsert_zt_reasons")
 
+    async def rebuild_stock_themes_from_reasons(
+        self, trade_date: date, *, ingested_at: datetime
+    ) -> int:
+        """用当日涨停原因（`zt_reason.tags`）重建个股题材标签。返回写入行数。"""
+        raise _todo("rebuild_stock_themes_from_reasons")
+
     async def rebuild_theme_daily(
         self, trade_date: date, *, ingested_at: datetime
     ) -> int:
@@ -534,6 +616,38 @@ class TemplateAdapter:
         """
         raise _todo("sync_security_master")
 
+    async def sync_security_status(
+        self,
+        rows: Sequence[SecurityMaster],
+        *,
+        complete: bool,
+        as_of_date: date,
+        ingested_at: datetime,
+    ) -> SecurityStatusSyncResult:
+        """盘前 ST 快照：命中置 true；**仅完整列表**才把未出现的 ST 票置 false。
+
+        口径：只动 `name / is_st`，`market/board/status` 留给 15:06 全量。
+        不实现：盘前 ST 变更不生效，选股可能把当天戴帽票当非 ST。
+        """
+        raise _todo("sync_security_status")
+
+    async def apply_stock_status_history(
+        self,
+        observations: Sequence[StockStatusObservation],
+        *,
+        trade_date: date,
+        previous_trade_date: date,
+        source: str,
+        observed_at: datetime,
+        ingested_at: datetime,
+    ) -> StockStatusHistoryResult:
+        """合并 ST 历史区间：变化先关旧开放区间（end=上一交易日）再开新区间。
+
+        口径：同一观测日重复观测原地纠正；状态/名称不变只刷新观测时刻、不新增行。
+        不实现：历史 ST 区间永远只有当前状态，按日期点查会回落当前值并标 gap。
+        """
+        raise _todo("apply_stock_status_history")
+
     async def upsert_market_intraday(self, row, *, ingested_at: datetime) -> int:
         """写一行盘中情绪快照。返回写入行数；按 (trade_date, captured_at) 幂等。"""
         raise _todo("upsert_market_intraday")
@@ -551,6 +665,24 @@ class TemplateAdapter:
     ) -> int:
         """整体替换某日池内资金流。返回写入行数；先删后插，同日重跑不留残行。"""
         raise _todo("replace_pool_flow")
+
+    async def upsert_valuations(
+        self, trade_date: date, rows: Sequence, *, ingested_at: datetime
+    ) -> int:
+        """写某日估值/量比/市值。返回写入行数；按 (code, trade_date) 幂等、只补 NULL。"""
+        raise _todo("upsert_valuations")
+
+    async def kline_codes_on(self, trade_date: date) -> list[str]:
+        """某交易日有日线的全部代码（估值 universe 的默认口径）。"""
+        raise _todo("kline_codes_on")
+
+    async def active_security_codes(self) -> list[str]:
+        """全部在市 A 股代码（日线缺失时的 universe 兜底）。"""
+        raise _todo("active_security_codes")
+
+    async def overseas_ingested_at(self) -> dict[str, datetime]:
+        """每个外盘标的最近一次入库时刻。"""
+        raise _todo("overseas_ingested_at")
 
     async def upsert_overseas_kline(
         self, secid: str, bars: Sequence, *, ingested_at: datetime
@@ -609,6 +741,10 @@ class TemplateAdapter:
     ) -> int:
         """写竞价逐笔。返回写入行数；`captured_at` 是抓取时刻。"""
         raise _todo("upsert_auction")
+
+    async def has_auction(self, *, trade_date: date) -> bool:
+        """当天是否已有竞价数据（窗口关后区分「已经采过」与「真缺一天」）。"""
+        raise _todo("has_auction")
 
     # ---- 交易日历 ------------------------------------------------------------
 

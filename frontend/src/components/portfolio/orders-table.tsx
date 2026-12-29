@@ -1,3 +1,4 @@
+import { StockLink } from "@/components/market/stock-link";
 import { EmptyState } from "@/components/market/data-state";
 import { useState } from "react";
 
@@ -11,11 +12,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import {
-  formatPrice,
-  formatTime,
-  sideClass,
-} from "@/lib/format";
+import { formatPrice, formatTradeTime, sideClass } from "@/lib/format";
 import { useCancelOrder } from "@/lib/trading-queries";
 import type { TradeScope } from "@/lib/account-scope";
 import type { OrderItem, OrderStatus } from "@/lib/types";
@@ -51,15 +48,13 @@ export function OrdersTable({
   const [cancellingId, setCancellingId] = useState<number | null>(null);
 
   if (orders.length === 0) {
-    return (
-      <EmptyState message="暂无委托" />
-    );
+    return <EmptyState message="暂无委托" />;
   }
 
   return (
     <div className="space-y-2">
       {cancel.isError ? (
-        <p className="text-sm text-destructive">
+        <p role="alert" className="text-sm text-destructive">
           撤单失败：{(cancel.error as Error).message}
         </p>
       ) : null}
@@ -85,9 +80,11 @@ export function OrdersTable({
             return (
               <TableRow key={order.id}>
                 <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
-                  {formatTime(order.submitted_at)}
+                  {formatTradeTime(order.submitted_at)}
                 </TableCell>
-                <TableCell className="font-medium">{order.code}</TableCell>
+                <TableCell className="font-medium">
+                  <StockLink code={order.code} name={order.name} />
+                </TableCell>
                 <TableCell>
                   <span className={sideClass(order.side)}>
                     {order.side === "buy" ? "买入" : "卖出"}
@@ -109,9 +106,19 @@ export function OrdersTable({
                   ) : null}
                 </TableCell>
                 <TableCell>
-                  <Badge variant={STATUS_VARIANT[order.status]}>
-                    {STATUS_LABEL[order.status]}
-                  </Badge>
+                  <div className="flex flex-wrap items-center gap-1">
+                    <Badge variant={STATUS_VARIANT[order.status]}>
+                      {STATUS_LABEL[order.status]}
+                    </Badge>
+                    {open && order.auction_pending ? (
+                      <Badge
+                        variant="outline"
+                        title="竞价窗口（09:15–09:30）的委托先进竞价池：09:25 按开盘价一次性撮合；09:25–09:30 暂存，09:30 起参与连续竞价"
+                      >
+                        竞价暂存
+                      </Badge>
+                    ) : null}
+                  </div>
                 </TableCell>
                 <TableCell className="text-right tabular-nums">
                   {open ? (

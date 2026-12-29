@@ -13,10 +13,14 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from uuid import UUID
 
-from app.agent.application.attachments import AttachmentStore, chat_scope, validate_uploads
+from app.agent.application.attachments import (
+    AttachmentStore,
+    chat_scope,
+    lock_upload_keys,
+    validate_uploads,
+)
 from app.agent.application.content_guard import ensure_plain_text
 from app.agent.domain.models import (
-    MAX_CHAT_CHARS,
     RECALL_WINDOW_SECONDS,
     ChatMessage,
     ChatRole,
@@ -41,6 +45,21 @@ class ChatRecallExpired(DomainError):
 def batch_id_for(client_message_id: str) -> str:
     """一条用户消息对应一个 turn：客户端 id 决定 batch，重试落在同一 batch。"""
     return f"turn-{client_message_id}"
+
+
+def checked_origin(origin: str) -> str:
+    """规整事件 origin：去空白、非空、不含空白或控制字符。
+
+    origin 直接决定 `access_for_origin` 的权限档（FULL / HELD），所以不允许夹带
+    任意文本；具体**构造哪个前缀**由 api 层负责（`feishu:` 的唯一构造点是
+    `notification/application/feishu_inbound.py`），这里只做通用格式兜底。
+    """
+    value = (origin or "").strip()
+    if not value:
+        raise InvalidArgument("origin 不能为空")
+    if any(character.isspace() or ord(character) < 0x20 for character in value):
+        raise InvalidArgument("origin 不能包含空白或控制字符")
+    return value
 
 
 def _message(message: ChatMessage) -> dict:
@@ -189,12 +208,17 @@ class SendDirective:
         trace_id: str | None = None,
         client_message_id: str | None = None,
         attachments: list[dict] | None = None,
+        origin: str | None = None,
+        event_meta: dict | None = None,
     ) -> dict:
         text = (content or "").strip()
         if not text and not attachments:
             raise InvalidArgument("指令不能为空")
         if client_message_id is not None and not client_message_id.strip():
             raise InvalidArgument("client_message_id 不能为空字符串")
+        # 外部通道（飞书入站）由调用方显式给 origin；不传就是控制台的 `human:{agent_id}`
+        message_origin = checked_origin(origin or f"human:{agent_id}")
+        extra = dict(event_meta or {})
         # 斜杠指令由 `/chat/commands` 解析成会话操作，绝不透传给 CLI：claude 与 codex
         # 的斜杠命令集不同，透传会让同一个入口在两个执行端行为不一致。
         if text.startswith("/"):
@@ -205,14 +229,14 @@ class SendDirective:
         # 正文先过不可见字符检查再落附件：校验失败不留半条消息，也不留孤儿文件
         if text:
             ensure_plain_text(text, field="指令")
+        # 先锁附件 key 再校验存在性：与孤儿清理互斥，直到调用方 commit（见 lock_upload_keys）
+        await lock_upload_keys(self.repo, attachments)
         # 先校验附件再落消息：校验失败不留半条消息
         files = validate_uploads(
             scope=chat_scope(agent_id), uploads=list(attachments or []), store=self.store
         )
         if not text:
             text = ATTACHMENT_PLACEHOLDER
-        if len(text) > MAX_CHAT_CHARS:
-            raise InvalidArgument(f"指令超过 {MAX_CHAT_CHARS} 字")
 
         batch_id = batch_id_for(client_message_id) if client_message_id else None
         message, created = await self.repo.ensure_chat_message(
@@ -222,7 +246,7 @@ class SendDirective:
             trace_id=trace_id,
             batch_id=batch_id,
             client_message_id=client_message_id,
-            meta={"origin": f"human:{agent_id}"},
+            meta={"origin": message_origin, **extra},
         )
         if not created:
             # 同一 client_message_id 重发：不重复投事件、不重复唤醒（附件跟着已有消息走）
@@ -249,9 +273,10 @@ class SendDirective:
                     "batch_id": batch_id,
                     "client_message_id": client_message_id,
                     "attachments": _attachment_brief(message.attachments),
+                    **extra,
                 },
                 dedupe_key=f"directive:{message.id}",
-                origin=f"human:{agent_id}",
+                origin=message_origin,
                 trace_id=trace_id,
             )
         )
@@ -309,8 +334,6 @@ class AppendAgentReply:
         if not text:
             raise InvalidArgument("消息内容不能为空")
         ensure_plain_text(text)
-        if len(text) > MAX_CHAT_CHARS:
-            raise InvalidArgument(f"消息超过 {MAX_CHAT_CHARS} 字")
         message = await self.repo.create_chat_message(
             agent_id=agent_id, role=role, content=text, trace_id=trace_id, meta=meta
         )
@@ -389,12 +412,16 @@ class RecallDirectMessage:
     """撤回单聊消息（`docs/chat-ui.md` §4.4）：自己发的 / 自己名下 agent 发的，2 分钟内可撤。
 
     - 正文**保留**做审计，只打 `recalled_at / recalled_by / recalled_reason`，读侧渲染占位；
+    - 同一事务里先取消未派发的 chat_queue 项（软取消），再标记消息撤回；加了锁的顺序
+      与 EditChatQueueItem.execute() 一致，避免并发编辑撞死锁；
     - 已撤回的重复调用**幂等**（返回首次的 `recalled_at`，不覆盖首个操作者）；
     - 窗口固定 2 分钟（`RECALL_WINDOW_SECONDS`），超窗口 400 `chat.recall_expired`。
     """
 
-    def __init__(self, repo: AgentRepositoryPort) -> None:
+    def __init__(self, repo: AgentRepositoryPort, digests=None) -> None:
         self.repo = repo
+        # 可选：摘要仓储。撤回后要重写已生成的摘要，不能只在生成时过滤。
+        self.digests = digests
 
     async def execute(
         self,
@@ -408,16 +435,39 @@ class RecallDirectMessage:
         if message is None or not direct_message_recallable(message, actor):
             raise NotFound("消息不存在", code="chat.message_not_found")
         if message.recalled_at is not None:
+            # 幂等重撤：仍尝试取消新出现的未派发队列项（例如重试/重投后又排了一次）。
+            cancelled = await self.repo.cancel_undispatched_chat_queue_items(
+                message_id=message_id, at=now or datetime.now(UTC)
+            )
             return {
                 "message_id": message_id,
                 "recalled_at": to_beijing_iso(message.recalled_at),
+                "cancelled_queue_item_ids": cancelled,
             }
         moment = now or datetime.now(UTC)
         if message.created_at is not None:
             age = (moment - message.created_at).total_seconds()
             if age > RECALL_WINDOW_SECONDS:
                 raise ChatRecallExpired(f"超过 {RECALL_WINDOW_SECONDS} 秒的消息不能撤回")
+        # 行锁写入顺序必须是「队列行 → 源消息行」：EditChatQueueItem.execute() 在
+        # agent 咨询锁之后也是先写队列项、再写源消息，这一相对顺序保持一致。
+        # 反过来（先写消息、后取消队列项）会与编辑路径在队列项/源消息两行上
+        # 锁序相反，并发撤回+编辑撞 PG 死锁中止。
+        # 注意：撤回路径不拿 agent 咨询锁，只约束这两类行的行锁顺序。
+        cancelled = await self.repo.cancel_undispatched_chat_queue_items(
+            message_id=message_id, at=moment
+        )
         await self.repo.recall_chat_message(
             message_id=message_id, at=moment, recalled_by=actor.audit_label
         )
-        return {"message_id": message_id, "recalled_at": to_beijing_iso(moment)}
+        # 撤回是纠错：还没派发的队列项一并软取消，别让 agent 之后仍收到这条。
+        # 已 claimed/sent 的项不动（撤回不能假装打断正在派发的一轮）。
+        if self.digests is not None:
+            await self.digests.redact_private_message(
+                agent_id=message.agent_id, seq=message_id, now=moment
+            )
+        return {
+            "message_id": message_id,
+            "recalled_at": to_beijing_iso(moment),
+            "cancelled_queue_item_ids": cancelled,
+        }

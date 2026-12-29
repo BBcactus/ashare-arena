@@ -219,3 +219,31 @@ async def test_indexes_and_snapshot_share_same_open():
         # 且落在当日高低区间内
         assert index_item["low"] <= index_item["open"] <= index_item["high"]
         assert snap_item["low"] <= snap_item["open"] <= snap_item["high"]
+
+
+async def test_snapshot_missing_live_open_uses_only_same_day_bar():
+    today = MONDAY_OPEN.date()
+    friday = _cn_bar("sh", FRIDAY, "3606.49", "3482.38", "3610.72", "3467.41")
+    current = _cn_bar("sh", today, "3650", "3600.54", "3671.34", "3592.51")
+    quote = IndexQuote(secid="1.000001", code="000001", name="上证指数", price=Decimal("3663.24"),
+        prev_close=Decimal("3606.49"), change_pct=None, high=None, low=None, open=None,
+        amount=None, as_of=MONDAY_OPEN, ingested_at=MONDAY_OPEN)
+    for rows, expected in (([friday, current], 3600.54), ([friday], None)):
+        result = await GetIndexSnapshot(_scope(_Repo(cn={"sh": rows})), live=_Live([quote])).execute(now=MONDAY_OPEN)
+        item = next(row for row in result.fact["indexes"] if row["key"] == "sh")
+        assert item["open"] == expected
+        assert item["source"] == "live"
+        # 替换同日行而非追加，涨跌额仍以昨天收盘为基准。
+        assert item["change"] == 56.75
+
+
+async def test_snapshot_does_not_overlay_yesterday_grace_quote():
+    friday = _cn_bar("sh", FRIDAY, "3606.49", "3482.38", "3610.72", "3467.41")
+    old = datetime(2026, 11, 27, 15, 0, tzinfo=CN_TZ)
+    quote = IndexQuote(secid="1.000001", code="000001", name="上证指数", price=Decimal("3606.49"),
+        prev_close=None, change_pct=None, high=None, low=None, amount=None,
+        as_of=old, ingested_at=old, open=None)
+    result = await GetIndexSnapshot(_scope(_Repo(cn={"sh": [friday]})), live=_Live([quote])).execute(now=MONDAY_OPEN)
+    item = next(row for row in result.fact["indexes"] if row["key"] == "sh")
+    assert item["source"] == "db" and item["stale"]
+    assert item["as_of"] == "2026-11-27"

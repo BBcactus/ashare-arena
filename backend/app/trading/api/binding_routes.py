@@ -25,9 +25,10 @@ from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.errors import InvalidArgument, NotFound
+from app.shared.kernel.errors import Conflict, InvalidArgument, NotFound
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.time import now_cn, trade_date_of
+from app.trading.application import breaker as breaker_uc
 from app.trading.application.binding import (
     ArchivePersonalAccount,
     BindAccount,
@@ -90,6 +91,14 @@ class MyAccountRulesBody(BaseModel):
     allowed_playbooks: list[str] | None = None
 
 
+class MyBreakerClearBody(BaseModel):
+    """用户自助解除日亏损熔断。`note` 写进审计与熔断备注（可空）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    note: str = Field("", max_length=200, description="解除原因，留空也行")
+
+
 class BindBody(BaseModel):
     account_id: UUID = Field(...)
     is_default: bool = False
@@ -99,31 +108,62 @@ def _container(request: Request):
     return request.app.state.trading
 
 
-async def _own_agents(session, user) -> list[Agent]:
-    return await ListMyAgents(SqlIdentityRepository(session)).execute(user.user.id)
+async def _own_agents(session, user, *, include_deleted: bool = False) -> list[Agent]:
+    return await ListMyAgents(SqlIdentityRepository(session)).execute(
+        user.user.id, include_deleted=include_deleted
+    )
 
 
-async def _my_principals(session, user) -> set[UUID]:
-    """「我的账户」覆盖的 principal：用户本人 + 名下每个 agent 各自的 principal。"""
+async def _my_principals(session, user, *, include_deleted: bool = True) -> set[UUID]:
+    """「我的账户」覆盖的 principal：用户本人 + 名下每个 agent 各自的 principal。
+
+    账户归属跟着 principal 走，不跟着 agent 的生命周期走：删除 agent 只停它的交易
+    能力，现金账户（含比赛奖金账户）仍在用户名下。所以这里默认把软删 agent 的
+    principal 也算进来——`/my/accounts` 与详情必须仍能看到、能操作这笔钱。
+    需要「当前可操作 agent」的调用方（account 绑定写入口）单独传 `False`。
+    """
     principals = {user.principal_id}
-    for agent in await _own_agents(session, user):
+    for agent in await _own_agents(session, user, include_deleted=include_deleted):
         principals.add(agent.principal_id)
     return principals
 
 
-async def _owned_agent(session, user, agent_id: UUID) -> Agent:
-    for agent in await _own_agents(session, user):
+async def _owned_agent(
+    session, user, agent_id: UUID, *, include_deleted: bool = True
+) -> Agent:
+    for agent in await _own_agents(session, user, include_deleted=include_deleted):
         if agent.id == agent_id:
             return agent
     raise NotFound("agent 不存在", code="agent.not_owned")
 
 
 async def _owned_account(repo, session, user, account_id: UUID, *, for_update: bool = False):
-    account = await repo.get_account(account_id, for_update=for_update)
+    # `for_update` 的调用方都是「先读后改」的写路径（规则更新）：必须锁内列读。
+    # `get_account(for_update=True)` 只加锁不刷新，命中身份映射时仍是旧快照
+    # （roadmap #20③），随后 `save_account` 会把并发入金/结算写回旧值。
+    if for_update:
+        account = await repo.get_account_for_update(account_id)
+    else:
+        account = await repo.get_account(account_id)
     if account is None or account.principal_id not in await _my_principals(session, user):
         # 与「不存在」同码：不暴露别人账户是否存在
         raise NotFound("账户不存在", code="account.not_found")
     return account
+
+
+async def _active_daily_loss_breaker(repo, account) -> dict[str, object] | None:
+    """该账户当日生效中的日亏损熔断（账户级，跨日/已解除返回 None）。
+
+    `get_breaker` 只按 kind 取当天那行；`is_active` 再挡掉已解除的。归档账户也照常
+    返回——owner 需要在归档账户里看见并解除误触发的熔断。
+    """
+    if account.id is None:
+        return None
+    today = trade_date_of(now_cn())
+    breaker = await repo.get_breaker(account.id, today)
+    if breaker is None or not breaker.is_active(today):
+        return None
+    return breaker.to_payload()
 
 
 def _account_payload(
@@ -132,6 +172,7 @@ def _account_payload(
     bound_agent_ids: list[UUID] | None = None,
     market_value: Decimal | None = None,
     contest_lock: dict[str, object] | None = None,
+    breaker: dict[str, object] | None = None,
 ) -> dict[str, object]:
     payload: dict[str, object] = {
         "account_id": account.id,
@@ -147,6 +188,9 @@ def _account_payload(
         "available_cash": float(account.available_cash),
         "archived_at": account.archived_at,
         "archived": account.archived,
+        # item 385：熔断按账户展示（null = 当日无生效熔断），前端横幅直接用这个字段，
+        # 不要再去 `/risk/breakers` 全量列表里按 agent 猜。
+        "breaker": breaker,
         # 账户主打法 id（NULL = 跟随 agent 主打法）；生效 key/来源由
         # `effective_playbook_fields` 统一解析（/my/accounts、account_query、绑定入口共用）
         "playbook_id": account.playbook_id,
@@ -162,6 +206,10 @@ def _account_payload(
         payload["market_value"] = float(market_value)
         payload["equity"] = float(equity)
         payload["total_pnl"] = float((equity - account.initial_capital).quantize(_CENT))
+        payload["today_pnl"] = (
+            float((equity - account.day_start_equity).quantize(_CENT))
+            if account.day_start_equity is not None else None
+        )
     return payload
 
 
@@ -190,7 +238,9 @@ async def my_overview(user: UserDep, request: Request):
     container = _container(request)
     async with container.repo_scope() as repo:
         agents = await _own_agents(repo.session, user)
-        principals = {user.principal_id} | {a.principal_id for a in agents}
+        # 账户聚合要带上软删 agent 的 principal（钱不会随 agent 删除消失）；
+        # agent 计数仍只算活 agent，避免「已删除」出现在汇总里。
+        principals = await _my_principals(repo.session, user)
 
         accounts = []
         for principal_id in sorted(principals):
@@ -281,6 +331,7 @@ async def my_accounts(
     async with container.repo_scope() as repo:
         principals = await _my_principals(repo.session, user)
         items = []
+        valuations = []
         for principal_id in sorted(principals):
             for account in await repo.list_accounts_by_principal(
                 principal_id, include_archived=include_archived
@@ -297,10 +348,25 @@ async def my_accounts(
                             account,
                             bound_agent_ids=[b.agent_id for b in bindings],
                             contest_lock=await _contest_lock_fields(repo, account),
+                            breaker=await _active_daily_loss_breaker(repo, account),
                         ),
                         **fields,
                     }
                 )
+                positions = await repo.list_positions(account.id)
+                valuations.append((account, positions, items[-1]))
+        quotes, _ = await _quote_map(
+            container.market, sorted({p.code for _, positions, _ in valuations for p in positions})
+        )
+        for account, positions, payload in valuations:
+            market_value = sum(
+                (p.qty_total * (quotes[p.code].price if p.code in quotes else p.last_price)
+                 for p in positions), Decimal(0)
+            ).quantize(_CENT)
+            values = _account_payload(account, market_value=market_value)
+            for key in ("market_value", "equity", "total_pnl", "today_pnl"):
+                payload[key] = values[key]
+            payload["position_count"] = len(positions)
     # 在用账户排前面，归档的沉底
     items.sort(key=lambda item: (bool(item["archived"]), item["account_id"]))
     return api_ok({"items": items, "count": len(items)})
@@ -333,6 +399,7 @@ async def my_account_detail(user: UserDep, request: Request, account_id: UUID):
         )
         activity = await repo.count_account_activity(account.id)
         contest_lock = await _contest_lock_fields(repo, account)
+        breaker = await _active_daily_loss_breaker(repo, account)
     return api_ok(
         {
             **_account_payload(
@@ -340,11 +407,69 @@ async def my_account_detail(user: UserDep, request: Request, account_id: UUID):
                 bound_agent_ids=[b.agent_id for b in bindings],
                 market_value=market_value,
                 contest_lock=contest_lock,
+                breaker=breaker,
             ),
             **playbook,
             "activity": activity,
             "position_count": len(positions),
             "gaps": [f"{code}:quote.missing" for code in missing],
+        }
+    )
+
+
+@router.post("/my/accounts/{account_id}/breaker/clear")
+async def clear_my_account_breaker(
+    user: UserDep,
+    request: Request,
+    account_id: UUID,
+    body: MyBreakerClearBody | None = None,
+):
+    """用户自助解除**自己账户**当日的日亏损熔断（item 385）。
+
+    口径：
+    - 只认账户：不传 breaker_id，按 `(account_id, today, daily_loss)` 找，天然不会
+      越权到别人的账户（归属校验同 `/my/accounts`，他人账户一律 404 `account.not_found`）；
+    - 只解熔断闸门：当日亏损 mandate 仍独立判定，权益仍在阈值下方时开新仓还会被
+      `risk.mandate.daily_loss` 拒——「解除即恢复」只在权益回到线上之后成立；
+    - 留痕：审计 `risk.breaker.clear`（与 owner/admin 同一 action），`cleared_by=user:<name>`，
+      `cleared_at` 由 repo 写，不删行；重复调用返回 409 `risk.breaker.not_active`。
+    """
+    container = _container(request)
+    async with container.repo_scope() as repo:
+        account = await _owned_account(repo, repo.session, user, account_id)
+        today = trade_date_of(now_cn())
+        breaker = await repo.get_breaker(account.id, today)
+        if breaker is None or not breaker.is_active(today):
+            raise Conflict("该账户当日没有生效中的日亏损熔断", code="risk.breaker.not_active")
+        cleared = await breaker_uc.clear_breaker(
+            repo, breaker.id or 0, by=f"user:{user.username}", note=body.note if body else ""
+        )
+        await audit_record(
+            repo.session,
+            AuditRecord(
+                actor_type="owner",
+                actor_id=str(user.user.id),
+                action="risk.breaker.clear",
+                subject_type="breaker",
+                subject_id=str(breaker.id),
+                result="success",
+                detail={
+                    "account_id": breaker.account_id,
+                    "kind": str(breaker.kind),
+                    "via": "my_accounts",
+                    "note": body.note if body else "",
+                    "loss_pct": str(breaker.loss_pct),
+                    "limit_pct": str(breaker.limit_pct),
+                },
+            ),
+        )
+        await repo.commit()
+    return api_ok(
+        {
+            **cleared.to_payload(),
+            "account_id": account.id,
+            "account_name": account.name,
+            "gate_open": True,
         }
     )
 
@@ -598,7 +723,7 @@ async def bind_my_account(
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
-        agent = await _owned_agent(repo.session, user, agent_id)
+        agent = await _owned_agent(repo.session, user, agent_id, include_deleted=False)
         account = await repo.get_account(body.account_id)
         allowed = {user.principal_id, agent.principal_id}
         if account is None or account.principal_id not in allowed:
@@ -637,7 +762,7 @@ async def unbind_my_account(
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
-        await _owned_agent(repo.session, user, agent_id)
+        await _owned_agent(repo.session, user, agent_id, include_deleted=False)
         binding, promoted = await UnbindAccount(repo).execute(
             agent_id=agent_id, account_id=account_id
         )
@@ -672,7 +797,7 @@ async def set_default_my_account(
 ):
     container = _container(request)
     async with container.repo_scope() as repo:
-        await _owned_agent(repo.session, user, agent_id)
+        await _owned_agent(repo.session, user, agent_id, include_deleted=False)
         binding = await SetDefaultAccount(repo).execute(
             agent_id=agent_id, account_id=account_id
         )

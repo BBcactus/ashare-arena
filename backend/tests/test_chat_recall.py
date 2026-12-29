@@ -40,6 +40,10 @@ class FakeChatRepo:
 
     def __init__(self) -> None:
         self.messages: list[ChatMessage] = []
+        #: 撤回时要软取消的未派发队列项（message_id -> item ids），由用例预置。
+        self.queued_item_ids: dict[int, list[int]] = {}
+        #: 记录取消/撤回调用顺序，证明 P2-1「先取消队列项，再标记撤回」。
+        self.calls: list[str] = []
         self._seq = 0
 
     def add(self, *, agent_id: int, role: ChatRole, content: str) -> ChatMessage:
@@ -68,6 +72,7 @@ class FakeChatRepo:
         recalled_by: str,
         recalled_reason: str | None = None,
     ) -> None:
+        self.calls.append("recall_chat_message")
         self.messages = [
             replace(
                 m, recalled_at=at, recalled_by=recalled_by, recalled_reason=recalled_reason
@@ -76,6 +81,13 @@ class FakeChatRepo:
             else m
             for m in self.messages
         ]
+
+    async def cancel_undispatched_chat_queue_items(
+        self, *, message_id: int, at: datetime
+    ) -> list[int]:
+        self.calls.append("cancel_undispatched_chat_queue_items")
+        # 与真库同口径：软取消只生效一次，重复撤回返回空（幂等不再重复报告）。
+        return self.queued_item_ids.pop(message_id, [])
 
 
 @pytest.mark.asyncio
@@ -173,6 +185,35 @@ async def test_direct_recall_is_idempotent_and_keeps_first_actor() -> None:
     )
     assert again["recalled_at"] == first["recalled_at"]
     assert repo.get(message.id).recalled_by == "agent:1"
+
+
+@pytest.mark.asyncio
+async def test_recall_cancels_undispatched_queue_items_once() -> None:
+    """撤回源消息时把还没派发的队列项一并软取消；重复撤回不再报告同一批 id。"""
+    repo = FakeChatRepo()
+    message = repo.add(agent_id=1, role=ChatRole.USER, content="发错了，别执行")
+    repo.queued_item_ids[message.id] = [11, 12]
+
+    assert repo.calls == []
+    fact = await RecallDirectMessage(repo).execute(
+        message_id=message.id, actor=OWNER, now=NOW + timedelta(seconds=10)
+    )
+    assert fact["cancelled_queue_item_ids"] == [11, 12]
+    # 先取消队列项、再标记撤回（与 EditChatQueueItem.execute() 同一加锁顺序）。
+    assert repo.calls == [
+        "cancel_undispatched_chat_queue_items",
+        "recall_chat_message",
+    ]
+    again = await RecallDirectMessage(repo).execute(
+        message_id=message.id, actor=OWNER, now=NOW + timedelta(seconds=20)
+    )
+    # 幂等重撤只重复软取消，不再重复标记消息。
+    assert repo.calls[-1] == "cancel_undispatched_chat_queue_items"
+    assert repo.calls.count("recall_chat_message") == 1
+
+    assert again["recalled_at"] == fact["recalled_at"]
+    # 与真库同口径：第二次已经没有可取消的 queued/failed 项
+    assert again["cancelled_queue_item_ids"] == []
 
 
 @pytest.mark.asyncio

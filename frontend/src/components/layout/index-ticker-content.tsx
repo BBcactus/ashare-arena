@@ -24,7 +24,7 @@ export function IndexTickerContent({ indexes, onNavigate }: {
                 tabIndex={duplicate ? -1 : undefined}
                 onClick={onNavigate}
                 title={item.name}
-                className="flex shrink-0 items-baseline gap-1.5 whitespace-nowrap rounded px-1 text-xs hover:bg-muted/60"
+                className="flex min-h-6 shrink-0 items-baseline gap-1.5 whitespace-nowrap rounded px-1 py-1 text-xs hover:bg-muted/60"
               >
                 <span className="text-muted-foreground">{item.name}</span>
                 <span className="hidden tabular-nums min-[1700px]:inline">{formatPrice(item.price)}</span>

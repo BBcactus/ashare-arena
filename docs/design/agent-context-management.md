@@ -4,7 +4,7 @@ aliases: [agent-context-management, 上下文管理, prompt 会话视图, sessio
 status: draft
 updated: 2026-11-26
 tags: [domain/agent, doc/design, doc/research]
-code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/daemon.py, backend/app/agent/listener/acp/session_reuse.py, backend/app/agent/listener/acp/transport.py, backend/app/agent/api/admin_prompt_routes.py, backend/app/agent/application/prompt_audit.py, backend/app/agent/infrastructure/models.py, frontend/src/pages/admin/AdminPromptTab.tsx, frontend/src/pages/admin/AdminAgentsPage.tsx]
+code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/daemon.py, backend/app/agent/listener/acp/session_reuse.py, backend/app/agent/listener/acp/transport.py, backend/app/agent/api/admin_prompt_routes.py, backend/app/agent/application/prompt_audit.py, backend/app/agent/infrastructure/models.py, frontend/src/admin-v2/pages/agents/tabs/Context.tsx, frontend/src/admin-v2/pages/agents/AgentDetailPage.tsx]
 ---
 
 # Agent 上下文管理（item 243 调研）
@@ -145,7 +145,7 @@ owner 发言（origin=human:N → access=full）
 
 ### 2.5 会话轮换（item 203）算不算？
 
-不算。轮换阈值默认 200,000,000 token（`backend/app/agent/listener/acp/session_reuse.py:66`、`:326-352`），实测会话累计 token 约 1.3M，远未触发；63 行里 `rotated=false` 全量成立，交接摘要（`daemon.py:1328-1335`）一次都没出现过。**轮换是「很久才一次」的兜底，不是「每 2 轮」的原因。**
+不算。轮换阈值默认 200,000,000 token（`backend/app/agent/listener/acp/session_reuse.py:66`、`:326-352`），实测会话累计 token 约 1.3M，远未触发；63 行里 `rotated=false` 全量成立，交接卡（`daemon.py` / `handoff.py`）一次都没出现过。**轮换是「很久才一次」的兜底，不是「每 2 轮」的原因。**
 
 ### 2.6 实际序列（agent 3，used=true，节选）
 
@@ -184,7 +184,7 @@ owner 发言（origin=human:N → access=full）
 | 最近事件 | `recent` | `event.recent` | ✅ | ❌ | 有新事件就变 | `event.id` / `created_at` |
 | owner 持久指令 | `owner_notes` | `owner.notes` | ✅ | ✅ | 只在 owner 编辑时变；但续用轮每轮重发 | owner notes `updated_at` |
 | 收尾规则 | `closing` | `static.prompt` | ✅ | ✅→被 system 通道分走 | 永不变 | 代码版本 |
-| 交接摘要 | `handoff` | 轮换时 `rotation_handoff` | ✅（仅轮换） | ❌ | 轮换时变 | `rotated=true` + `rotate_reason` |
+| 交接卡 | `handoff` | 换会话时 `rotation_handoff` | ✅（仅换会话轮） | ❌ | 换会话时变 | `rotated=true` + `rotate_reason` / `session_decision.reason` |
 
 **边界建议：**
 
@@ -294,8 +294,8 @@ owner 发言（origin=human:N → access=full）
 
 | 端点 | 用途 | 备注 |
 |---|---|---|
-| `GET /api/v1/admin/agents/{agent_id}/context-sessions` | session 列表 | 参数 `page/page_size/from/to/cli/transport`；返回 `context_session_id`、起止、轮数、新会话/续用次数、token、来源分布、最后 verdict、listener_version、`reported` |
-| `GET /api/v1/admin/agents/{agent_id}/context-sessions/{sid}` | session 详情 | header + `turns[]`（run_id、used 变体、prompt_id、origin/access、state/outcome、chars、tool_call 数、起止） |
+| `GET /api/v1/admin/agents/{agent_id}/context-sessions` | session 列表 | 参数 `page/page_size/from/to/cli/transport`；返回 `context_session_id`、起止、轮数、新会话/续用次数、token、来源分布、最后 verdict、实际 transport/provider、最近动作 `last_session_action`、握手恢复能力 `resume_supported`/`resume_method`、listener_version、`reported` |
+| `GET /api/v1/admin/agents/{agent_id}/context-sessions/{sid}` | session 详情 | header + `session_policy`（有效重建策略、最近换会话原因、由实际握手/回调上报得到的恢复/原生记忆能力三态，含 `resume_method`，不含正文）+ `turns[]`（run_id、used 变体、prompt_id、origin/access、state/outcome、chars、`config_version`、`session_decision`、`session_action`、`resume_supported`、`resume_method`、tool_call 数、起止） |
 | `GET /api/v1/admin/runs/{run_id}/context` | 单轮详情 | prompt 变体 + 分段正文 + 事件摘要 + user/assistant 消息 + usage；`?include=content` 控制正文 |
 | `GET /api/v1/admin/runs/{run_id}/events` | 单轮事件分页 | `kind` 过滤、游标分页、默认不带全文 |
 | 保留 `GET /admin/prompts/{id}` / `GET /admin/prompts/diff` | 原始 prompt / 两轮 diff | 新页面可直接复用 |
@@ -331,7 +331,7 @@ owner 发言（origin=human:N → access=full）
 
 - Header：完整 session id（复制）、cli/transport、首末时间、轮数、token 曲线（可选迷你折线）、static hash 变更次数、最近 verdict、listener_version。
 - 轮次表：时间 / run / 来源+access / used 变体（全量/续用）/ 字数 / tool 调用数 / 状态（state/outcome）/ 查看。
-- 点击行进入单轮详情；支持键盘上下切换（观察连续行为时不用来回点）。
+- 点击行打开右侧单轮详情抽屉；抽屉标题和前后轮按钮固定，正文独立滚动，关闭保留轮次列表位置。支持键盘上下切换，`?turn=<run_id>` 深链直接打开抽屉；换轮重置正文及按需加载状态，避免沿用上一轮内容。
 
 ### 6.4 单轮详情
 
@@ -428,3 +428,12 @@ owner 发言（origin=human:N → access=full）
 4. **S4 的行为影响未知**：删掉 memory/recent 后 agent 是否仍会稳定调用 `desk_get`/`event_list`，需要 A/B；本文不给「一定更好」的结论。
 5. **数据只覆盖 2 个 agent、约 2 天**，38.5% 的全量占比不能直接外推到 10 agent 的稳定态；S1a 上线后应重新测同一口径。
 6. **事件表增速未测**：只确认了没有清理任务和大致的 payload 形状，没有算每天的字节数；S5 前应先跑一周统计。
+
+
+### 2026-12-03 · 分段浏览与实测用量
+
+- 参考本机 `dsh-context` 的分层浏览：轮次 → Prompt → 分段正文。分段行显示来源、字数及占比，按行读取并独立收起，标题去掉 Markdown 标记，正文由统一 Markdown 组件渲染。分段占比是字符占比，不能冒充 Token 占比。
+- 新增 `GET /api/v1/admin/runs/{run_id}/prompts/{prompt_id}/sections/{section_index}`：权限仍为 `agent:prompt:read`，校验 prompt 属于该 run；正文在服务端按 Unicode 区间切片，仅返回所选段并记录只读审计。无分段的老数据保留全文展开/收起。
+- 会话 `usage` 与轮次 `usage` 来自运行账实测字段。会话按 `(context_session_id, run_id)` 去重后累计输入、输出、缓存读取、缓存写入，排除未计量 run。SQL SUM 的 Decimal 显式转成整数，避免 envelope 序列化为字符串。原 `tokens.total/delta` 保留兼容。
+- UI 的“缓存”指缓存读取，写入数在悬浮说明中；缓存命中率复用 `cacheHitRate`：读取 ÷（输入 + 读取 + 写入），无实测或分母为零显示 `—`。
+- 后台 ErrorBoundary 的重建 key 仅含 pathname，查询参数变化不再销毁整页。换轮保留抽屉实例，仅重置正文组件；工具结果在通栏展开行渲染，固定摘要列宽。

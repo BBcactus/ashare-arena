@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
@@ -79,6 +80,7 @@ from app.shared.kernel.errors import (
     InvalidArgument,
     NotFound,
     RateLimited,
+    Unauthorized,
 )
 from app.shared.kernel.time import CN_TZ
 
@@ -125,7 +127,6 @@ class FakeIdentityRepo:
         max_trades_per_day: int,
         auto_level: str,
         memory_namespace: str,
-        max_held_orders_per_day: int = 10,
         playbook_id: int | None = None,
         owner_user_id: int | None = None,
     ) -> Agent:
@@ -145,7 +146,6 @@ class FakeIdentityRepo:
             auto_level=AutoLevel(auto_level),
             autoexec_enabled=False,
             memory_namespace=memory_namespace,
-            max_held_orders_per_day=max_held_orders_per_day,
             playbook_id=playbook_id,
             created_at=NOW,
         )
@@ -155,14 +155,31 @@ class FakeIdentityRepo:
     async def get_agent(self, agent_id: int) -> Agent | None:
         return self.agents.get(agent_id)
 
+    async def get_agent_for_update(self, agent_id: int) -> Agent | None:
+        """桩里没有真实行锁，语义等同 `get_agent`（并发由真库用例覆盖）。"""
+        return self.agents.get(agent_id)
+
     async def get_agent_by_principal(self, principal_id: int) -> Agent | None:
         return next((a for a in self.agents.values() if a.principal_id == principal_id), None)
+
+    async def is_agent_name_taken(self, name: str) -> bool:
+        # 软删让出名字：与 uq_agent_name_active（deleted_at IS NULL）同口径。
+        return any(
+            agent.name == name and agent.deleted_at is None
+            for agent in self.agents.values()
+        )
 
     async def list_agents(self) -> list[Agent]:
         return list(self.agents.values())
 
     async def create_api_key(
-        self, *, principal_id: int, key_hash: str, name: str, expires_at: datetime | None
+        self,
+        *,
+        principal_id: int,
+        key_hash: str,
+        name: str,
+        expires_at: datetime | None,
+        user_credential_version: int = 0,
     ) -> ApiKey:
         key = ApiKey(
             id=self._id(),
@@ -172,6 +189,7 @@ class FakeIdentityRepo:
             expires_at=expires_at,
             last_used_at=None,
             created_at=NOW,
+            user_credential_version=user_credential_version,
         )
         self.api_keys[key.id] = key
         return key
@@ -199,6 +217,7 @@ class FakeIdentityRepo:
             last_used_at=at,
             created_at=key.created_at,
             revoked_at=key.revoked_at,
+            user_credential_version=key.user_credential_version,
         )
 
     async def revoke_api_key(self, key_id: int, at: datetime) -> None:
@@ -212,6 +231,7 @@ class FakeIdentityRepo:
             last_used_at=key.last_used_at,
             created_at=key.created_at,
             revoked_at=at,
+            user_credential_version=key.user_credential_version,
         )
 
     async def list_api_keys(self, principal_id: int) -> list[ApiKey]:
@@ -225,6 +245,7 @@ class FakeIdentityRepo:
         code_hash: str,
         expires_at: datetime,
         engine: str | None = None,
+        user_credential_version: int = 0,
     ) -> PairingCode:
         code = PairingCode(
             id=self._id(),
@@ -235,6 +256,7 @@ class FakeIdentityRepo:
             used_at=None,
             engine=AgentEngine.parse(engine),
             created_at=NOW,
+            user_credential_version=user_credential_version,
         )
         self.pairings[code.id] = code
         self.seen_codes = getattr(self, "seen_codes", {})
@@ -244,8 +266,10 @@ class FakeIdentityRepo:
     async def get_pairing_by_hash(self, code_hash: str) -> PairingCode | None:
         return next((p for p in self.pairings.values() if p.code_hash == code_hash), None)
 
-    async def mark_pairing_used(self, pairing_id: int, at: datetime) -> None:
-        code = self.pairings[pairing_id]
+    async def claim_pairing_code(self, pairing_id: int, at: datetime) -> bool:
+        code = self.pairings.get(pairing_id)
+        if code is None or code.used_at is not None:
+            return False
         self.pairings[pairing_id] = PairingCode(
             id=code.id,
             principal_id=code.principal_id,
@@ -253,8 +277,28 @@ class FakeIdentityRepo:
             code_hash=code.code_hash,
             expires_at=code.expires_at,
             used_at=at,
+            engine=code.engine,
             created_at=code.created_at,
+            user_credential_version=code.user_credential_version,
         )
+        return True
+
+    async def invalidate_pairing_codes(self, agent_id: int, at: datetime) -> int:
+        count = 0
+        for pairing_id, code in list(self.pairings.items()):
+            if code.agent_id == agent_id and code.used_at is None:
+                self.pairings[pairing_id] = PairingCode(
+                    id=code.id,
+                    principal_id=code.principal_id,
+                    agent_id=code.agent_id,
+                    code_hash=code.code_hash,
+                    expires_at=code.expires_at,
+                    used_at=at,
+                    engine=code.engine,
+                    created_at=code.created_at,
+                )
+                count += 1
+        return count
 
     async def commit(self) -> None:
         self.commits += 1
@@ -291,6 +335,10 @@ class FakeEventStore:
         )
         self.events.append(record)
         return record, True
+
+    async def lock_publish_quota(self, *, key: str) -> None:
+        # 内存 Fake 不跑并发：真实仓储用事务级 advisory lock 串行化配额判定
+        return None
 
     async def count_events(
         self,
@@ -397,6 +445,23 @@ class FakeAgentRepo:
     async def get_agenda(self, agenda_id: int) -> AgendaItem | None:
         return self.agenda.get(agenda_id)
 
+    async def mark_agenda_dispatched(
+        self,
+        agenda_id: int,
+        *,
+        trigger_event_id: int,
+        dispatched_at: datetime,
+    ) -> None:
+        item = self.agenda.get(agenda_id)
+        if item is None:
+            return
+        self.agenda[agenda_id] = replace(
+            item,
+            status=AgendaStatus.DUE,
+            trigger_event_id=trigger_event_id,
+            dispatched_at=dispatched_at,
+        )
+
     async def list_agenda(
         self,
         *,
@@ -422,6 +487,7 @@ class FakeAgentRepo:
         *,
         status: AgendaStatus | str | None = None,
         result_note_id: int | None = None,
+        auto_closed_at: datetime | None = None,
     ) -> None:
         item = self.agenda[agenda_id]
         self.agenda[agenda_id] = AgendaItem(
@@ -436,6 +502,9 @@ class FakeAgentRepo:
             result_note_id=item.result_note_id if result_note_id is None else result_note_id,
             created_at=item.created_at,
             body=item.body,
+            auto_closed_at=(
+                item.auto_closed_at if auto_closed_at is None else auto_closed_at
+            ),
         )
 
     async def delete_agenda(self, agenda_id: int) -> None:
@@ -700,6 +769,90 @@ async def test_authenticate_rejects_bad_revoked_and_expired() -> None:
     assert (
         await Authenticate(repo2).execute(plain2, now=NOW + timedelta(days=2)) is None
     )
+
+
+async def test_authenticate_rejects_disabled_and_soft_deleted_agents() -> None:
+    """停用/删除是身份状态，不是「key 过期」：必须给可判别的错误码，且不 touch。"""
+    repo, events = FakeIdentityRepo(), FakeEventStore()
+    agent = await CreateAgent(repo, events, FakeRoleCatalog()).execute(name="a", role="trader")
+    plain, api_key = await IssueApiKey(repo).execute(agent_id=agent.id, now=NOW)
+    repo._hashes = {hash_secret(plain): repo.api_keys[api_key.id]}
+
+    repo.agents[agent.id] = replace(agent, status=AgentStatus.DISABLED)
+    with pytest.raises(Unauthorized) as disabled:
+        await Authenticate(repo).execute(plain, now=NOW)
+    assert disabled.value.code == "agent.disabled"
+    assert repo.api_keys[api_key.id].last_used_at is None
+
+    repo.agents[agent.id] = replace(
+        agent, status=AgentStatus.DISABLED, deleted_at=NOW
+    )
+    with pytest.raises(Unauthorized) as deleted:
+        await Authenticate(repo).execute(plain, now=NOW)
+    assert deleted.value.code == "agent.deleted"
+    assert repo.api_keys[api_key.id].last_used_at is None
+
+
+async def test_authenticate_still_allows_paused_agent() -> None:
+    """暂停只停唤醒（`docs/my-agent.md` §7），凭据与工具调用不受影响。"""
+    repo, events = FakeIdentityRepo(), FakeEventStore()
+    agent = await CreateAgent(repo, events, FakeRoleCatalog()).execute(name="a", role="trader")
+    plain, api_key = await IssueApiKey(repo).execute(agent_id=agent.id, now=NOW)
+    repo._hashes = {hash_secret(plain): repo.api_keys[api_key.id]}
+    repo.agents[agent.id] = replace(agent, status=AgentStatus.PAUSED)
+
+    identity = await Authenticate(repo).execute(plain, now=NOW)
+
+    assert identity is not None and identity.agent.id == agent.id
+
+
+async def test_authenticate_recovers_if_status_returns_to_active() -> None:
+    """认证只拒现状、不批量吊销：状态一旦回到 active，同一把 key 立刻可用。
+
+    产品上 `disabled` 是终态（`UpdateAgentStatus` 409 `agent.status_terminal`），
+    可达的恢复只有 `paused → active`；这里直接改仓储状态，证明「认证处拒」不是靠
+    吊销凭据实现的，撤销/恢复逻辑自洽。
+    """
+    repo, events = FakeIdentityRepo(), FakeEventStore()
+    agent = await CreateAgent(repo, events, FakeRoleCatalog()).execute(name="a", role="trader")
+    plain, api_key = await IssueApiKey(repo).execute(agent_id=agent.id, now=NOW)
+    repo._hashes = {hash_secret(plain): repo.api_keys[api_key.id]}
+
+    repo.agents[agent.id] = replace(agent, status=AgentStatus.DISABLED)
+    with pytest.raises(Unauthorized):
+        await Authenticate(repo).execute(plain, now=NOW)
+
+    repo.agents[agent.id] = replace(agent, status=AgentStatus.ACTIVE)
+    identity = await Authenticate(repo).execute(plain, now=NOW)
+
+    assert identity is not None and identity.api_key_id == api_key.id
+
+
+async def test_issue_api_key_refuses_disabled_and_deleted_agents() -> None:
+    repo, events = FakeIdentityRepo(), FakeEventStore()
+    agent = await CreateAgent(repo, events, FakeRoleCatalog()).execute(name="a", role="trader")
+
+    repo.agents[agent.id] = replace(agent, status=AgentStatus.DISABLED)
+    with pytest.raises(Conflict) as disabled:
+        await IssueApiKey(repo).execute(agent_id=agent.id, now=NOW)
+    assert disabled.value.code == "agent.disabled"
+
+    repo.agents[agent.id] = replace(agent, status=AgentStatus.DISABLED, deleted_at=NOW)
+    with pytest.raises(NotFound) as deleted:
+        await IssueApiKey(repo).execute(agent_id=agent.id, now=NOW)
+    assert deleted.value.code == "agent.not_owned"
+
+
+async def test_exchange_pairing_code_refuses_disabled_agent() -> None:
+    repo, events = FakeIdentityRepo(), FakeEventStore()
+    agent = await CreateAgent(repo, events, FakeRoleCatalog()).execute(name="a", role="trader")
+    plain, _ = await IssuePairingCode(repo).execute(agent_id=agent.id, now=NOW)
+    repo.agents[agent.id] = replace(agent, status=AgentStatus.DISABLED)
+
+    with pytest.raises(Conflict) as disabled:
+        await ExchangePairingCode(repo).execute(code=plain, now=NOW)
+
+    assert disabled.value.code == "agent.disabled"
 
 
 def test_session_access_owner_full_else_held() -> None:

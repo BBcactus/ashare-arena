@@ -30,6 +30,10 @@ marketdata/
 ```
 
 **依赖单向**：`api → application → domain ← infrastructure`。`domain` 不得 import fastapi/sqlalchemy/httpx 等任何框架。
+**`application` 不得 import 别的域的 `infrastructure`**：要复用对端的取数装配，走 owner 域的
+application 公开面，或把装配上提到组合根（api 路由 / `main.py`）——见
+`.claude/skills/arena-backend/reference/layering.md`。两道守卫：`check-layering.py`（带 4 条历史
+存量白名单）与 `tests/test_layering_application_imports.py`（同一规矩的 pytest 守卫，加白名单会让它红）。
 
 ## 2. 命名规范
 
@@ -88,6 +92,23 @@ marketdata/
 5. api 层暴露 REST 路由 +（如 agent 可用）MCP 工具，返回 `{fact,gap,evidence,as_of}`。
 6. 迁移：`cd backend && alembic revision --autogenerate`，**只加不改**历史迁移。
 7. 跑 `pytest` + `mypy`，说"已落地"前先验证。
+
+### 测试库（必读）
+
+测试会写 `oms_order` / `oms_trade` / `oms_ledger` / `oms_position` 等交易表，
+**不许连生产库**（2026-12-08 事故：在生产库上跑全量 pytest，假行情 + `matcher_force_session`
+撮合出了真实账户的止损成交）。`tests/conftest.py` 导入期会拦：目标库名是 `ashare_arena`
+且没显式放行时，整个会话直接 exit(3)。
+
+```bash
+export ARENA_TEST_DATABASE_URL=postgresql+asyncpg://ashare_arena_app:***@127.0.0.1:5432/ashare_arena_test
+createdb -O ashare_arena_app ashare_arena_test        # 首次
+DATABASE_URL=$ARENA_TEST_DATABASE_URL alembic upgrade head
+pytest -m "not env_data"                              # 测试库天然空库，env_data 自动 skip
+
+# 只读自检确需生产库：
+ARENA_TEST_ALLOW_PROD_DB=1 pytest tests/test_xxx.py
+```
 
 ## 9. 技术栈约定
 

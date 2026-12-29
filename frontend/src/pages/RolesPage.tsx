@@ -288,9 +288,9 @@ export function RolesPage() {
                     <TableCell className="text-xs text-muted-foreground">
                       {labelOf(STRATEGY_STATUS_LABEL, role.status)}
                     </TableCell>
-                    <TableCell className="text-right tabular-nums">
+                    <TableCell>
                       {role.can_edit ? (
-                        <div className="flex justify-end gap-1">
+                        <div className="flex justify-start gap-1">
                           <Button
                             size="sm"
                             variant="ghost"

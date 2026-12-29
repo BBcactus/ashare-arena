@@ -2,7 +2,7 @@
 title: 前端页面结构
 aliases: [Frontend Pages, 页面结构]
 status: stable
-updated: 2026-11-29
+updated: 2026-12-19
 tags: [doc/spec, domain/frontend]
 code_anchor: [frontend]
 ---
@@ -54,9 +54,11 @@ code_anchor: [frontend]
 | 页面 | 数据主体 | agent 从哪来 | 口径 |
 |---|---|---|---|
 | `/me/accounts` 账户列表 | 用户 | 不带（`/my/accounts`）；`bound_agent_id` 只是展示字段 | A |
-| `/me/accounts/:id` 持仓 / 委托 / 成交 | 账户 | `accountTradeScope()` = 账户 + 它绑定的 agent；未绑定就明说查不了 | A + 明示绑定关系 |
+| `/me/accounts/:id` 持仓 / 委托 / 成交 / 条件单 | 账户 | `accountTradeScope()` = 账户 + 它绑定的 agent；未绑定就明说查不了 | A + 明示绑定关系 |
 | `/me/roles` 角色 | 用户 | 不带（`/strategy/roles`，后端按 JWT 落 `user_id`）；归属只看 `can_edit` | A |
 | `/me/playbooks` 打法 | 用户 | 不带（`/strategy/playbooks`）；口径同角色 | A |
+| `/me/strategy-rules` 策略规则（item 642 S4） | 用户 | 不带（`/strategy/rules*`、`/strategy/strategy-health`、`/strategy/account-switches`）；后端按 JWT 取 owner 可见范围（自己账户 + 其 agent 自有规则），列表/详情同口径 | A |
+| `/me/strategy-rules/:ruleId` 策略规则详情（item 642 S4） | 规则（owner 可见） | 不带；详情/门槛/影子/信号/统计/控制接口按 `rule_id` 读，越权或不存在统一 404 | A |
 | `/capital` 本金池 / 资金流水 | 用户 | 不带（`/my/capital*`）；账户与流水都按用户聚合 | A |
 | 对话页活动抽屉 | 群聊/空会话＝用户；单聊＝会话 agent | 群聊走 `/my/activity`（用户，可再按 agent 筛）；单聊走 `/activity` + 会话 `agentId` | A（单聊本身就标着对话对象） |
 
@@ -80,12 +82,21 @@ MarketPage
 ### 2. 自选 `watchlist`
 
 ```
-WatchlistPage
-├─ WatchGroupTabs          # agent 关注 / 我的关注（谁加的，按 source 过滤）
-├─ AgentFilter             # 所属 agent（全部 / 单个），跨 agent 查看
-├─ WatchStockTable         # 自选股列表（实时行情摘要 + 涨跌 + 所属 agent）
-├─ WatchDetail             # 点击自选股 → 详情抽屉（复用 StockDetail）
-└─ WatchManage             # 加自选（必须指定目标 agent）/ 删自选
+WatchlistPage                  # 三个 tab（同一页，不加第 6 栏）
+├─ Tabs: 自选 / 一句话选股 / 指标选股
+│  └─ 自选
+│     ├─ AgentFilter           # 所属 agent（全部 / 单个）
+│     ├─ WatchStockTable       # 自选股列表（实时行情摘要 + 涨跌 + 所属 agent）
+│     └─ WatchManage           # 加自选（必须指定目标 agent）/ 删自选
+│  └─ 一句话选股 ScreenTab(mode="ask")      # 组列表 + 结果表，见 screen-tab.tsx
+│  └─ 指标选股 ScreenTab(mode="manual")    # 同一弹窗的手工条件模式
+├─ ScreenDialog                # 桌面 Dialog / <640px 底部 Sheet
+│  ├─ 一句话 Textarea + AgentPicker + 生成
+│  ├─ RequestStatus            # pending 等待 / parsed / rejected / expired / failed（1s 轮询）
+│  ├─ ConditionEditor          # 条件可改参数、可删；字段目录读 /analysis/screen/fields
+│  └─ 查询 → POST /analysis/screen/query
+├─ ScreenResultView            # 桌面表格（行展开看命中原因）/ 手机卡片
+└─ WatchDetail                 # 点击自选股 → 详情抽屉（复用 StockDetail）
 ```
 
 - 自选 = 观察池（**关注的票，还没买**），区别于「我的 → 持仓」（已买的票）。
@@ -95,6 +106,11 @@ WatchlistPage
   「我的关注」（`source=user`）用户自己加，可删。
 - 新增自选时目标 agent 显式选：筛选在「全部」且有多个 agent 时必须选，只有一个 agent 时直接落成它。
   写操作带 `X-Arena-Agent` 打给**条目所属的 agent**（`item.agent_id`），没有全局选中值可依赖（item 157）。
+- **选股两个 tab 的分工**：一句话选股是「agent 解析人话 → 条件 → 查询」的闭环（`POST /screen/requests` +
+  1s 轮询，agent 离线时请求排队、10 分钟后 `expired` 可重试）；指标选股是同一弹窗的手工条件模式（字段目录
+  按 `category_label` 分组，`phase≠P0` 或 `queryable=false` 的字段置灰不可选）。两者共用条件编辑与结果表，
+  组定义（标题/条件/查询）存 zustand + localStorage，结果不缓存——重查即按当前数据重发 query，避免拿旧
+  `as_of` 冒充今天。结果表不做前端排序，点列头是改 `order_by` 重发查询。
 
 ### 3. 对话 `chat`（中间，核心）
 
@@ -106,7 +122,7 @@ ChatPage
 ├─ ConversationList        # 中：会话列表（Tabs 聊天|通讯录、未读徽章、+ 建群）
 │   └─ ConversationItem    # 名称 + 最后消息摘要 + 时间 + 未读数
 └─ ChatMain                # 右：消息区
-    ├─ ChatHeader          # 单聊：agent 身份/状态/online/auto_level；群聊：群名 + 成员摘要 + 添加成员
+    ├─ ChatHeader          # 单聊：agent 身份/状态/online/auto_level + 当前模型切换器（仅单聊）；群聊：群名 + 成员摘要 + 添加成员
     ├─ MessageList
     │   ├─ NewMessagesDivider  # 「N 条新消息」分隔线
     │   ├─ MessageRow          # 头像 / 名字 / 时间 / 引用块 / 正文(markdown) / 附件 / 撤回占位
@@ -187,7 +203,7 @@ AccountDetailPage (/me/accounts/:accountId)
 ├─ 账户概览四格          # 总权益＋本金 / 累计盈亏（涨红跌绿）/ 可用＋冻结 / 持仓市值＋只数
 ├─ 绑定的 agent 区       # 有则链接到 /me/agents/{id}；无则显示「未绑定」；名字读不到回落 agent #id
 ├─ OrderPanel            # 归档账户不渲染
-└─ Tabs 持仓 / 委托 / 成交 # 按账户绑定的 agent 查（accountTradeScope）；未绑定明说查不了，读失败显示错误不是空表
+└─ Tabs 持仓 / 委托 / 成交 / 条件单 # 按账户绑定的 agent 查（accountTradeScope）；未绑定明说查不了，读失败显示错误不是空表
 ```
 
 **为什么这样分**：一个账户同一时刻只能绑一个 agent，而一个 agent 能绑多个账户 —— 两侧都得能从自己这边看到关系，所以 agent 详情页和账户详情页都带「对方是谁」并能就地解绑/绑定。订单与持仓挂账户不挂 agent（钱在账户里），因此下单面板只在账户详情页出现。
@@ -214,7 +230,7 @@ MinePage
 | 入口 | 子页内容 |
 |---|---|
 | **持仓** | AccountSummary（资金三态）+ PositionTable + OrderTable（submitted/partial/filled/cancelled）+ TradeTable + OrderPanel（买/卖/限价/数量/reason 必填） |
-| **日历** | 月视图（`/calendar`）：一天一格，落当天的日记 / 计划 / 日程（含 agent 给自己排的时间点）/ 被唤醒记录，点某天出详情；顶部可切「全部 agent / 某 agent」。agent 详情页有同一组件的「日历」tab。盈亏区显示「暂无历史盈亏（待快照表）」——历史权益快照表还没建（`api-reference.md` 的 `GET /calendar`） |
+| **日历** | 月视图（`/calendar`）：一天一格，落当天的日记 / 计划 / 日程（含 agent 给自己排的时间点）/ 被唤醒记录，点某天出详情；顶部可切「全部 agent / 某 agent」。宽屏（`lg` 起）分两栏：左 = 月历 + 当日日记，右 = 收益 / 计划 / 日程 / 唤醒单列铺开——月历下面本来是空的，日记挪过去两边就都填满了；窄屏仍是月历在上、详情在下，日记留在当天详情里。日记条多，每条压成「标题一行 + 正文开头一行」（同计划/日程的排法），超长省略，全文仍点开弹窗看。agent 详情页有同一组件的「日历」tab。盈亏区显示「暂无历史盈亏（待快照表）」——历史权益快照表还没建（`api-reference.md` 的 `GET /calendar`） |
 | **任务** | AgendaTable（due_at/status）+ Plan 列表（draft/active/triggered/executed/closed）+ 系统任务 |
 | **Agent 管理** | AgentList + AgentDetail（MandatePanel 只读 / MemoryPanel desk·agenda·note / AuditTable 审计流水 / ConversationLog 对话记录） |
 | **订阅·唤醒** | SubscriptionPanel（当前 on / 预算用量概览，编辑入口跳 `/me/subscriptions`）+ 预算使用（wake/day/token 用了多少） |

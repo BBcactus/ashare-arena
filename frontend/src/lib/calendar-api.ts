@@ -148,3 +148,26 @@ export function deleteOwnerCalendarEntry(agentId: AgentId, agendaId: number) {
     `/my/agents/${agentId}/calendar/entries/${agendaId}`,
   );
 }
+
+
+export interface CalendarPosition {
+  code: string; name: string | null; qty: number; cost_price: string;
+  close_price: string | null; market_value: string | null;
+  unrealized_pnl: string | null; unrealized_pct: number | null;
+}
+export interface CalendarAccountPortfolio {
+  account_id: string; name: string; source: string;
+  equity_close: string | null; cash_close: string | null; market_value: string | null;
+  pnl: CalendarPnl | null; positions: CalendarPosition[] | null; trades: CalendarTrade[]; gaps: string[];
+}
+export interface CalendarTrade {
+  code: string; name: string | null; side: "buy" | "sell"; qty: number;
+  price: string; amount: string; fee: string; cost_amount: string | null;
+  realized_pnl: string | null; realized_pct: number | null;
+}
+export interface CalendarPortfolio {
+  date: string; valuation_date: string; accounts: CalendarAccountPortfolio[]; gaps: string[]; source: string;
+}
+export function fetchCalendarPortfolio(day: string, agentId: AgentId | null) {
+  return apiGet<CalendarPortfolio>("/calendar/portfolio", { day, agent_id: agentId });
+}

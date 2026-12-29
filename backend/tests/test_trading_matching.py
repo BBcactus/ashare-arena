@@ -1,12 +1,25 @@
-"""撮合纯函数单测：盘口闸门 / 价格笼子 / 五档吃单 / 费用累计。"""
+"""撮合纯函数单测：盘口闸门 / 价格笼子 / 五档吃单 / 费用累计 / 时段闸。"""
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
+import pytest
+
+from app.core.config import Settings
 from app.shared.kernel.time import CN_TZ
 from app.shared.kernel.trading_rules import Side, calc_fee
-from app.trading.domain.matching import book_gap, check_price, plan_fills
+from app.trading.domain.matching import (
+    FillPlan,
+    MatchPlan,
+    QueueMatchPlan,
+    QueueState,
+    _guard_out_of_band,
+    book_gap,
+    check_price,
+    plan_fills,
+)
 from app.trading.domain.models import BookLevel, BookView, money
 
 NOW = datetime(2026, 11, 19, 10, 0, 0, tzinfo=CN_TZ)
@@ -170,6 +183,113 @@ def test_star_board_price_cage():
     )
 
 
+# ---------------------------------------------------------------- 撮合兜底：板外价不成交
+
+
+def test_buy_skips_ask_above_limit_up():
+    """涨停 11.00 的股票出现 12.00 卖档：上游/涨跌停算错，跳过该档，不按板外价成交。"""
+    book = _book(asks=[("10.00", 500), ("12.00", 500)])
+    plan = plan_fills(
+        side=Side.BUY,
+        limit_price=Decimal("12.00"),
+        remaining_qty=1000,
+        book=book,
+        limit_up=Decimal("11.00"),
+        limit_down=Decimal("9.00"),
+    )
+    assert [fill.price for fill in plan.fills] == [Decimal("10.00")]
+    assert "book.out_of_band" in plan.gaps
+
+
+def test_sell_skips_bid_below_limit_down():
+    book = _book(bids=[("9.00", 500), ("7.00", 500)])
+    plan = plan_fills(
+        side=Side.SELL,
+        limit_price=Decimal("7.00"),
+        remaining_qty=1000,
+        book=book,
+        limit_up=Decimal("11.00"),
+        limit_down=Decimal("9.00"),
+    )
+    assert [fill.price for fill in plan.fills] == [Decimal("9.00")]
+    assert "book.out_of_band" in plan.gaps
+
+
+def test_all_levels_out_of_band_fills_nothing():
+    """宁可漏撮：整侧盘口都在板外时一笔都不成交，只留 gap 说明原因。"""
+    book = _book(asks=[("12.00", 500)])
+    plan = plan_fills(
+        side=Side.BUY,
+        limit_price=Decimal("13.00"),
+        remaining_qty=500,
+        book=book,
+        limit_up=Decimal("11.00"),
+        limit_down=Decimal("9.00"),
+    )
+    assert plan.fills == ()
+    assert plan.gaps == ("book.limit_up", "book.out_of_band")
+
+
+def test_match_exit_guard_drops_out_of_band_fills():
+    """撮合出口再兜一层：即使上游给了板外成交，也在这里丢弃并记 gap。"""
+    inside = FillPlan(
+        price=Decimal("15.00"),
+        qty=100,
+        amount=money(Decimal("1500.00")),
+        fee=calc_fee(Side.SELL, Decimal("1500.00")),
+        level=0,
+    )
+    outside = FillPlan(
+        price=Decimal("9.99"),
+        qty=600,
+        amount=money(Decimal("5994.00")),
+        fee=calc_fee(Side.SELL, Decimal("5994.00")),
+        level=1,
+    )
+    outcome = QueueMatchPlan(
+        plan=MatchPlan(
+            fills=(inside, outside),
+            benchmark=Decimal("15.00"),
+            avg_price=Decimal("15.00"),
+            slippage=Decimal("0.00"),
+        ),
+        state=QueueState(),
+        sealed=False,
+        queued=False,
+    )
+
+    guarded = _guard_out_of_band(
+        outcome, side=Side.SELL, limit_up=Decimal("17.11"), limit_down=Decimal("14.00")
+    )
+
+    assert [fill.price for fill in guarded.plan.fills] == [Decimal("15.00")]
+    assert guarded.plan.avg_price == Decimal("15.00")
+    assert "book.out_of_band" in guarded.plan.gaps
+
+
+def test_match_exit_guard_gaps_when_every_fill_is_out_of_band():
+    outside = FillPlan(
+        price=Decimal("9.99"),
+        qty=600,
+        amount=money(Decimal("5994.00")),
+        fee=calc_fee(Side.SELL, Decimal("5994.00")),
+        level=0,
+    )
+    outcome = QueueMatchPlan(
+        plan=MatchPlan(fills=(outside,), avg_price=Decimal("9.99")),
+        state=QueueState(),
+        sealed=True,
+        queued=True,
+    )
+
+    guarded = _guard_out_of_band(
+        outcome, side=Side.SELL, limit_up=Decimal("17.11"), limit_down=Decimal("14.00")
+    )
+
+    assert guarded.plan.fills == ()
+    assert guarded.plan.gaps == ("book.out_of_band",)
+
+
 def test_split_stale_orders_stops_overnight_orders_from_matching():
     """隔夜委托不参与撮合（A 股当日有效）；当日单照常撮。"""
     from app.trading.application.matching import split_stale_orders
@@ -193,3 +313,100 @@ def test_split_stale_orders_stops_overnight_orders_from_matching():
 
     assert [o.id for o in fresh] == [2]
     assert [o.id for o in stale] == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("hh", "mm"),
+    [(9, 15), (9, 20), (9, 25), (9, 29), (14, 58)],
+)
+async def test_matcher_never_matches_in_auction_even_when_forced(
+    hh: int, mm: int
+) -> None:
+    """09:15–09:30 与 14:57–15:00 的成交只能由竞价结算产生。
+
+    `matcher_force_session` 只能绕过交易日历（本地演示开关），不能把连续竞价
+    五档吃单带进集合竞价窗口——那段盘口本来就没有可成交的价（R9）。
+    """
+    from app.trading.application.matching import OrderMatcher
+
+    class _ExplodingRepo:
+        # T+1 解锁（item 88 P1-1）在竞价窗口里本来就该跑：允许它读账户列表并提交。
+        # 撮合相关的仓储调用（清竞价标记、读在途委托）仍必须是零次。
+        async def list_accounts(self):
+            return []
+
+        async def commit(self) -> None:
+            pass
+
+        async def clear_auction_pending(self, **_kwargs):  # pragma: no cover
+            raise AssertionError("竞价窗口不应触碰撮合仓储")
+
+        async def list_open_orders(self, **_kwargs):  # pragma: no cover
+            raise AssertionError("竞价窗口不应读取在途委托")
+
+    @asynccontextmanager
+    async def scope():
+        yield _ExplodingRepo()
+
+    matcher = OrderMatcher(
+        repo_scope=scope,
+        market=object(),
+        settings=Settings(matcher_force_session=True),
+    )
+    summary = await matcher.run_once(
+        now=datetime(2026, 11, 19, hh, mm, tzinfo=CN_TZ)
+    )
+
+    assert summary.scanned == 0
+    assert summary.filled_orders == 0
+
+
+class _EmptyRollRepo:
+    """T+1 解锁的最小仓储桩：没有账户要解锁，只需能走完一轮。"""
+
+    async def list_accounts(self):
+        return []
+
+    async def commit(self) -> None:
+        pass
+
+
+def _roll_window_matcher():
+    from app.trading.application.matching import OrderMatcher
+
+    @asynccontextmanager
+    async def scope():
+        yield _EmptyRollRepo()
+
+    return OrderMatcher(repo_scope=scope, market=object(), settings=Settings())
+
+
+@pytest.mark.asyncio
+async def test_should_run_in_opening_auction_before_t1_roll() -> None:
+    """09:16 竞价窗口、当天还没解锁：循环要跑（兜底 T+1 解锁，09:25 结算前放开隔夜仓）。"""
+    matcher = _roll_window_matcher()
+    assert await matcher._should_run(datetime(2026, 11, 19, 9, 16, tzinfo=CN_TZ)) is True
+
+
+@pytest.mark.asyncio
+async def test_should_run_skips_roll_window_after_t1_roll() -> None:
+    """解锁跑过之后（`_rolled_day` 已记）：竞价窗口不再每 3 秒空转写 task_run。"""
+    matcher = _roll_window_matcher()
+    now = datetime(2026, 11, 19, 9, 16, tzinfo=CN_TZ)
+    await matcher._roll_t1(now)
+    assert await matcher._should_run(now) is False
+
+
+@pytest.mark.asyncio
+async def test_should_run_false_before_unlock_time() -> None:
+    """09:10（盘前，解锁时点 09:15 之前）：不撮合也不解锁。"""
+    matcher = _roll_window_matcher()
+    assert await matcher._should_run(datetime(2026, 11, 19, 9, 10, tzinfo=CN_TZ)) is False
+
+
+@pytest.mark.asyncio
+async def test_should_run_true_in_continuous_session() -> None:
+    """10:00 连续竞价：正常撮合轮次。"""
+    matcher = _roll_window_matcher()
+    assert await matcher._should_run(datetime(2026, 11, 19, 10, 0, tzinfo=CN_TZ)) is True

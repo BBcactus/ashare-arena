@@ -345,7 +345,13 @@ async def _drop(contest_id: int | None, seeded: list[Seeded]) -> None:
                 text("DELETE FROM contest WHERE id = :cid"), {"cid": contest_id}
             )
         if account_ids:
+            # 锁定本测试账户，防止并发日结在清理子表后重新插入 oms_roll。
+            await session.execute(
+                text("SELECT id FROM capital_account WHERE id = ANY(:ids) FOR UPDATE"),
+                {"ids": list(account_ids)},
+            )
             for table in (
+                "oms_roll",
                 "oms_trade",
                 "oms_order",
                 "account_equity_daily",

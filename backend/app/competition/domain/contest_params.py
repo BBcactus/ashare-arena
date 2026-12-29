@@ -37,6 +37,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.trading_rules import MARKET_LABELS, Board
 from app.trading.domain.account_rules import (
     ALL_BOARDS,
@@ -50,7 +51,11 @@ from app.trading.domain.account_rules import (
 ACCOUNT_RULES_KEY = "account_rules"
 
 #: 与账户规则同义的旧平铺键：读旧行时映射进 `account_rules`，写新行时由它反向生成。
-RULE_FLAT_KEYS: tuple[str, ...] = (*MANDATE_FIELDS, "allow_boards", "forbidden")
+#: `allowed_playbooks` 是评审 P3-5 补的顶层别名：写在平铺层原来会被静默丢弃
+#: （PATCH 返回 200 但不生效），现在与其它规则键同权——可读、可写、建户后同样锁定。
+RULE_FLAT_KEYS: tuple[str, ...] = (
+    *MANDATE_FIELDS, "allow_boards", "allowed_playbooks", "forbidden",
+)
 
 #: 赛制参数的范围校验（管理员可改，但不能改成越界值）。
 #: 四档与 `MandateLimits` 同一口径（比例 (0, 1]），超出会被 `build_account_rules` 拒绝。
@@ -91,6 +96,39 @@ def _default_mandate() -> dict[str, Any]:
     return {name: DEFAULT_PARAMS[name] for name in MANDATE_FIELDS}
 
 
+#: 写入口径认识的顶层参数键：默认参数 + 规则平铺别名（含 `allowed_playbooks`）+ `account_rules` 整块。
+PARAM_KEYS: frozenset[str] = frozenset(
+    {*DEFAULT_PARAMS, *RULE_FLAT_KEYS, ACCOUNT_RULES_KEY}
+)
+
+#: 常见错层写法的纠错提示（评审 P3-5 的例子：`params.mandate`）。
+_PARAM_KEY_HINTS: dict[str, str] = {
+    "mandate": "四档请写在 account_rules.mandate 里",
+}
+
+
+def validate_contest_params(params: Mapping[str, Any] | None) -> None:
+    """写入口径：拒绝不认识的顶层参数键（评审 P3-5）。
+
+    以前 `params` 是自由字典：`{"mandate": {...}}` 这类错层写法返回 200、原样落库，
+    但读侧只认 `account_rules.mandate`，参数**静默无效**。建赛 / 改赛两个写入口都先过
+    这张白名单，未知键 422 `contest.params_unknown`，不再持久化无效配置。
+    只校验顶层：`account_rules` 块内字段的合法性由 `build_account_rules` 负责。
+    """
+    unknown = sorted(set(params or {}) - PARAM_KEYS)
+    if not unknown:
+        return
+    hints = [
+        f"{key}（{_PARAM_KEY_HINTS[key]}）" if key in _PARAM_KEY_HINTS else key
+        for key in unknown
+    ]
+    raise InvalidArgument(
+        f"未知赛制参数：{'、'.join(hints)}",
+        code="contest.params_unknown",
+        detail={"unknown": unknown, "allowed": sorted(PARAM_KEYS)},
+    )
+
+
 def contest_account_rules(params: Mapping[str, Any] | None) -> AccountRules:
     """`contest.params` → `AccountRules`（读旧平铺 / 读新结构都走这一条）。
 
@@ -110,6 +148,8 @@ def contest_account_rules(params: Mapping[str, Any] | None) -> AccountRules:
     if legacy_boards is not None:
         # 空数组在旧结构里等于「没填」；归一成 None 交给 fail-closed
         explicit["allowed_boards"] = None if legacy_boards in ([], ()) else legacy_boards
+    if data.get("allowed_playbooks") is not None:
+        explicit["allowed_playbooks"] = data["allowed_playbooks"]
     if data.get("forbidden") is not None:
         explicit["forbidden"] = data["forbidden"]
 
@@ -168,6 +208,7 @@ def normalize_contest_params(params: Mapping[str, Any] | None) -> dict:
                 if rules.allowed_boards == ALL_BOARDS
                 else rules.board_values()
             ),
+            "allowed_playbooks": list(rules.allowed_playbooks),
             "forbidden": list(rules.forbidden),
         }
     )
@@ -227,7 +268,7 @@ def apply_contest_params(
             allowed_playbooks=(
                 block.get("allowed_playbooks")
                 if "allowed_playbooks" in block
-                else None
+                else patch.get("allowed_playbooks")
             ),
             forbidden=(
                 block.get("forbidden")

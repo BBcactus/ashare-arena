@@ -15,6 +15,7 @@
 这里的主键是「一个 CLI 会话」和「一轮（run）」；混在一个模块里，权限测试和文档都会
 跟着糊。tag 分开也让 openapi 里两组端点分得清。
 """
+
 from __future__ import annotations
 
 from datetime import datetime
@@ -29,11 +30,14 @@ from app.agent.application.context_audit import (
     encode_session_cursor,
     event_item,
     parse_session_key,
+    prompt_section,
     run_context_payload,
     session_item,
     turn_items,
 )
+from app.agent.application.session_settings import GetSessionPolicy
 from app.agent.infrastructure.context_repository import SqlContextReader
+from app.agent.infrastructure.sql_repository import SqlConversationRepository
 from app.identity.api.admin_deps import require_admin
 from app.identity.domain.admin import AdminPrincipal
 from app.shared.audit.records import AuditRecord
@@ -157,9 +161,7 @@ async def list_context_sessions(
     items = [session_item(row) for row in rows]
     next_cursor = None
     if has_more and rows:
-        next_cursor = encode_session_cursor(
-            rows[-1]["last_at"], rows[-1]["context_session_id"]
-        )
+        next_cursor = encode_session_cursor(rows[-1]["last_at"], rows[-1]["context_session_id"])
     return api_ok(
         {
             "items": items,
@@ -208,6 +210,20 @@ async def get_context_session(
                 detail={"agent_id": agent_id, "session_key": session_key},
             )
         prompts = await reader.context_prompts(agent_id, sid)
+        latest = aggregate.get("latest") or {}
+        latest_session = latest.get("session_info") or {}
+        policy = await GetSessionPolicy(SqlConversationRepository(session)).execute(
+            agent_id=agent_id,
+            cli=latest.get("cli"),
+            # 能力来自最近一轮传输层实际握手/回调上报；没有上报事实时为 unknown，
+            # 不能因为 cli 叫 dsh/claude 就代替 capabilities 决定是否支持 resume。
+            observed={
+                "transport": latest.get("transport") or "",
+                "resume_supported": latest_session.get("resume_supported"),
+                "resume_method": latest_session.get("resume_method") or "",
+                "native_memory": latest_session.get("native_memory"),
+            },
+        )
         run_ids = sorted({int(row.run_id) for row in prompts if row.run_id is not None})
         runs = await reader.runs_by_ids(run_ids)
         batch_ids = sorted({row.batch_id for row in prompts if row.batch_id})
@@ -226,6 +242,8 @@ async def get_context_session(
     return api_ok(
         {
             "session": session_item(aggregate),
+            # 有效会话策略 + 最近一次真正换会话的原因：Admin 定位用，不含私聊正文
+            "session_policy": policy,
             "turns": turns,
             # 轮数不是 prompt 行数：续用轮会同时有 full(used=false) + resume(used=true) 两行
             "turns_total": len(turns),
@@ -285,6 +303,30 @@ async def get_run_context(
     )
 
 
+@router.get("/runs/{run_id}/prompts/{prompt_id}/sections/{section_index}")
+async def get_prompt_section(
+    run_id: int,
+    prompt_id: int,
+    section_index: int,
+    admin: _ReadDep,
+) -> dict[str, Any]:
+    async with session_scope() as session:
+        reader = SqlContextReader(session)
+        prompts = await reader.prompts_for_run(run_id)
+        row = next((row for row in prompts if row.id == prompt_id), None)
+        if row is None:
+            raise NotFound("本轮没有这个 prompt")
+        section = prompt_section(row, section_index)
+        await _audit_view(
+            session,
+            admin,
+            action="admin.context.run.read",
+            agent_id=row.agent_id,
+            detail={"run_id": run_id, "prompt_id": prompt_id, "section_index": section_index},
+        )
+    return api_ok(section)
+
+
 @router.get("/runs/{run_id}/events")
 async def list_run_events(
     run_id: int,
@@ -336,9 +378,7 @@ async def list_run_events(
         )
     return api_ok(
         {
-            "items": [
-                event_item(row, include_content=include_content) for row in rows
-            ],
+            "items": [event_item(row, include_content=include_content) for row in rows],
             "next_cursor": rows[-1].sequence if has_more and rows else None,
             "has_more": has_more,
             "total": total,

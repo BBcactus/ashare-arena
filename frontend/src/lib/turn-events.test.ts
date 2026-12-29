@@ -575,3 +575,27 @@ test("合组摘要：空轮次返回零值（调用方据此不渲染）", () =>
   assert.equal(group.runningTool, null);
   assert.equal(group.status, "ok");
 });
+
+test("error 事件携带结构化 failure（类别 / 提交后不确定），旧 payload 仍可读", () => {
+  const state = reduce(started(), [
+    event("error", {
+      message: "Insufficient Balance",
+      code: "quota",
+      retryable: false,
+      prompt_submitted: true,
+      uncertain: true,
+    }),
+  ]);
+  assert.equal(state.status, "error");
+  assert.equal(state.error, "Insufficient Balance");
+  assert.equal(state.failure?.code, "quota");
+  assert.equal(state.failure?.prompt_submitted, true);
+  assert.equal(state.failure?.uncertain, true);
+  assert.equal(state.failure?.retryable, false);
+
+  const legacy = reduce(started(), [event("error", { message: "上游超时", cancelled: true })]);
+  assert.equal(legacy.status, "error");
+  assert.equal(legacy.failure?.code, "cancelled");
+  assert.equal(legacy.failure?.reason, "上游超时");
+  assert.equal(legacy.cancelled, true);
+});

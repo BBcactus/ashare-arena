@@ -1,4 +1,4 @@
-import type { UserId } from "@/lib/identity-ids";
+import type { AgentId, UserId } from "@/lib/identity-ids";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AtSign,
@@ -14,6 +14,9 @@ import {
 import { RoomComposer, type ReplyTarget } from "@/components/chat/room-composer";
 import { formatBytes } from "@/components/chat/attachments";
 import { ChatDisplayToggle } from "@/components/chat/chat-display";
+import { ChatQueuePanel } from "@/components/chat/chat-queue-panel";
+import { ReplyRuleBadge } from "@/components/chat/reply-rule-badge";
+import { ChatRecallSheet } from "@/components/chat/chat-recall-sheet";
 import { RoomThread } from "@/components/chat/room-thread";
 import { AgentConnectDialog } from "@/components/agents/agent-connect-dialog";
 import { Badge } from "@/components/ui/badge";
@@ -21,6 +24,7 @@ import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -41,22 +45,44 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { toast } from "sonner";
+
+import { useClearAgentModelSelection } from "@/lib/agent-queries";
 import {
   useAddRoomMembers,
+  useCancelRoomQueueItem,
+  useCancelRoomTurn,
   useDissolveRoom,
+  useEditRoomQueueItem,
   useMarkRoomRead,
+  usePromoteRoomQueueItem,
   useRecallRoomMessage,
   useRemoveRoomMember,
   useRenameRoom,
+  useRetryRoomQueueItem,
   useRoomDetail,
   useRoomMessages,
+  useRoomQueue,
   useSendRoomMessage,
   useSetRoomReplyMode,
   useUploadRoomAttachment,
 } from "@/lib/room-queries";
 import type { UploadedAttachment } from "@/lib/room-types";
+import {
+  historyRoomTurnTargets,
+  liveRoomTurnTargets,
+  mergeRoomTurnTargets,
+} from "@/lib/room-turn-targets";
+import type { RoomTurnTarget } from "@/lib/room-turn-targets";
+import { useRoomTurnStreams } from "@/lib/room-turn-stream";
+import { failureRecoveryNotice, type MessageFailure } from "@/lib/chat-failure";
+import {
+  mergeServerQueueDisplay,
+  type QueueDisplayItem,
+} from "@/lib/chat-outbox";
+import { useChatOutbox } from "@/hooks/use-chat-outbox";
 import type { MyAgent } from "@/lib/user-auth";
-import { engineLabel } from "@/lib/user-auth";
+import { engineLabel, searchRoomMessages } from "@/lib/user-auth";
 
 export interface RoomViewProps {
   roomId: number;
@@ -89,10 +115,6 @@ const DIGEST_TIERS = [
   { seconds: 3600, label: "1 小时" },
 ] as const;
 
-function digestTierLabel(seconds: number): string {
-  return DIGEST_TIERS.find((tier) => tier.seconds === seconds)?.label ?? `${seconds} 秒`;
-}
-
 function newClientMessageId(): string {
   return `room-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
@@ -110,6 +132,14 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
   const addMembers = useAddRoomMembers(roomId);
   const removeMember = useRemoveRoomMember(roomId);
   const upload = useUploadRoomAttachment(roomId);
+  const cancelTurn = useCancelRoomTurn(roomId);
+  const serverQueue = useRoomQueue(roomId);
+  const retryQueueItem = useRetryRoomQueueItem(roomId);
+  const cancelQueueItem = useCancelRoomQueueItem(roomId);
+  const editQueueItem = useEditRoomQueueItem(roomId);
+  const promoteQueueItem = usePromoteRoomQueueItem(roomId);
+  // 群聊模型覆盖是 agent 级：失败行按目标 agent 清除覆盖（恢复跟随本地默认）
+  const clearRoomModelOverride = useClearAgentModelSelection();
 
   const [draft, setDraft] = useState("");
   const [pendingFiles, setPendingFiles] = useState<UploadedAttachment[]>([]);
@@ -117,9 +147,18 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [replyTo, setReplyTo] = useState<ReplyTarget | null>(null);
   const [woken, setWoken] = useState<string[]>([]);
+  // 本次会话里「刚 @ 出去、还在跑」的轮次（点对点拼 batch_id，见 lib/room-turn-targets.ts）
+  const [liveTurns, setLiveTurns] = useState<RoomTurnTarget[]>([]);
   const [manageOpen, setManageOpen] = useState(false);
   const [addMemberOpen, setAddMemberOpen] = useState(false);
   const [dissolveOpen, setDissolveOpen] = useState(false);
+  // 失败轮的显式恢复：用户确认「结果不确定、可能重复执行」后才重新发送原输入
+  const [recoverFailure, setRecoverFailure] = useState<{
+    content: string;
+    batchId: string | null;
+    failure: MessageFailure;
+  } | null>(null);
+  const [recoveringFailure, setRecoveringFailure] = useState(false);
   const [renameValue, setRenameValue] = useState("");
   const draftKey = `chat:draft:room:${roomId}`;
   const readSentFor = useRef<string>("");
@@ -133,6 +172,7 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
     }
     setReplyTo(null);
     setWoken([]);
+    setLiveTurns([]);
     setPendingFiles([]);
     setUploadError(null);
   }, [draftKey]);
@@ -168,6 +208,174 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
     readSentFor.current = token;
     markRead.mutate({ roomId, lastReadId: latest.id });
   }, [items, lastReadSeq, markRead, roomId]);
+
+  // 群聊里的思考/工具流：历史回复按消息自带的 batch_id 回放，刚发出的一轮按
+  // `room{room_id}-{client_message_id}-{agent_id}` 拼（与后端 room_batch_id 同口径）。
+  const historyTurns = useMemo(() => historyRoomTurnTargets(items), [items]);
+  const turnTargets = useMemo(
+    () => mergeRoomTurnTargets(liveTurns, historyTurns),
+    [liveTurns, historyTurns],
+  );
+  const turnStates = useRoomTurnStreams(roomId, turnTargets);
+  const turnAgents = useMemo(
+    () => new Map(turnTargets.map((target) => [target.batchId, target.agentId])),
+    [turnTargets],
+  );
+
+  const serverClientMessageIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const message of items) {
+      const cmid = message.meta?.client_message_id;
+      if (typeof cmid === "string" && cmid) ids.add(cmid);
+    }
+    return ids;
+  }, [items]);
+  const activeBatchIds = useMemo(() => {
+    const ids: string[] = [];
+    turnStates.forEach((state, batchId) => {
+      if (state.status === "streaming" || state.status === "cancelling") {
+        ids.push(batchId);
+      }
+    });
+    return ids;
+  }, [turnStates]);
+  const turnRunning = activeBatchIds.length > 0;
+  // 群聊也走服务端持久队列：每个 @ 到的 agent 一条队列项（逐条，不合并批次）。
+  const outbox = useChatOutbox({
+    scope: "room",
+    conversationId: roomId,
+    mode: "one-by-one",
+    ready: messages.data !== undefined && !messages.isPending,
+    activeTurn: turnRunning,
+    serverClientMessageIds,
+    serverQueued: true,
+    send: async ({ content, clientMessageId, attachments, replyToId }) => {
+      const fact = await send.mutateAsync({
+        content,
+        client_message_id: clientMessageId,
+        reply_to_id: replyToId ?? null,
+        attachments,
+      });
+      return { deduped: fact.deduped, fact };
+    },
+    onSent: (item, result) => {
+      const fact = (
+        result as
+          | {
+              fact?: {
+                woken_agents?: string[];
+                targets?: string[];
+                deduped?: boolean;
+                dispatched?: boolean;
+              };
+            }
+          | undefined
+      )?.fact;
+      if (!fact) return;
+      setWoken(fact.woken_agents ?? []);
+      // 仍在服务端队列等当前轮的消息还没有真正发出，不能先造一个假的流式轮次
+      if (!fact.deduped && fact.targets && fact.dispatched !== false) {
+        setLiveTurns((prev) =>
+          mergeRoomTurnTargets(
+            prev,
+            liveRoomTurnTargets(roomId, item.id, fact.targets ?? []),
+          ),
+        );
+      }
+      window.setTimeout(() => setWoken([]), 8000);
+    },
+  });
+  const queueRows = useMemo(
+    () => mergeServerQueueDisplay(outbox.queue, serverQueue.data?.items ?? []),
+    [outbox.queue, serverQueue.data?.items]
+  );
+  const retryQueuedItem = (clientMessageId: string) => {
+    const serverItem = (serverQueue.data?.items ?? []).find(
+      (item) =>
+        (item.client_message_id ?? `queue-item-${item.id}`) === clientMessageId &&
+        item.can_retry
+    );
+    if (serverItem) {
+      retryQueueItem.mutate(serverItem.id, {
+        onError: (error) => toast.error((error as Error).message),
+      });
+      return;
+    }
+    outbox.retry(clientMessageId);
+  };
+  const removeQueuedItem = async (id: string) => {
+    const match = /^server:queue:(\d+)$/.exec(id);
+    if (match) {
+      const res = (await cancelQueueItem.mutateAsync(Number(match[1]))) as {
+        fact?: { cancelled?: boolean; reason?: string };
+      };
+      if (res.fact?.cancelled) toast.success("已从队列移除");
+      else if (res.fact?.reason === "already_cancelled")
+        toast.info("这条消息已从队列移除");
+      return;
+    }
+    outbox.remove(id);
+    toast.success("已从队列移除");
+  };
+  const editQueuedItem = async (item: QueueDisplayItem, content: string) => {
+    const match = /^server:queue:(\d+)$/.exec(item.id);
+    if (!match) throw new Error("这条消息尚未进入服务端队列，无法编辑");
+    const res = await editQueueItem.mutateAsync({
+      itemId: Number(match[1]),
+      content,
+      expectedVersion: item.version ?? 0,
+    });
+    const fact = (res as { fact?: { edited?: boolean } }).fact;
+    if (fact?.edited) toast.success("已更新排队消息，原附件与队列位置保持不变");
+  };
+  const promoteQueuedItem = async (item: QueueDisplayItem) => {
+    const match = /^server:queue:(\d+)$/.exec(item.id);
+    if (!match) throw new Error("这条消息尚未进入服务端队列，无法立即发送");
+    const res = await promoteQueueItem.mutateAsync({
+      itemId: Number(match[1]),
+      expectedVersion: item.version,
+    });
+    const fact = (
+      res as {
+        fact?: { promoted?: boolean; dispatched?: boolean; reason?: string };
+      }
+    ).fact;
+    if (fact?.promoted) {
+      toast.success(
+        fact.dispatched
+          ? "当前无进行中轮次，已立即发送"
+          : "已设为当前轮结束后的优先下一项"
+      );
+    } else if (fact?.reason === "already_priority") {
+      toast.info("这条消息已经是优先项");
+    }
+  };
+  const cancelActiveTurn = () => {
+    // 中断只发当前轮的 cancel 事件；排队消息留在服务端队列，不丢也不声称 pause/恢复
+    if (activeBatchIds.length === 0 || cancelTurn.isPending) return;
+    for (const batchId of activeBatchIds) {
+      const agentId = turnAgents.get(batchId);
+      if (agentId) {
+        cancelTurn.mutate({ batchId, agentId });
+        break;
+      }
+    }
+  };
+
+  // 回复落库后就不再需要占位气泡（流状态留着给消息行按同一可见性规则渲染过程（失败/空答显示，成功完成按偏好隐藏））
+  useEffect(() => {
+    const done = new Set(
+      items
+        .filter((message) => message.sender === "agent" && message.batch_id)
+        .map((message) => message.batch_id as string),
+    );
+    if (done.size === 0) return;
+    setLiveTurns((prev) =>
+      prev.some((target) => done.has(target.batchId))
+        ? prev.filter((target) => !done.has(target.batchId))
+        : prev,
+    );
+  }, [items]);
 
   // 附件两步式第一步：逐个上传拿 storage_key（串行避免打爆；失败只提示不阻断）
   const pickFiles = (files: FileList) => {
@@ -208,28 +416,58 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
 
   const submit = () => {
     const text = draft.trim();
-    if ((!text && pendingFiles.length === 0) || send.isPending || uploading > 0) return;
-    send.mutate(
-      {
-        content: text,
-        client_message_id: newClientMessageId(),
-        reply_to_id: replyTo?.id ?? null,
-        attachments: pendingFiles,
-      },
-      {
-        onSuccess: (fact) => {
-          setWoken(fact.woken_agents);
-          setDraft("");
-          setReplyTo(null);
-          setPendingFiles([]);
-          window.setTimeout(() => setWoken([]), 8000);
-        },
-      },
-    );
+    if ((!text && pendingFiles.length === 0) || uploading > 0) return;
+    const result = outbox.enqueue(text, pendingFiles, {
+      id: newClientMessageId(),
+      replyToId: replyTo?.id,
+    });
+    if (!result.ok) {
+      setUploadError(result.error);
+      return;
+    }
+    setDraft("");
+    setReplyTo(null);
+    setPendingFiles([]);
   };
 
   const room = detail.data;
   const memberCount = (room?.agent_ids.length ?? 0) + 1;
+
+  const confirmRecoverFailure = async () => {
+    if (!recoverFailure || recoveringFailure) return;
+    setRecoveringFailure(true);
+    try {
+      await send.mutateAsync({
+        content: recoverFailure.content,
+        client_message_id: newClientMessageId(),
+        attachments: [],
+      });
+      setRecoverFailure(null);
+      toast.success("已重新发送");
+    } catch (error) {
+      toast.error((error as Error).message || "重新发送失败");
+    } finally {
+      setRecoveringFailure(false);
+    }
+  };
+
+  const resetRoomModelOverride = (agentId: AgentId) => {
+    if (clearRoomModelOverride.isPending) return;
+    clearRoomModelOverride.mutate(agentId);
+  };
+  const resettingModelOverrideAgentId = clearRoomModelOverride.isPending
+    ? (clearRoomModelOverride.variables ?? null)
+    : null;
+  const resetModelOverrideError = clearRoomModelOverride.error
+    ? {
+        agentId: clearRoomModelOverride.variables ?? "",
+        message:
+          clearRoomModelOverride.error instanceof Error &&
+          clearRoomModelOverride.error.message
+            ? clearRoomModelOverride.error.message
+            : "清除模型覆盖失败",
+      }
+    : null;
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -255,31 +493,21 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
               <TooltipContent>仅 @ 到的 agent 会被唤醒</TooltipContent>
             </Tooltip>
             {room ? (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <span className="hidden shrink-0 cursor-help sm:inline-flex" tabIndex={0}>
-                    <Badge
-                      variant={room.reply_mode === "digest" ? "secondary" : "outline"}
-                      className="text-[10px]"
-                    >
-                      {room.reply_mode === "digest"
-                        ? `免 @ · ${digestTierLabel(room.digest_window_seconds)}`
-                        : "仅 @"}
-                    </Badge>
-                  </span>
-                </TooltipTrigger>
-                <TooltipContent>
-                  {room.reply_mode === "digest"
-                    ? `免 @：消息按 ${digestTierLabel(room.digest_window_seconds)} 合并成一条摘要；显式 @ 仍立即唤醒`
-                    : "仅显式 @ 到的 agent 会被唤醒"}
-                </TooltipContent>
-              </Tooltip>
+              <ReplyRuleBadge
+                replyMode={room.reply_mode}
+                digestWindowSeconds={room.digest_window_seconds}
+                onOpenManage={() => setManageOpen(true)}
+              />
             ) : null}
           </div>
         </div>
 
         <div className="ml-auto flex items-center gap-1">
-          <ChatDisplayToggle />
+          <ChatRecallSheet
+            title="找原话"
+            load={(q) => searchRoomMessages(roomId, { q })}
+          />
+          <ChatDisplayToggle mergeSupported={false} />
           <Button
             type="button"
             variant="ghost"
@@ -339,6 +567,7 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
         userId={userId}
         loading={messages.isPending}
         error={messages.isError ? (messages.error as Error).message : null}
+        onRetry={() => void messages.refetch()}
         onReply={(message) =>
           setReplyTo({
             id: message.id,
@@ -352,23 +581,57 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
         onRecall={(message) => recall.mutate(message.id)}
         recallingId={recall.isPending ? (recall.variables ?? null) : null}
         woken={woken}
+        turnStates={turnStates}
+        turnAgents={turnAgents}
+        onRetryFailure={setRecoverFailure}
+        retryingFailure={recoveringFailure}
+        onResetModelOverride={resetRoomModelOverride}
+        resettingModelOverrideAgentId={resettingModelOverrideAgentId}
+        resetModelOverrideError={resetModelOverrideError}
+      />
+
+      <ChatQueuePanel
+        items={queueRows}
+        paused={outbox.paused}
+        busy={
+          outbox.busy ||
+          cancelQueueItem.isPending ||
+          retryQueueItem.isPending ||
+          editQueueItem.isPending ||
+          promoteQueueItem.isPending
+        }
+        activeTurn={turnRunning}
+        onRetry={retryQueuedItem}
+        onRemove={removeQueuedItem}
+        onEdit={editQueuedItem}
+        onPromote={promoteQueuedItem}
+        onRefresh={() => {
+          void serverQueue.refetch();
+        }}
+        onResume={outbox.resume}
       />
 
       <RoomComposer
         value={draft}
-        onValueChange={setDraft}
+        onValueChange={(value) => {
+          setDraft(value);
+          if (uploadError) setUploadError(null);
+        }}
         members={members}
         replyTo={replyTo}
         onCancelReply={() => setReplyTo(null)}
         onSend={submit}
-        sending={send.isPending}
+        sending={false}
+        running={turnRunning}
+        cancelling={cancelTurn.isPending}
+        onCancel={cancelActiveTurn}
         attachments={pendingFiles}
         uploading={uploading > 0}
         onPickFiles={pickFiles}
         onRemoveAttachment={(key) =>
           setPendingFiles((list) => list.filter((item) => item.storage_key !== key))
         }
-        error={uploadError ?? (send.isError ? (send.error as Error).message : null)}
+        error={uploadError}
       />
 
       <Dialog open={manageOpen} onOpenChange={setManageOpen}>
@@ -448,7 +711,7 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
                 </div>
               ) : null}
               {setReplyMode.isError ? (
-                <p className="text-xs text-destructive">
+                <p role="alert" className="text-xs text-destructive">
                   {(setReplyMode.error as Error).message}
                 </p>
               ) : null}
@@ -527,7 +790,7 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
               </div>
             </div>
             {addMembers.isError || removeMember.isError ? (
-              <p className="text-xs text-destructive">
+              <p role="alert" className="text-xs text-destructive">
                 {((addMembers.error ?? removeMember.error) as Error).message}
               </p>
             ) : null}
@@ -573,7 +836,7 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
             群会从所有人的列表里消失，历史消息保留但不再可见。
           </p>
           {dissolve.isError ? (
-            <p className="text-xs text-destructive">{(dissolve.error as Error).message}</p>
+            <p role="alert" className="text-xs text-destructive">{(dissolve.error as Error).message}</p>
           ) : null}
           <DialogFooter>
             <Button type="button" variant="ghost" onClick={() => setDissolveOpen(false)}>
@@ -594,6 +857,45 @@ export function RoomView({ roomId, userId, agents, listToggle, onDissolved }: Ro
             >
               {dissolve.isPending ? <Loader2 className="size-4 animate-spin" /> : null}
               解散
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={recoverFailure !== null}
+        onOpenChange={(open) => {
+          if (!open && !recoveringFailure) setRecoverFailure(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>重新发送这条消息？</DialogTitle>
+            <DialogDescription>
+              {recoverFailure ? failureRecoveryNotice(recoverFailure.failure) : ""}
+            </DialogDescription>
+          </DialogHeader>
+          {recoverFailure ? (
+            <div className="max-h-32 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-muted/50 px-3 py-2 text-sm">
+              {recoverFailure.content}
+            </div>
+          ) : null}
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={recoveringFailure}
+              onClick={() => setRecoverFailure(null)}
+            >
+              取消
+            </Button>
+            <Button
+              type="button"
+              disabled={recoveringFailure}
+              onClick={() => void confirmRecoverFailure()}
+            >
+              {recoveringFailure ? <Loader2 className="size-4 animate-spin" /> : null}
+              确认重新发送
             </Button>
           </DialogFooter>
         </DialogContent>

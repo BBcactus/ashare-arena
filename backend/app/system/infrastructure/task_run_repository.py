@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import AbstractAsyncContextManager
 from datetime import datetime, timedelta
 from typing import Any
@@ -245,6 +245,74 @@ class SqlTaskRunRecorder:
         except Exception:
             logger.exception(
                 "读取 %s 之后的 task_run 成功记录失败（启动补跑暂停，等下一轮重试）",
+                since.isoformat(),
+            )
+            return None
+
+    async def successful_result_variants(
+        self, *, since: datetime, task_names: Sequence[str]
+    ) -> dict[str, list[Any]] | None:
+        """`since` 之后这些任务的**全部** ok 结果（新→旧）。读失败返回 None。"""
+        if not task_names:
+            return {}
+        try:
+            async with self._scope() as session:
+                rows = (
+                    await session.execute(
+                        select(TaskRunRow.task_name, TaskRunRow.result)
+                        .where(
+                            TaskRunRow.status == RUN_OK,
+                            TaskRunRow.started_at >= since,
+                            TaskRunRow.task_name.in_(list(task_names)),
+                        )
+                        .order_by(
+                            TaskRunRow.task_name,
+                            TaskRunRow.started_at.desc(),
+                            TaskRunRow.id.desc(),
+                        )
+                    )
+                ).all()
+            variants: dict[str, list[Any]] = {name: [] for name in task_names}
+            for name, result in rows:
+                variants.setdefault(name, []).append(result)
+            return variants
+        except Exception:
+            logger.exception(
+                "读取 %s 之后周更任务的 task_run 记录失败（周更补跑暂停，等下一轮重试）",
+                since.isoformat(),
+            )
+            return None
+
+    async def attempt_times_since(
+        self, *, since: datetime, task_names: Sequence[str]
+    ) -> dict[str, list[datetime]] | None:
+        """`since` 之后这些任务的全部尝试（ok + error）开始时间（新→旧）。读失败返回 None。"""
+        if not task_names:
+            return {}
+        try:
+            async with self._scope() as session:
+                rows = (
+                    await session.execute(
+                        select(TaskRunRow.task_name, TaskRunRow.started_at)
+                        .where(
+                            TaskRunRow.status.in_((RUN_OK, RUN_ERROR)),
+                            TaskRunRow.started_at >= since,
+                            TaskRunRow.task_name.in_(list(task_names)),
+                        )
+                        .order_by(
+                            TaskRunRow.task_name,
+                            TaskRunRow.started_at.desc(),
+                            TaskRunRow.id.desc(),
+                        )
+                    )
+                ).all()
+            attempts: dict[str, list[datetime]] = {name: [] for name in task_names}
+            for name, started_at in rows:
+                attempts.setdefault(name, []).append(started_at)
+            return attempts
+        except Exception:
+            logger.exception(
+                "读取 %s 之后周更任务的尝试次数失败（周更补跑暂停，等下一轮重试）",
                 since.isoformat(),
             )
             return None

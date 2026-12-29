@@ -11,6 +11,7 @@ from decimal import Decimal
 from typing import Protocol, runtime_checkable
 
 from app.marketdata.domain.models import (
+    AuctionFrame,
     AuctionTick,
     DailyBar,
     DailySnapshot,
@@ -22,6 +23,7 @@ from app.marketdata.domain.models import (
     LhbDetail,
     LhbSeatEvent,
     LhbSeatStatsRow,
+    LiveScreenQuoteBatch,
     MinuteBar,
     News,
     NewsItem,
@@ -32,13 +34,18 @@ from app.marketdata.domain.models import (
     SectorFlowPoint,
     SectorMember,
     SecurityMaster,
+    SecurityStatusSnapshot,
+    SecurityStatusSyncResult,
     SecuritySyncResult,
     SprintStock,
     StockExtras,
+    StockStatusHistoryResult,
+    StockStatusObservation,
     ZbStock,
     ZtReason,
     ZtStock,
 )
+from app.marketdata.domain.quote_partitions import QuotePartition
 from app.marketdata.domain.relative_strength import WindowClosesSnapshot
 from app.shared.infra.calendar import TradingCalendar
 from app.shared.kernel.trading_rules import ListingPosition
@@ -114,6 +121,17 @@ class SecurityMasterPort(Protocol):
 
 
 @runtime_checkable
+class SecurityStatusPort(Protocol):
+    """开盘前的风险警示板 ST 快照（只取 `fs` 风险警示板，~100–200 只）。
+
+    与 `SecurityMasterPort` 分开：盘前只需要 `(code, name, is_st)`，不需要全市场 59 页；
+    但必须把「列表是否完整」一起返回——调用方据此决定能不能把未出现的票置 false。
+    """
+
+    async def get_security_status(self) -> SecurityStatusSnapshot: ...
+
+
+@runtime_checkable
 class DepthPort(Protocol):
     """五档盘口（东财不提供，走腾讯/新浪）。"""
     async def get_depth(self, code: str) -> Depth: ...
@@ -141,6 +159,15 @@ class KlinePort(Protocol):
     async def get_index_kline_all(
         self, index: str, *, adjust: str = "none"
     ) -> list[Kline]: ...
+
+
+@runtime_checkable
+class KlineHistoryPort(Protocol):
+    """库内全历史，独立于上游接口的单次条数限制。"""
+
+    async def get_kline_daily_all(self, code: str, *, adjust: str = "qfq") -> list[Kline]: ...
+
+    async def get_index_kline_all(self, index: str, *, adjust: str = "none") -> list[Kline]: ...
 
 
 @runtime_checkable
@@ -212,21 +239,37 @@ class MarketSnapshotPort(Protocol):
 class SyncRepository(Protocol):
     """落库端口：幂等 upsert + 榜单替换。事务由调用方（基础设施容器）控制。"""
 
-    async def upsert_pools(self, kind, trade_date, stocks, *, ingested_at) -> int: ...
-
-    async def upsert_sprint_pool(self, trade_date, stocks, *, ingested_at) -> int: ...
-
-    async def upsert_sector_daily(
-        self, trade_date, kind, sectors, *, ingested_at
+    async def upsert_pools(
+        self, kind, trade_date, stocks, *, ingested_at, source: str | None = None
     ) -> int: ...
 
-    async def upsert_index_kline(self, index, bars, *, ingested_at) -> int: ...
+    async def upsert_sprint_pool(
+        self, trade_date, stocks, *, ingested_at, source: str | None = None
+    ) -> int: ...
+
+    async def upsert_sector_daily(
+        self, trade_date, kind, sectors, *, ingested_at, source: str | None = None
+    ) -> int: ...
+
+    async def refresh_sector_daily_metrics(
+        self, trade_date: date, *, kinds: Sequence[str] | None = None
+    ) -> dict[str, int]: ...
+
+    async def upsert_index_kline(
+        self, index, bars, *, ingested_at, source: str | None = None
+    ) -> int: ...
 
     async def upsert_index_meta(self, rows, *, ingested_at) -> int: ...
 
-    async def upsert_sector_flow(self, board_code, points, *, ingested_at) -> int: ...
+    async def upsert_sector_flow(
+        self, board_code, points, *, ingested_at, source: str | None = None
+    ) -> int: ...
 
-    async def replace_sector_members(self, board_code, board_name, codes, *, ingested_at) -> int: ...
+    async def replace_sector_members(
+        self, board_code, board_name, codes, *, ingested_at, source: str | None = None
+    ) -> int: ...
+
+    async def rebuild_sector_daily_local(self, start: date, end: date, *, ingested_at: datetime, apply: bool = True) -> dict: ...
 
     async def list_sector_codes(self, kind: str | None = None) -> list[str]: ...
 
@@ -242,6 +285,26 @@ class SyncRepository(Protocol):
 
     async def delete_sector_flow_ticks_before(self, cutoff: date) -> int: ...
 
+    async def delete_auction_frames_before(self, cutoff: date) -> int: ...
+
+    async def list_quote_partitions(self) -> list[QuotePartition]:
+        """当前 schema 下 `quote_tick` / `quote_book` 的全部分区子表。"""
+        ...
+
+    async def drop_quote_partition(self, table: str, name: str) -> None:
+        """`DROP TABLE` 一个已校验的日分区（调用方负责保留期/交易日判断）。"""
+        ...
+
+    async def delete_sector_member_snapshots_before(
+        self, cutoff: date, *, batch_dates: int = 1
+    ) -> tuple[int, int]:
+        """整日删一批 `snapshot_date < cutoff` 的板块成分快照。
+
+        每批最多 `batch_dates` 个 `snapshot_date`（按日期升序）；同批内先删
+        `sector_member_snapshot` 明细、再删 `sector_member_snapshot_batch` 元数据。
+        返回 `(明细行数, 批次元数据行数)`；无过期行返回 `(0, 0)`。
+        """
+
     async def sector_daily_latest(self, *, kind: str) -> date | None: ...
 
     async def latest_sector_flow_capture(self, *, trade_date: date) -> datetime | None: ...
@@ -252,23 +315,88 @@ class SyncRepository(Protocol):
         self, *, kind: str, before: date, days: int = 5
     ) -> dict[str, list[Decimal]]: ...
 
-    async def upsert_margin_trade(self, row, *, ingested_at) -> int: ...
+    async def upsert_margin_trade(
+        self, row, *, ingested_at, source: str | None = None
+    ) -> int: ...
 
-    async def replace_pool_flow(self, trade_date, rows, *, ingested_at) -> int: ...
+    async def upsert_valuations(
+        self, trade_date, rows, *, ingested_at, source: str | None = None
+    ) -> int: ...
 
-    async def upsert_overseas_kline(self, secid, bars, *, ingested_at) -> int: ...
+    async def kline_codes_on(self, trade_date: date) -> list[str]: ...
 
-    async def replace_lhb(self, trade_date, details, *, ingested_at) -> tuple[int, int]: ...
+    async def active_security_codes(self) -> list[str]: ...
+
+    async def replace_pool_flow(
+        self, trade_date, rows, *, ingested_at, source: str | None = None
+    ) -> int: ...
+
+    async def overseas_ingested_at(self) -> dict: ...
+
+    async def upsert_overseas_kline(
+        self, secid, bars, *, ingested_at, source: str | None = None
+    ) -> int: ...
+
+    async def replace_lhb(
+        self, trade_date, details, *, ingested_at, source: str | None = None
+    ) -> tuple[int, int]:
+        """只 `trade_date` 整日先删后插；明细里其余交易日按 (trade_date, trade_id) 精确替换，不整日删。
+
+        顺带日的记录段是纯 upsert、席位段只删本批没有的 `(side, rank)`：同内容重放不推进
+        `ingested_at`（`lhb_primary_published_at` 的发布时刻），内容变化才更新并前进。
+        来源标记 `source` 不参与内容判等：仅换源但内容相同不推进、既有行保持首次写入值，
+        内容真的变化时 source 随整行刷新。本批没有目标日明细时跳过整日删并记
+        `no_target_rows` warning；`SyncLhb` 对派生层 `replace_lhb_derived` 用同一守卫
+        （跳过重写、保留既有派生行）。
+        """
+        ...
+
+    async def replace_lhb_derived(
+        self, trade_date, *, stock_stats, market_stat, orgs, ingested_at: datetime
+    ) -> tuple[int, int]:
+        """只重写 `trade_date` 的派生统计（个股 / 市场 / 营业部），返回 (个股统计行数, 营业部行数)。
+
+        与 `replace_lhb` 同一目标日口径：调用方只对本批完整覆盖的目标日调用，顺带日
+        不写不删。`stock_stats` 按归一 code、`orgs` 按归一 `(code, 席位名)` 去重后分块写
+        （`_dedupe_by` 保留第一条），`market_stat` 为空时不写市场行。
+        """
+        ...
 
     async def lhb_landed(self, trade_date: date) -> bool: ...  # 该交易日是否已有榜单行（窗口轮询据此停手）
 
-    async def upsert_zt_reasons(self, rows, *, ingested_at) -> int: ...
+    async def has_trade_data(self, data_point: str, trade_date: date) -> bool: ...  # 该数据点当天是否已有有效落库行（缺口收口用）
+
+    async def upsert_zt_reasons(
+        self, rows, *, ingested_at, source: str | None = None
+    ) -> int: ...
+
+    async def rebuild_stock_themes_from_reasons(self, trade_date, *, ingested_at) -> int: ...
 
     async def rebuild_theme_daily(self, trade_date, *, ingested_at) -> int: ...
 
     async def sync_security_master(
         self, rows: Sequence[SecurityMaster], *, as_of_date: date, ingested_at: datetime
-    ) -> SecuritySyncResult: ...  # 新代码拿到上市日才插；已有行只补 NULL 上市日 + 刷股本
+    ) -> SecuritySyncResult: ...  # 新代码拿到上市日才插；已有行刷新维度 + 只补 NULL 上市日 + 刷股本
+
+    async def sync_security_status(
+        self,
+        rows: Sequence[SecurityMaster],
+        *,
+        complete: bool,
+        as_of_date: date,
+        ingested_at: datetime,
+    ) -> SecurityStatusSyncResult: ...  # 盘前 ST 快照：命中置 true；仅完整列表才清 false
+
+    async def apply_stock_status_history(
+        self,
+        observations: Sequence[StockStatusObservation],
+        *,
+        trade_date: date,
+        previous_trade_date: date,
+        source: str,
+        observed_at: datetime,
+        ingested_at: datetime,
+    ) -> StockStatusHistoryResult: ...  # 先关旧开放区间再开新区间；同一观测日原地纠正
 
     # -- 龙虎榜席位画像（每日刷新 / 回填） ---------------------------------
     async def latest_lhb_trade_date(self) -> date | None: ...
@@ -291,6 +419,48 @@ class SyncRepository(Protocol):
 
     async def upsert_alias_profiles(
         self, rows: Sequence[LhbAliasProfileRow], *, ingested_at: datetime
+    ) -> int: ...
+
+    async def commit(self) -> None: ...
+
+
+@runtime_checkable
+class PoolHistoryPort(Protocol):
+    """历史涨停/炸板池数据源（只读回补用；缺数据抛 `DataUnavailable`）。"""
+
+    async def get_zt_pool(self, trade_date: date) -> list[ZtStock]: ...
+
+    async def get_zb_pool(self, trade_date: date) -> list[ZbStock]: ...
+
+
+@runtime_checkable
+class PoolBackfillRepository(Protocol):
+    """历史池补数读写端口：只补空档、提供日线自证与单事务提交边界。"""
+
+    async def pool_counts_by_date(
+        self, kinds: Sequence[str], dates: Sequence[date]
+    ) -> dict[date, dict[str, int]]: ...
+
+    async def kline_board_bars(
+        self, codes: Sequence[str], start: date, end: date
+    ) -> dict[str, list[tuple[date, Decimal, Decimal | None]]]: ...
+
+    async def market_dates_between(self, start: date, end: date) -> list[date]: ...
+
+    async def listed_dates(self, codes: Sequence[str]) -> dict[str, date | None]: ...
+
+    async def earliest_kline_dates(self, codes: Sequence[str]) -> dict[str, date]: ...
+
+    async def delete_pools(self, kind: str, trade_date: date) -> int: ...
+
+    async def upsert_pools(
+        self,
+        kind: str,
+        trade_date: date,
+        stocks: Sequence[ZtStock | ZbStock],
+        *,
+        ingested_at: datetime,
+        source: str | None = None,
     ) -> int: ...
 
     async def commit(self) -> None: ...
@@ -332,6 +502,26 @@ class AuctionSourcePort(Protocol):
 
 
 @runtime_checkable
+class AuctionProcessSourcePort(Protocol):
+    """竞价过程源：抓 09:15–09:25 的**一帧**虚拟匹配状态（一票一条）。
+
+    与 `AuctionSourcePort` 的区别是「帧 vs 日」：本端口每次调用返回的是**此刻**全市场
+    的虚拟匹配价/量 + 盘口，调用方（S3 采集调度）按 20 秒节律轮询、逐帧落
+    `auction_frame`；`AuctionSourcePort` 只在 09:25 定盘后抓一次，落 `auction_daily`。
+
+    帧里的 `captured_at` 是**本地抓取时刻**（截断到秒）、`source_ts` 是源端时间戳，
+    两者都要留：源不更新时 `captured_at` 照走而 `source_ts` 停住，事后能判出「源死了」
+    而不是「市场没动」。缺数据一律 `None`，不填 0（见 `AuctionFrame`）。
+    """
+
+    async def fetch_auction_process(
+        self, codes: Sequence[str] | None = None
+    ) -> list[AuctionFrame]:
+        """抓一帧竞价过程；`codes=None` 表示全市场（按 secid/代码订阅范围取）。"""
+        ...
+
+
+@runtime_checkable
 class AuctionRepositoryPort(Protocol):
     """竞价落库：按 `(code, trade_date)` 幂等，返回真正插入或更新的行数。"""
 
@@ -342,7 +532,48 @@ class AuctionRepositoryPort(Protocol):
         trade_date: date,
         captured_at: datetime,
         ingested_at: datetime,
+        source: str | None = None,
     ) -> int: ...
+
+    async def has_auction(self, *, trade_date: date) -> bool:
+        """当天是否已有竞价数据（窗口关后区分「已经采过」与「真缺一天」）。"""
+        ...
+
+
+@runtime_checkable
+class AuctionFrameRepositoryPort(Protocol):
+    """竞价过程帧落库/查询：按 `(code, trade_date, captured_at)` 幂等。
+
+    `auction_frame` 只读：matcher / 风控不读它（竞价撮合规则是最大成交量，不是五档逐档
+    吃单），本 Port 只服务复盘与 agent 查询。
+    """
+
+    async def upsert_frames(
+        self,
+        rows: Sequence[AuctionFrame],
+        *,
+        ingested_at: datetime,
+    ) -> int:
+        """按 PK 幂等写帧，返回真正插入或更新的行数。
+
+        `trade_date` / `captured_at` 已在每个 `AuctionFrame` 上，不另传；重复写同一
+        `(code, trade_date, captured_at)` 只更新非 PK 列，不新增行。
+        """
+
+    async def search_frames(
+        self,
+        *,
+        trade_date: date,
+        code: str | None = None,
+        start_at: datetime | None = None,
+        end_at: datetime | None = None,
+        limit: int = 200,
+    ) -> list[dict]:
+        """按 `code + trade_date` 或 `trade_date + captured_at` 时间范围取帧序列。
+
+        返回按 `captured_at` 升序的字典行（字段与表列一一对应）。`code` 为空时取
+        当日全市场；时间范围两端都含（`captured_at >= start_at` 且 `<= end_at`）。
+        """
 
 
 @runtime_checkable
@@ -414,3 +645,17 @@ class RelativeStrengthPort(Protocol):
     async def sector_member_codes(self, board_code: str) -> list[str]:
         """板块成分股代码（含概念板块）；板块不存在 → 空列表。"""
         ...
+
+
+@runtime_checkable
+class LiveScreenQuotePort(Protocol):
+    """盘中全市场选股扫描的批量快照（东财 `ulist.np/get`，S1）。
+
+    `volume` 必须是**股**（上游 `f5` 手 ×100）；`volume_ratio` 是量比 multiple，
+    缺值留 `None`（不放行 C2）。单批失败重试后仍失败只计数，由调用方记 gap；
+    一批都没拿到才抛 `DataUnavailable`。
+    """
+
+    async def get_live_screen_quotes(
+        self, codes: Sequence[str]
+    ) -> LiveScreenQuoteBatch: ...

@@ -4,7 +4,7 @@ aliases: [身份 UUID 迁移, 测试环境数据清理]
 status: living
 updated: 2026-11-29
 tags: [doc/plan, domain/identity, domain/agent, domain/database]
-code_anchor: [backend/app/identity/infrastructure/models.py, backend/app/shared/kernel/jwt.py, backend/app/agent/listener, backend/app/marketdata/infrastructure/models.py, frontend/src/lib, frontend/src/pages/admin]
+code_anchor: [backend/app/identity/infrastructure/models.py, backend/app/shared/kernel/jwt.py, backend/app/agent/listener, backend/app/marketdata/infrastructure/models.py, frontend/src/lib, frontend/src/admin-v2]
 ---
 
 # 用户与 Agent 身份 UUID 切换及测试数据清理方案

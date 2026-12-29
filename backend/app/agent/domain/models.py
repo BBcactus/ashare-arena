@@ -92,6 +92,19 @@ class AgendaItem:
     created_at: datetime | None = None
     #: owner 在日历上留的正文（agent 自排的议程没有正文，恒 None）；到点随唤醒 payload 带给 agent
     body: str | None = None
+    #: 承诺履约接线：绑定 `agent_commitment` 的实例行；普通议程恒 None（行为不改）。
+    commitment_id: str | None = None
+    #: dispatcher 实际投出的唤醒事件 id；未派发 / 过期未投时为 None，是「确知没跑」与
+    #: 「没能核实」的分界证据。
+    trigger_event_id: int | None = None
+    dispatched_at: datetime | None = None
+    #: 逾期提醒已发出的次数（首次到点派发不计）；达到上限后不再提醒，直到 agent 关闭。
+    overdue_reminder_count: int = 0
+    #: 最近一次逾期提醒的投递时刻；NULL 表示还没提醒过。用于间隔闸门与审计。
+    last_overdue_reminded_at: datetime | None = None
+    #: 系统自动收尾（逾期过窗 / 静音 / 撤权 / 承诺缺失等，不是 agent 显式 `agenda_done`）
+    #: 的时刻；非 NULL 时该行 `done` 不能被当成 agent 的完成声明（item 622 复核缺陷 2）。
+    auto_closed_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,8 +178,7 @@ class WatchOnTrigger(StrEnum):
     ONCE = "once"
 
 
-# 对话与自选的上限：防一条消息撑爆上下文、防自选无限增长
-MAX_CHAT_CHARS = 4000
+# 对话与自选的上限：防自选无限增长（聊天正文不再设字符硬上限，请求体大小由 HTTP 层兜底）
 MAX_WATCH_ITEMS = 50
 
 
@@ -285,9 +297,10 @@ class ConversationEvent:
 class WatchItem:
     """自选（观察池）：关注的票，还没买。
 
-    `conditions` 是自定义阈值（`{"metric","op","value"}`，AND 语义，`[]` 表示只判
-    客观涨跌停）；`on_trigger` 决定命中后是否再发；`expires_at` 过后不再评估
-    （`once` 命中后由评估器置为当前时间，等于「命中即自过期」）。
+    `conditions` 支持阈值（`{"metric","op","value"}`，多条 AND）与状态派生事件
+    （`{"event"}`，只个股，多条 OR），`[]` 表示个股只判客观涨跌停；`on_trigger`
+    决定命中后是否再发；`expires_at` 过后不再评估且列表默认隐藏（`once` 命中后
+    由评估器置为当前时间，等于「命中即自过期」）。
     """
 
     id: int
@@ -315,10 +328,9 @@ class RoomSender(StrEnum):
     SYSTEM = "system"
 
 
-# 房间约束：一条消息最多唤醒几个 agent、上下文带多少条、单条消息长度上限
+# 房间约束：一条消息最多唤醒几个 agent、上下文带多少条（单条消息不设字符硬上限）
 MAX_ROOM_MEMBERS = 8
 ROOM_CONTEXT_MESSAGES = 10
-MAX_ROOM_CHARS = 2000
 #: 房间回复模式（`docs/chat-ui.md` §5、`docs/proposal-agent-collaboration.md` §4 S4）：
 #: - `mention`：只有 `@名字` / `@all` 才唤醒（历史行为，默认）；
 #: - `digest`：免 @，每条消息都进摘要，按 [`DIGEST_WINDOW_SECONDS`] 合并成一条
@@ -522,6 +534,9 @@ class RoomMessage:
     recalled_reason: str | None = None
     #: 附件（仓储按 message_id 批量取回）
     attachments: list[RoomAttachment] = field(default_factory=list)
+    #: 瞬态标记（不落库、不进 payload）：本次 `append_message` 是否命中去重、返回的是旧消息。
+    #: 用例层据此判断「副作用（事件 / touch_room / 附件）是否已在真正插入的那次发生」。
+    deduped: bool = False
 
     def to_payload(self) -> dict:
         return {

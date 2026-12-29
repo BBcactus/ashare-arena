@@ -19,6 +19,7 @@ from app.agent.listener import installer
 from app.agent.listener.acp_probe import (
     STATUS_AVAILABLE,
     STATUS_BROKEN,
+    STATUS_ERROR,
     STATUS_MISSING,
     AdapterProbe,
 )
@@ -227,6 +228,116 @@ def test_key_file_permissions_600(spec: InstallSpec) -> None:
     spec.os_name = "posix"
     installer._write_key_file(spec)
     assert stat.S_IMODE(spec.key_path.stat().st_mode) == 0o600
+
+
+def _paired_response(api_key: str = "zt_paired_secret", agent_id: str = AGENT_3) -> FakeResponse:
+    return FakeResponse(
+        {
+            "code": 0,
+            "message": "ok",
+            "data": {"apikey": api_key, "agent_id": agent_id, "agent_name": "alpha"},
+        }
+    )
+
+
+def test_pairing_code_writes_key_file_without_manual_import(monkeypatch, tmp_path) -> None:
+    """配对码换回的 apikey 必须**当场落盘**（item 391）。
+
+    旧流程把 key 回给调用方就结束了，用户还得去控制台取一份、手工粘进安装命令和 MCP 配置——
+    那就是「二次导入」。换码即落盘之后，install/update 只传 `--api-key-file`，明文不经过
+    命令行（进程列表里看得到）也不进模型上下文。
+    """
+    posted: dict[str, object] = {}
+
+    def _post(url, *, json=None, timeout=None):
+        posted["url"] = url
+        posted["body"] = json
+        return _paired_response()
+
+    monkeypatch.setattr(installer.httpx, "post", _post)
+    spec = InstallSpec(cli="claude", base_url="http://arena.local/", workdir=tmp_path)
+
+    # 从网页复制的配对码常带首尾空白：归一后再发
+    result = installer.exchange_pairing_code(spec, "  pair_code_123  ")
+
+    assert result.ok, result.message
+    assert posted["url"] == "http://arena.local/api/v1/pairing/exchange"
+    assert posted["body"] == {"code": "pair_code_123"}
+    assert result.agent_id == AGENT_3
+    assert result.key_path is not None
+    # 一个 agent 一个文件：路径由服务端返回的 agent_id 决定
+    assert result.key_path.parent.name == f"agent-{AGENT_3}"
+    assert result.key_path.name == "api-key"
+    assert result.key_path.read_text(encoding="utf-8").strip() == "zt_paired_secret"
+    # 落盘即就绪：后续步骤只传路径，明文不进命令行
+    args = spec.launch_args()
+    assert args[args.index("--api-key-file") + 1] == str(result.key_path)
+    assert "zt_paired_secret" not in " ".join(args)
+
+
+def test_pairing_rotation_overwrites_existing_key(monkeypatch, tmp_path) -> None:
+    """轮换 apikey：新配对码覆盖同一个 key 文件，listener 重启即读到新 key。"""
+    spec = InstallSpec(workdir=tmp_path)
+    spec.agent_id = AGENT_3
+    key_path = spec.key_path
+    key_path.parent.mkdir(parents=True)
+    key_path.write_text("zt_old\n", encoding="utf-8")
+    monkeypatch.setattr(installer.httpx, "post", lambda *_a, **_kw: _paired_response("zt_new"))
+
+    result = installer.exchange_pairing_code(spec, "pair_code_456")
+
+    assert result.ok, result.message
+    assert key_path.read_text(encoding="utf-8").strip() == "zt_new"
+
+
+def test_pairing_failure_leaves_no_key_file(monkeypatch, tmp_path) -> None:
+    """配对码已用过/过期：报服务端原因，且不落文件（不能拿空 key 装出个连不上的 listener）。"""
+    monkeypatch.setattr(
+        installer.httpx,
+        "post",
+        lambda *_a, **_kw: FakeResponse(
+            {"code": 400, "message": "配对码已使用", "data": None}, status_code=400
+        ),
+    )
+    spec = InstallSpec(workdir=tmp_path)
+
+    result = installer.exchange_pairing_code(spec, "pair_code_123")
+
+    assert result.ok is False
+    assert "配对码已使用" in result.message
+    assert not spec.key_path.exists()
+
+
+def test_pairing_requires_code(tmp_path) -> None:
+    result = installer.exchange_pairing_code(InstallSpec(workdir=tmp_path), "   ")
+
+    assert result.ok is False
+    assert "缺少 --pair-code" in result.message
+
+
+def test_pair_command_prints_paths_not_the_key(monkeypatch, tmp_path, capsys) -> None:
+    """CLI 的 pair 子命令只打印路径与下一步，明文 key 不落终端历史。"""
+    monkeypatch.setattr(
+        installer,
+        "exchange_pairing_code",
+        lambda spec, code, **_kw: installer.PairResult(
+            True,
+            f"已配对：apikey 已写入 {spec.key_path}",
+            agent_id=AGENT_3,
+            agent_name="alpha",
+            key_path=workdir_for(AGENT_3, tmp_path) / "api-key",
+        ),
+    )
+
+    code = installer.main(
+        ["pair", "--pair-code", "pair_code_123", "--base-url", "http://arena.local", "--workdir", str(tmp_path)]
+    )
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert mcp_server_name(AGENT_3) in out
+    assert "api-key" in out
+    assert "zt_paired_secret" not in out
 
 
 def test_install_requires_agent_id_when_it_cannot_resolve(spec: InstallSpec, monkeypatch) -> None:
@@ -830,3 +941,57 @@ def test_find_listener_processes_covers_python_cmd_and_wscript(spec: InstallSpec
     assert str(spec.launcher_script) in query  # wscript.exe 按 launch.vbs 路径
     assert "'cmd.exe'" in query
     assert "'wscript.exe'" in query
+
+
+def test_dsh_auto_has_no_cli_fallback_and_blocks_when_missing(spec: InstallSpec) -> None:
+    spec.cli = "dsh"
+    assert spec.transport_setting == ""
+    result = installer.resolve_transport(
+        spec,
+        probe=lambda *_a, **_kw: AdapterProbe(STATUS_MISSING, reason="找不到 dsh 可执行文件"),
+    )
+    assert result.available is False
+    assert result.cli_fallback is False
+    assert "不可用" in result.summary and "降级 cli" not in result.summary
+
+    check = installer.check_acp(spec, result=result)
+    assert check.ok is False and check.blocking is True
+    assert "不会降级聊天 CLI" in check.detail
+
+
+def test_dsh_no_acp_is_error_not_silent_cli(spec: InstallSpec) -> None:
+    spec.cli = "dsh"
+    spec.acp_policy = "off"
+    assert spec.transport_setting == ""
+    result = installer.resolve_transport(spec, probe=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("不该探测")))
+    assert result.status == STATUS_ERROR
+    assert "--no-acp 不适用" in result.reason
+    check = installer.check_acp(spec, result=result)
+    assert check.ok is False and check.blocking is True
+
+
+def test_dsh_install_never_npm_installs_acp_adapter(spec: InstallSpec) -> None:
+    spec.cli = "dsh"
+    check = installer.install_acp_adapter(spec)
+    assert check.ok is False
+    assert "随 dsh 安装自带" in check.detail and "npm" in check.detail
+
+
+def test_dsh_install_refuses_when_official_acp_missing(spec: InstallSpec, monkeypatch) -> None:
+    spec.cli = "dsh"
+    _passing(monkeypatch)
+    monkeypatch.setattr(installer, "lock_held", lambda _s: False)
+    monkeypatch.setattr(
+        installer,
+        "probe_adapter",
+        lambda *_a, **_kw: AdapterProbe(
+            STATUS_MISSING, reason="找不到 dsh 可执行文件", cli_fallback=False
+        ),
+    )
+    spec.runner = FakeRunner()
+    result = installer.install(spec)
+    assert result.ok is False
+    assert "官方 ACP 不可用" in result.message
+    assert "没有聊天 CLI 降级" in result.message
+    assert result.transport == "acp"
+    assert not spec.run_script.exists()

@@ -48,7 +48,10 @@ api → application → domain ← infrastructure
    在无 DB 下 import 迁移，import 应用代码会拉 `result.all()` 直接炸。回填用纯 SQL，
    或把纯函数**复制进迁移文件**（见 `docs/changelog.md` 20261120 事故）。
 4. **必须单头**。多头上线 `alembic upgrade head` 直接报错。
-5. 改迁移后跑 `alembic upgrade head` + `python -m scripts.alembic_roundtrip_smoke`（降级腿）。
+5. **revision id ≤32 字符**：`alembic_version.version_num` 是 `varchar(32)`，超长要到
+   `alembic upgrade head` 写版本号时才炸 `StringDataRightTruncation`（20261286、20261287
+   各踩一次，如 `20261287_auction_pending_terminal` 33 字符）。文件名可长，`revision` 要短。
+6. 改迁移后跑 `alembic upgrade head` + `python -m scripts.alembic_roundtrip_smoke`（降级腿）。
 
 ## 数据/时间口径
 
@@ -63,11 +66,13 @@ api → application → domain ← infrastructure
 ```bash
 python .claude/skills/arena-backend/scripts/check-layering.py     # 分层边界
 python .claude/skills/arena-backend/scripts/check-migration.py   # 迁移契约
+(cd backend && python -m pytest tests/test_layering_application_imports.py -q)  # 分层的 pytest 守卫
 bash .claude/skills/arena-verify/scripts/verify.sh               # 全量门禁
 ```
 
-两个 `check-*.py` 在 clean 的 `develop` 上有 **5 条已知存量**（见 `scripts/baseline.txt`），
-只对**新增**违规退出 1。**不许为了让脚本变绿改业务代码**。
+两个 `check-*.py` 用 `scripts/baseline.txt` 白名单放行历史存量（分层 4 条 + 迁移 1 条），
+只对**新增**违规退出 1。**不许为了让脚本变绿改业务代码**，也**不许靠加白名单变绿**——
+`tests/test_layering_application_imports.py` 会把两份清单不一致的写法判红。
 
 ## 常见错误
 
@@ -80,7 +85,7 @@ bash .claude/skills/arena-verify/scripts/verify.sh               # 全量门禁
 
 ## 自检
 
-- [ ] `check-layering.py` 无新增违规
+- [ ] `check-layering.py` 无新增违规（`tests/test_layering_application_imports.py` 同判）
 - [ ] `check-migration.py` 无新增违规，`alembic heads` 单头
 - [ ] 新数据源走了「六步接入」，有 conformance 测试
 - [ ] 新 MCP 工具返回 `{fact, gap, evidence, as_of}`

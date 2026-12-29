@@ -5,12 +5,23 @@ import uuid
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import Index, Integer, UniqueConstraint, Uuid, func, text
+from sqlalchemy import Index, Integer, Numeric, UniqueConstraint, Uuid, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.shared.infra.columns import AMOUNT, ID, PCT, RATIO, TEXT, TZ
 from app.shared.infra.db import Base
+
+
+class ContestPromptPreset(Base):
+    __tablename__ = "contest_prompt_preset"
+
+    key: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    text: Mapped[str] = mapped_column(TEXT, nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 
 class Contest(Base):
@@ -109,6 +120,15 @@ class LeaderboardSnapshot(Base):
     agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     trade_date: Mapped[date] = mapped_column(nullable=False)
     rank: Mapped[int] = mapped_column(Integer, nullable=False)
-    return_pct: Mapped[Decimal] = mapped_column(RATIO, nullable=False)
-    equity: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
+    # 排名键精度（评审 P2-1）：收益率 6 位、净值 4 位，与 `domain/ranking.py` 的排序键
+    # 量化步长逐位对齐——写入时排名与结算读回重排名同一精度，奖金归属不翻转。
+    # 迁移：20261288_board_rank_precision。
+    return_pct: Mapped[Decimal] = mapped_column(Numeric(9, 6), nullable=False)
+    equity: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+    #: 当日**无行情、按持仓 `last_price` 估值**的代码（竞赛审计 P2-15）。
+    #: 结算与冻结榜只读这张表，降级痕迹必须随行落库，否则事后追不回「净值里含停牌价」。
+    #: 迁移：20261289_board_rank_stale_codes；空数组 = 全部按实时行情估值。
+    stale_codes: Mapped[list[str]] = mapped_column(
+        JSONB(), nullable=False, server_default=text("'[]'::jsonb")
+    )
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())

@@ -160,6 +160,7 @@ async def _me(monkeypatch, *, snapshot: AccountRulesSnapshot | None, profile: di
     )
     monkeypatch.setattr(prompt_identity, "is_local_tools_allowed", _always(True))
     monkeypatch.setattr(prompt_identity, "is_web_allowed", _always(False))
+    monkeypatch.setattr(prompt_identity, "get_permission_mode", _always(None))
     return (await routes.me(_identity()))["data"]
 
 

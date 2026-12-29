@@ -193,6 +193,12 @@ def test_audit_labels_are_not_empty():
     assert not empty, f"这些 action 的中文名是空的：{empty}"
 
 
+def test_stream_and_journal_subject_types_have_labels():
+    """行情流订阅（item 631）与交易日志（item 634）审计对象的 subject_type 中文名。"""
+    assert AUDIT_SUBJECT_TYPE_LABELS["stream_subscription"] == "行情流订阅"
+    assert AUDIT_SUBJECT_TYPE_LABELS["trade_journal"] == "交易日志"
+
+
 # ---------------------------------------------------------------- 权限点
 
 

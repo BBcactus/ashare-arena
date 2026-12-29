@@ -18,7 +18,7 @@ import httpx
 from app.marketdata.domain.models import Kline, SectorFlow
 from app.shared.infra.cache import TTLCache
 from app.shared.infra.raw_store import RawStore
-from app.shared.kernel.errors import DataUnavailable
+from app.shared.kernel.errors import DataUnavailable, SourceNotApplicable
 from app.shared.kernel.time import combine_cn, now_cn, now_utc
 
 logger = logging.getLogger(__name__)
@@ -158,7 +158,9 @@ class SinaKlineAdapter:
         key = index.strip().lower()
         symbol = SINA_INDEX_SYMBOLS.get(key)
         if symbol is None:
-            raise DataUnavailable(f"新浪不支持的指数 {index}，仅支持 {sorted(SINA_INDEX_SYMBOLS)}")
+            raise SourceNotApplicable(
+                f"新浪不支持的指数 {index}，仅支持 {sorted(SINA_INDEX_SYMBOLS)}"
+            )
         try:
             resp = await self._client.get(
                 SINA_KLINE_URL,

@@ -44,6 +44,94 @@ export interface RankingFact {
   items: RankingItem[];
 }
 
+/* -------------------- 相对强度 RS（单位：百分点差，0.05 = 跑赢 5pp） -------------------- */
+
+export type RelativeStrengthBenchmark =
+  | "hs300"
+  | "sh"
+  | "sz"
+  | "cyb"
+  | "kc50"
+  | "bj50"
+  | "sector";
+
+/** 单只个股相对强度：收益 + 基准 + RS + 分位/位次。 */
+export interface RelativeStrengthFact {
+  code: string;
+  name: string | null;
+  window: number;
+  trade_date: string;
+  anchor_date: string;
+  close: string;
+  anchor_close: string | null;
+  /** 个股窗口收益（比例，0.0768 = +7.68%）。 */
+  stock_return: string | null;
+  benchmark: RelativeStrengthBenchmark;
+  benchmark_label: string;
+  /** 基准窗口收益（比例）；指数缺数据或板块无有效成分时为 null。 */
+  benchmark_return: string | null;
+  benchmark_sample?: number | null;
+  benchmark_missing?: number | null;
+  sector_code: string | null;
+  sector_name: string | null;
+  /** 超额收益（比例，0.0980 = 跑赢 9.80 个百分点）。 */
+  rs: string | null;
+  /** 同窗口同基准有效样本的经验 CDF（0.9377 = 跑赢 93.77%）。 */
+  rs_percentile: string | null;
+  rank: number | null;
+  population: number;
+  /** 停牌股按自己最后交易日算，不参与分位/位次。 */
+  stale: boolean;
+  /**
+   * 盘中实时口径（item 490）：连续竞价内用实时价替换收盘价（`as_of` 为报价时点）；
+   * 盘后/停牌回退日线。`false` 时展示应写「截至收盘」。
+   */
+  realtime: boolean;
+  benchmark_trade_date?: string | null;
+  benchmark_anchor_date?: string | null;
+}
+
+/** 榜单一行（字段比单票少，没有 trade_date；`stale` 表示停牌/缺当日行情）。 */
+export interface RelativeStrengthRankingItem {
+  code: string;
+  name: string | null;
+  sector_code: string | null;
+  sector_name: string | null;
+  close: string;
+  anchor_close: string | null;
+  stock_return: string | null;
+  benchmark_return: string | null;
+  rs: string | null;
+  rs_percentile: string | null;
+  rank: number | null;
+  /** 停牌/缺当日行情：排名沉底（后端已排序），前端标灰。 */
+  stale: boolean;
+}
+
+export interface RelativeStrengthRankingFact {
+  window: number;
+  benchmark: RelativeStrengthBenchmark;
+  benchmark_label: string;
+  sector_code: string | null;
+  sector_name: string | null;
+  trade_date: string;
+  anchor_date: string;
+  universe_count: number;
+  valid_count: number;
+  missing_count: number;
+  population: number;
+  direction: "asc" | "desc";
+  items: RelativeStrengthRankingItem[];
+  /** 盘中实时口径（item 490）：连续竞价内按实时价重算，`as_of` 为报价时点。 */
+  realtime: boolean;
+  count?: number;
+  pagination?: PaginationMeta;
+  truncated?: boolean;
+  page_note?: string | null;
+  benchmark_trade_date?: string | null;
+  benchmark_anchor_date?: string | null;
+}
+
 /** 实时行情（change_pct 是比例，0.2 = +20%）。 */
 export interface Quote {
   code: string;
@@ -91,6 +179,7 @@ export interface KlineBar {
   as_of: string;
   ingested_at: string;
   source: string;
+  is_final?: boolean;
 }
 
 export interface KlineFact {
@@ -422,9 +511,111 @@ export interface PositionItem {
   market_value: string;
   pnl: string;
   quote_as_of: string | null;
+  pnl_pct?: string | null;
+  /** 本轮累计盈亏 = 浮动 + 已实现（后端 position_metrics） */
+  total_pnl?: string | null;
+  total_pnl_pct?: string | null;
+  /** 本轮已实现（卖出回收 − 卖出股数对应成本） */
+  realized_pnl?: string | null;
+  /** 摊薄成本 =（含费买入 − 卖出净额）/ 剩余股数，与 cost_price 并存 */
+  diluted_cost?: string | null;
+  daily_pnl?: string | null;
+  daily_pnl_pct?: string | null;
+  daily_pnl_date?: string | null;
+  daily_pnl_gap?: string | null;
+  position_pct?: string | null;
+  opened_on?: string | null;
+  opened_at?: string | null;
+  holding_days?: number | null;
+  break_even_pct?: string | null;
+  protected_qty?: number;
+  unprotected_qty?: number;
+  protection?: PositionProtection[];
 }
 
+/** 当日清仓的持仓（`qty_total=0`、当天有卖出）：当日盈亏要把它算进去才对得上账户顶部。 */
+export interface ClosedPositionItem extends PositionItem {
+  /** 当日卖出股数 */
+  closed_qty: number;
+  /** 当日卖出净额（扣费） */
+  closed_net_amount: string;
+  /** 当日卖出均价（按净额折算） */
+  closed_avg_price: string | null;
+  /** 最后一笔卖出成交时间 */
+  closed_at: string | null;
+}
+
+export interface PositionProtection {
+  trigger_id: number;
+  kind: string;
+  status: string;
+  qty: number;
+  reserved_qty: number;
+  stop_price: string | number | null;
+  take_profit_price: string | number | null;
+  last_block_reason?: string | null;
+}
+
+/** 触发单种类（`trading/domain/trigger.py` 的 `TriggerKind`）。 */
+export type TriggerKind =
+  | "stop_loss"
+  | "take_profit"
+  | "oco_stop"
+  | "oco_profit"
+  | "conditional";
+
+/** 触发单状态（`TriggerStatus`）；子单状态看 `child_order_id`，不是 `OrderStatus`。 */
+export type TriggerItemStatus =
+  | "pending_fill"
+  | "armed"
+  | "paused"
+  | "firing"
+  | "child_live"
+  | "filled"
+  | "cancelled"
+  | "expired"
+  | "rejected";
+
+/**
+ * 触发单一行（`GET /portfolio/trigger`，后端 `protection.trigger_payload`）。
+ *
+ * `stop_price` / `take_profit_price` 是同一个 `trigger_spec.value` 按比较方向拆出来的
+ * 两个字段（`lte` → stop，`gte` → take_profit），两者都可能为 null。
+ */
+export interface TriggerItem {
+  trigger_id: number;
+  account_id: AccountId;
+  agent_id: string | null;
+  code: string;
+  name?: string | null;
+  side: OrderSide;
+  kind: TriggerKind;
+  status: TriggerItemStatus;
+  qty: number;
+  reserved_qty: number;
+  oco_group: string | null;
+  oco_role: "stop" | "profit" | null;
+  parent_order_id: number | null;
+  child_order_id: number | null;
+  fire_seq: number;
+  retry_count: number;
+  stop_price: string | null;
+  take_profit_price: string | null;
+  trigger_price: string | null;
+  action: Record<string, unknown>;
+  last_block_reason: string | null;
+  last_block_at: string | null;
+  armed_at: string | null;
+  triggered_at: string | null;
+  valid_until: string | null;
+  expires_reason: string | null;
+  reason: string;
+  created_at: string;
+}
+
+
 export interface OrderItem {
+  name?: string | null;
   id: number;
   account_id: AccountId;
   code: string;
@@ -440,9 +631,15 @@ export interface OrderItem {
   filled_at: string | null;
   cancelled_at: string | null;
   expired_at: string | null;
+  /**
+   * 09:15–09:30 提交的委托先进竞价池：09:25 按开盘价一次性撮合，
+   * 09:25–09:30 的暂存到 09:30 转连续竞价（后端 `Order.to_payload()` 同名字段）。
+   */
+  auction_pending?: boolean;
 }
 
 export interface TradeItem {
+  name?: string | null;
   id: number;
   order_id: number;
   code: string;
@@ -463,6 +660,28 @@ export interface OrderFact extends OrderItem {
   est_fee: string;
   frozen_remaining: string;
   duplicate?: boolean;
+}
+
+/**
+ * `GET /portfolio/accounts` 的一行（agent 通道账户清单）。
+ *
+ * `scope=owner` 时同一 owner 名下**其他 agent** 的账户也会出现，条目本身不带归属 agent，
+ * 要区分来源得自己按 agent 的绑定集合做差集（后端只回账户维度）。
+ */
+export interface PortfolioAccountItem {
+  account_id: AccountId;
+  name: string;
+  source: string;
+  contest_id: number | null;
+  cash: string;
+  equity: string;
+  position_count: number;
+  /** 不传 `account_id` 时命中的那个户（只可能是个人户）。 */
+  is_default: boolean;
+  rules: Record<string, unknown>;
+  playbook_id: number | null;
+  playbook_key: string | null;
+  playbook_source: "account" | "agent_fallback" | null;
 }
 
 /** 个股详情附加字段（东财 ulist；腾讯/新浪没有这些列时整套为 null）。 */
@@ -505,7 +724,7 @@ export interface LhbTopSeat {
   amount: string;
 }
 
-/** 龙虎榜明细（个股详情页用）。 */
+/** 龙虎榜明细基础字段（`/market/lhb/detail` 每条记录；个股详情页拿到的是装饰后的 `LhbDetailRow`）。 */
 export interface LhbDetail {
   code: string;
   name: string;
@@ -525,7 +744,14 @@ export interface LhbDetail {
   source: string;
 }
 
-/** 龙虎榜记录 + 派生列（后端 enrich_lhb_rows 输出）。 */
+/** 龙虎榜记录 + 派生列（后端 enrich_lhb_rows 输出）。
+ *
+ * 四个净额都是**前五席位口径**，与派生表 `lhb_stock_stat` 同算法（跨买卖两榜按
+ * 「完全相同行」去重）：`inst_net`/`north_net` 按席位类型求和；`active_net` 是活跃
+ * 席位（评级 S/A/B）子集的同口径净额；`normal_net` 是**全部普通营业部席位（含活跃
+ * 席位）直接求和**，不再是「净买额 − 机构 − 北向 − 游资」的残差——四列不构成净买额
+ * 的拆分。没有对应席位时后端返回 `null`（页面显示「—」），不是 0。
+ */
 export interface LhbDetailRow extends LhbDetail {
   trade_id?: string;
   trade_market?: string | null;
@@ -625,7 +851,8 @@ export interface StockProfileFact {
   concepts?: StockProfileConcept[];
   concept_count?: number | null;
   limit_up: (ZtStock & { trade_date?: string }) | null;
-  lhb: (LhbDetail & { trade_date?: string }) | null;
+  // 详情接口走与 /market/lhb/detail 同一条装饰链路，返回的是带四净额/top 的行。
+  lhb: (LhbDetailRow & { trade_date?: string }) | null;
   zt_reason: (ZtReasonRow & { trade_date?: string }) | null;
   notes: string[];
 }
@@ -838,14 +1065,57 @@ export interface AuctionBoardFact {
   rows: AuctionRow[];
 }
 
-/** 板块榜行（本地库；share 为同 kind 成交额占比 0..1，rank_pct 为占比分位）。 */
+/** 五档一档：`[价, 量]`；两端都缺时后端给 null。 */
+export type AuctionProcessLevel = [price: string | null, volume: number | null] | null;
+
+/** 竞价过程一帧（09:15–09:25 逐帧虚拟匹配；价格/金额是 Decimal 字符串）。 */
+export interface AuctionProcessFrame {
+  t: string | null;
+  match_price: string | null;
+  match_volume: number | null;
+  match_amount: string | null;
+  unmatched_volume: number | null;
+  unmatched_side: "bid" | "ask" | null;
+  bid1: AuctionProcessLevel;
+  ask1: AuctionProcessLevel;
+  prev_close: string | null;
+  change_pct: string | null;
+}
+
+export interface AuctionProcessJump {
+  before: string | null;
+  after: string | null;
+  delta_pct: string | null;
+}
+
+export interface AuctionProcessSummary {
+  first_price: string | null;
+  last_price: string | null;
+  high: string | null;
+  low: string | null;
+  jump_at_0920: AuctionProcessJump;
+  peak_volume: number | null;
+  touched_limit_up: boolean | null;
+}
+
+export interface AuctionProcessFact {
+  code: string;
+  name: string | null;
+  trade_date: string;
+  frame_count: number;
+  expected_frames: number;
+  frames: AuctionProcessFrame[];
+  summary: AuctionProcessSummary;
+}
+
+/** 板块榜行（本地库；share 为同 kind 成交额占比 0..1，rank_pct 为当日 share 的横截面名次归一化）。 */
 export interface SectorBoardRow {
   board_code: string;
   board_name: string;
   kind: string;
   trade_date: string;
   amount?: string | null;
-  share: number;
+  share: number | null;
   crowd?: number | null;
   change_pct?: string | null;
   up_count?: number | null;
@@ -862,7 +1132,19 @@ export interface SectorBoardFact {
   trade_date: string | null;
   count: number;
   boards: SectorBoardRow[];
+  coverage?: { total: number; quoted: number; missing: number } | null;
   notes?: string[];
+  /** 数据日不是今天（历史回看/上游日频落后）。当天实时行恒为 false。 */
+  stale?: boolean;
+  /**
+   * 数据来源：`sector_flow_tick` 表示当天行从盘中资金流快照现算（实时），
+   * 其它值/缺省为日频落库。响应时点在 `ToolResult.as_of`，实时行对应 `captured_at`。
+   */
+  data_source?: string | null;
+  /** 采集口径：`local`（本地快照）/ `upstream`（上游直连）。 */
+  source?: string | null;
+  /** 实时行的报价采集时点（`data_source=sector_flow_tick` 时有值）。 */
+  captured_at?: string | null;
 }
 
 export interface SectorPoolRow {
@@ -893,6 +1175,18 @@ export interface SectorProfileMember {
   code: string;
   name: string;
   board_name?: string | null;
+  /** 最新一根日线收盘（不复权原价）；无日线为 null（不填 0）。 */
+  price?: string | null;
+  /** 涨跌幅，比例（0.0512 = +5.12%）。 */
+  change_pct?: string | null;
+  /** 成交额（元）。 */
+  amount?: string | null;
+  /** 该股最后一根日线的交易日；与事实的 trade_date 不同即 stale。 */
+  trade_date?: string | null;
+  /** 没有日线（B 股/新股/退市太久），价格涨跌幅全空。 */
+  quote_missing?: boolean;
+  /** 这根日线不是板块最新交易日（停牌或采集滞后）。 */
+  stale?: boolean;
   /** 换手率（比例，0.0150 = 1.50%）；当日无日线或无流通股本时为 null。 */
   turnover_pct?: string | null;
 }
@@ -902,7 +1196,7 @@ export interface SectorProfileFact {
     board_code: string;
     board_name: string;
     kind: string;
-    trade_date: string;
+    trade_date: string | null;
     amount?: string | null;
     share?: string | null;
     change_pct?: string | null;
@@ -913,6 +1207,11 @@ export interface SectorProfileFact {
     zt_count?: number | null;
   };
   history: SectorProfilePoint[];
+  /** 独立的同日成分成交额聚合口径，不与官方历史拼接。 */
+  local_history?: (SectorProfilePoint & {
+    source: string; member_count: number; priced_count: number; universe_complete: boolean;
+  })[];
+  history_source?: "sector_daily" | "local_members_daily";
   share_window: { avg?: number | null; last?: number | null };
   flow: SectorProfilePoint[];
   members: SectorProfileMember[];
@@ -944,6 +1243,10 @@ export interface NewsItem {
   title: string;
   content?: string | null;
   topics?: NewsTopics | null;
+  /** 原文链接；源站给不出稳定地址时为 null（后端不拼假链接）。 */
+  url?: string | null;
+  /** 平台分级 0=P0 / 1=P1 / 2=P2，与 `topics.level` 的源站重要度不是一回事。 */
+  severity?: number | null;
   published_at: string;
 }
 
@@ -993,7 +1296,8 @@ export type CandidateRole =
   | "观察";
 
 /** 各维度得分；`concept` 概念共振 14 分、`industry` 行业共振 8 分（v5 起拆开）；
- * `flow` 是资金流附加分，`lhb` 为龙虎榜附加（当前关闭恒为 0）。 */
+ * `flow` 是资金流附加分；`lhb` 为龙虎榜附加分（v6 起启用，≤10：净买占上榜成交额 ≥5% 加满，
+ * 当日榜 20:30 重评分后才纳入，15:35 首评为 0）。 */
 export interface CandidateDims {
   concept?: number;
   industry?: number;
@@ -1055,5 +1359,7 @@ export interface CandidatesFact {
   trade_date: string;
   role: CandidateRole | null;
   count: number;
+  /** 该日候选的实际写库时刻（北京时间 ISO）：15:35 首评，20:30 龙虎榜重评分后更新。 */
+  scored_at: string | null;
   items: Candidate[];
 }

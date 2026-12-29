@@ -22,8 +22,11 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from app.agent.api import account_mcp
 from app.agent.api.mcp_server import bind_request, server
 from app.core.config import settings
+from app.core.route_auth_precheck import wrap_send_with_auth_flush
 from app.identity.api.deps import authenticate_key, user_from_token
 from app.shared.kernel.errors import DomainError
+from app.shared.kernel.trace import trace_id_for_headers
+from app.shared.security.auth_dependency import auth_result_cache
 
 #: 后端自己访问自己的地址（远程 MCP 工具转发 REST 用）。
 #: 显式环境变量优先，其次 PUBLIC_BASE_URL，最后本机回环。
@@ -150,8 +153,17 @@ def _header(scope: Scope, name: bytes) -> str:
     return ""
 
 
-async def _deny(send: Send, status: int, message: str) -> None:
-    body = json.dumps({"error": message, "data": None}, ensure_ascii=False).encode()
+async def _deny(
+    send: Send, status: int, message: str, *, code: str | None = None
+) -> None:
+    # 与 REST 的错误 envelope 同形：领域错误码在 `data.code`（REST 是
+    # `api_error().data.code`），`error` 仍是给人看的文案。不要把 code 放顶层——
+    # 两条认证通道同一个字段位置，agent 才不用按通道分支解析。
+    payload: dict[str, Any] = {
+        "error": message,
+        "data": {"code": code} if code is not None else None,
+    }
+    body = json.dumps(payload, ensure_ascii=False).encode()
     await send(
         {
             "type": "http.response.start",
@@ -166,7 +178,15 @@ async def _deny(send: Send, status: int, message: str) -> None:
 
 
 class McpAuthMiddleware:
-    """每请求校验 apikey；MCP 不接受匿名访问（避免误开公网裸奔）。"""
+    """每请求校验 apikey；MCP 不接受匿名访问（避免误开公网裸奔）。
+
+    鉴权副作用（apikey `last_used_at`）与 REST 预检面同一不变量（item 158 P2-B /
+    item 161 R2）：认证阶段只读校验（`auth_result_cache` 内 `authenticate_key`
+    自动走延后分支），touch 由共用的 `wrap_send_with_auth_flush` 在首个 2xx/3xx
+    `http.response.start` 之后落库一次。有效 apikey 发畸形/被拒请求（400/401/4xx/5xx）
+    不再留下「凭证被使用」的痕迹——`/mcp` 不在 RouteAuthPrecheck 的 APIRoute 索引里，
+    必须在这一层自己把闸装上。
+    """
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -181,16 +201,30 @@ class McpAuthMiddleware:
         if not key:
             await _deny(send, 401, "缺少 apikey（Authorization: Bearer <key>）")
             return
-        try:
-            identity = await authenticate_key(key)
-        except Exception:  # noqa: BLE001 — 数据库不可达等一律按未授权，不外泄内部异常
-            identity = None
-        if identity is None:
-            await _deny(send, 401, "apikey 无效或已过期")
-            return
-        session_id = _header(scope, b"x-arena-session")
-        with bind_request(api_key=key, session_id=session_id, base_url=INTERNAL_BASE_URL):
-            await self.app(scope, receive, send)
+        with auth_result_cache() as state:
+            try:
+                identity = await authenticate_key(key)
+            except DomainError as exc:
+                # 身份已判定但不可用：终态 agent（停用/删除）与口令重置轮换过的 apikey
+                # 都在这里原样透传错误码与文案（含「请重新签发」）；`/mcp` 每请求独立
+                # 鉴权，没有长连接要断，工具调用一次都不执行。登记的副作用随拒绝丢弃。
+                await _deny(send, exc.http_status, exc.message, code=exc.code)
+                return
+            except Exception:  # noqa: BLE001 — 数据库不可达等一律按未授权，不外泄内部异常
+                identity = None
+            if identity is None:
+                await _deny(send, 401, "apikey 无效或已过期")
+                return
+            session_id = _header(scope, b"x-arena-session")
+            wrapped_send = wrap_send_with_auth_flush(
+                send,
+                state,
+                trace_id=trace_id_for_headers(scope.get("headers", [])),
+                method=scope.get("method"),
+                path=scope.get("path"),
+            )
+            with bind_request(api_key=key, session_id=session_id, base_url=INTERNAL_BASE_URL):
+                await self.app(scope, receive, wrapped_send)
 
 
 class AccountMcpAuthMiddleware:

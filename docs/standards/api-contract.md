@@ -2,7 +2,7 @@
 title: 前后端接口契约（语义对照）
 aliases: [API Contract, 接口契约, 语义对照表]
 status: stable
-updated: 2026-11-24
+updated: 2026-12-15
 tags: [doc/reference, domain/frontend, doc/standards]
 code_anchor: [backend/app/marketdata/api/routes.py, backend/app/analysis/api/routes.py, backend/app/shared/kernel, frontend/src/lib]
 ---
@@ -49,6 +49,9 @@ TradeDateParam = Annotated[date | None, Depends(resolve_trade_date)]
 |---|---|---|
 | market | `backend/app/marketdata/api/routes.py:22` `DateQuery = TradeDateParam` | `trade_date` + `date` |
 | analysis | `backend/app/analysis/api/routes.py:25` `_DateQuery = TradeDateParam` | `trade_date` + `date` |
+| strategy（仅信号列表） | `backend/app/strategy/api/rule_routes.py` `list_rule_signals` 显式声明两参 + `rule_shadow.resolve_signal_trade_date` | `trade_date` + `date` |
+
+> **策略信号列表的显式例外**（2026-12-25）：`GET /api/v1/strategy/rules/{rule_id}/versions/{version}/signals` 的 `trade_date` 就是交易日过滤，语义与行情/分析一致，所以纳入双名契约（`tests/test_query_param_contract.py` 以单条路径白名单放行，不放开整个策略域）。它**不复用** `TradeDateParam`：为保证既有非法日期错误码仍是 `422 strategy.signal.invalid_filter`（而非 FastAPI 校验错误），路由声明两个 `str` 参数并由 `resolve_signal_trade_date` 统一解析；冲突时仍报 `422 invalid_argument.conflicting_trade_date`。后续若策略域新增其它交易日端点，应逐条说明并加入该白名单，而不是扩大前缀。
 
 **为什么定 `trade_date` 而不是 `date`**：`trade_date` 与 `docs/glossary.md` 的交易日字段名一致，也与响应体字段名一致（响应里一直叫 `trade_date`）。定 `date` 会造成「请求叫 `date`、响应对应字段叫 `trade_date`」的二次割裂。
 
@@ -63,7 +66,7 @@ TradeDateParam = Annotated[date | None, Depends(resolve_trade_date)]
 3. 路径参数里的 `{code}`、`{agent_id}` 等不受影响。
 4. **响应体里仍然叫 `trade_date`**，不要改成 `date`——响应字段跟 DB 列名走，请求参数跟规范名走，这两件事本来就不同。
 
-**全部 16 个日期端点**（`?trade_date=YYYY-MM-DD`，`?date=` 同义）：
+**全部 17 个日期端点**（`?trade_date=YYYY-MM-DD`，`?date=` 同义；最后一条为上述显式例外）：
 
 | 端点 | 函数 | 定义 |
 |---|---|---|
@@ -83,6 +86,7 @@ TradeDateParam = Annotated[date | None, Depends(resolve_trade_date)]
 | `GET /api/v1/market/auction` | `get_auction` (`:429`) | 同上 |
 | `GET /api/v1/analysis/candidates` | `list_candidates` (`analysis/api/routes.py:36`) | 同上（缺省 = 最新交易日） |
 | `GET /api/v1/analysis/candidates/{code}` | `get_candidate` (`:47`) | 同上 |
+| `GET /api/v1/strategy/rules/{rule_id}/versions/{version}/signals` | `list_rule_signals` (`strategy/api/rule_routes.py`) | 显式双参 `trade_date` + `date`，由 `resolve_signal_trade_date` 解析（非法日期保留 `strategy.signal.invalid_filter`） |
 
 > **仍然存在的坑**：`/market/zt-reasons` 的形参名是 `date`，其余 13 个 market 形参名是 `trade_date`。**形参名与 wire 名无关**（wire 名由 `TradeDateParam` 里两个 `Query(alias=)` 决定），但读签名时容易被 `:169` 带偏。以本表为准。
 
@@ -378,6 +382,8 @@ for p in sorted(pathlib.Path('app').rglob('routes.py')):
 | `engine_version` | `engine_version` | `string` | 打分引擎版本 |
 
 > **这张表就是 `e282b2e` 的事故现场**：5 个 Decimal 字段（`score`/`seal_pct`/`seal_amount`/`turnover`/`float_cap`）在 `types.ts` 里曾写 `number`，运行时拿到 `"82.20"`，`toFixed` 直接 `TypeError` 白屏。**不是后端错了，是类型声明撒谎**。修法两选一（`string` 或 `string | number`）都对，但**必须有一个地方写死**——详见 §4。
+>
+> **列表 fact 级新增 `scored_at`（P17，2026-12-08）**：`GET /analysis/candidates` 的 `fact` 除 `trade_date/role/count/items` 外新增 `scored_at`（`string | null`，北京时间 ISO）= 该日候选**实际写库时刻**（`max(ingested_at)`）：15:35 首评后等于 15:35，20:30 龙虎榜重评分后更新——它回答「这批分是什么时候算的」。**响应的 `as_of` 不随它变**：仍是事实快照时点（`snapshot_as_of(day, ZT_POOL_READY)` = 当日 15:05，与同域 `pattern_screen` 同口径）。不要把 `scored_at` 当 `trade_date` 或 `as_of` 用——历史重算（backfill/data_repair）会把写库时刻漂移到重算日，这正是 `as_of` 不能用写库时刻的原因（见 §4 时间总则：`as_of` 是数据描述的时刻，`ingested_at` 是这行什么时候写的）。
 
 ### 3.12 zt_pool（涨停池）
 
@@ -449,10 +455,12 @@ for p in sorted(pathlib.Path('app').rglob('routes.py')):
 | `subject_type` + `subject_id` | `subject: {type, id}` | `{type: string; id: string}` | **嵌套**，不是两个平铺字段 |
 | `payload` | `payload` | `Record<string, unknown>` | JSONB |
 | `dedupe_key` | `dedupe_key` | `string` | 幂等 |
-| `origin` | `origin` | `string` | 来源 |
+| `origin` | `origin` | `string` | 来源；**写接口由凭证推导**（agent → `agent:{id}`，owner key → `human:owner:main`） |
 | `trace_id` | `trace_id` | `string` | — |
 | `as_of` | `as_of` | `string` | **业务时点**（数据是什么时候的） |
 | `created_at` | `created_at` | `string` | **入库时点**。与 `as_of` 不是一回事，见 [time](time.md) |
+
+**`POST /api/v1/events` 的写通道（item 86 / item 92）**：必须显式凭证——agent apikey（`Authorization: Bearer zt_...`）、owner key（`X-ZT-Key`）或服务间 token（`X-Arena-Service-Token`，`ARENA_SERVICE_TOKEN`，未配置即关闭）；匿名一律 401，**与 `api_auth_required` 无关**（读接口的 dev 回落不扩到写通道）。生产者白名单：agent 只能发目录标为 agent 产出的 `agent.*`（403 `event.type_forbidden`）、owner 只能发 `human.*`、服务只能发 rule/scheduler/trading/system 产出的内部类型且 `origin` 与目录一致（不一致 403 `event.origin_forbidden`）。`origin` 由服务端按凭证/目录推导，请求体的 `origin` 保留字段但被忽略（agent/owner 与推导值不同时打 warning）。`dedupe_key` 服务端按身份加命名空间前缀（agent → `agent:{id}:`、服务 → `service:`，owner 不变），响应里的 `dedupe_key` 是落库后的有效键；agent 自报高于目录的级别（`severity` 小于目录值，含 0）→ 403 `event.severity_forbidden`；agent 来源限流（`AGENT_EVENT_PUBLISH_RATE_PER_MIN`，默认 120/分钟，按近 60 秒已落库事件数计、dedupe 命中不计数）→ 429。**配额与限流在事务级 advisory lock 内「计数→插入」**，并发请求不会击穿上限。**投递授权**（P1）：agent 来源只能投给自己、同一 `owner_user_id` 的 agent、或同一未解散房间成员；`agent.self_trigger` 只能指向自己；公共 subject 必须带 `payload.agent_id`（读侧锚点），房间事件要求发布者与牵涉 agent 都在房内；越界 403 `event.delivery_forbidden`，判定在落库/入队之前（无 event/wake_queue 残留）。`agent.task_assigned` 只能由任务 API 产生，通用 `/events` 伪造 403 `event.type_forbidden`。房间事件（`subject_type=room`）的 `subject_id` 与 payload 的 `room_id` 都必须是 `0 < v <= 2^63-1` 的规范十进制整数（`str(id)` 形态，不收前导零/正号）且彼此一致；越界、超长数字串、浮点/布尔/显式 null/空串等解析失败一律 403 `event.delivery_forbidden`（先于成员查询，不冒泡 500）；detail 只回固定 `reason`，不回显原始输入。owner key、服务间 token、进程内 rule/scheduler/trading/system 不受限。响应新增 `origin`（推导结果），其余字段不变。
 
 ### 3.17 其它常用实体
 

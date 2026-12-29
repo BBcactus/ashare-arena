@@ -130,9 +130,9 @@ def billed(
 
 
 def limit_from_policy(budget: Mapping[str, Any] | None, key: str, default: int) -> int:
-    """读 `wake_policy.budget` 里的整数限额；缺省 / 脏数据 / ≤0 一律回落默认值。
+    """读 `wake_policy.budget` 里的整数限额；0 表示不限，缺省 / 脏数据 / 负数回落默认值。
 
-    脏数据不当 0（= 全静音）：读错一个字段不该让整条链路失声。
+    脏数据不当 0（= 不限额）：读错一个字段不该让整条链路失声。
     """
     if not budget:
         return default
@@ -143,7 +143,7 @@ def limit_from_policy(budget: Mapping[str, Any] | None, key: str, default: int) 
         value = int(str(raw).strip())
     except (TypeError, ValueError):
         return default
-    return value if value > 0 else default
+    return value if value >= 0 else default
 
 
 @dataclass(frozen=True, slots=True)

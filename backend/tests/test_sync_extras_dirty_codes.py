@@ -203,14 +203,25 @@ class _ThemePort:
 
 
 class _ThemeRepo:
+    def __init__(self, *, reasons: int = 0) -> None:
+        self._reasons = reasons
+        self.from_reasons: list[tuple[date, object]] = []
+        self.rebuilt: list[date] = []
+        self.commits = 0
+
     async def upsert_stock_themes(self, trade_date, rows, *, ingested_at):
         return len(rows)
 
     async def rebuild_theme_daily(self, trade_date, *, ingested_at):
+        self.rebuilt.append(trade_date)
         return 1
 
+    async def rebuild_stock_themes_from_reasons(self, trade_date, *, ingested_at):
+        self.from_reasons.append((trade_date, ingested_at))
+        return self._reasons
+
     async def commit(self) -> None:
-        pass
+        self.commits += 1
 
 
 @pytest.mark.asyncio
@@ -233,3 +244,38 @@ async def test_themes_invalid_argument_is_gap_not_exception() -> None:
 
     assert not result.ok
     assert "题材标签取数失败" in result.gap
+
+
+@pytest.mark.asyncio
+async def test_themes_falls_back_to_local_limit_up_reasons() -> None:
+    """东财题材不可用但有本地涨停原因时必须兜底重建题材榜（2026-11 封禁期整页空白）。"""
+    from app.shared.kernel.errors import DataUnavailable
+
+    port = _ThemePort(raises=DataUnavailable("eastmoney 冷却中"))
+    repo = _ThemeRepo(reasons=37)
+
+    result = await SyncStockThemes(port, repo).execute(["600000"], trade_date=TARGET)
+
+    assert result.ok
+    assert result.fact["fallback"] == "ths_reason"
+    assert result.fact["written"] == 37
+    assert repo.from_reasons and repo.from_reasons[0][0] == TARGET
+    assert repo.rebuilt == [TARGET]
+    assert repo.commits == 1
+    assert "同花顺涨停原因" in result.evidence
+
+
+@pytest.mark.asyncio
+async def test_themes_fallback_without_reasons_stays_gap() -> None:
+    """本地也没有涨停原因（盘前/未采）时不假装成功。"""
+    from app.shared.kernel.errors import DataUnavailable
+
+    port = _ThemePort(raises=DataUnavailable("eastmoney 冷却中"))
+    repo = _ThemeRepo(reasons=0)
+
+    result = await SyncStockThemes(port, repo).execute(["600000"], trade_date=TARGET)
+
+    assert not result.ok
+    assert "题材标签取数失败" in result.gap
+    assert repo.rebuilt == []
+    assert repo.commits == 0

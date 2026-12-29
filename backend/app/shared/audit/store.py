@@ -16,7 +16,7 @@ from sqlalchemy import ColumnElement, String, and_, cast, column, func, or_, sel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.shared.audit.context import current_client_meta
-from app.shared.audit.records import HELD_ACCESS, ORDER_ACCESS_KEY, AuditRecord
+from app.shared.audit.records import AuditRecord
 from app.shared.infra.models import AuditLog
 from app.shared.kernel.pagination import DEFAULT_PAGE_SIZE, clamp, page_meta
 from app.shared.kernel.time import to_beijing_iso
@@ -83,6 +83,7 @@ def audit_where(
     result: str | None = None,
     since: datetime | None = None,
     until: datetime | None = None,
+    detail_agent_id: str | None = None,
 ) -> ColumnElement[bool] | None:
     """把查询维度拼成一条 where；一个维度都没给就返回 `None`（全表）。
 
@@ -105,6 +106,10 @@ def audit_where(
         conditions.append(AuditLog.trace_id == trace_id)
     if result:
         conditions.append(AuditLog.result == result)
+    if detail_agent_id:
+        # 同一 Agent 的准备审计可能由 agent 或 owner 触发（actor_id 不同），
+        # 统一按 detail.agent_id 归属，避免别的 Agent 的记录挤掉本 Agent 的最近准备。
+        conditions.append(AuditLog.detail["agent_id"].astext == detail_agent_id)
     if since:
         conditions.append(AuditLog.created_at >= since)
     if until:
@@ -143,6 +148,7 @@ async def list_audit(
     result: str | None = None,
     since: datetime | None = None,
     limit: int = 200,
+    detail_agent_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """按维度查审计（复盘/报表用），按 id 倒序。"""
     stmt = select(AuditLog).order_by(AuditLog.id.desc())
@@ -155,6 +161,7 @@ async def list_audit(
         trace_id=trace_id,
         result=result,
         since=since,
+        detail_agent_id=detail_agent_id,
     )
     if where is not None:
         stmt = stmt.where(where)
@@ -234,30 +241,6 @@ async def count_audit(
     stmt = select(func.count()).select_from(AuditLog)
     if where is not None:
         stmt = stmt.where(where)
-    return int(await session.scalar(stmt) or 0)
-
-
-async def count_held_orders(
-    session: AsyncSession, *, actor_id: str, since: datetime
-) -> int:
-    """某个 agent 在 `[since, ∞)` 内「平台唤醒后自主下单」的入队笔数（item 129 的 N 口径）。
-
-    为什么数审计而不是数订单：`oms_order` 没有 origin/access 列（加列要动撮合写路径与历史
-    数据），而下单成功审计与订单**同一事务**落库，`detail.access='held'` 就是「自主下的」的
-    唯一权威标记。于是：拒单（result=rejected）天然不算，撤单是另一个 action 也不算，
-    「一笔没成交的委托」算（它已经占了风控额度、冻结了资金）。
-    """
-    stmt = (
-        select(func.count())
-        .select_from(AuditLog)
-        .where(
-            AuditLog.action == "place_order",
-            AuditLog.result == "success",
-            AuditLog.actor_id == actor_id,
-            AuditLog.created_at >= since,
-            AuditLog.detail[ORDER_ACCESS_KEY].astext == HELD_ACCESS,
-        )
-    )
     return int(await session.scalar(stmt) or 0)
 
 

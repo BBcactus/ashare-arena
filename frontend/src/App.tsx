@@ -1,27 +1,9 @@
-import { Navigate, Route, Routes } from "react-router-dom";
-import { AdminLayout } from "@/components/admin/admin-layout";
-import { RequireAdmin } from "@/components/admin/require-admin";
+import { Suspense, lazy } from "react";
+import { Navigate, Route, Routes } from "react-router";
 import { RequireUser } from "@/components/auth/require-user";
 import { AppLayout } from "@/components/layout/app-layout";
-import { AdminAccountsPage } from "@/pages/admin/AdminAccountsPage";
-import { AdminAgentDetailPage, AdminAgentsPage } from "@/pages/admin/AdminAgentsPage";
-import { AdminContextSessionPage } from "@/pages/admin/AdminContextSessionPage";
-import { AdminAuditPage } from "@/pages/admin/AdminAuditPage";
-import { AdminConfigPage } from "@/pages/admin/AdminConfigPage";
-import { AdminDataHealthPage } from "@/pages/admin/AdminDataHealthPage";
-import { AdminDatasourcesPage } from "@/pages/admin/AdminDatasourcesPage";
-import { AdminEventsPage } from "@/pages/admin/AdminEventsPage";
-import { AdminContestsPage } from "@/pages/admin/AdminContestsPage";
-import { AdminAdminsPage } from "@/pages/admin/AdminAdminsPage";
-import { AdminUsersPage } from "@/pages/admin/AdminUsersPage";
-import { AdminDashboardPage } from "@/pages/admin/AdminDashboardPage";
-import { AdminForbiddenPage } from "@/pages/admin/AdminForbiddenPage";
-import { AdminLoginPage } from "@/pages/admin/AdminLoginPage";
-import { AdminNotificationsPage } from "@/pages/admin/AdminNotificationsPage";
-import { AdminRiskPage } from "@/pages/admin/AdminRiskPage";
-import { AdminStrategyPage } from "@/pages/admin/AdminStrategyPage";
-import { AdminTasksPage } from "@/pages/admin/AdminTasksPage";
-import { AuctionPage } from "@/pages/AuctionPage"
+import { AuctionPage } from "@/pages/AuctionPage";
+import { ContestDetailPage } from "@/pages/ContestDetailPage";
 import { ArenaPage } from "@/pages/ArenaPage";
 import { CandidatesPage } from "@/pages/CandidatesPage";
 import { ChatPage } from "@/pages/ChatPage";
@@ -36,51 +18,55 @@ import { NotificationsPage } from "@/pages/NotificationsPage";
 import { RecordsPage } from "@/pages/RecordsPage";
 import { CalendarPage } from "@/pages/CalendarPage";
 import { SectorsPage } from "@/pages/SectorsPage";
+import { RelativeStrengthPage } from "@/pages/RelativeStrengthPage";
 import { IndexDetailPage } from "@/pages/IndexDetailPage";
 import { StockDetailPage } from "@/pages/StockDetailPage";
 import { StocksPage } from "@/pages/StocksPage";
 import { MePage } from "@/pages/MePage";
 import { RolesPage } from "@/pages/RolesPage";
 import { PlaybooksPage } from "@/pages/PlaybooksPage";
+import { JournalPage } from "@/pages/JournalPage";
+import { TrialBudgetsPage } from "@/pages/TrialBudgetsPage";
+import { StrategyRulesPage } from "@/pages/StrategyRulesPage";
+import { StrategyRuleDetailPage } from "@/pages/StrategyRuleDetailPage";
 import { AgentsPage } from "@/pages/AgentsPage";
 import { SubscriptionsPage } from "@/pages/SubscriptionsPage";
 import { AgentDetailPage } from "@/pages/AgentDetailPage";
+import { AgentMemoryTopicPage } from "@/pages/AgentMemoryTopicPage";
 import { AccountsPage } from "@/pages/AccountsPage";
 import { CapitalPage } from "@/pages/CapitalPage";
 import { AccountDetailPage } from "@/pages/AccountDetailPage";
+import { RejectionsPage } from "@/pages/RejectionsPage";
 import { WatchlistPage } from "@/pages/WatchlistPage";
 import { ConfigRequestsPage } from "@/pages/ConfigRequestsPage";
+
+const AdminV2App = lazy(() =>
+  import("@/admin-v2/App").then((module) => ({ default: module.AdminV2App })),
+);
+
+/** T5.1：旧 `/admin/*` 与新 `/admin-v2/*` 同一套 v2 路由表（AdminV2App 按 pathname 选 base）。 */
+function AdminV2Mount() {
+  return (
+    <Suspense
+      fallback={
+        <div
+          role="status"
+          className="admin-v2-root flex min-h-screen items-center justify-center bg-background text-sm text-muted-foreground"
+        >
+          正在加载管理后台…
+        </div>
+      }
+    >
+      <AdminV2App />
+    </Suspense>
+  );
+}
 
 export default function App() {
   return (
     <Routes>
-      <Route path="/admin/login" element={<AdminLoginPage />} />
-      <Route path="/admin" element={<RequireAdmin />}>
-        <Route element={<AdminLayout />}>
-          <Route index element={<AdminDashboardPage />} />
-          <Route path="accounts" element={<AdminAccountsPage />} />
-          <Route path="contests" element={<AdminContestsPage />} />
-          <Route path="users" element={<AdminUsersPage />} />
-          <Route path="agents" element={<AdminAgentsPage />} />
-          <Route path="agents/:agentId" element={<AdminAgentDetailPage />} />
-          <Route
-            path="agents/:agentId/context/:sessionKey"
-            element={<AdminContextSessionPage />}
-          />
-          <Route path="config" element={<AdminConfigPage />} />
-          <Route path="risk" element={<AdminRiskPage />} />
-          <Route path="datasources" element={<AdminDatasourcesPage />} />
-          <Route path="data-health" element={<AdminDataHealthPage />} />
-          <Route path="strategy" element={<AdminStrategyPage />} />
-          <Route path="events" element={<AdminEventsPage />} />
-          <Route path="notifications" element={<AdminNotificationsPage />} />
-          <Route path="tasks" element={<AdminTasksPage />} />
-          <Route path="audit" element={<AdminAuditPage />} />
-          <Route path="admins" element={<AdminAdminsPage />} />
-          <Route path="403" element={<AdminForbiddenPage />} />
-          <Route path="*" element={<Navigate to="/admin" replace />} />
-        </Route>
-      </Route>
+      <Route path="/admin-v2/*" element={<AdminV2Mount />} />
+      <Route path="/admin/*" element={<AdminV2Mount />} />
       <Route path="/login" element={<LoginPage />} />
       <Route element={<AppLayout />}>
         <Route path="/" element={<Navigate to="/chat" replace />} />
@@ -94,12 +80,15 @@ export default function App() {
         <Route path="/market/candidates" element={<CandidatesPage />} />
         <Route path="/market/dragon-tiger" element={<DragonTigerPage />} />
         <Route path="/market/sectors" element={<SectorsPage />} />
+        <Route path="/market/relative-strength" element={<RelativeStrengthPage />} />
         <Route path="/market/auction" element={<AuctionPage />} />
         <Route path="/market/news" element={<NewsPage />} />
         <Route element={<RequireUser />}>
           <Route path="/chat" element={<ChatPage />} />
           <Route path="/watchlist" element={<WatchlistPage />} />
           <Route path="/arena" element={<ArenaPage />} />
+          <Route path="/arena/:contestId" element={<ContestDetailPage />} />
+          <Route path="/arena/:contestId/leaderboard" element={<ContestDetailPage leaderboardOnly />} />
           <Route path="/records" element={<RecordsPage />} />
           <Route path="/calendar" element={<CalendarPage />} />
           <Route path="/me" element={<MePage />} />
@@ -107,10 +96,22 @@ export default function App() {
           <Route path="/me/agents" element={<AgentsPage />} />
           <Route path="/me/roles" element={<RolesPage />} />
           <Route path="/me/playbooks" element={<PlaybooksPage />} />
+          <Route path="/me/journal" element={<JournalPage />} />
+          <Route path="/me/trial-budgets" element={<TrialBudgetsPage />} />
+          <Route path="/me/strategy-rules" element={<StrategyRulesPage />} />
+          <Route
+            path="/me/strategy-rules/:ruleId"
+            element={<StrategyRuleDetailPage />}
+          />
           <Route path="/me/subscriptions" element={<SubscriptionsPage />} />
           <Route path="/me/config-requests" element={<ConfigRequestsPage />} />
           <Route path="/me/agents/:agentId" element={<AgentDetailPage />} />
+          <Route
+            path="/me/agents/:agentId/memory/topic/:slug"
+            element={<AgentMemoryTopicPage />}
+          />
           <Route path="/me/accounts" element={<AccountsPage />} />
+          <Route path="/me/rejections" element={<RejectionsPage />} />
           <Route path="/capital" element={<CapitalPage />} />
           <Route path="/me/accounts/:accountId" element={<AccountDetailPage />} />
         </Route>

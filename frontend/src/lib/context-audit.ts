@@ -74,6 +74,80 @@ export function injectionLabel(
   return `新会话 ${formatChars(item.full_used)} / 续用 ${formatChars(item.resume_used)}`;
 }
 
+/** 传输端口径：后端存 `acp`/`cli`，Admin 只展示实际接入方式。 */
+export function transportLabel(transport: string): string {
+  if (transport === "acp") return "ACP";
+  if (transport === "cli") return "CLI";
+  return transport || "";
+}
+
+/** 执行端展示名：DSH 用官方缩写，其余保留后端 cli 值（不猜未来 provider）。 */
+export function providerLabel(cli: string): string {
+  return cli === "dsh" ? "DSH" : cli || "";
+}
+
+/** 列表/详情头部的环境串：实际 transport + provider，不带版本。 */
+export function environmentLabel(transport: string, cli: string): string {
+  return [transportLabel(transport), providerLabel(cli)].filter(Boolean).join(" · ") || "—";
+}
+
+/** 最近一轮实际会话动作；未上报（旧记录/无回调）显示未知，不按 prompt 变体猜。 */
+export function sessionActionLabel(
+  action: string | null | undefined
+): string {
+  if (action === "new") return "新会话";
+  if (action === "resumed") return "续用";
+  return "未知";
+}
+
+/** 恢复能力三态只读传输层上报事实；`resume_method` 只在 supported 时展示。 */
+export function resumeCapabilityLabel(
+  supported: boolean | null | undefined,
+  method?: string | null
+): string {
+  if (supported === true) {
+    const value = (method ?? "").trim();
+    return value ? `支持 · ${value}` : "支持";
+  }
+  if (supported === false) return "不支持";
+  return "未知";
+}
+
+/** 原生记忆探测能力（服务端 `session_settings._capabilities().native_memory`）。 */
+export interface NativeMemoryCapability {
+  supported?: string | null;
+  enabled?: string | null;
+  reason?: string | null;
+}
+
+/** 原生记忆开关标签：只有适配器上报的 enabled/disabled 才显示确定状态。 */
+export function nativeMemoryLabel(
+  native: NativeMemoryCapability | null | undefined
+): string {
+  if (native?.enabled === "enabled") return "已启用";
+  if (native?.enabled === "disabled") return "未启用";
+  return "未知";
+}
+
+/** 原生记忆提示：原因 + 支持性；已启用时提示与平台记忆并存可能重复。 */
+export function nativeMemoryHint(
+  native: NativeMemoryCapability | null | undefined
+): string {
+  const support =
+    native?.supported === "supported"
+      ? "支持"
+      : native?.supported === "unsupported"
+        ? "不支持"
+        : "未知";
+  const parts = [`探测能力：${support}`];
+  const reason = (native?.reason ?? "").trim();
+  if (reason) parts.push(reason);
+  if (native?.enabled === "enabled") {
+    parts.push("客户端原生记忆与平台记忆是两套，内容可能重复");
+  }
+  return parts.join(" · ");
+}
+
 /** 截断到 `max` 个字符（含省略号）。空串给空串，调用方决定是否显示 `—`。 */
 export function truncateText(
   text: string | null | undefined,
@@ -132,6 +206,10 @@ export interface ContextSessionRowView {
   environment: string;
   environmentMuted: boolean;
   listenerVersion: string;
+  /** 最近一轮实际动作（新会话/续用）；旧记录未知显示 —。 */
+  lastAction: string;
+  /** 传输层上报的恢复能力与方式；未知明确显示「未知」。 */
+  resumeCapability: string;
 }
 
 export function contextSessionRow(
@@ -159,18 +237,18 @@ export function contextSessionRow(
     origins: originSummary(item.origins),
     environment:
       [
-        item.transport === "acp"
-          ? "ACP"
-          : item.transport === "cli"
-            ? "CLI"
-            : item.transport,
-        item.cli,
+        environmentLabel(item.transport, item.cli),
         item.listener_version,
       ]
-        .filter((part): part is string => Boolean(part))
+        .filter((part) => Boolean(part) && part !== "—")
         .join(" · ") || "—",
     environmentMuted: !item.reported || !item.listener_version,
     listenerVersion: item.listener_version?.trim() || "—",
+    lastAction: sessionActionLabel(item.last_session_action),
+    resumeCapability: resumeCapabilityLabel(
+      item.resume_supported,
+      item.resume_method
+    ),
   };
 }
 
@@ -232,6 +310,8 @@ export interface ContextTurnRowView {
   verdict: string;
   loadFailed: boolean;
   unusedFull: number;
+  /** 本轮实际会话动作（新会话/续用）；未上报为 —。 */
+  sessionAction: string;
 }
 
 /** 轮次行的一次性展示值；`used=null`（没发送）时变体徽章为 `null`。 */
@@ -251,6 +331,7 @@ export function contextTurnRow(
     verdict: truncateText(turn.verdict, 40) || "—",
     loadFailed: turn.load_failed,
     unusedFull: turn.unused_full,
+    sessionAction: sessionActionLabel(turn.session_action),
   };
 }
 

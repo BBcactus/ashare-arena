@@ -24,8 +24,11 @@ EXPECTED_TABLES = {
     "wake_queue",
     "run_record",
     "run_prompt",
+    # agent 一句话选股请求（S4）
+    "screen_request",
     # marketdata
     "securities",
+    "dim_stock_status_history",
     "kline_daily",
     "index_kline",
     "quote_tick",
@@ -38,6 +41,9 @@ EXPECTED_TABLES = {
     "sector_daily",
     "sector_flow_daily",
     "sector_member",
+    "sector_member_snapshot",
+    "sector_member_snapshot_batch",
+    "sector_daily_local",
     "sector_meta",
     "sector_flow_recon",
     "sector_flow_tick",
@@ -52,6 +58,12 @@ EXPECTED_TABLES = {
     "lhb_alias_seat",
     "lhb_alias_profile",
     "auction_daily",
+    "auction_frame",
+    # marketdata · 合一源注册表 + 源级健康快照（P1 / P2，配置态与运行态，不带 ingested_at）
+    "market_source",
+    "market_source_capability",
+    "market_source_health",
+    "market_data_gap",
     # marketdata · 历史口径补齐
     "emotion_daily",
     "seal_snapshot",
@@ -59,6 +71,7 @@ EXPECTED_TABLES = {
     "stock_theme",
     "theme_daily",
     "stock_flow",
+    "fact_valuation",
     "margin_trade_daily",
     "pool_flow",
     "index_meta",
@@ -66,13 +79,42 @@ EXPECTED_TABLES = {
     "market_intraday",
     # analysis（龙头候选池：涨停池打分派生表，覆盖式写入）
     "candidates",
-    # strategy（Role 授权对象 + Playbook 打法模板）
+    # analysis（P1 指标物化表的分区父表：列由注册表生成，子表由 env.py 按
+    # pg_inherits 过滤、不进 metadata；见 app/analysis/infrastructure/indicator_table.py）
+    "fact_indicator_daily",
+    # analysis（盘中选股命中事实，S1；读写仍走 live_screen_store 的 Core 投影）
+    "screen_live_hit",
+    # strategy（Role 授权对象 + Playbook 打法模板 + 版本快照）
     "playbook",
+    "playbook_version",
     "role",
+    # strategy（交易日志与复盘，item 631/632）
+    "trade_journal",
+    "trade_journal_review",
+    # strategy（试验预算 + 事件/成交归属，item 635）
+    "trial_budget",
+    "trial_budget_event",
+    "trial_budget_trade",
+    # strategy（声明式盘中策略执行层：规则/版本/开关/回放门槛/影子观察/信号/
+    # 代码与日级状态/跳过统计/成交/持仓，item 637–642）
+    "strategy_rule",
+    "strategy_rule_version",
+    "strategy_account_switch",
+    "strategy_replay_gate",
+    "strategy_shadow_observation",
+    "strategy_signal",
+    "strategy_code_state",
+    "strategy_daily_state",
+    "strategy_skip_stat",
+    "strategy_fill",
+    "strategy_position",
     # trading
     "capital_account",
     "oms_order",
+    "oms_order_trigger",
+    "oms_order_reject",
     "oms_trade",
+    "oms_auction_settlement",
     "oms_position",
     "oms_ledger",
     "user_capital",
@@ -87,6 +129,8 @@ EXPECTED_TABLES = {
     "principal",
     "agent",
     "agent_playbook_link",
+    # agent 平台能力升级台账（心跳观测/送达，无 ingested_at）
+    "agent_capability_upgrade",
     # agent 申请换配置的审批台账（D4）
     "agent_config_request",
     "apikey",
@@ -94,6 +138,8 @@ EXPECTED_TABLES = {
     "principal_session",
     "bridge_channel",
     "user_account",
+    # 认证节流（VULN-05：登录失败锁定 / 注册限流）
+    "auth_throttle",
     # 管理后台（identity 领域扩展）
     "admin_role",
     "admin_user",
@@ -106,11 +152,21 @@ EXPECTED_TABLES = {
     "chat_message",
     "agent_conversation",
     "agent_conversation_events",
+    "agent_model_selection",
     "watch_item",
     # 记忆文件的服务端快照（item 243 S4；本地文件为准，这里只镜像）
     "agent_memory_file",
     # agent 产出的服务端索引 + 正文快照（item 243 S5）
     "agent_output",
+    # 会话摘要水位与条目（主动记忆第二片）
+    "agent_session_digest",
+    "agent_session_digest_item",
+    # 跨轮承诺与只读工具授权引用（盘前承诺）
+    "agent_commitment",
+    "agent_readonly_tool",
+    # 平台话语动作台账与上下文投递账本（闭环 Phase 1/2）
+    "agent_utterance_action",
+    "agent_context_delivery",
     # 群聊房间：房间/成员/消息，消息时间即 created_at（无 ingested_at）
     "chat_room",
     "chat_room_member",
@@ -119,15 +175,27 @@ EXPECTED_TABLES = {
     "dm_attachment",
     # 单聊已读游标（DM 未读数）
     "chat_dm_read",
+    # 对话持久队列（单聊/群聊排队、幂等/取消/重试；created_at/updated_at）
+    "chat_queue_item",
     # agent 任务板（item 111 / S5）
     "agent_task",
     # competition（竞技）
     "contest",
     "contest_entry",
+    "contest_prompt_preset",
     "agent_record",
     "leaderboard_snapshot",
     # notification（人侧站内信）
     "notification",
+    # 事件驱动通道（S1 投递账本 + S2 外部 IM 绑定/身份）
+    "event_delivery",
+    "channel_binding",
+    "channel_identity",
+    # 渠道配置面（B 口径）：应用凭据加密入库 + owner 配对码
+    "channel_app",
+    "channel_link_code",
+    # agent 自设交易规则（片 B）
+    "trade_rule",
 }
 
 # 每一张行情表都必须带 ingested_at（双时间戳铁律，docs/time-semantics.md）
@@ -143,10 +211,24 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "wake_queue",
     "run_record",
     "run_prompt",
+    # 一句话选股请求（业务状态表，不是行情时序）
+    "screen_request",
+    # 指标物化派生表的「入库时刻」是 computed_at（物化批跑时刻），不是采集口径
+    "fact_indicator_daily",
+    # 比赛模板是配置态（管理员维护），不是行情时序
+    "contest_prompt_preset",
+    # 源目录与源级健康是配置态/运行态（updated_at 即采集时点），不是行情时序
+    "market_source",
+    "market_source_capability",
+    "market_source_health",
+    "market_data_gap",
     # trading 表有自己的时间列（submitted_at/traded_at/created_at），无 ingested_at
     "capital_account",
     "oms_order",
+    "oms_order_trigger",
+    "oms_order_reject",
     "oms_trade",
+    "oms_auction_settlement",
     "oms_position",
     "oms_ledger",
     "user_capital",
@@ -160,11 +242,14 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "principal",
     "agent",
     "agent_playbook_link",
+    # 能力升级台账由心跳 observed_at 记录观测时刻，无采集口径
+    "agent_capability_upgrade",
     "apikey",
     "pairing_code",
     "principal_session",
     "bridge_channel",
     "user_account",
+    "auth_throttle",
     "admin_role",
     "admin_user",
     "admin_session",
@@ -176,10 +261,20 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     # agent 对话事件表用 created_at（事件时间即写入时间），无 ingested_at
     "agent_conversation",
     "agent_conversation_events",
+    # 模型选择/观测是 agent 配置/运行态（created_at/observed_at 即写入时间），无采集口径
+    "agent_model_selection",
     # 记忆快照是 agent 自己的文件，updated_at 即写入时间，没有外部采集口径
     "agent_memory_file",
     # 产出的 as_of 由 agent 报（内容对应的市场时点），不来自采集器
     "agent_output",
+    # 摘要水位/条目按写入时刻记时间，无外部采集口径
+    "agent_session_digest",
+    "agent_session_digest_item",
+    # 承诺配置与工具授权是 agent 自述/owner 授权，用 created_at 记录写入
+    "agent_commitment",
+    "agent_readonly_tool",
+    "agent_utterance_action",
+    "agent_context_delivery",
     "watch_item",
     # 群聊房间同属 agent 领域，消息用 created_at
     "chat_room",
@@ -188,6 +283,8 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     "chat_room_attachment",
     "dm_attachment",
     "chat_dm_read",
+    # 服务端对话队列用 created_at/updated_at（写入时间），不是行情采集
+    "chat_queue_item",
     # agent 任务板（item 111 / S5）
     "agent_task",
     # competition 表按赛期归档，无 ingested_at
@@ -198,8 +295,34 @@ MARKETDATA_TABLES = EXPECTED_TABLES - {
     # strategy 模板表用 created_at/updated_at（配置类数据，不是行情）
     "playbook",
     "role",
+    # strategy 版本/日志/预算/执行记录用各自的业务时间列，无 ingested_at
+    "playbook_version",
+    "trade_journal",
+    "trade_journal_review",
+    "trial_budget",
+    "trial_budget_event",
+    "trial_budget_trade",
+    "strategy_rule",
+    "strategy_rule_version",
+    "strategy_account_switch",
+    "strategy_replay_gate",
+    "strategy_shadow_observation",
+    "strategy_signal",
+    "strategy_code_state",
+    "strategy_daily_state",
+    "strategy_skip_stat",
+    "strategy_fill",
+    "strategy_position",
     # notification 是站内信，用 created_at（写入即发生），无 ingested_at
     "notification",
+    # 通道账本是平台内部状态（created_at/updated_at 即写入时间），无采集口径
+    "event_delivery",
+    "channel_binding",
+    "channel_identity",
+    "channel_app",
+    "channel_link_code",
+    # agent 自设交易规则（片 B）：创建/更新时间即写入时间，无采集口径
+    "trade_rule",
 }
 
 
@@ -263,6 +386,7 @@ NATURAL_PK = {
     "dt_pool": ("code", "trade_date"),
     "sprint_pool": ("code", "trade_date"),
     "auction_daily": ("code", "trade_date"),
+    "auction_frame": ("code", "trade_date", "captured_at"),
     "sector_daily": ("board_code", "kind", "trade_date"),
 }
 
@@ -290,4 +414,35 @@ def test_wake_queue_dedupes_event_per_agent() -> None:
         if constraint.__class__.__name__ == "UniqueConstraint"
     }
     assert ("agent_id", "event_id") in uniques, "同一事件不能对同一 agent 重复入队"
+
+
+def test_screen_live_hit_matches_migration_ddl() -> None:
+    """item 101：metadata 与迁移 20261285 的 DDL 对齐，`alembic check` 才不报 remove。"""
+    table = Base.metadata.tables["screen_live_hit"]
+    assert tuple(c.name for c in table.primary_key.columns) == (
+        "trade_date",
+        "pattern",
+        "code",
+    )
+    assert "ix_screen_live_hit_board" in {index.name for index in table.indexes}
+    assert table.c.is_st.nullable is False
+    assert table.c.hit_count.nullable is False
+    assert table.c.event_published_at.nullable is True
+
+
+def test_fact_indicator_daily_parent_registered() -> None:
+    """item 101：分区父表进 metadata；子表由 env.py 按 pg_inherits 过滤。"""
+    table = Base.metadata.tables["fact_indicator_daily"]
+    assert tuple(c.name for c in table.primary_key.columns) == ("trade_date", "code")
+    assert table.c.trade_date.nullable is False
+    assert table.c.ma5.nullable is True
+    # 列由注册表生成，注册一个指标不迁移就会在这里/ alembic check 里暴露。
+    assert "ma5" in table.c and "box_days_60" in table.c
+
+
+def test_quote_detail_tables_are_range_partitioned_on_ts():
+    from app.marketdata.infrastructure.models import QuoteBook, QuoteTick
+
+    for model in (QuoteTick, QuoteBook):
+        assert dict(model.__table__.kwargs).get("postgresql_partition_by") == "RANGE (ts)"
 

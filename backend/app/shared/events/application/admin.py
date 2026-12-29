@@ -21,7 +21,7 @@ from typing import Any, Protocol
 from uuid import UUID
 
 from app.shared.audit.records import AuditRecord
-from app.shared.events.application.publish import PublishEvent
+from app.shared.events.application.publish import PublishEvent, scoped_agent_ids
 from app.shared.events.domain.admin import (
     AUDIT_DLQ_DISCARD_ACTION,
     AUDIT_DLQ_REQUEUE_ACTION,
@@ -29,9 +29,14 @@ from app.shared.events.domain.admin import (
     AUDIT_REPLAY_ACTION,
     AUDIT_SUBJECT_EVENT,
     AUDIT_SUBJECT_WAKE,
+    DELIVERED_STATUSES,
+    FAILED_STATUSES,
+    SKIPPED_STATUSES,
     clean_discard_reason,
+    delivery_gate_reason,
     delivery_summary,
     ensure_manual_severity,
+    is_delivery_candidate,
 )
 from app.shared.events.domain.catalog import EVENT_LABELS, is_registered
 from app.shared.events.domain.market_feed import MARKET_FEED, same_window
@@ -39,11 +44,15 @@ from app.shared.events.domain.matching import (
     MatchOutcome,
     expand_patterns,
     match_subscription,
+    matched_pattern,
     subscription_covers,
 )
 from app.shared.events.domain.models import (
+    DeliveryRecord,
     EventRecord,
     NewEvent,
+    RunRecord,
+    RunState,
     WakeItem,
     WakePolicyRecord,
     WakeStatus,
@@ -67,9 +76,38 @@ class AdminEventStorePort(EventStorePort, Protocol):
 
     async def add_audit(self, record: AuditRecord) -> None: ...
 
+    #: 发布时落表的跳过原因（`subscription_skip`）：未订阅 / 定向排除等四种没有行。
+    async def list_skips_for_event(self, event_id: int) -> dict[UUID, str]: ...
+
+    #: `news_batch_event` 的事件级回执（只含已落 outcome 的成员）。
+    async def receipts_for_event(self, event_id: int) -> dict[UUID, dict]: ...
+
+    #: 批量取 `wake:{id}` 会话的运行账，供「投递 → 运行」两跳 join 用。
+    async def list_runs_by_session_ids(
+        self, session_ids: Sequence[str]
+    ) -> list[RunRecord]: ...
+
+    #: 时间窗内的记忆产出（笔记 / 计划 / 议程），跨 agent 批量只读。
+    async def list_agent_outputs(
+        self, agent_ids: Sequence[UUID], *, since: datetime, until: datetime
+    ) -> list[dict[str, Any]]: ...
+
+    #: 这条事件的投递账本行（默认只看 agent：唤醒记录并排展示的「投过了没」）。
+    async def list_deliveries_for_event(
+        self, event_id: int, *, kinds: Sequence[str] = ("agent",)
+    ) -> list[DeliveryRecord]: ...
+
 
 def _iso(moment: datetime | None) -> str | None:
     return to_beijing_iso(moment) if moment is not None else None
+
+
+def _consumer_uuid(consumer_id: str) -> UUID | None:
+    """账本的 `consumer_id` 是字符串（`str(uuid)`）；非法的不是 agent 行，跳过。"""
+    try:
+        return UUID(consumer_id)
+    except ValueError:
+        return None
 
 
 def _type_label(event_type: str) -> dict[str, str]:
@@ -125,6 +163,177 @@ def _wake_dict(wake: WakeItem) -> dict[str, Any]:
         "run_after": _iso(wake.run_after),
         "claimed_at": _iso(wake.claimed_at),
         "created_at": _iso(wake.created_at),
+    }
+
+
+#: 发布时落表的七种跳过原因由 `subscription_skip` 提供；未订阅 / 定向排除 / 级别上限 /
+#: 赛内收敛四种不落表，按当前订阅重算（规则在 `domain/admin.delivery_gate_reason`）。
+def _delivery_row(
+    agent_id: UUID,
+    *,
+    event_type: str,
+    policy: WakePolicyRecord | None,
+    outcome: MatchOutcome | None,
+    candidate: bool,
+    wake: WakeItem | None,
+    skip_reason: str | None,
+    scoped_agents: set[UUID] | None,
+    ledger: DeliveryRecord | None = None,
+) -> dict[str, Any]:
+    """一行 = 一个候选消费者。`_wake` 是内部句柄，补完运行账后弹出。"""
+    # 当前策略给的闸门原因优先：matched 本来就是「按当前订阅重算」，闸门与它同口径。
+    gate_reason = delivery_gate_reason(
+        outcome,
+        agent_id=agent_id,
+        scoped_agents=scoped_agents,
+        stored_reason=skip_reason,
+    )
+    return {
+        "agent": {
+            "id": agent_id,
+            "name": None,
+            "status": None,
+            "owner_username": None,
+        },
+        "matched": {
+            # covered 只表示「订阅的 on 覆盖了类型」；where / 级别 / 定向 / 收敛是 gate 列。
+            "covered": candidate,
+            "pattern": matched_pattern(policy, event_type)
+            if candidate and policy is not None
+            else None,
+            "source": "current_policy",
+        },
+        "gate": {"reason": gate_reason, "detail": None},
+        "delivery": _delivery_view(wake, ledger),
+        "run": None,
+        "receipt": None,
+        "_wake": wake,
+    }
+
+
+#: 账本五态 → 唤醒状态词汇。前端 `StatusBadge` 与 `_delivery_rollup` 都按唤醒词汇
+#: 计数；账本原值另放 `ledger_status`，两种口径不互相污染。
+_LEDGER_STATUS = {
+    "delivered": "queued",
+    "claimed": "claimed",
+    "acked": "done",
+    "consumed": "done",
+    "skipped": "skipped",
+    "failed": "dead",
+}
+
+
+def _delivery_view(
+    wake: WakeItem | None, ledger: DeliveryRecord | None
+) -> dict[str, Any] | None:
+    """投递列：唤醒项是执行真相，账本行是「投过没、回执没」的事实（item 425）。
+
+    唤醒项还在时以它为准（`via="subscription"`），账本只可能是同一状态或 Phase 1
+    的缺口；唤醒项已被合并/清理（`wake_queue` 行随合并删除）时才回落到账本行
+    （`via="ledger"`），如实展示，不凭空造唤醒。
+    """
+    if wake is not None:
+        return {
+            "wake_id": wake.id,
+            "status": wake.status,
+            "queued_at": _iso(wake.created_at),
+            "claimed_at": _iso(wake.claimed_at),
+            "attempts": wake.attempts,
+            "via": "subscription",
+        }
+    if ledger is None:
+        return None
+    return {
+        "wake_id": ledger.wake_id,
+        "status": _LEDGER_STATUS.get(ledger.status, ledger.status),
+        "queued_at": _iso(ledger.delivered_at),
+        "claimed_at": _iso(ledger.claimed_at),
+        "attempts": ledger.attempts,
+        "via": "ledger",
+        "ledger_status": ledger.status,
+        "acknowledged_at": _iso(ledger.acked_at),
+    }
+
+
+def _delivery_order(row: dict[str, Any]) -> tuple[int, str]:
+    """有投递记录的排前面（按唤醒 id），其次有闸门原因的，最后是「该投却没记录」。"""
+    wake = row["delivery"]
+    if wake is not None:
+        return (0, f"{(wake['wake_id'] or 0):012d}")
+    if row["gate"]["reason"] is not None:
+        return (1, str(row["agent"]["id"]))
+    return (2, str(row["agent"]["id"]))
+
+
+def _delivery_rollup(rows: list[dict[str, Any]]) -> dict[str, int]:
+    """描述性计数：同一行可能同时算进 candidates 与 skipped，语义见用例 docstring。"""
+    summary = {"candidates": 0, "delivered": 0, "skipped": 0, "failed": 0, "no_wake": 0}
+    for row in rows:
+        if row["matched"]["covered"]:
+            summary["candidates"] += 1
+        delivery = row["delivery"]
+        gate = row["gate"]["reason"]
+        if delivery is not None:
+            status = delivery["status"]
+            if status in DELIVERED_STATUSES:
+                summary["delivered"] += 1
+            elif status in FAILED_STATUSES:
+                summary["failed"] += 1
+            elif status in SKIPPED_STATUSES:
+                summary["skipped"] += 1
+        elif gate is not None:
+            summary["skipped"] += 1
+        elif row["matched"]["covered"]:
+            summary["no_wake"] += 1
+    return summary
+
+
+def _window_for_wake(
+    *,
+    wake_id: int,
+    runs: list[RunRecord],
+    siblings: list[RunRecord],
+    now: datetime,
+) -> tuple[RunRecord, datetime, datetime] | None:
+    """一次唤醒的当前运行 + 产出时间窗：优先 running，否则最新一条（同 `get_run_by_session`）。
+
+    产出没有事件外键，只能按时间窗近似归属；窗口上界截到该 agent 下一轮开始，
+    否则「这一轮」会把之后几轮的笔记都吞进来。界面措辞写「该轮时间窗内」。
+    """
+    if not runs:
+        return None
+    running = [run for run in runs if run.state == RunState.RUNNING.value]
+    run = max(running or runs, key=lambda item: item.id)
+    later = sorted(
+        (other.started_at for other in siblings if other.started_at > run.started_at),
+    )
+    upper = run.ended_at or (later[0] if later else now)
+    return run, run.started_at, upper
+
+
+def _run_dict(run: RunRecord, *, outputs: list[dict[str, Any]]) -> dict[str, Any]:
+    duration_ms = (
+        max(0, int((run.ended_at - run.started_at).total_seconds() * 1000))
+        if run.ended_at is not None
+        else None
+    )
+    return {
+        "run_id": run.id,
+        "state": run.state,
+        "outcome": run.outcome,
+        "started_at": _iso(run.started_at),
+        "ended_at": _iso(run.ended_at),
+        "duration_ms": duration_ms,
+        "token_used": run.token_used,
+        "outputs": [
+            {
+                "kind": item["kind"],
+                "id": item["id"],
+                "title": item["title"],
+                "at": _iso(item["at"]),
+            }
+            for item in outputs
+        ],
     }
 
 
@@ -205,6 +414,151 @@ class GetAdminEvent:
 
 
 @dataclass(slots=True)
+class GetAdminEventDelivery:
+    """一条事件的完整闭环：事实 → 候选 → 闸门 → 投递 → 运行 → 产出 → 回执。
+
+    **诚实边界（设计文档 §4.4）**：`matched` 与四种闸门（未订阅 / 定向排除 / 级别上限 /
+    赛内收敛）都是**按当前订阅重算**的，不是发布时刻的历史真相，接口一律标
+    `source="current_policy"`，界面必须标注。这四种原因发布时根本没有落表
+    （`subscription_skip` 只记七种），只能按 `wake_policy` + 当前账户绑定反推。
+    重算范围刻意收窄：只列「当前 `on` 覆盖事件类型」的 agent（`is_delivery_candidate`）
+    与有唤醒/跳过历史的 agent；完全没订阅相关类型的 agent 不列，否则一条
+    `market.limit_up` 会把全平台 agent 拖进矩阵。有唤醒项的行仍按真实 `wake_queue`
+    展示——重算与历史不一致时，两列会同时出现，这本身就是要让管理员看到的信息。
+
+    `summary` 只做描述性计数（不是分区）：pending 行不进入 delivered/skipped/failed，
+    `no_wake` 专指「当前订阅覆盖、却既没有唤醒项也没有闸门原因」的历史缺口。
+    """
+
+    store: AdminEventStorePort
+    directory: AgentDirectoryPort
+    #: 账户收敛事件按当前绑定重算「赛内收敛」；None 时按广播回落（与发布侧一致）。
+    audience: AccountAudiencePort | None = None
+
+    async def execute(self, event_id: int, *, limit: int = 50) -> dict[str, Any]:
+        record = await self.store.get_event(event_id)
+        if record is None:
+            raise NotFound(
+                "事件不存在", code="event.not_found", detail={"event_id": event_id}
+            )
+        now = now_utc()
+        policies = {
+            policy.agent_id: policy for policy in await self.store.list_policies()
+        }
+        wakes = await self.store.list_wakes_for_event(event_id)
+        skip_reasons = await self.store.list_skips_for_event(event_id)
+        # 投递账本（item 425）：agent 行与唤醒项同源，唤醒被合并掉后仍留在这里。
+        ledger = {
+            agent_id: delivery
+            for delivery in await self.store.list_deliveries_for_event(event_id)
+            if (agent_id := _consumer_uuid(delivery.consumer_id)) is not None
+        }
+        wakes_by_agent = {wake.agent_id: wake for wake in wakes}
+        candidates = {
+            agent_id
+            for agent_id, policy in policies.items()
+            if is_delivery_candidate(policy, record.type, now=now)
+        }
+        # 历史行（有唤醒/跳过/账本、但当前已退订）也要算当前结论，才能显示「现在为什么不会再投」。
+        agent_ids = (
+            candidates | set(wakes_by_agent) | set(skip_reasons) | set(ledger)
+        )
+        outcomes = {
+            agent_id: match_subscription(policies[agent_id], record, now=now)
+            for agent_id in agent_ids
+            if agent_id in policies
+        }
+        scoped_agents = (
+            await scoped_agent_ids(record, self.audience) if agent_ids else None
+        )
+
+        rows = [
+            _delivery_row(
+                agent_id,
+                event_type=record.type,
+                policy=policies.get(agent_id),
+                outcome=outcomes.get(agent_id),
+                candidate=agent_id in candidates,
+                wake=wakes_by_agent.get(agent_id),
+                skip_reason=skip_reasons.get(agent_id),
+                scoped_agents=scoped_agents,
+                ledger=ledger.get(agent_id),
+            )
+            for agent_id in agent_ids
+        ]
+        rows.sort(key=_delivery_order)
+        summary = _delivery_rollup(rows)
+        page = rows[: max(1, limit)]
+        await self._enrich(page, event_id=event_id, now=now)
+        return {
+            "event": _event_dict(record, payload=True),
+            "rows": page,
+            "summary": summary,
+        }
+
+    async def _enrich(
+        self, rows: list[dict[str, Any]], *, event_id: int, now: datetime
+    ) -> None:
+        """把 agent 身份、运行账、产出、事件级回执补到页内的行上（全部批量）。"""
+        if not rows:
+            return
+        agent_ids = [row["agent"]["id"] for row in rows]
+        infos = await self.directory.get_many(agent_ids)
+        for row in rows:
+            info = infos.get(row["agent"]["id"])
+            if info is not None:
+                row["agent"]["name"] = info.name
+                row["agent"]["status"] = info.status
+                row["agent"]["owner_username"] = info.owner_username
+
+        sessions: list[str] = []
+        page_wakes: dict[UUID, WakeItem] = {}
+        for row in rows:
+            wake = row.pop("_wake", None)
+            if wake is not None:
+                page_wakes[row["agent"]["id"]] = wake
+                sessions.append(f"wake:{wake.id}")
+        runs = await self.store.list_runs_by_session_ids(sessions)
+        runs_by_session: dict[str, list[RunRecord]] = {}
+        for run in runs:
+            runs_by_session.setdefault(run.session_id, []).append(run)
+
+        outputs = await self.store.list_agent_outputs(
+            agent_ids,
+            since=min((run.started_at for run in runs), default=now),
+            until=now,
+        )
+        outputs_by_agent: dict[UUID, list[dict[str, Any]]] = {}
+        for item in outputs:
+            outputs_by_agent.setdefault(item["agent_id"], []).append(item)
+
+        receipts = await self.store.receipts_for_event(event_id)
+        for row in rows:
+            agent_id = row["agent"]["id"]
+            row["receipt"] = receipts.get(agent_id)
+            wake = page_wakes.get(agent_id)
+            if wake is None:
+                continue
+            window = _window_for_wake(
+                wake_id=wake.id,
+                runs=runs_by_session.get(f"wake:{wake.id}", []),
+                siblings=[run for run in runs if run.agent_id == agent_id],
+                now=now,
+            )
+            if window is None:
+                continue
+            run, lower, upper = window
+            row["run"] = _run_dict(
+                run,
+                outputs=[
+                    item
+                    for item in outputs_by_agent.get(agent_id, [])
+                    if lower <= item["at"] <= upper
+                ],
+            )
+
+
+@dataclass(slots=True)
 class ReplayEvent:
     """重放既有事件：按当前订阅重新匹配，命中的 agent 复位或新建唤醒项。
 
@@ -233,6 +587,10 @@ class ReplayEvent:
         for policy in policies:
             outcome = match_subscription(policy, record, now=now)
             if outcome is MatchOutcome.UNSUBSCRIBED or outcome is MatchOutcome.TARGETED_AWAY:
+                continue
+            # 重放要让管理员看见「为什么没投」：级别上限过滤也进 skipped 明细。
+            if outcome is MatchOutcome.SEVERITY_CAPPED:
+                skipped.append({"agent_id": policy.agent_id, "reason": outcome.value})
                 continue
             if outcome is MatchOutcome.REFLOW:
                 skipped.append({"agent_id": policy.agent_id, "reason": outcome.value})

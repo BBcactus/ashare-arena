@@ -15,6 +15,7 @@ import type {
   StrategyPlaybookCreateBody,
   StrategyPlaybookSummary,
   StrategyPlaybookUpdateBody,
+  StrategyPlaybookVersionsFact,
   StrategyRole,
   StrategyRoleCreateBody,
   StrategyRoleUpdateBody,
@@ -116,6 +117,14 @@ export function setPlaybookShared(
   return apiPut<ToolResult<{ playbook: StrategyPlaybook; changed: boolean }>>(
     `/strategy/playbooks/${encodeURIComponent(key)}/share`,
     { shared }
+  );
+}
+
+export function listPlaybookVersions(
+  key: string
+): Promise<ToolResult<StrategyPlaybookVersionsFact>> {
+  return apiGet<ToolResult<StrategyPlaybookVersionsFact>>(
+    `/strategy/playbooks/${encodeURIComponent(key)}/versions`
   );
 }
 

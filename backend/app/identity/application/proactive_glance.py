@@ -13,9 +13,10 @@
 3. **种子按 slot 派生**（`sha256(salt|日期|agent|slot)`），无状态、可复现：重启后同一
    slot 抽签结果不变（不会因为重启多叫一次），单测注入 `now` + `salt` 就能复现整条序列。
    salt 只在服务端内存里，不进 payload、不进日志、没有任何读口。
-4. **三道闸，最紧的是服务端常量**。日上限 `MAX_PER_DAY` / 最小间隔 `MIN_GAP_MINUTES` /
-   有未收尾唤醒就跳过。日上限**不做成 budget key**：budget 是 agent 自己能写的
-   （`subscribe_update`），把防刷放进 agent 可写的字段等于没有防刷。
+4. **三道闸，最紧的一档在服务端**。日上限（`Settings.proactive_glance_daily_cap`，默认
+   `MAX_PER_DAY`）/ 最小间隔 `MIN_GAP_MINUTES` / 有未收尾唤醒就跳过。日上限**不做成
+   budget key**：budget 是 agent 自己能写的（`subscribe_update`），把防刷放进 agent
+   可写的字段等于没有防刷；要调频只能改服务端配置（owner 的 env），不是 agent 自助。
 
 静默复用既有机制，不加新字段、不加新工具：`budget.quiet_hours`（P0 不受影响）+
 退订本事件类型（= 长期静默）。
@@ -53,7 +54,8 @@ GLANCE_TYPE = "agent.proactive_glance"
 #: 事件来源：调度器产出的规则事件（不是 agent 行为，也不是人）
 ORIGIN_SCHEDULER = "scheduler"
 
-#: 每 agent 每日硬上限。**不进 budget**：budget 是 agent 自己能写的（见模块 docstring 第 4 条）。
+#: 每 agent 每日硬上限的默认值（`Settings.proactive_glance_daily_cap` 可覆盖）。
+#: **不进 budget**：budget 是 agent 自己能写的（见模块 docstring 第 4 条）。
 #: 数值对齐 `MAX_SELF_TRIGGERS_PER_DAY`（`app/agent/application/wake.py`）的防自激口径。
 MAX_PER_DAY = 3
 #: 两次随机唤醒之间至少隔多久（比当日/最近一条 `agent.proactive_glance` 的 created_at 比）
@@ -127,14 +129,18 @@ class ProactiveGlance:
         salt: str = "",
         interval_seconds: float = 60.0,
         mean_interval_minutes: float = DEFAULT_MEAN_INTERVAL_MINUTES,
+        daily_cap: int = MAX_PER_DAY,
         now: datetime | None = None,
     ) -> None:
+        if daily_cap < 1:
+            raise ValueError("daily_cap 必须 >= 1（0 会让这条节律静默失效，请用 enabled 开关）")
         self._agents = agents
         self._store = store
         self._publish = publish
         self._salt = salt or _PROCESS_SALT
         self._interval_seconds = interval_seconds
         self._mean_interval_minutes = mean_interval_minutes
+        self._daily_cap = int(daily_cap)
         self._now = now
 
     # ---- 抽签（纯计算，单测直接调） -------------------------------------
@@ -206,7 +212,7 @@ class ProactiveGlance:
                 total, latest = await self._store.find_events(
                     types=[GLANCE_TYPE], agent_id=agent_id, since=today, limit=1
                 )
-                if total >= MAX_PER_DAY:
+                if total >= self._daily_cap:
                     stats["capped"] += 1
                     continue
                 if latest and at - latest[0].created_at < timedelta(
@@ -226,7 +232,7 @@ class ProactiveGlance:
                         "随机主动唤醒 agent %s（当日第 %s/%s 次）",
                         agent_id,
                         total + 1,
-                        MAX_PER_DAY,
+                        self._daily_cap,
                     )
             except Exception:
                 stats["failed"] += 1
@@ -249,7 +255,7 @@ class ProactiveGlance:
                 "as_of": to_beijing_iso(at),
                 # 本次之前当日已用次数（0 起）：让 agent 自己知道还剩几次
                 "daily_used": used,
-                "daily_cap": MAX_PER_DAY,
+                "daily_cap": self._daily_cap,
                 "mean_interval_minutes": int(self._mean_interval_minutes),
             },
             dedupe_key=glance_dedupe_key(agent_id, at),

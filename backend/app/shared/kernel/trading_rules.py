@@ -159,7 +159,10 @@ def is_st(name: str | None) -> bool:
 def limit_pct(code: str, name: str | None = None) -> Decimal:
     """涨跌幅限制（比例，如 0.10）。
 
-    主板 10% / ST 5%；创业、科创 20%（含 ST）；北交所 30%。
+    主板 10%（含 ST）；创业、科创 20%（含 ST）；北交所 30%。
+
+    沪深主板 ST/*ST 2026-07-06 起由 5% 调到 10%，与普通主板同比例；保留 `is_st`
+    分支是为了让口径显式可见，数值已与兜底一致。
     """
     board = board_of(code)
     if board is Board.BSE:
@@ -167,7 +170,7 @@ def limit_pct(code: str, name: str | None = None) -> Decimal:
     if board in (Board.GEM, Board.STAR):
         return Decimal("0.20")
     if is_st(name):
-        return Decimal("0.05")
+        return Decimal("0.10")
     return Decimal("0.10")
 
 

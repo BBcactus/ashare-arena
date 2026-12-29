@@ -18,10 +18,12 @@ import pytest
 
 from app.core.config import settings
 from app.identity.application.agents import CreateAgent
+from app.identity.domain.agent_name import DuplicateAgentNameError
 from app.identity.domain.models import Agent, AgentStatus, AutoLevel, Mandate, Principal
 from app.identity.domain.ports import PlaybookRef
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.errors import Conflict, Forbidden
+from tests.identity_fixtures import user_uuid
 
 
 class RecordingRepo:
@@ -31,6 +33,11 @@ class RecordingRepo:
         self.principal_calls = 0
         self.agent_kwargs: dict[str, Any] | None = None
         self.committed = False
+        #: 预检口：模拟库里已经活着的同名 agent（软删的不在里面）。
+        self.taken_names: set[str] = set()
+
+    async def is_agent_name_taken(self, name: str) -> bool:
+        return name in self.taken_names
 
     async def create_principal(self, *, kind: str, display_name: str) -> Principal:
         self.principal_calls += 1
@@ -149,6 +156,63 @@ async def test_unknown_playbook_conflicts_before_any_write():
     assert excinfo.value.code == "agent.playbook_not_found"
     assert repo.principal_calls == 0
     assert repo.agent_kwargs is None
+
+
+async def test_duplicate_name_conflicts_before_any_write():
+    """串行重名：预检直接 409 `agent.name_taken`，不建 principal、不落库。"""
+    use_case, repo, _ = _use_case()
+    repo.taken_names.add("小打板")
+
+    with pytest.raises(Conflict) as excinfo:
+        await use_case.execute(name="小打板", role="稳健打板手")
+
+    error = excinfo.value
+    assert error.code == "agent.name_taken"
+    assert error.http_status == 409
+    assert error.detail == {"name": "小打板"}
+    assert "已被占用" in error.message
+    assert repo.principal_calls == 0
+    assert repo.agent_kwargs is None
+    assert repo.committed is False
+
+
+async def test_duplicate_name_conflicts_across_owners():
+    """名字全局唯一（不限 owner）：别的用户占着的名字，本用户也建不了。"""
+    use_case, repo, _ = _use_case()
+    repo.taken_names.add("小打板")
+
+    with pytest.raises(Conflict) as excinfo:
+        await use_case.execute(
+            name="小打板", role="稳健打板手", owner_user_id=user_uuid(999161)
+        )
+
+    assert excinfo.value.code == "agent.name_taken"
+    assert repo.principal_calls == 0
+
+
+class RacingRepo(RecordingRepo):
+    """模拟并发窗口：预检时名字还没被占，INSERT 撞唯一索引。"""
+
+    async def create_agent(self, **kwargs: Any) -> Agent:
+        self.agent_kwargs = kwargs
+        raise DuplicateAgentNameError
+
+
+async def test_concurrent_duplicate_name_maps_to_same_conflict():
+    """并发兜底：repository 抛 domain 信号，用例对外仍是同一个 409，不是 500。"""
+    repo = RacingRepo()
+    events = RecordingEvents()
+    use_case = CreateAgent(repo, events, FakeCatalog())
+
+    with pytest.raises(Conflict) as excinfo:
+        await use_case.execute(name="小打板", role="稳健打板手")
+
+    assert excinfo.value.code == "agent.name_taken"
+    assert excinfo.value.http_status == 409
+    assert excinfo.value.detail == {"name": "小打板"}
+    # 撞约束的那次尝试之后没有提交、没有 upsert 订阅（事务已回滚）。
+    assert repo.committed is False
+    assert events.policies == []
 
 
 async def test_mandate_comes_from_selected_role():

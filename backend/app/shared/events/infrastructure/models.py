@@ -13,7 +13,16 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, ForeignKey, Index, UniqueConstraint, Uuid, func, text
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    ForeignKey,
+    Index,
+    UniqueConstraint,
+    Uuid,
+    func,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -49,6 +58,73 @@ class Event(Base):
     trace_id: Mapped[str] = mapped_column(TEXT, nullable=False)
     as_of: Mapped[datetime] = mapped_column(TZ, nullable=False)  # 事实时点，禁止用 now() 冒充
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class EventDelivery(Base):
+    """投递账本：一条事件该给哪些 consumer、走到哪一态（设计 §4.4 / §5.1）。
+
+    与 `wake_queue` 分工：`wake_queue` 是 agent 唤醒的**执行队列**，本表是所有
+    consumer（agent/user/room/notification/feishu/webhook）的**投递事实与状态**。
+    内部通道规划时直接写终态 `acked`；外部通道由 dispatcher 走
+    delivered → claimed → consumed → acked，`skipped` / `failed` 是旁路。
+    """
+
+    __tablename__ = "event_delivery"
+    __table_args__ = (
+        UniqueConstraint("event_id", "consumer_kind", "consumer_id", "mode"),
+        Index("ix_event_delivery_due", "status", "next_attempt_at"),
+        Index("ix_event_delivery_event", "event_id"),
+        Index("ix_event_delivery_kind", "consumer_kind", "status"),
+        # 保留期清理（数据一致性 P2-4）：按 status + updated_at 找过期终态行。
+        Index("ix_event_delivery_status_updated", "status", "updated_at"),
+        # 库内 CHECK（数据一致性 P2-6，迁移 `20261297_trading_checks`）：状态/投递
+        # 方式取值固定，重试计数非负、上限为正。
+        CheckConstraint(
+            "status IN ('delivered', 'claimed', 'consumed', 'acked', 'skipped', 'failed')",
+            name="status_valid",
+        ),
+        CheckConstraint(
+            "mode IN ('subscription', 'targeted', 'broadcast', 'replay', 'manual')",
+            name="mode_valid",
+        ),
+        CheckConstraint("attempts >= 0", name="attempts_non_negative"),
+        CheckConstraint("max_attempts > 0", name="max_attempts_positive"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    event_id: Mapped[int] = mapped_column(
+        ID, ForeignKey("event.id", ondelete="CASCADE"), nullable=False
+    )
+    consumer_kind: Mapped[str] = mapped_column(TEXT, nullable=False)
+    consumer_id: Mapped[str] = mapped_column(TEXT, nullable=False)
+    mode: Mapped[str] = mapped_column(TEXT, nullable=False)
+    pattern: Mapped[str | None] = mapped_column(TEXT)
+    gate: Mapped[str | None] = mapped_column(TEXT)
+    status: Mapped[str] = mapped_column(TEXT, nullable=False)
+    outcome: Mapped[str | None] = mapped_column(TEXT)
+    payload: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    attempts: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
+    max_attempts: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("5"))
+    next_attempt_at: Mapped[datetime | None] = mapped_column(TZ)
+    lease_until: Mapped[datetime | None] = mapped_column(TZ)
+    external_ref: Mapped[str | None] = mapped_column(TEXT)
+    last_error: Mapped[str | None] = mapped_column(TEXT)
+    delivered_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+    claimed_at: Mapped[datetime | None] = mapped_column(TZ)
+    consumed_at: Mapped[datetime | None] = mapped_column(TZ)
+    acked_at: Mapped[datetime | None] = mapped_column(TZ)
+    wake_id: Mapped[int | None] = mapped_column(ID)
+    run_id: Mapped[int | None] = mapped_column(ID)
+    created_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
 
 
 class WakePolicy(Base):
@@ -155,16 +231,26 @@ class RunRecord(Base):
         ),
         # 群聊房间按时间回查运行账（迁移 `20261226_run_token_usage` 建）
         Index("ix_run_record_room_started", "room_id", "started_at"),
+        Index("ix_run_record_trigger_event", "trigger_event_id"),
     )
 
     id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
     agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     session_id: Mapped[str] = mapped_column(TEXT, nullable=False)
+    #: 认领时对应的事件 id（`wake.event_id`）。承诺履约用它把 run 钉到某一次触发；
+    #: 旧行 / 非事件来源为 NULL，判定时不会拿「时间接近」补。
+    trigger_event_id: Mapped[int | None] = mapped_column(ID)
     state: Mapped[str] = mapped_column(
         TEXT, nullable=False, server_default=text("'running'")
     )  # running/ok/failed/timeout
     prompt_claim: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True), deferred=True)
     prompt_snapshot: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True), deferred=True)
+    #: 本轮认领时附带的「静默期未读」事件 id 清单（owner 2026-12-16）。
+    #: 认领时写（`claim_quiet_backlog_for_run`），**收尾成功才**按它给
+    #: `subscription_skip` 落已读标记，并补 `settled_at` 保留为「这一轮到底给了模型
+    #: 哪些未读条目」的账（管理端运行记录可查）；失败 / 超时 / 回收重投时清空，未读保持
+    #: 待补，下一轮还能再看到同一批，不会「一 claim 就永久吃掉未读」。
+    quiet_backlog: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True), deferred=True)
     outcome: Mapped[str | None] = mapped_column(TEXT)  # acted/noop/blocked/partial
     #: 失败原因（`FailWake(reason=...)` / 超时代关的判据）。只在 failed/timeout 上有值；
     #: 空串转 NULL——「没给原因」与「原因为空」不该在事后查询里长得一样。
@@ -192,6 +278,11 @@ class RunRecord(Base):
     )
     #: 口径来源（claude-result / codex-turn / unmeasured…），对账时先看它
     usage_source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    #: ACP 实报的上下文窗口快照（NULL = 该来源未提供，绝不写 0 假装知道）
+    context_used: Mapped[int | None] = mapped_column(ID)
+    context_size: Mapped[int | None] = mapped_column(ID)
+    context_source: Mapped[str | None] = mapped_column(TEXT)
+    context_updated_at: Mapped[datetime | None] = mapped_column(TZ)
     #: 群聊轮次的房间号（单 room 日限额的汇总键）；私聊与自主轮次为 NULL
     room_id: Mapped[int | None] = mapped_column(ID)
     # 唤醒来源（human:{id} / agent:{id} / scheduler…）与当次授权（full / held）

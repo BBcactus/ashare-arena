@@ -117,6 +117,29 @@ export interface StrategyPlaybookUpdateBody {
   name?: string;
   visibility?: StrategyVisibility;
   status?: StrategyStatus;
+  /** 本次改版的变更原因（写入版本快照，不改变旧版历史）。 */
+  change_reason?: string | null;
+}
+
+/** 打法版本快照：每次保存追加一条，旧版保留可追溯（不原地覆盖）。 */
+export interface StrategyPlaybookVersion {
+  id: number | null;
+  playbook_key: string;
+  version: number;
+  name: string;
+  template: Record<string, unknown>;
+  description: string | null;
+  change_reason: string | null;
+  effective_at: string | null;
+  created_by: string | null;
+  created_at: string | null;
+}
+
+export interface StrategyPlaybookVersionsFact {
+  key: string;
+  current_version: number;
+  items: StrategyPlaybookVersion[];
+  count: number;
 }
 
 export interface StrategyListFact<T> {

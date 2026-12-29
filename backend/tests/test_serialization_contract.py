@@ -435,6 +435,7 @@ async def _drop_bound_account(temp: BoundAccount) -> None:
     """按外键反向清干净：持仓 → 绑定 → 账户 → apikey → wake_policy → agent → 用户 → principal。"""
     async with session_scope() as session:
         for sql, params in (
+            ("DELETE FROM oms_roll WHERE account_id = :acc", {"acc": temp.account_id}),
             ("DELETE FROM oms_position WHERE account_id = :acc", {"acc": temp.account_id}),
             ("DELETE FROM agent_account_binding WHERE agent_id = :aid", {"aid": temp.agent_id}),
             ("DELETE FROM capital_account WHERE id = :acc", {"acc": temp.account_id}),

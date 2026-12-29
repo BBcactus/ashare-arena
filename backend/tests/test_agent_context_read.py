@@ -3,6 +3,7 @@
 不连库的部分放这里：`context_audit` 是纯整形，用 `SimpleNamespace` 造行就够；
 真库的分组/默认过滤行为在 `test_agent_context_read_db.py` 里另测。
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -20,6 +21,7 @@ from app.agent.application.context_audit import (
     event_item,
     parse_session_key,
     prompt_context,
+    prompt_section,
     run_context_payload,
     session_item,
     session_key,
@@ -218,9 +220,7 @@ def test_turn_items_without_run_falls_back_to_session_id() -> None:
 
 
 def test_session_item_marks_ungrouped_without_faking_id() -> None:
-    item = session_item(
-        _aggregate(context_session_id=None, latest={}, latest_full={})
-    )
+    item = session_item(_aggregate(context_session_id=None, latest={}, latest_full={}))
 
     assert item["context_session_id"] is None
     assert item["reported"] is False
@@ -243,6 +243,65 @@ def test_session_item_counts_tokens_duration_and_verdict() -> None:
     assert item["last_verdict"] == "system 段变更"
     assert item["origins"] == {"scheduler": 1, "human": 1}
     assert item["first_at"] == "2026-11-26T09:00:00+08:00"
+
+
+def test_session_and_turn_items_expose_observed_transport_and_resume_capability() -> None:
+    """Admin 最新会话/轮次展示传输握手事实，不按 cli 名字推断 resume 能力。"""
+    agg = _aggregate()
+    agg["latest"] = {
+        **agg["latest"],
+        "transport": "acp",
+        "cli": "dsh",
+        "session_info": {
+            "session_action": "resumed",
+            "resume_supported": True,
+            "resume_method": "session/resume",
+        },
+    }
+    item = session_item(agg)
+    assert item["transport"] == "acp" and item["cli"] == "dsh"
+    assert item["last_session_action"] == "resumed"
+    assert item["resume_supported"] is True
+    assert item["resume_method"] == "session/resume"
+
+    # 尚未收到任何传输层回调上报：必须保持 unknown（None），不能按 cli 猜
+    unknown = session_item(_aggregate(latest={"cli": "dsh", "transport": "acp", "session_info": {}}))
+    assert unknown["last_session_action"] is None
+    assert unknown["resume_supported"] is None
+    assert unknown["resume_method"] is None
+
+    rows = [
+        _row(
+            id=1,
+            run_id=8,
+            session_info={
+                "session_action": "new",
+                "resume_supported": True,
+                "resume_method": "session/resume",
+            },
+        ),
+        _row(
+            id=2,
+            run_id=7,
+            variant="resume",
+            system_channel="acp_session_reused",
+            session_info={
+                "session_action": "resumed",
+                "resume_supported": True,
+                "resume_method": "session/resume",
+            },
+        ),
+    ]
+    turns = {turn["run_id"]: turn for turn in turn_items(rows)}
+    assert turns[8]["session_action"] == "new"
+    assert turns[8]["resume_supported"] is True
+    assert turns[8]["resume_method"] == "session/resume"
+    assert turns[7]["session_action"] == "resumed"
+    # 旧记录没有 capability 字段时保持 unknown
+    legacy = turn_items([_row(run_id=9, session_info={})])[0]
+    assert legacy["session_action"] is None
+    assert legacy["resume_supported"] is None
+    assert legacy["resume_method"] is None
 
 
 # ---------------------------------------------------------------- 单轮
@@ -481,11 +540,7 @@ def test_include_content_rejects_unknown_value() -> None:
 def test_detail_route_rejects_retired_ungrouped_key() -> None:
     """老分组深链 404（不碰库）：给机器可读原因，不返回混在一起的历史轮次。"""
     with pytest.raises(NotFound) as retired:
-        asyncio.run(
-            admin_context_routes.get_context_session(
-                7, UNGROUPED_KEY, _principal()
-            )
-        )
+        asyncio.run(admin_context_routes.get_context_session(7, UNGROUPED_KEY, _principal()))
     assert retired.value.code == "not_found"
     assert retired.value.detail["reason"] == "ungrouped_retired"
     # 桶里可能有「CLI 新开会话首轮」这类当前数据：404 必须给出还能怎么看，不然像数据丢了。
@@ -497,6 +552,7 @@ def test_context_routes_require_agent_prompt_read() -> None:
         "/api/v1/admin/agents/{agent_id}/context-sessions",
         "/api/v1/admin/agents/{agent_id}/context-sessions/{session_key}",
         "/api/v1/admin/runs/{run_id}/context",
+        "/api/v1/admin/runs/{run_id}/prompts/{prompt_id}/sections/{section_index}",
         "/api/v1/admin/runs/{run_id}/events",
     }
     routes = {route.path: route for route in admin_context_routes.router.routes}
@@ -509,3 +565,35 @@ def test_context_routes_require_agent_prompt_read() -> None:
             if hasattr(dependant.call, "permission")
         }
         assert permissions == {EXPECTED_PERMISSION}, path
+
+
+def test_section_read_returns_only_requested_unicode_slice() -> None:
+    row = _row(
+        content="## 标题\n鲸🐳你好\n\n第二段",
+        sections=[
+            {"key": "one", "title": "标题", "start": 0, "end": 11},
+            {"key": "two", "title": "第二段", "start": 13, "end": 16},
+        ],
+    )
+    result = prompt_section(row, 0)
+    assert result["text"] == row.content[:11]
+    assert "第二段" not in result["text"]
+    for index in (-1, 2):
+        with pytest.raises(NotFound):
+            prompt_section(row, index)
+
+
+def test_turn_usage_comes_from_run_record_not_context_cumulative_total() -> None:
+    row = _row(session_info={"total_tokens": 999999})
+    run = SimpleNamespace(
+        token_measured=True,
+        token_input=300,
+        token_output=10,
+        token_cache_read=80,
+        token_cache_write=20,
+    )
+    turn = turn_items([row], {1: run})[0]
+    assert turn["usage"]["input"] == 300
+    assert turn["usage"]["cache_read"] == 80
+    assert turn["usage"]["measured"] is True
+    assert turn_items([row])[0]["usage"] is None

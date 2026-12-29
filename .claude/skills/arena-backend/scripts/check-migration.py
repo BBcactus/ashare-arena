@@ -17,14 +17,16 @@
 用法（仓库任意目录均可）：
 
     python .claude/skills/arena-backend/scripts/check-migration.py
+    python .claude/skills/arena-backend/scripts/check-migration.py --selftest
 
-退出码：0 = 通过；1 = 有违规。
+退出码：0 = 通过；1 = 有违规（`--selftest` 失败同样是 1）。
 """
 
 from __future__ import annotations
 
 import ast
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -199,8 +201,46 @@ def _ensure_utf8_stdout() -> None:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 
-def main() -> int:
+def count_migrations(versions_dir: Path) -> int:
+    """真实迁移文件数：只排除目录里确实存在的 `__init__.py`。
+
+    不能写「`glob("*.py")` 数 - 1」——那个 `-1` 默认目录里一定有 `__init__.py`；
+    本仓库的 `backend/alembic/versions` 没有这个文件，减完就少算一个迁移。
+    """
+    return sum(1 for path in versions_dir.glob("*.py") if path.name != "__init__.py")
+
+
+def _selftest() -> int:
+    """自测计数口径：有没有 `__init__.py` 都不许多算 / 少算。"""
+    cases: list[tuple[int, bool, int]] = [
+        # (迁移文件数, 是否有 __init__.py, 期望计数)
+        (3, False, 3),  # 本仓库现状：无 __init__.py；旧的「-1」会算成 2
+        (2, True, 2),
+        (0, False, 0),
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        for index, (files, has_init, expected) in enumerate(cases):
+            versions = Path(tmp) / f"case{index}"
+            versions.mkdir()
+            if has_init:
+                (versions / "__init__.py").write_text("", encoding="utf-8")
+            for number in range(files):
+                (versions / f"20260101_case{number}.py").write_text(
+                    "revision = 'x'\n", encoding="utf-8"
+                )
+            actual = count_migrations(versions)
+            if actual != expected:
+                print(f"自测失败：case{index} 期望 {expected}，实际 {actual}")
+                return 1
+    print("自测通过：count_migrations 忽略存在的 __init__.py，不靠「文件数 - 1」")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
     _ensure_utf8_stdout()
+    args = sys.argv[1:] if argv is None else argv
+    if "--selftest" in args:
+        return _selftest()
     root = find_root()
     versions_dir = root / "backend" / "alembic" / "versions"
     problems = check(versions_dir, root)
@@ -209,7 +249,7 @@ def main() -> int:
     new = [p for p in problems if p.key not in baseline]
     known = [p for p in problems if p.key in baseline]
 
-    count = len(list(versions_dir.glob("*.py"))) - 1  # 去掉 __init__.py
+    count = count_migrations(versions_dir)
     for p in new:
         print(f"NEW   {p.message}")
     for p in known:

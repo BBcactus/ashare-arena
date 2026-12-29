@@ -1,6 +1,7 @@
 """`ContestRepositoryPort` 的 PostgreSQL 实现。只做行 ↔ 领域对象搬运。"""
 from __future__ import annotations
 
+from datetime import date
 from decimal import Decimal
 from uuid import UUID
 
@@ -19,6 +20,7 @@ from app.competition.domain.models import (
     Duration,
     Eligibility,
     EntryStatus,
+    canonical_stale_codes,
 )
 from app.competition.domain.ports import ContestAnnouncement
 from app.competition.infrastructure.models import AgentRecordRow, LeaderboardSnapshot
@@ -151,6 +153,22 @@ class SqlContestRepository:
         row = await self.session.get(ContestRow, contest_id)
         return _contest(row) if row is not None else None
 
+    async def get_contest_for_update(self, contest_id: int) -> Contest | None:
+        """锁读赛事行（`FOR UPDATE` + `populate_existing`，锁持有到事务提交）。
+
+        结算/取消/报名/审批都先拿这把独占锁再读值：谁先拿到谁先完成，彻底消掉
+        「结算看不到新报名 / 报名看不到已结算」的窗口（审计 P1-04）。报名与审批
+        还会写 `prize_pool`，独占锁同时消掉并发报名的奖金池丢更新。
+        """
+        stmt = (
+            select(ContestRow)
+            .where(ContestRow.id == contest_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        row = (await self.session.execute(stmt)).scalar_one_or_none()
+        return _contest(row) if row is not None else None
+
     async def list_contests(
         self, status: ContestStatus | str | None = None, limit: int = 50
     ) -> list[Contest]:
@@ -158,6 +176,35 @@ class SqlContestRepository:
         if status is not None:
             raw = status.value if isinstance(status, ContestStatus) else str(status)
             stmt = stmt.where(ContestRow.status == raw)
+        rows = (await self.session.execute(stmt)).scalars().all()
+        return [_contest(row) for row in rows]
+
+    #: 未结算作业候选的库内状态集合（审计 P2-08）：draft/published 还没进赛期，
+    #: finished/archived/cancelled 是终态，作业都不碰；settling 留在集合里——
+    #: 「已结算」以 `settled_at` 为准，不靠状态。
+    _UNSETTLED_STATUSES = (
+        ContestStatus.APPLYING.value,
+        ContestStatus.RUNNING.value,
+        ContestStatus.SETTLING.value,
+    )
+
+    async def list_unsettled_contests(self) -> list[Contest]:
+        """全部「未结算且在生命周期内」的赛事（无窗口；小集合全表扫 + 排序）。
+
+        不加 limit：未结算赛事由结算/取消收敛，天然是小集合——`settled_at IS NULL`
+        不在 `ix_contest_status_start` 里，执行计划是小表 Seq Scan + Sort，代价随
+        未结算场数线性（评审 P3-3 实测 1200 行 <1ms）；真要收紧再补
+        `(status, settled_at)` 部分索引。过去的「最新 200 场」截窗让更早创建的
+        长期赛事静默漏跑（审计 P2-08）。
+        """
+        stmt = (
+            select(ContestRow)
+            .where(
+                ContestRow.settled_at.is_(None),
+                ContestRow.status.in_(self._UNSETTLED_STATUSES),
+            )
+            .order_by(ContestRow.id.asc())
+        )
         rows = (await self.session.execute(stmt)).scalars().all()
         return [_contest(row) for row in rows]
 
@@ -235,7 +282,7 @@ class SqlContestRepository:
         return [_entry(row) for row in rows]
 
     async def list_announcements(self, contest_id: int) -> list[ContestAnnouncement]:
-        """读回 `contest.announced` 事件：每人一条，事件 id 升序即下发先后。
+        """读回 `contest.announced` 事件：事件 id 升序，下发状态由用例按人取最近一次。
 
         `subject_id` 是文本列，用 `str(contest_id)` 命中 `(subject_type, subject_id)` 索引。
         """
@@ -360,6 +407,10 @@ class SqlContestRepository:
     async def commit(self) -> None:
         await self.session.commit()
 
+    def savepoint(self):
+        """单场 SAVEPOINT（评审 P2-2）：块内异常回滚到进入点，外层事务不受影响。"""
+        return self.session.begin_nested()
+
     async def save_rank_snapshots(self, records: list[ContestRankRecord]) -> None:
         """写当日名次快照（item 377）；同 (contest, agent, trade_date) 已存在则跳过。"""
         if not records:
@@ -375,6 +426,11 @@ class SqlContestRepository:
                         "rank": record.rank,
                         "return_pct": record.return_pct,
                         "equity": record.equity,
+                        # 当日无行情、按 last_price 估值的代码（审计 P2-15）：结算与冻结榜
+                        # 只读这张表，降级痕迹必须随行落库才追得回来。
+                        "stale_codes": list(
+                            canonical_stale_codes(record.stale_codes)
+                        ),
                     }
                     for record in records
                 ]
@@ -415,9 +471,49 @@ class SqlContestRepository:
                 rank=row.rank,
                 return_pct=Decimal(str(row.return_pct)),
                 equity=Decimal(str(row.equity)),
+                # 读回随行存下的降级代码（审计 P2-15），规范形态见 canonical_stale_codes。
+                stale_codes=canonical_stale_codes(row.stale_codes or []),
             )
             for row in rows
         }
+
+    async def get_settlement_snapshots(
+        self, contest_id: int, end_date: date
+    ) -> dict[UUID, ContestRankRecord]:
+        """每个 agent 在 `trade_date <= end_date` 的最后一条名次快照（结算冻结排名）。
+
+        按 `(agent_id, trade_date desc, id desc)` 排序后每个 agent 取第一行——
+        等价于 `DISTINCT ON (agent_id)`，但不依赖方言扩展。结算在应用层再取
+        「这些行里最大的 trade_date」作为赛末冻结日。
+        """
+        stmt = (
+            select(LeaderboardSnapshot)
+            .where(
+                LeaderboardSnapshot.contest_id == contest_id,
+                LeaderboardSnapshot.trade_date <= end_date,
+            )
+            .order_by(
+                LeaderboardSnapshot.agent_id,
+                LeaderboardSnapshot.trade_date.desc(),
+                LeaderboardSnapshot.id.desc(),
+            )
+        )
+        rows = (await self.session.execute(stmt)).scalars().all()
+        latest: dict[UUID, ContestRankRecord] = {}
+        for row in rows:
+            if row.agent_id in latest:
+                continue
+            latest[row.agent_id] = ContestRankRecord(
+                contest_id=row.contest_id,
+                agent_id=row.agent_id,
+                trade_date=row.trade_date,
+                rank=row.rank,
+                return_pct=Decimal(str(row.return_pct)),
+                equity=Decimal(str(row.equity)),
+                # 读回随行存下的降级代码（审计 P2-15），规范形态见 canonical_stale_codes。
+                stale_codes=canonical_stale_codes(row.stale_codes or []),
+            )
+        return latest
 
     async def emit(self, event: NewEvent) -> bool:
         """在结算事务里投事件（不 commit，由调用方收口）。"""

@@ -64,3 +64,30 @@ async def test_event_list_keeps_types_and_subject(captured: dict[str, Any]) -> N
         "subject_id": "600000",
         "after_id": 9,
     }
+
+
+async def test_event_list_passes_event_ids(captured: dict[str, Any]) -> None:
+    """批次只给了编号时按 id 取回完整 payload；仍走同一个可见性过滤入口。"""
+    await mcp_server.event_list(event_ids="7, 9,11", limit=3)
+
+    assert captured["params"] == {"limit": 3, "event_ids": [7, 9, 11]}
+
+
+async def test_event_list_event_ids_raise_limit_to_cover_requested_ids(
+    captured: dict[str, Any],
+) -> None:
+    await mcp_server.event_list(event_ids=",".join(str(i) for i in range(1, 26)))
+
+    assert captured["params"] == {
+        "limit": 25,
+        "event_ids": list(range(1, 26)),
+    }
+
+
+async def test_event_list_rejects_bad_event_ids(captured: dict[str, Any]) -> None:
+    bad = await mcp_server.event_list(event_ids="7,abc")
+    negative = await mcp_server.event_list(event_ids="0,-1")
+
+    assert "event_ids" in str(bad["gap"])
+    assert "正整数" in str(negative["gap"])
+    assert captured == {}

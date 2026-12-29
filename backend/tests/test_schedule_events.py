@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import pytest
@@ -81,6 +82,23 @@ class FakeAgentRepo:
     async def get_agenda(self, agenda_id: int) -> AgendaItem | None:
         return self.agenda.get(agenda_id)
 
+    async def mark_agenda_dispatched(
+        self,
+        agenda_id: int,
+        *,
+        trigger_event_id: int,
+        dispatched_at: datetime,
+    ) -> None:
+        item = self.agenda.get(agenda_id)
+        if item is None:
+            return
+        self.agenda[agenda_id] = replace(
+            item,
+            status=AgendaStatus.DUE,
+            trigger_event_id=trigger_event_id,
+            dispatched_at=dispatched_at,
+        )
+
     async def list_agenda(
         self,
         *,
@@ -113,6 +131,7 @@ class FakeAgentRepo:
         *,
         status: AgendaStatus | str | None = None,
         result_note_id: int | None = None,
+        auto_closed_at: datetime | None = None,
     ) -> None:
         item = self.agenda[agenda_id]
         self.agenda[agenda_id] = AgendaItem(
@@ -127,6 +146,9 @@ class FakeAgentRepo:
             result_note_id=item.result_note_id if result_note_id is None else result_note_id,
             created_at=item.created_at,
             body=item.body,
+            auto_closed_at=(
+                item.auto_closed_at if auto_closed_at is None else auto_closed_at
+            ),
         )
 
     async def delete_agenda(self, agenda_id: int) -> None:

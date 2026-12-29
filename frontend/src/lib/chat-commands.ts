@@ -5,7 +5,13 @@
  * codex 的斜杠命令集不同，同一个入口交给 CLI 自己解释，两个执行端行为就不一致了。
  * 这里只做两件事——打 `/` 时给提示、发送前把明显不支持的挡在本地（服务端仍会
  * 再校验一次，本地这层只是为了不让用户白等一轮）。
+ *
+ * 接口返回统一工具信封 `{fact, gap, evidence, as_of}`（REST 外层 `data` 由 `apiGet`/
+ * `apiPost` 解开）：指令结果和会话列表都在 `fact` 里，缺结果/有 `gap` 时如实呈现，
+ * 不能把 `undefined.list` / `undefined.applied` 误判成成功或拒绝。
  */
+import type { AcpSessionListResult, ChatCommandResult } from "./agent-types.ts";
+import type { ToolResult } from "./types.ts";
 
 export interface ChatCommandSpec {
   /** 与服务端 `ChatCommand.name` 对齐 */
@@ -71,4 +77,80 @@ export function formatSessionTokens(tokens: number): string {
   if (!Number.isFinite(tokens) || tokens <= 0) return "—";
   if (tokens < 1000) return String(Math.round(tokens));
   return `${(tokens / 1000).toFixed(1)}k`;
+}
+
+function toolGap(envelope: ToolResult<unknown>): string {
+  return typeof envelope.gap === "string" ? envelope.gap.trim() : "";
+}
+
+export type ChatCommandOutcome =
+  | { kind: "list"; result: AcpSessionListResult }
+  | { kind: "applied"; result: ChatCommandResult }
+  | { kind: "rejected"; message: string }
+  | { kind: "error"; message: string };
+
+function readListResult(
+  fact: ChatCommandResult
+): { result?: AcpSessionListResult; error?: string } {
+  if (!Array.isArray(fact.items)) {
+    return { error: "服务端返回的会话列表格式不完整" };
+  }
+  return {
+    result: {
+      command: "resume",
+      list: true,
+      supported: typeof fact.supported === "boolean" ? fact.supported : true,
+      enabled: typeof fact.enabled === "boolean" ? fact.enabled : true,
+      cli: typeof fact.cli === "string" ? fact.cli : "",
+      limit: typeof fact.limit === "number" ? fact.limit : 10,
+      items: fact.items,
+      message: typeof fact.message === "string" ? fact.message : "",
+    },
+  };
+}
+
+/** `POST /chat/commands` 的 `ToolResult` → UI 四态：列表 / 已生效 / 被拒 / 缺口或失败。 */
+export function readChatCommandResult(
+  envelope: ToolResult<ChatCommandResult> | null | undefined
+): ChatCommandOutcome {
+  if (!envelope || typeof envelope !== "object") {
+    return { kind: "error", message: "服务端没有返回指令结果" };
+  }
+  const gap = toolGap(envelope);
+  if (gap) return { kind: "error", message: gap };
+  const fact = envelope.fact;
+  if (!fact || typeof fact !== "object") {
+    return { kind: "error", message: "服务端没有返回指令结果" };
+  }
+  if (fact.list) {
+    const listed = readListResult(fact);
+    return listed.result
+      ? { kind: "list", result: listed.result }
+      : { kind: "error", message: listed.error ?? "服务端返回的会话列表格式不完整" };
+  }
+  if (fact.applied === true) return { kind: "applied", result: fact };
+  const reason =
+    (typeof fact.reason === "string" && fact.reason.trim()) ||
+    (typeof fact.message === "string" && fact.message.trim()) ||
+    "这条指令现在用不了";
+  return { kind: "rejected", message: reason };
+}
+
+/** `GET /chat/acp-sessions` 的 `ToolResult` → `{fact, error}`；`gap` / 缺结果如实报错。 */
+export function readAcpSessionList(
+  envelope: ToolResult<AcpSessionListResult> | null | undefined
+): { fact: AcpSessionListResult | null; error: string | null } {
+  if (!envelope || typeof envelope !== "object") {
+    return { fact: null, error: "服务端没有返回会话列表" };
+  }
+  const gap = toolGap(envelope);
+  if (gap) return { fact: null, error: gap };
+  const fact = envelope.fact;
+  if (!fact || typeof fact !== "object") {
+    return { fact: null, error: "服务端没有返回会话列表" };
+  }
+  if (!Array.isArray(fact.items)) {
+    return { fact: null, error: "服务端返回的会话列表格式不完整" };
+  }
+  return { fact, error: null };
 }

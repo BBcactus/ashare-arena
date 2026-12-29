@@ -16,7 +16,7 @@
 口径约束（不可被本页参数破坏，见 `docs/collection-schedule.md` §五）：
 - 竞价只在 09:25–09:31 窗口内有效，涨停池 15:05 前不是最终版，龙虎榜盘后当晚才陆续发布，
   财联社不翻页必须定时落库——所以**时点只能在铁律窗口内往后调**：每个 daily 端点带
-  `at_min` / `at_max` 硬边界（校验不过直接 422），`seal` 因为一天四个时点、单个 `at`
+  `at_min` / `at_max` 硬边界（校验不过直接 422），`seal` 因为一天五个时点、单个 `at`
   表达不了而整体不开放时点编辑；
 - 降级链只允许写入**真实存在的适配器**（如五档只有腾讯：东财明确拒绝返回五档，
   新浪目前只有指数 K 线适配器），不凭空造源。
@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from datetime import time
 from typing import Any
 
+from app.shared.kernel.data_capability import DataCapability
 from app.shared.kernel.errors import InvalidArgument, NotFound
 
 # 权限点：迁移 `20261120_b7c1d2e3f4a5_admin_auth` 已种子，不新增
@@ -76,7 +77,7 @@ RETRIES_MAX = 5
 
 _COMMON_PARAMS = (PARAM_TIMEOUT, PARAM_RETRIES, PARAM_DEGRADATION)
 _DAILY_PARAMS = (PARAM_ENABLED, PARAM_AT, *_COMMON_PARAMS)
-# seal 一天四个时点，单个 at 表达不了 → 不开放时点，其余参数照旧
+# seal 一天五个时点，单个 at 表达不了 → 不开放时点，其余参数照旧
 _DAILY_PARAMS_LOCKED_AT = (PARAM_ENABLED, *_COMMON_PARAMS)
 _INTERVAL_PARAMS = (PARAM_ENABLED, PARAM_INTERVAL, *_COMMON_PARAMS)
 
@@ -92,7 +93,8 @@ class EndpointSpec:
 
     `job_names` 是 `DataScheduler` 里真实注册的任务名（手动触发与健康记录都按它对上）；
     读路径端点没有调度任务，`job_names` 为空。
-    `degradation_options` 是**真实存在**的备用源，顺序可调，不能新增不存在的适配器。
+    `capability` / `extra_capabilities` 是端点用到的数据能力（P1 起路由键）；
+    备用源不再静态列在端点上，由能力反查源目录（见 `SourceCatalogPort`）。
     `probe` 是 infrastructure 侧探活例程的键（见 `datasource_probe.py`）。
     `url` 是该端点**主请求**的上游地址（host+path），只作后台展示；派生端点没有独立
     上游时为 None（不编造）。
@@ -112,14 +114,20 @@ class EndpointSpec:
     at_editable: bool = True
     url: str | None = None
     interval_seconds: float | None = None
+    #: 调度端点的默认开关（`collection.<id>.enabled` 未配置时用它）。默认 False 表示
+    #: 「先 shadow，管理员在「数据接口」页打开才跑」，不是没实现——后台开关即时生效。
+    enabled: bool = True
     timeout_ms: int = 15_000
     max_retries: int = 2
-    degradation: tuple[str, ...] = ()
-    degradation_options: tuple[str, ...] = ()
     job_names: tuple[str, ...] = ()
     min_interval_seconds: float | None = None
     max_interval_seconds: float | None = None
     note: str | None = None
+    # None 只给「本地派生、不直接打上游」的端点（pool_flow / seat-stats）。
+    capability: DataCapability | None = None
+    extra_capabilities: tuple[DataCapability, ...] = ()
+    #: 每周成功一次即可（本周未成功时按交易日补跑）；后台据此显示「每周时点」。
+    weekly: bool = False
 
     @property
     def config_prefix(self) -> str:
@@ -140,10 +148,11 @@ class EndpointSpec:
         values: dict[str, Any] = {
             PARAM_TIMEOUT: self.timeout_ms,
             PARAM_RETRIES: self.max_retries,
-            PARAM_DEGRADATION: list(self.degradation),
+            # 降级链默认空：可选源由能力目录反查，应用层 build_item 注入 options。
+            PARAM_DEGRADATION: [],
         }
         if self.schedule != SCHEDULE_ON_DEMAND:
-            values[PARAM_ENABLED] = True
+            values[PARAM_ENABLED] = self.enabled
         if self.schedule == SCHEDULE_INTERVAL:
             values[PARAM_INTERVAL] = self.interval_seconds
         if self.schedule == SCHEDULE_DAILY and self.at_editable and self.at is not None:
@@ -155,7 +164,8 @@ class EndpointSpec:
         limits: dict[str, dict[str, Any]] = {
             PARAM_TIMEOUT: {"min": TIMEOUT_MIN_MS, "max": TIMEOUT_MAX_MS},
             PARAM_RETRIES: {"min": RETRIES_MIN, "max": RETRIES_MAX},
-            PARAM_DEGRADATION: {"options": list(self.degradation_options)},
+            # options 由应用层按能力目录注入（domain 不再持有静态源清单）。
+            PARAM_DEGRADATION: {"options": []},
         }
         if self.schedule != SCHEDULE_ON_DEMAND:
             limits[PARAM_ENABLED] = {}
@@ -185,13 +195,15 @@ def _daily(
     probe: str,
     *,
     description: str,
+    capability: DataCapability | None = None,
     url: str | None = None,
+    extra_capabilities: tuple[DataCapability, ...] = (),
     at_min: time | None = None,
     at_max: time | None = None,
     at_editable: bool = True,
     job_names: tuple[str, ...] = (),
-    degradation_options: tuple[str, ...] = (),
     note: str | None = None,
+    weekly: bool = False,
 ) -> EndpointSpec:
     return EndpointSpec(
         id=id,
@@ -205,21 +217,44 @@ def _daily(
         at_max=at_max,
         at_editable=at_editable,
         url=url,
-        degradation=degradation_options,
-        degradation_options=degradation_options,
         job_names=job_names,
         note=note,
+        capability=capability,
+        extra_capabilities=extra_capabilities,
+        weekly=weekly,
     )
 
 
 # 顺序 = 后台表格顺序 = 交易日时间轴顺序
 ENDPOINTS: tuple[EndpointSpec, ...] = (
     _daily(
+        "security_status",
+        "eastmoney",
+        "风险警示板 ST",
+        time(8, 30),
+        "security_status",
+        capability=DataCapability.SECURITY_MASTER,
+        description=(
+            "盘前取东财风险警示板（fs=m:0+f:4,m:1+f:4，约 1–2 页），"
+            "把新戴帽的票 is_st 翻正；完整列表才清 false"
+        ),
+        url="https://push2.eastmoney.com/api/qt/clist/get",
+        at_min=time(8, 0),
+        at_max=time(9, 15),
+        job_names=("security-status",),
+        note=(
+            "盘前只需要 ST 正确，不需要全市场 59 页；名称/板块/股本留给 15:06 的全量。"
+            "列表被截断或上游失败时只置 true、不清 false（一次抖动把全市场 ST 洗成非 ST 是"
+            "静默漏排，比漏更新更严重）；命中/变更同时写 dim_stock_status_history。"
+        ),
+    ),
+    _daily(
         "auction",
         "eastmoney",
         "集合竞价快照",
         time(9, 25, 5),
         "auction",
+        capability=DataCapability.AUCTION,
         description="东财 clist 全市场，落 auction_daily",
         url="https://push2.eastmoney.com/api/qt/clist/get",
         at_min=time(9, 25),
@@ -233,12 +268,13 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "封单快照",
         time(10, 0),
         "quotes",
+        capability=DataCapability.QUOTE,
         description="池子并集封单额，落 seal_snapshot",
         url="https://push2ex.eastmoney.com/getTopicZTPool",
         at_editable=False,
-        job_names=("seal:10:00", "seal:11:00", "seal:14:30", "seal:15:00"),
+        job_names=("seal:10:00", "seal:11:00", "seal:13:30", "seal:14:30", "seal:15:00"),
         note=(
-            "一天四个时点（10:00 / 11:00 / 14:30 / 15:00），暂停/恢复对整个端点生效；"
+            "一天五个时点（10:00 / 11:00 / 13:30 / 14:30 / 15:00），暂停/恢复对整个端点生效；"
             "单个时点表达不了，故不开放时点编辑"
         ),
     ),
@@ -248,6 +284,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "涨停 / 炸板 / 跌停池",
         time(15, 5),
         "pool",
+        capability=DataCapability.POOL_SNAPSHOT,
         description="落 zt_pool / zb_pool / dt_pool",
         url="https://push2ex.eastmoney.com/getTopicZTPool",
         at_min=time(15, 5),
@@ -260,6 +297,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "强势股池",
         time(15, 6),
         "pool",
+        capability=DataCapability.POOL_SNAPSHOT,
         description="落 sprint_pool（当日定格，供盘后 is_final 读库）",
         url="https://push2ex.eastmoney.com/getTopicQSPool",
         at_min=time(15, 5),
@@ -272,6 +310,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "涨停原因",
         time(15, 6),
         "reasons",
+        capability=DataCapability.ZT_REASON,
         description="同花顺涨停原因，落 zt_reason",
         url="https://data.10jqka.com.cn/dataapi/limit_up/limit_up_pool",
         at_min=time(15, 6),
@@ -283,6 +322,8 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "盘面情绪日表",
         time(15, 7),
         "pool",
+        capability=DataCapability.POOL_SNAPSHOT,
+        extra_capabilities=(DataCapability.QUOTE,),
         description="池子 + 行情算情绪指标，落 emotion_daily",
         at_min=time(15, 7),
         job_names=("emotion",),
@@ -294,6 +335,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "5 分钟线",
         time(15, 10),
         "minute",
+        capability=DataCapability.MINUTE,
         description="池子并集的 5 分钟线，落 kline_minute",
         url="https://push2his.eastmoney.com/api/qt/stock/kline/get",
         at_min=time(15, 10),
@@ -303,20 +345,24 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "float_shares",
         "eastmoney",
         "全市场流通股本",
-        time(15, 15),
+        time(15, 6),
         "share_capital",
+        capability=DataCapability.SECURITY_MASTER,
         description=(
             "clist 的 f26 上市日 + f21÷f2 流通股本：新股拿到真实上市日才插入，"
-            "已有行只补 NULL 上市日、刷股本"
+            "已有行刷新 name/market/board/is_st、只补 NULL 上市日、刷股本"
         ),
         url="https://push2.eastmoney.com/api/qt/clist/get",
-        at_min=time(15, 10),
+        at_min=time(15, 5),
         at_max=time(15, 30),
         job_names=("float-shares",),
+        weekly=False,
         note=(
-            "排行的换手率分母。必须早于 15:30 的日线定格（KLINE_READY），"
-            "否则会出现「日线有了、分母还没有」的空窗；停牌/无价只让股本保持 NULL，"
-            "上市日照写；已有非空 listed_date 一律不覆盖"
+            "排行的换手率分母。选股 S1 起改成**日更 15:06**（原 15:15 周更）："
+            "必须早于 15:30 的日线定格（KLINE_READY），否则会出现「日线有了、分母还没有」"
+            "的空窗；`float_shares_as_of` 每天准确才能修掉「历史回放用最新股本快照」的偏差。"
+            "停牌/无价只让股本保持 NULL，上市日照写；已有非空 listed_date 一律不覆盖；"
+            "同一次请求还合并 ST 历史区间（dim_stock_status_history）。"
         ),
     ),
     _daily(
@@ -325,6 +371,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "个股资金流",
         time(15, 20),
         "flows",
+        capability=DataCapability.STOCK_FLOW,
         description="池子并集的主子净额，落 stock_flow",
         url="https://push2.eastmoney.com/api/qt/ulist.np/get",
         at_min=time(15, 20),
@@ -336,6 +383,8 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "题材标签",
         time(15, 21),
         "themes",
+        capability=DataCapability.SECTOR_MEMBERS,
+        extra_capabilities=(DataCapability.STOCK_FLOW,),
         description="个股题材 + 题材榜，落 stock_theme / theme_daily",
         url="https://push2.eastmoney.com/api/qt/stock/get",
         at_min=time(15, 21),
@@ -347,11 +396,11 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "板块资金流榜",
         time(15, 25),
         "sector_list",
+        capability=DataCapability.SECTOR_LIST,
         description="行业/概念板块当日榜，落 sector_daily",
         url="https://push2.eastmoney.com/api/qt/clist/get",
         at_min=time(15, 25),
         job_names=("sector",),
-        degradation_options=("sina",),
     ),
     _daily(
         "index",
@@ -359,11 +408,28 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "指数日线",
         time(15, 30),
         "index_kline",
+        capability=DataCapability.KLINE_INDEX_ALL,
+        extra_capabilities=(DataCapability.KLINE_INDEX,),
         description="6 条指数增量 upsert，落 index_kline",
         url="https://push2his.eastmoney.com/api/qt/stock/kline/get",
         at_min=time(15, 30),
         job_names=("index",),
-        degradation_options=("tencent", "sina"),
+    ),
+    _daily(
+        "indicator",
+        "eastmoney",
+        "P1 指标物化",
+        time(15, 32),
+        "kline",
+        description=(
+            "按指标注册表物化均线/量能倍数/箱体等 P1 指标，落 fact_indicator_daily"
+        ),
+        at_min=time(15, 30),
+        job_names=("indicator",),
+        note=(
+            "不新增上游请求：只读当日已落库的 kline_daily（15:30 就绪）与 fact_valuation，"
+            "产物供 screen_query 的 P1 字段直接读列；首启自动回填 60 个交易日"
+        ),
     ),
     _daily(
         "sector_flow",
@@ -371,10 +437,30 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "板块资金流历史",
         time(15, 40),
         "sector_flow_history",
+        capability=DataCapability.SECTOR_FLOW,
         description="逐板块回填资金流日线，落 sector_flow_daily",
         url="https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get",
         at_min=time(15, 40),
         job_names=("sector-flow",),
+    ),
+    _daily(
+        "sector_flow_recon",
+        "eastmoney",
+        "板块资金流对拍",
+        time(15, 45),
+        "sector_flow_history",
+        capability=DataCapability.SECTOR_FLOW,
+        description="本地 Σ成分股 vs 上游板块资金流逐板块比，结果写 sector_flow_recon（只读不改值）",
+        url="https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get",
+        # 必须晚于上游 `sector-flow`（15:40 落 sector_flow_daily）；早于 15:40 会把
+        # 「上游当天还没落库」误判成对拍缺口
+        at_min=time(15, 40),
+        job_names=("sector-flow-recon",),
+        note=(
+            "影子对拍：上游 15:40 落库后跑一次，本地收盘值 vs 上游逐板块比，留 5 天；"
+            "默认开（迁 admin 前 env `SECTOR_LIVE_ENABLED=True`），"
+            "在「数据接口」页关掉即时生效，不需要改 env / 重启（item 499）"
+        ),
     ),
     _daily(
         "members",
@@ -382,10 +468,13 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "板块成分股",
         time(16, 0),
         "members",
+        capability=DataCapability.SECTOR_MEMBERS,
         description="逐板块成分，落 sector_member",
         url="https://push2.eastmoney.com/api/qt/clist/get",
         at_min=time(16, 0),
         job_names=("members",),
+        weekly=True,
+        note="**每周成功一次即可**（本周未成功时按交易日补跑）；成分是当前状态快照，变化很慢",
     ),
     _daily(
         "pool_flow",
@@ -398,20 +487,32 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         job_names=("pool-flow",),
         note=(
             "不新增上游请求：吃当天已落库的 zt_pool/zb_pool/dt_pool(15:05)、stock_flow(15:20)、"
-            "sector_flow_daily(15:40)、sector_member(16:00)，故必须排在这四个之后"
+            "sector_flow_daily(15:40)、sector_member(周更，16:00 时点)，故必须排在这四个之后"
         ),
     ),
     _daily(
         "overseas",
         "eastmoney",
         "外盘指数日线",
-        time(16, 20),
+        time(0, 40),
         "overseas",
-        description="10 条外盘指数日线 upsert，落 overseas_kline",
+        capability=DataCapability.OVERSEAS_KLINE,
+        description="21 条外盘指数/期货/汇率日线 upsert，落 overseas_kline",
         url="https://push2his.eastmoney.com/api/qt/stock/kline/get",
-        at_min=time(16, 20),
-        job_names=("overseas",),
-        note="日线日期是美股当地交易日（us_date），A 股收盘后取到的是最近一根已收盘日线",
+        at_min=time(0, 40),
+        job_names=(
+            "overseas:eu",
+            "overseas:us",
+            "overseas:asia",
+            "overseas:hk",
+            "overseas:catchup",
+        ),
+        note=(
+            "日线日期是各市场当地交易日（us_date）。不能统一在 A 股收盘后一把采："
+            "恒指 16:00 收、日经 14:00、韩指 14:30、台指 13:30，欧美要到北京次日 "
+            "00:30/05:00 才收。调度器按各市场本地收盘时刻（index_catalog.close_at）"
+            "排了五个时点，每次只采「已收盘且还没采过」的标的"
+        ),
     ),
     _daily(
         "margin",
@@ -419,12 +520,14 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "两融余额",
         time(16, 25),
         "margin",
-        description="东财 datacenter RPTA_RZRQ_LSHJ 最新一行，落 margin_trade_daily",
+        capability=DataCapability.MARGIN,
+        description="东财 datacenter RPTA_RZRQ_LSHJ 最近 5 个交易日逐行，落 margin_trade_daily",
         url="https://datacenter-web.eastmoney.com/api/data/v1/get",
         at_min=time(16, 25),
         job_names=("margin",),
         note=(
-            "T+1 发布：取到的最新一行是上一交易日；排在 16:30 新鲜度守卫前（16:25 跑）。"
+            "T+1 发布：取到的最新一行是上一交易日；每轮重写最近 5 个交易日（窗口内漏采下一轮自愈）。"
+            "排在 16:30 新鲜度守卫前（16:25 跑）。"
             "北向成交额 / 额度余额 / 两融标的数结构性不可得（2024-08 起停发、额度不再披露、"
             "标的数不在该报表内），三列已从表里删掉，不做 gap"
         ),
@@ -435,6 +538,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         "龙虎榜 + 席位",
         time(17, 0),
         "lhb",
+        capability=DataCapability.LHB,
         description="龙虎榜 + 席位 + 派生统计，落 lhb_record / lhb_seat / lhb_*_stat",
         url="https://datacenter-web.eastmoney.com/api/data/v1/get",
         at_min=time(17, 0),
@@ -465,12 +569,12 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         description="≤200 只 tick + ≤50 只五档，落 quote_tick / quote_book",
         schedule=SCHEDULE_INTERVAL,
         probe="snapshot",
+        capability=DataCapability.QUOTE,
+        extra_capabilities=(DataCapability.DEPTH,),
         url="https://push2.eastmoney.com/api/qt/ulist.np/get",
         interval_seconds=30.0,
         min_interval_seconds=10.0,
         max_interval_seconds=3_600.0,
-        degradation=("tencent",),
-        degradation_options=("tencent",),
         job_names=("quote-snapshot",),
         note="五档只有腾讯（东财不返回五档）；只在连续竞价时段落库，其余时段用例自己跳过",
     ),
@@ -481,12 +585,11 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         description="三源并发拉最新一页，落 news",
         schedule=SCHEDULE_INTERVAL,
         probe="news",
+        capability=DataCapability.NEWS,
         url="https://www.cls.cn/v1/roll/get_roll_list",
         interval_seconds=1_200.0,
         min_interval_seconds=300.0,
         max_interval_seconds=86_400.0,
-        degradation=("wscn", "ths"),
-        degradation_options=("wscn", "ths"),
         job_names=("news-collect",),
         note="财联社不翻页，必须定时落库（铁律 4）；间隔下限 300 秒防限流",
     ),
@@ -497,13 +600,98 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         description="三池当前家数，每 3 分钟一行落 market_intraday",
         schedule=SCHEDULE_INTERVAL,
         probe="pool",
+        capability=DataCapability.POOL_SNAPSHOT,
         url="https://push2ex.eastmoney.com/getTopicZTPool",
         interval_seconds=180.0,
         min_interval_seconds=60.0,
         max_interval_seconds=3_600.0,
-        degradation=(),
         job_names=("intraday-snapshot",),
         note="只在连续竞价时段落库，其余时段用例自己跳过（表注释「每 3 分钟一行」）",
+    ),
+    EndpointSpec(
+        id="screen_live",
+        source="eastmoney",
+        kind="盘中选股扫描（全市场快照）",
+        description="20 日箱体突破扫描：clist 全市场分页取快照，命中落 screen_live_hit",
+        schedule=SCHEDULE_INTERVAL,
+        probe="quotes",
+        capability=DataCapability.QUOTE,
+        url="https://push2.eastmoney.com/api/qt/clist/get",
+        interval_seconds=180.0,
+        min_interval_seconds=60.0,
+        max_interval_seconds=600.0,
+        # 默认开：迁 admin 前是 env `SCREEN_LIVE_ENABLED=True` 硬门（一直真在跑），
+        # 收口后默认值必须落在这里，否则去 env 门那一刻选股扫描会被静默关掉（item 498）。
+        enabled=True,
+        job_names=("screen-live",),
+        note="只在连续竞价 09:35 后跑（用例自己跳过）；间隔 60–600 秒，一天约 80 拍",
+    ),
+    EndpointSpec(
+        id="auction_process",
+        source="sina",
+        kind="竞价过程帧（09:15–09:25）",
+        description="逐帧虚拟匹配价/量 + 五档，落 auction_frame（与 09:25 定盘快照 auction_daily 分工）",
+        schedule=SCHEDULE_INTERVAL,
+        probe="auction_process",
+        capability=DataCapability.AUCTION_PROCESS,
+        url="https://hq.sinajs.cn/list=",
+        interval_seconds=20.0,
+        # 下限 10s 对齐调度器 tick（20s）与上游限流：3s 会让一帧（全市场约 45 个请求）
+        # 自激堆积，30s 会退化成 40s（docs/collection-schedule.md §五）
+        min_interval_seconds=10.0,
+        max_interval_seconds=300.0,
+        # 默认关：先 shadow 观察一周，管理员在「数据接口」页打开才跑（item 497）
+        enabled=False,
+        job_names=("auction-process",),
+        note=(
+            "09:15–09:25 竞价过程逐帧采集，只交易时段（窗口闸门在用例内）；"
+            "默认关，在「数据接口」页打开即时生效，不需要改 env / 重启"
+        ),
+    ),
+    EndpointSpec(
+        id="pulse",
+        source="eastmoney",
+        kind="盘中巡检（涨停/炸板/板块异动/止损止盈）",
+        description="连续竞价时段每 N 秒扫一遍持仓风控 + 涨停/炸板池 + 板块异动，命中发事件",
+        schedule=SCHEDULE_INTERVAL,
+        probe="pool",
+        capability=DataCapability.QUOTE,
+        url="https://push2ex.eastmoney.com/getTopicZTPool",
+        interval_seconds=300.0,
+        # 一拍要读多个源（持仓风控 / 涨停 / 炸板 / 板块快照），60s 以下会把上游和库
+        # 一起打满；1 小时是「只在整点看一眼」的退让上限
+        min_interval_seconds=60.0,
+        max_interval_seconds=3_600.0,
+        # 默认开：迁 admin 前是 env `PULSE_ENABLED=True` 硬门（一直真在跑），
+        # 收口后默认值必须落在这里，否则去 env 门那一刻巡检会被静默关掉（item 499）。
+        enabled=True,
+        job_names=("pulse",),
+        note=(
+            "只在连续竞价时段真的跑（用例自己跳过）；间隔 60–3600 秒；"
+            "在「数据接口」页关掉即时生效，不需要改 env / 重启"
+        ),
+    ),
+    EndpointSpec(
+        id="sector_flow_live",
+        source="eastmoney",
+        kind="板块资金流本地实时（逐只快照）",
+        description="盘中每 N 秒抓一次全市场个股资金流 → 逐只落 sector_flow_tick + 板块聚合放内存",
+        schedule=SCHEDULE_INTERVAL,
+        probe="flows",
+        capability=DataCapability.SECTOR_FLOW,
+        url="https://push2.eastmoney.com/api/qt/clist/get",
+        interval_seconds=120.0,
+        # 用例内 `max(interval, 30)` 兜底：全市场约 56 批×100 只，30s 以下请求会自激堆积
+        min_interval_seconds=30.0,
+        max_interval_seconds=3_600.0,
+        # 默认开：迁 admin 前是 env `SECTOR_LIVE_ENABLED=True` 硬门（一直真在跑），
+        # 收口后默认值必须落在这里，否则去 env 门那一刻实时资金流会被静默关掉（item 499）。
+        enabled=True,
+        job_names=("sector-flow-live",),
+        note=(
+            "只在连续竞价 09:30–11:30 / 13:00–15:00 + 15:00 后一轮收尾（用例自己跳过）；"
+            "间隔 30–3600 秒；在「数据接口」页关掉即时生效，不需要改 env / 重启"
+        ),
     ),
     EndpointSpec(
         id="quote",
@@ -512,9 +700,8 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         description="读路径：盘后优先读库，盘中 东财 → 腾讯",
         schedule=SCHEDULE_ON_DEMAND,
         probe="quotes",
+        capability=DataCapability.QUOTE,
         url="https://push2.eastmoney.com/api/qt/ulist.np/get",
-        degradation=("tencent",),
-        degradation_options=("tencent",),
         note="读路径不进调度，enabled 不适用（参数只记录，改超时/重试需重启进程生效）",
     ),
     EndpointSpec(
@@ -524,6 +711,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         description="读路径：腾讯批量盘口（东财不返回五档）",
         schedule=SCHEDULE_ON_DEMAND,
         probe="depth",
+        capability=DataCapability.DEPTH,
         url="https://qt.gtimg.cn/q=",
         note="暂无备用源：新浪适配器只覆盖指数 K 线，五档降级链只有腾讯（缺口记 roadmap）",
     ),
@@ -534,9 +722,9 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         description="读路径：盘后读库，盘中 东财 → 腾讯 → 新浪",
         schedule=SCHEDULE_ON_DEMAND,
         probe="kline",
+        capability=DataCapability.KLINE_STOCK,
+        extra_capabilities=(DataCapability.KLINE_INDEX, DataCapability.KLINE_INDEX_ALL),
         url="https://push2his.eastmoney.com/api/qt/stock/kline/get",
-        degradation=("tencent", "sina"),
-        degradation_options=("tencent", "sina"),
         note="读路径不进调度，enabled 不适用",
     ),
     EndpointSpec(
@@ -546,6 +734,8 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         description="读路径降级：指数日线，覆盖腾讯缺的北证 50",
         schedule=SCHEDULE_ON_DEMAND,
         probe="sina_kline",
+        capability=DataCapability.KLINE_INDEX,
+        extra_capabilities=(DataCapability.KLINE_INDEX_ALL,),
         url="https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20_=/CN_MarketDataService.getKLineData",
         note="只支持 sh/sz/cyb/kc50/bj50/hs300 六个指数；新浪不返回成交额（缺数据不当 0）",
     ),
@@ -556,6 +746,8 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         description="读路径降级：东财板块资金流被限流时保底",
         schedule=SCHEDULE_ON_DEMAND,
         probe="sina_sector",
+        capability=DataCapability.SECTOR_LIST,
+        extra_capabilities=(DataCapability.SECTOR_FLOW,),
         url="https://vip.stock.finance.sina.com.cn/q/view/newSinaHy.php?param=block",
         note="新浪没有主力净流入/涨停家数/概念板块，这些字段由上层落 gap",
     ),
@@ -566,6 +758,7 @@ ENDPOINTS: tuple[EndpointSpec, ...] = (
         description="资讯降级源：由 news-collect 按主源并发拉取，落 news",
         schedule=SCHEDULE_ON_DEMAND,
         probe="wscn",
+        capability=DataCapability.NEWS,
         url="https://api-one.wallstcn.com/apiv1/content/lives",
         note="不单独调度：news-collect 按 settings.marketdata_news_sources 并发调用；此处只做连通治理与探活",
     ),
@@ -658,8 +851,6 @@ def validate_param(spec: EndpointSpec, param: str, value: Any) -> Any:
         return validate_interval(spec, float(value))
     if param == PARAM_AT:
         return validate_at(spec, value)
-    if param == PARAM_DEGRADATION:
-        return validate_degradation(spec, value)
     raise InvalidArgument(  # 防御：新增参数忘了接分支
         f"未知参数：{param}", code="datasource.invalid_param", detail={"id": spec.id}
     )
@@ -742,35 +933,6 @@ def validate_interval(spec: EndpointSpec, seconds: float) -> float:
             detail={"id": spec.id, "max": ceiling, "value": seconds},
         )
     return seconds
-
-
-def validate_degradation(spec: EndpointSpec, value: Any) -> list[str]:
-    """降级链：只能是真实存在的备用源，不能含主源，不重复。"""
-    if not isinstance(value, (list, tuple)):
-        raise InvalidArgument(
-            "degradation 必须是数据源 id 数组",
-            code="datasource.invalid_param",
-            detail={"id": spec.id, "param": PARAM_DEGRADATION, "value": value},
-        )
-    options = list(spec.degradation_options)
-    chain: list[str] = []
-    for item in value:
-        source = str(item).strip()
-        if source not in options:
-            available = "、".join(SOURCE_LABELS.get(o, o) for o in options) or "无"
-            raise InvalidArgument(
-                f"{spec.kind} 没有可用的降级源 {source!r}（可选：{available}）",
-                code="datasource.degradation_not_supported",
-                detail={"id": spec.id, "source": source, "options": options},
-            )
-        if source in chain:
-            raise InvalidArgument(
-                f"降级链重复：{source}",
-                code="datasource.invalid_param",
-                detail={"id": spec.id, "param": PARAM_DEGRADATION, "value": value},
-            )
-        chain.append(source)
-    return chain
 
 
 def merge_params(

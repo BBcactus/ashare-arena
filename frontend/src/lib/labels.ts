@@ -68,31 +68,55 @@ export type AuditSubjectType =
   | "agenda"
   | "agent"
   | "agent_config_request"
+  | "agent_commitment"
   | "agent_conversation"
+  | "agent_discipline"
   | "agent_memory_file"
+  | "agent_scene"
   | "agent_output"
   | "agent_task"
   | "apikey"
   | "binding"
   | "breaker"
   | "chat_message"
+  | "chat_queue_item"
+  | "room_chat_queue_item"
+  | "channel_app"
+  | "channel_binding"
+  | "channel_identity"
+  | "channel_link_code"
   | "config"
   | "contest"
+  | "contest_prompt_preset"
   | "datasource_endpoint"
   | "note"
   | "order"
+  | "order_trigger"
+  | "market_source"
   | "plan"
+  | "screen_request"
   | "stock"
   | "system"
   | "user"
   | "watch_item"
   | "contest_entry"
   | "event"
+  | "event_delivery"
   | "playbook"
+  | "preparation"
   | "principal"
   | "role"
   | "room"
+  | "stream_subscription"
+  | "strategy_account_switch"
+  | "strategy_replay_gate"
+  | "strategy_rule"
+  | "strategy_rule_version"
+  | "strategy_shadow_observation"
+  | "strategy_signal"
   | "task"
+  | "trade_rule"
+  | "trial_budget"
   | "user_account"
   | "wake_queue";
 /** Agent 的在线度（管理端列表，由最近一次心跳合成）。 */
@@ -120,6 +144,7 @@ export type EntryState =
   | "active"
   | "rejected"
   | "eliminated"
+  | "finished"
   | "withdrawn"
   | "cancelled";
 /**
@@ -137,6 +162,7 @@ export type EventSubjectType =
   | "agent"
   | "agenda"
   | "contest"
+  | "datasource"
   | "market"
   | "news"
   | "order"
@@ -144,6 +170,7 @@ export type EventSubjectType =
   | "position"
   | "probe"
   | "room"
+  | "screen_request"
   | "sector"
   | "stock"
   | "system"
@@ -172,8 +199,8 @@ export const AGENT_DELETED_LABEL = "已删除";
 /**
  * 管理员角色（`admin_user.role`）。
  *
- * 以前 `pages/admin/AdminAdminsPage.tsx` 与 `components/admin/admin-layout.tsx`
- * 各写了一份且措辞不同（「超管」vs「超级管理员」），同一个角色两个页面显示两个名字。
+ * 以前 v1 管理员页与后台布局各写了一份且措辞不同（「超管」vs「超级管理员」），
+ * 同一个角色两个页面显示两个名字。
  */
 export type AdminRole = "super_admin" | "operator" | "analyst" | "viewer";
 
@@ -265,20 +292,34 @@ export const AUDIT_SUBJECT_LABEL: Record<AuditSubjectType, string> = {
   agenda: "议程",
   agent: "Agent",
   agent_config_request: "配置申请",
+  agent_commitment: "承诺",
   agent_conversation: "Agent 对话",
+  agent_discipline: "纪律与习惯",
   agent_memory_file: "记忆文件",
+  agent_scene: "场景必取",
   agent_output: "Agent 产出",
   agent_task: "Agent 任务",
   apikey: "API Key",
   binding: "账户绑定",
   breaker: "熔断器",
   chat_message: "聊天消息",
+  chat_queue_item: "单聊待发队列项",
+  room_chat_queue_item: "群聊待发队列项",
+  channel_app: "渠道应用凭据",
+  channel_binding: "渠道绑定",
+  channel_identity: "渠道身份映射",
+  channel_link_code: "渠道配对码",
+  event_delivery: "事件投递",
   config: "配置",
   contest: "比赛",
+  contest_prompt_preset: "比赛提示词模板",
   datasource_endpoint: "数据源端点",
   note: "笔记",
   order: "订单",
+  order_trigger: "触发单",
+  market_source: "行情数据源",
   plan: "交易计划",
+  screen_request: "选股请求",
   stock: "股票",
   system: "系统",
   user: "用户",
@@ -286,10 +327,20 @@ export const AUDIT_SUBJECT_LABEL: Record<AuditSubjectType, string> = {
   contest_entry: "报名记录",
   event: "事件",
   playbook: "打法",
+  preparation: "买入前检查",
   principal: "资金主体",
   role: "角色",
   room: "群聊房间",
+  stream_subscription: "行情流订阅",
+  strategy_account_switch: "账户策略开关",
+  strategy_replay_gate: "回放门槛记录",
+  strategy_rule: "策略规则",
+  strategy_rule_version: "策略规则版本",
+  strategy_shadow_observation: "影子观察",
+  strategy_signal: "策略信号",
   task: "定时任务",
+  trade_rule: "交易规则",
+  trial_budget: "试验预算",
   user_account: "用户账号",
   wake_queue: "唤醒队列",
 };
@@ -302,6 +353,7 @@ export const EVENT_SUBJECT_LABEL: Record<EventSubjectType, string> = {
   agent: "Agent",
   agenda: "日程",
   contest: "大赛",
+  datasource: "数据源",
   market: "大盘",
   news: "资讯",
   order: "委托",
@@ -309,6 +361,7 @@ export const EVENT_SUBJECT_LABEL: Record<EventSubjectType, string> = {
   position: "持仓",
   probe: "探针",
   room: "群聊",
+  screen_request: "选股请求",
   sector: "板块",
   stock: "个股",
   system: "系统",
@@ -342,6 +395,53 @@ export const ORDER_STATUS_LABEL: Record<OrderStatus, string> = {
   cancelled: "已撤单",
   expired: "收盘废单",
 };
+
+/** 触发单状态（`trading/domain/trigger.py` 的 `TriggerStatus`，`order_query(kind=triggers)`）。 */
+export type TriggerStatus =
+  | "pending_fill"
+  | "armed"
+  | "paused"
+  | "firing"
+  | "child_live"
+  | "filled"
+  | "cancelled"
+  | "expired"
+  | "rejected";
+
+export const TRIGGER_STATUS_LABEL: Record<TriggerStatus, string> = {
+  pending_fill: "等成交",
+  armed: "已挂起",
+  paused: "已暂停",
+  firing: "触发生单中",
+  child_live: "子单已报",
+  filled: "已完成",
+  cancelled: "已取消",
+  expired: "已过期",
+  rejected: "已拒绝",
+};
+
+/** 触发单种类（`TriggerKind`）：OCO 两腿是同一组止盈止损的左/右腿。 */
+export type TriggerKind =
+  | "stop_loss"
+  | "take_profit"
+  | "oco_stop"
+  | "oco_profit"
+  | "conditional";
+
+export const TRIGGER_KIND_LABEL: Record<TriggerKind, string> = {
+  stop_loss: "止损",
+  take_profit: "止盈",
+  oco_stop: "止损腿",
+  oco_profit: "止盈腿",
+  conditional: "价格条件",
+};
+
+/** 可以手动撤销的状态（`cancel_trigger` 只收这几个；`firing` 之后要等子单）。 */
+export const TRIGGER_STATUS_CANCELLABLE: readonly TriggerStatus[] = [
+  "pending_fill",
+  "armed",
+  "paused",
+];
 
 /** 买卖方向（`trading/domain/models.py` 的委托 `side`）。 */
 export type OrderSide = "buy" | "sell";
@@ -454,6 +554,7 @@ export const ENTRY_STATUS_LABEL: Record<EntryState, string> = {
   active: "参赛中",
   rejected: "审核未通过",
   eliminated: "已淘汰",
+  finished: "已完赛",
   withdrawn: "已退赛",
   cancelled: "已取消报名",
 };
@@ -654,6 +755,9 @@ export type NotificationKind =
   | "contest"
   | "anomaly"
   | "listener"
+  | "system_alert"
+  | "wake_budget"
+  | "commitment"
   | "test";
 
 export const NOTIFICATION_KIND_LABEL: Record<NotificationKind, string> = {
@@ -662,6 +766,9 @@ export const NOTIFICATION_KIND_LABEL: Record<NotificationKind, string> = {
   contest: "赛况",
   anomaly: "异常",
   listener: "执行端",
+  system_alert: "数据告警",
+  wake_budget: "唤醒预算",
+  commitment: "承诺核验",
   test: "测试消息",
 };
 
@@ -684,7 +791,8 @@ export type LedgerType =
   | "contest_refund"
   | "capital_in"
   | "capital_out"
-  | "liquidate";
+  | "liquidate"
+  | "writeoff";
 
 export const LEDGER_TYPE_LABEL: Record<LedgerType, string> = {
   buy: "买入",
@@ -696,6 +804,7 @@ export const LEDGER_TYPE_LABEL: Record<LedgerType, string> = {
   capital_in: "资金转入",
   capital_out: "资金转出",
   liquidate: "退赛折算",
+  writeoff: "运维清零",
 };
 
 /**
@@ -775,4 +884,12 @@ export const PROMPT_DIFF_STATUS_LABEL: Record<string, string> = {
   same: "未变",
   changed: "有变化",
   missing: "段缺失",
+};
+
+
+export const CONFIG_GROUP_LABEL: Record<string, string> = {
+  agent: "Agent 设置", risk: "风控设置", system: "系统设置", contest: "比赛设置",
+};
+export const CONFIG_VALUE_TYPE_LABEL: Record<string, string> = {
+  int: "整数", float: "小数", bool: "开关", str: "文本", list: "列表", dict: "对象", json: "结构化数据",
 };

@@ -5,13 +5,17 @@
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
 import secrets
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import NoReturn
 
+from app.identity.application.auth_guard import rate_limited_error
 from app.identity.domain.admin import (
     SUPER_ADMIN_ROLE,
     AdminPrincipal,
@@ -20,8 +24,23 @@ from app.identity.domain.admin import (
     AdminUser,
 )
 from app.identity.domain.admin_ports import AdminRepositoryPort
-from app.shared.kernel.errors import Conflict, Forbidden, InvalidArgument, NotFound, Unauthorized
-from app.shared.kernel.time import now_utc, to_beijing_iso
+from app.identity.domain.throttle import (
+    AttemptPolicy,
+    AuthThrottlePort,
+    admin_login_ip_key,
+    admin_login_username_key,
+    opaque_ip,
+    seconds_until,
+)
+from app.shared.kernel.errors import (
+    Conflict,
+    DomainError,
+    Forbidden,
+    InvalidArgument,
+    NotFound,
+    Unauthorized,
+)
+from app.shared.kernel.time import now_utc
 
 SCRYPT_N = 2**14
 SCRYPT_R = 8
@@ -39,6 +58,12 @@ class AdminAuthPolicy:
     max_attempts: int = 5
     lock_minutes: float = 15.0
     min_password_length: int = 12
+    #: 失败计数窗口（VULN-05）：窗口外的旧失败不再累计
+    attempt_window_minutes: float = 15.0
+    #: 单来源 IP 窗口内失败上限；与账号维度的 max_attempts 独立
+    ip_max_attempts: int = 20
+    #: IP 节流 key 的 HMAC 密钥（留空 = 纯 hash，仅测试/本地兜底）
+    ip_hash_secret: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,9 +150,41 @@ def _b64decode(raw: str) -> bytes:
     return base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
 
 
+ADMIN_BAD_CREDENTIALS_MESSAGE = "用户名或密码错误"
+ADMIN_RATE_LIMITED_MESSAGE = "登录尝试过于频繁，请稍后再试"
+
+
+def _audit_linked(
+    exc: DomainError, admin_user_id: str | None, *, reason: str | None = None
+) -> DomainError:
+    """把已知管理员的 UUID（和内部拒绝原因）挂到异常上，只供 HTTP 层写审计，不进对外 detail。"""
+    if admin_user_id:
+        exc.audit_actor_id = str(admin_user_id)  # type: ignore[attr-defined]
+    if reason:
+        exc.audit_reason = reason  # type: ignore[attr-defined]
+    return exc
+
+
 @dataclass(slots=True)
 class LoginAdmin:
+    """管理员登录：账号维度 + 来源 IP 维度失败锁定（VULN-05）。
+
+    对外语义与用户登录对齐：
+    - 失败一律 401 `用户名或密码错误`，**不带 admin_user_id / 剩余次数等**可区分
+      账号是否存在的 detail；「账号存在 + 口令正确 + 已停用」也返回同一 401 同文案
+      （BF2：登录面不区分停用，`reason=disabled` 只写进审计 detail）；
+    - 锁定中 → 429 `auth.rate_limited` + `Retry-After`，口令正确也拒；
+    - 不存在的用户名同样跑一次 scrypt（时序收敛）并记账号/IP 失败计数，行为与
+      存在账号一致；
+    - 账号维度权威计数在 `auth_throttle`，同时镜像到 `admin_user.failed_attempts/
+      locked_until`，后台账号列表的「锁定至」仍可见。旧版遗留的
+      `admin_user.locked_until` 若仍在未来，照旧按 429 拒。
+
+    `throttle` 必须与 `repo` 共用同一事务 session：失败计数先 `commit()` 再抛错。
+    """
+
     repo: AdminRepositoryPort
+    throttle: AuthThrottlePort
 
     async def execute(
         self,
@@ -137,57 +194,87 @@ class LoginAdmin:
         ip: str | None,
         user_agent: str | None,
         policy: AdminAuthPolicy,
+        throttle_ip: str | None = None,
         now: datetime | None = None,
     ) -> LoginResult:
+        """`ip` 落 admin_session / 审计；`throttle_ip` 只用于 IP 维度限流。
+
+        两者的取值口径已统一为「右→左跳过可信代理后的第一个非可信地址」
+        （`shared.audit.context.client_ip`），保留两个参数只为调用点显式区分用途；
+        `throttle_ip` 省略时退回 `ip`，无库单测与旧调用行为不变。
+        """
         now = now or now_utc()
         username = username.strip().lower()
         if not username or not password:
-            raise Unauthorized("用户名或密码错误")
+            raise Unauthorized(ADMIN_BAD_CREDENTIALS_MESSAGE)
+
+        account_key = admin_login_username_key(username)
+        throttle_source = throttle_ip if throttle_ip is not None else ip
+        ip_key = (
+            admin_login_ip_key(
+                opaque_ip(throttle_source, secret=policy.ip_hash_secret)
+            )
+            if throttle_source
+            else None
+        )
+        account_policy = AttemptPolicy(
+            max_attempts=policy.max_attempts,
+            window_minutes=policy.attempt_window_minutes,
+            lock_minutes=policy.lock_minutes,
+        )
+        ip_policy = AttemptPolicy(
+            max_attempts=policy.ip_max_attempts,
+            window_minutes=policy.attempt_window_minutes,
+            lock_minutes=policy.lock_minutes,
+        )
+        await self._ensure_unlocked(account_key, now=now)
+        if ip_key is not None:
+            await self._ensure_unlocked(ip_key, now=now)
 
         user = await self.repo.get_user_by_username(username)
+        if user is not None and user.locked_until is not None and user.locked_until > now:
+            # 旧版本把锁记在 admin_user 行上：保留兼容，与 throttle 锁定同口径
+            raise _audit_linked(
+                rate_limited_error(
+                    ADMIN_RATE_LIMITED_MESSAGE, seconds_until(user.locked_until, now)
+                ),
+                user.id,
+            )
+
         if user is None:
-            _burn_password_check(password)
-            raise Unauthorized("用户名或密码错误")
+            # scrypt 内存成本 16MB/次：放线程池，避免匿名随机用户名把事件循环卡住
+            await asyncio.to_thread(_burn_password_check, password)
+            password_ok = False
+        else:
+            password_ok = await asyncio.to_thread(
+                verify_password, password, user.password_hash
+            )
+        if user is None or not password_ok:
+            await self._record_failure(
+                user=user,
+                account_key=account_key,
+                ip_key=ip_key,
+                account_policy=account_policy,
+                ip_policy=ip_policy,
+                now=now,
+            )
 
         if not user.active:
-            raise Forbidden("管理员账号已停用", detail={"admin_user_id": user.id})
-
-        if user.locked_until is not None and user.locked_until > now:
-            raise Forbidden(
-                "管理员账号已锁定，请稍后再试",
-                detail={
-                    "admin_user_id": user.id,
-                    "locked_until": to_beijing_iso(user.locked_until),
-                },
+            # 停用账号口令正确才走到这里；对外与错口令不可区分（同 401 同文案，
+            # BF2 与用户登录侧同口径）。不回显 admin_user_id，停用原因只以
+            # `audit_reason` 随异常挂进 `admin.login.failed` 审计的 detail。
+            raise _audit_linked(
+                Unauthorized(ADMIN_BAD_CREDENTIALS_MESSAGE), user.id, reason="disabled"
             )
 
-        previous_attempts = (
-            0
-            if user.locked_until is not None and user.locked_until <= now
-            else user.failed_attempts
-        )
-
-        if not verify_password(password, user.password_hash):
-            attempts = previous_attempts + 1
-            locked_until = None
-            if attempts >= policy.max_attempts:
-                locked_until = now + timedelta(minutes=policy.lock_minutes)
-            await self.repo.mark_login_failure(
-                user.id, failed_attempts=attempts, locked_until=locked_until
-            )
-            await self.repo.commit()
-            detail: dict = {
-                "admin_user_id": user.id,
-                "username": user.username,
-                "remaining_attempts": max(0, policy.max_attempts - attempts),
-            }
-            if locked_until is not None:
-                detail["locked_until"] = to_beijing_iso(locked_until)
-            raise Unauthorized("用户名或密码错误", detail=detail)
+        # 并发下本次校验期间可能被别的失败请求锁上：签发前再确认一次
+        await self._ensure_unlocked(account_key, now=now)
+        if ip_key is not None:
+            await self._ensure_unlocked(ip_key, now=now)
 
         role = await self.repo.get_role(user.role)
         if role is None:
-            raise Forbidden("管理员角色不存在", detail={"role": user.role})
+            raise _audit_linked(Forbidden("管理员角色不存在", detail={"role": user.role}), user.id)
 
         token = secrets.token_urlsafe(TOKEN_BYTES)
         absolute_expiry = now + timedelta(hours=policy.session_hours)
@@ -201,13 +288,77 @@ class LoginAdmin:
             idle_expires_at=idle_expiry,
         )
         await self.repo.mark_login_success(user.id, now)
+        await self.throttle.clear(account_key)
         await self.repo.commit()
         return LoginResult(token=token, user=user, role=role, session=session)
+
+    async def _ensure_unlocked(self, key: str, *, now: datetime) -> None:
+        locked_until = await self.throttle.locked_until(key, now=now)
+        if locked_until is not None:
+            raise rate_limited_error(
+                ADMIN_RATE_LIMITED_MESSAGE, seconds_until(locked_until, now)
+            )
+
+    async def _record_failure(
+        self,
+        *,
+        user: AdminUser | None,
+        account_key: str,
+        ip_key: str | None,
+        account_policy: AttemptPolicy,
+        ip_policy: AttemptPolicy,
+        now: datetime,
+    ) -> NoReturn:
+        account_outcome = await self.throttle.record_failure(
+            account_key, policy=account_policy, now=now
+        )
+        if not account_outcome.counted and account_outcome.locked_until is not None:
+            await self.repo.commit()
+            raise _audit_linked(
+                rate_limited_error(
+                    ADMIN_RATE_LIMITED_MESSAGE,
+                    seconds_until(account_outcome.locked_until, now),
+                ),
+                user.id if user is not None else None,
+            )
+        if user is not None:
+            # 镜像给后台账号列表；权威判定仍是 auth_throttle
+            await self.repo.mark_login_failure(
+                user.id,
+                failed_attempts=account_outcome.failures,
+                locked_until=account_outcome.locked_until,
+            )
+        ip_outcome = None
+        if ip_key is not None:
+            ip_outcome = await self.throttle.record_failure(
+                ip_key, policy=ip_policy, now=now
+            )
+        await self.repo.commit()
+        if (
+            ip_outcome is not None
+            and not ip_outcome.counted
+            and ip_outcome.locked_until is not None
+        ):
+            raise _audit_linked(
+                rate_limited_error(
+                    ADMIN_RATE_LIMITED_MESSAGE,
+                    seconds_until(ip_outcome.locked_until, now),
+                ),
+                user.id if user is not None else None,
+            )
+        raise _audit_linked(
+            Unauthorized(ADMIN_BAD_CREDENTIALS_MESSAGE),
+            user.id if user is not None else None,
+        )
 
 
 @dataclass(slots=True)
 class AuthenticateAdminSession:
-    """Cookie token → 管理员身份；空闲会话滑动续期（每次最多写一次/30s）。"""
+    """Cookie token → 管理员身份；空闲会话滑动续期（每次最多写一次/30s）。
+
+    `slide` 可选：预检缓存管理的请求把「写续期」延后到 body 校验通过（item 158
+    P2-B），由调用方传入一个零 DB 会话依赖的回调；不传时按原行为在本事务内写。
+    """
 
     repo: AdminRepositoryPort
 
@@ -217,6 +368,7 @@ class AuthenticateAdminSession:
         *,
         policy: AdminAuthPolicy,
         now: datetime | None = None,
+        slide: Callable[[str, datetime], Awaitable[None]] | None = None,
     ) -> AdminPrincipal | None:
         if not token:
             return None
@@ -236,8 +388,11 @@ class AuthenticateAdminSession:
 
         refreshed = min(now + timedelta(minutes=policy.idle_minutes), session.expires_at)
         if refreshed - session.idle_expires_at > timedelta(seconds=30):
-            await self.repo.touch_session(session.id, refreshed)
-            await self.repo.commit()
+            if slide is None:
+                await self.repo.touch_session(session.id, refreshed)
+                await self.repo.commit()
+            else:
+                await slide(session.id, refreshed)
 
         return AdminPrincipal(
             user=user,

@@ -26,9 +26,10 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -49,11 +50,13 @@ CANCEL_POLL_SECONDS = 1.0
 # 对话轮不另设超时：与唤醒轮同源（平台按角色下发 `run_timeout_seconds`，缺省回落
 # `--run-timeout`）。此前这里有一条 `ARENA_CHAT_RUN_TIMEOUT` 的 240s 一刀切，导致
 # 平台给 900s/3600s 的档位对对话轮无效，长任务跑到 240s 被掐。（owner 2026-11-30）
-#: 非对话轮（行情批 / 定时批 / 规则轮）的软超时默认秒数（owner 2026-11-30）：到点不是
-#: 硬杀，而是**请求本轮收尾并产出报告**（"本轮超时，已完成 X，未完成 Y"），正常写
-#: `wake_done`。对话轮（`origin=human`）不受影响——人发起的轮次该跑多久跑多久。
-#: 配置入口 `ListenerConfig.non_chat_soft_timeout`（env `ARENA_NON_CHAT_SOFT_TIMEOUT`）。
-DEFAULT_SOFT_TIMEOUT_SECONDS = 300.0
+#: 非对话轮（行情批 / 定时批 / 规则轮）的软超时默认秒数：到点不是硬杀，而是**请求本轮
+#: 收尾并产出报告**（"本轮超时，已完成 X，未完成 Y"），正常写 `wake_done`。对话轮
+#: （`origin=human`）不受影响——人发起的轮次该跑多久跑多久。
+#: **默认关闭（owner 2026-12-22）**：300s 一刀切会把「19 个工具调用 + 两万字思考」这类
+#: 长任务腰斩，用户明确要求能跑长任务。需要护栏的机器用 `--non-chat-soft-timeout` 或
+#: env `ARENA_NON_CHAT_SOFT_TIMEOUT` 显式打开（0 = 关闭，>0 = 秒数）。
+DEFAULT_SOFT_TIMEOUT_SECONDS = 0.0
 #: 软超时请求收尾后，给 CLI 自行退出的宽限；超过仍不退出才回落既有硬杀路径
 #: （`_kill_tree`）。10s 够 claude flush 完已产出的正文。
 SOFT_WRAPUP_GRACE_SECONDS = 10.0
@@ -146,7 +149,7 @@ def disallowed_claude_tools(*, trim_tools: bool, allow_web: bool) -> tuple[str, 
     两条独立的闸叠在一起，顺序稳定（便于单测与读日志）：
 
     1. `trim_tools`：对话轮裁掉整批内置工具（item 242 的本地工具总闸，含 web）；
-    2. `allow_web=False`：只关 web（`agent.allow_web`，默认关）。本地工具照常，
+    2. `allow_web=False`：只关 web（这个 agent 自己的出网开关，缺行=开）。本地工具照常，
        所以不能复用 `trim_tools` —— 那会把 read/edit/execute 一起关掉。
     """
     names: list[str] = list(CHAT_DISALLOWED_TOOLS) if trim_tools else []
@@ -203,8 +206,9 @@ def codex_web_args(allow_web: bool) -> tuple[str, ...]:
     """codex 的 web_search 开关（`-c tools.web_search=...`）。
 
     打开也只给 `"cached"`（用 codex 自带的缓存索引），不给 `"live"`：live 会实时
-    抓任意 URL，绕过 WebFetch 的 SSRF 检查。关闭时显式写 `"disabled"`，因为用户
-    本机 `~/.codex/config.toml` 里可能已经开了。
+    抓任意 URL，绕过 WebFetch 的 SSRF 检查——开关下放到 agent 后这条更关键，owner
+    打开的是「能不能查资料」，不是「能不能打内网」。关闭时显式写 `"disabled"`，因为
+    用户本机 `~/.codex/config.toml` 里可能已经开了。
     """
     value = '"cached"' if allow_web else '"disabled"'
     return ("-c", f"tools.web_search={value}")
@@ -229,6 +233,54 @@ def resume_command(preset: CliPreset, session_id: str) -> tuple[str, ...] | None
     if not session_id or not preset.resume:
         return None
     return tuple(part.replace("{session_id}", session_id) for part in preset.resume)
+
+
+#: Windows `cmd.exe` 解释 `.cmd`/`.bat` 包装器的命令行长度上限（实测 ~8160 个
+#: `list2cmdline` 字符；超过时 cmd.exe 用 OEM 代码页打印「命令行太长。」并以 1 退出）。
+#: 给路径/引号留余量，取 8000。
+WINDOWS_CMD_LINE_LIMIT = 8000
+#: Windows 原生 exe 走 CreateProcess 的上限（32767 字符）。
+WINDOWS_CREATE_PROCESS_LINE_LIMIT = 32767
+
+
+def _command_line_bound(resolved: str) -> int:
+    """按真正被启动的文件类型给命令行长度上限（`.cmd` 垫片走 cmd.exe 的 8191）。"""
+    if Path(resolved).suffix.lower() in (".cmd", ".bat"):
+        return WINDOWS_CMD_LINE_LIMIT
+    return WINDOWS_CREATE_PROCESS_LINE_LIMIT
+
+
+def command_line_limit_for(argv: Sequence[str]) -> int:
+    """该命令在 Windows 下的命令行长度上限；0 = 不限制（非 Windows）。
+
+    `.cmd`/`.bat` 垫片由 cmd.exe 解释，受更严的 8191 字符上限约束；原生 exe 走
+    CreateProcess（32767）。`resolve_command` 解析后的后缀才是真正被启动的那个文件。
+    """
+    if os.name != "nt" or not argv:
+        return 0
+    return _command_line_bound(resolve_command(tuple(argv))[0])
+
+
+def command_line_too_long(argv: Sequence[str], *, limit: int | None = None) -> bool:
+    """拼出来的命令行是否超过上限（`limit` 显式给出时按它判断，便于单测）。
+
+    量的是**真正被启动的那个文件**：`claude` 在 PATH 里解析成
+    `C:\\Users\\...\\npm\\claude.cmd`，安装路径那几十个字符同样计入 cmd.exe 的上限，
+    只量原始 argv 会在边界上漏判。
+    """
+    if not argv:
+        return False
+    if limit is None:
+        if os.name != "nt":
+            return False
+        resolved = resolve_command(tuple(argv))
+        bound = _command_line_bound(resolved[0])
+    else:
+        resolved = tuple(argv)
+        bound = limit
+    if bound <= 0:
+        return False
+    return len(subprocess.list2cmdline(list(resolved))) > bound
 
 
 @dataclass(slots=True)
@@ -256,6 +308,9 @@ class RunResult:
     #: 本轮 ACP 是否**真的**复用了上一轮 adapter 会话（`session/load` 成功）；
     #: CLI 传输恒为 False（它有自己的 `--resume`，语义不混）
     session_reused: bool = False
+    #: 复用判定通过、但 `session/load` 未预期失败（adapter 不支持/报错），本轮已退回
+    #: `session/new` 全量。daemon 用它上报「恢复失败降级原因」，不让复用失败静默。
+    load_failed: bool = False
     #: 传输层内部的错误分类（auth / rate_limit / timeout / crash / protocol），供事件 code
     error_code: str = ""
     #: 本轮被**软超时**请求收尾（非对话轮到点主动请求退出，产出按 partial 落库）。
@@ -264,6 +319,35 @@ class RunResult:
     #: 软收尾请求后 CLI 未在宽限内退出，已回落硬杀（既有硬超时路径）；此时
     #: `timed_out=True`，本字段只用于日志/排障区分「先礼后兵」失败。
     soft_wrapup_failed: bool = False
+    #: ACP `session/prompt` 已经发出（adapter 握手完成、进入模型回合）。auto 模式只对
+    #: 「adapter 起不来」降级 cli；prompt 阶段返回的 agent/上下文错误（如 Prompt is too
+    #: long）再跑一遍 cli 既不能修复原因，也会把真实错误换成误导性的协议错误。
+    prompt_started: bool = False
+    #: ACP 会话实际广告的 configOptions（只有 adapter 真返回才有；不含猜造的档位）。
+    config_options: list[dict[str, object]] = field(default_factory=list)
+    #: ACP 握手回包是否出现 `configOptions` 键（空列表算已观测，缺键=未知）。
+    config_options_observed: bool = False
+    #: 本轮 ACP 是否新建了会话（`session/new` 成功）；复用为 False。
+    session_created: bool = False
+    #: 本轮实际建立/复用的 ACP 会话号（即使回合失败也保留，用于绑定模型旁路状态）。
+    active_session_id: str = ""
+    #: 新建会话时、应用任何覆盖之前从原始 `configOptions` 捕获的本地默认（仅 `model`）。
+    config_defaults: dict[str, str | bool] = field(default_factory=dict)
+    #: 本轮是否在会话上发出了非重置的显式 `session/set_config_option`（可能已写入覆盖）。
+    config_override_applied: bool = False
+    #: 实际生效的 ACP 权限模式（session/set_mode 后 adapter 确认的 currentModeId）；
+    #: 空串 = 未设置/未广告。`available_permission_modes` 是 adapter 本次广告的 id 列表。
+    permission_mode: str = ""
+    available_permission_modes: list[str] = field(default_factory=list)
+    #: 请求的权限档位（默认 full 或 owner 显式选择）；空 = 无 mode provider/未请求。
+    permission_mode_requested: str = ""
+    #: 真实能力结果：`in_effect` / `partial`（默认 full 未广告，降级最强可用/DSH 逐请求 allow）/
+    #: `unsupported`（无 mode 且未应用）/ `failed`。绝不把未生效写成 in_effect。
+    permission_mode_status: str = ""
+    permission_mode_detail: str = ""
+    #: ACP adapter 子进程原始 stderr 全量（仅排障用）。`stderr` 只放结构化失败原因；
+    #: adapter 的进度/警告日志不能混进用户可见错误文本、错误归类或后续判断。
+    debug_stderr: str = ""
 
     @property
     def ok(self) -> bool:
@@ -289,34 +373,41 @@ async def _kill_tree(process: asyncio.subprocess.Process) -> None:
     **必须 await taskkill**：只 spawn 不等，任务可能在事件循环收尾时还没跑完，
     留下孤儿 `claude.exe` 继续往继承的管道里写——`pump_stdout` 读不到 EOF，
     这一轮就永远挂住（wake 142 的中断无效就是这个）。
+
+    `process.kill()`（直接子进程兜底）放 finally：等待 taskkill 的 await 被取消
+    （`CancelledError`，例如二次取消）或 taskkill 异常/OSError 时仍会同步杀直接子进程，
+    取消原样向上抛出、不吞。Windows 进程树最坏退化为只杀直接子进程（与 taskkill 启动
+    失败 OSError 的既有兜底同级）。
     """
-    if os.name == "nt" and process.pid:
-        try:
-            killer = await asyncio.create_subprocess_exec(
-                "taskkill",
-                "/PID",
-                str(process.pid),
-                "/T",
-                "/F",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                # taskkill 也是控制台程序：不建窗口，别让「掐断这一轮」也闪一下
-                **no_window_kwargs(),
-            )
-            out, err = await killer.communicate()
-            logger.debug(
-                "taskkill pid=%s rc=%s %s%s",
-                process.pid,
-                killer.returncode,
-                out.decode("gbk", "replace").strip(),
-                err.decode("gbk", "replace").strip(),
-            )
-        except OSError as exc:
-            logger.warning("taskkill 失败（pid=%s）：%s", process.pid, exc)
     try:
-        process.kill()
-    except (ProcessLookupError, OSError):
-        pass
+        if os.name == "nt" and process.pid:
+            try:
+                killer = await asyncio.create_subprocess_exec(
+                    "taskkill",
+                    "/PID",
+                    str(process.pid),
+                    "/T",
+                    "/F",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    # taskkill 也是控制台程序：不建窗口，别让「掐断这一轮」也闪一下
+                    **no_window_kwargs(),
+                )
+                out, err = await killer.communicate()
+                logger.debug(
+                    "taskkill pid=%s rc=%s %s%s",
+                    process.pid,
+                    killer.returncode,
+                    out.decode("gbk", "replace").strip(),
+                    err.decode("gbk", "replace").strip(),
+                )
+            except OSError as exc:
+                logger.warning("taskkill 失败（pid=%s）：%s", process.pid, exc)
+    finally:
+        try:
+            process.kill()
+        except (ProcessLookupError, OSError):
+            pass
 
 
 async def run_cli(

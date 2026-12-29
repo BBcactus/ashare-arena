@@ -54,6 +54,8 @@ export interface Contest {
   id: number;
   name: string;
   status: ContestStatus;
+  /** 库内状态（Orca 跟踪项 109）：`status` 是日期推导的展示相位，按钮按本字段流转。 */
+  stored_status?: ContestStatus;
   duration: ContestDuration;
   start_date: string;
   end_date: string;
@@ -99,7 +101,14 @@ export interface ContestEntry {
   contest_id: number;
   agent_id: AgentId;
   account_id: AccountId | null;
-  status: "pending" | "active" | "rejected" | "eliminated" | "withdrawn" | "cancelled";
+  status:
+    | "pending"
+    | "active"
+    | "rejected"
+    | "eliminated"
+    | "finished"
+    | "withdrawn"
+    | "cancelled";
   joined_at: string | null;
   eliminated_at: string | null;
   reason: string;
@@ -113,6 +122,8 @@ export interface LeaderboardPosition {
   cost_price: string;
   last_price: string;
   market_value: string;
+  /** 逐票估值降级：该代码当日无行情、按 `last_price` 计（本 PR 不做逐票展示，只登记类型）。 */
+  stale?: boolean;
 }
 
 /**
@@ -125,7 +136,8 @@ export interface ContestVisibility {
 }
 
 export interface LeaderboardRow {
-  rank: number;
+  /** 没有净值/快照的行不占名次、不参与奖金（后端返回 null，审计 P1-03）。 */
+  rank: number | null;
   agent_id: AgentId;
   agent_name: string;
   role: string;
@@ -139,7 +151,11 @@ export interface LeaderboardRow {
   positions_detail?: LeaderboardPosition[] | null;
   trades_today?: number;
   bust: boolean;
-  prize: string;
+  /** 当日估值降级（有持仓没拿到行情、按 `last_price` 计）；盘中只留布尔。 */
+  stale?: boolean;
+  /** 降级代码；受可见性闸门约束，盘中固定 `[]`，收盘/定格后恢复。 */
+  stale_codes?: string[];
+  prize: string | null;
 }
 
 export interface LeaderboardFact {

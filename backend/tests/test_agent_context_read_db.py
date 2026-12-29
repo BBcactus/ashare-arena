@@ -6,6 +6,7 @@
 
 库连不上整个文件 skip（同 `test_prompt_report_db.py`；worktree 用主 checkout 的 `.env`）。
 """
+
 from __future__ import annotations
 
 import uuid
@@ -183,14 +184,10 @@ async def test_sessions_group_by_context_session_and_hide_nulls_by_default(
         # 默认：只有真实会话，`total` 也不含老数据
         assert total == 2
         assert has_more is False
-        assert sorted(row["context_session_id"] for row in rows) == sorted(
-            [session_a, session_b]
-        )
+        assert sorted(row["context_session_id"] for row in rows) == sorted([session_a, session_b])
 
         assert total_with_nulls == 3
-        by_sid = {
-            row["context_session_id"]: session_item(row) for row in with_nulls
-        }
+        by_sid = {row["context_session_id"]: session_item(row) for row in with_nulls}
         assert set(by_sid) == {session_a, session_b, None}
         a = by_sid[session_a]
         assert a["reported"] is True
@@ -460,9 +457,7 @@ async def test_session_list_route_envelope_and_audit(db: None) -> None:
         assert listed == 0
 
         # 打开具体会话才记审计。
-        await admin_context_routes.get_context_session(
-            PROBE_AGENT_ID, session_a, _principal()
-        )
+        await admin_context_routes.get_context_session(PROBE_AGENT_ID, session_a, _principal())
         async with session_scope() as session:
             audited = (
                 await session.execute(
@@ -495,9 +490,7 @@ async def test_session_detail_route_404_and_bad_include(db: None) -> None:
 
     # 老分组已下线：深链给 404 并带机器可读原因，不返回一堆混在一起的历史轮次。
     with pytest.raises(NotFound) as retired:
-        await admin_context_routes.get_context_session(
-            PROBE_AGENT_ID, UNGROUPED_KEY, _principal()
-        )
+        await admin_context_routes.get_context_session(PROBE_AGENT_ID, UNGROUPED_KEY, _principal())
     assert retired.value.message == "老分组已不再展示"
     assert retired.value.detail["reason"] == "ungrouped_retired"
 
@@ -580,9 +573,7 @@ async def test_events_route_truncates_by_default_and_include_clamps_page(
         assert full["data"]["items"][1]["content"] == long_result
 
         with pytest.raises(InvalidArgument):
-            await admin_context_routes.list_run_events(
-                run_id, _principal(), "unknown-kind"
-            )
+            await admin_context_routes.list_run_events(run_id, _principal(), "unknown-kind")
     finally:
         async with session_scope() as session:
             await session.execute(
@@ -593,3 +584,61 @@ async def test_events_route_truncates_by_default_and_include_clamps_page(
                 {"sid": str(PROBE_AGENT_ID)},
             )
         await _cleanup()
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_measured_usage_deduplicates_prompt_variants_and_retries(db: None) -> None:
+    from sqlalchemy import delete
+
+    from app.shared.events.infrastructure.models import RunRecord
+
+    sid = _sid()
+    run_ids = []
+    try:
+        async with session_scope() as session:
+            runs = [
+                RunRecord(
+                    agent_id=PROBE_AGENT_ID,
+                    session_id=f"usage-{sid}-{i}",
+                    token_measured=i == 0,
+                    token_input=300,
+                    token_output=10,
+                    token_cache_read=80,
+                    token_cache_write=20,
+                )
+                for i in range(2)
+            ]
+            session.add_all(runs)
+            await session.flush()
+            run_ids = [run.id for run in runs]
+            for run_id in run_ids:
+                for attempt, variant, used in [
+                    (0, "full", False),
+                    (0, "resume", True),
+                    (1, "resume", True),
+                ]:
+                    row = _prompt_row(
+                        context_session_id=sid,
+                        run_id=run_id,
+                        variant=variant,
+                        used=used,
+                        origin="scheduler",
+                        total_tokens=999999,
+                        at=T0,
+                    )
+                    row.attempt = attempt
+                    session.add(row)
+        async with session_scope() as session:
+            aggregate = await SqlContextReader(session).session(PROBE_AGENT_ID, sid)
+            usage = session_item(aggregate)["usage"]
+            assert usage["measured_runs"] == 1
+            assert usage["input"] == 300
+            assert isinstance(usage["input"], int)
+            assert usage["output"] == 10
+            assert usage["cache_read"] == 80
+            assert usage["cache_write"] == 20
+    finally:
+        await _cleanup()
+        if run_ids:
+            async with session_scope() as session:
+                await session.execute(delete(RunRecord).where(RunRecord.id.in_(run_ids)))

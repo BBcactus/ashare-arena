@@ -12,9 +12,9 @@ test("market index detail links target the selected index and expose accessible 
     compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.ESNext },
   }).outputText
     .replace('"react/jsx-runtime"', JSON.stringify(import.meta.resolve("react/jsx-runtime")))
-    .replace('"react-router-dom"', JSON.stringify(import.meta.resolve("react-router-dom")));
+    .replace('"react-router"', JSON.stringify(import.meta.resolve("react-router")));
   const { MarketIndexDetailLink } = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString("base64")}`);
-  const { StaticRouter } = await import("react-router-dom/server.js");
+  const { StaticRouter } = await import("react-router");
   const html = renderToStaticMarkup(createElement(StaticRouter, { location: "/" },
     createElement(MarketIndexDetailLink, {
       itemKey: "sh000001",

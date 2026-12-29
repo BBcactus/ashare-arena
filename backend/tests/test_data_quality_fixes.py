@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 from contextlib import asynccontextmanager
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -145,8 +145,23 @@ class _BoardRepo:
     async def sector_board_rows(self, *, kind: str = "industry", days: int = 6) -> dict:
         return self.payload
 
+    async def sector_daily_latest(self, *, kind: str) -> date | None:
+        # 这组用例都是历史日：不给今天快照，回退到日频读列（「不混日」行为不变）。
+        return None
+
+    async def latest_sector_flow_capture(self, *, trade_date: date) -> None:
+        return None
+
+    async def sector_board_live_rows(
+        self, *, kind: str = "industry", today: date, captured_at, days: int = 6
+    ) -> dict:
+        raise AssertionError("历史数据不应走盘中 live 路径")
+
     async def sector_profile_rows(self, board_code: str, *, days: int = 60) -> dict | None:
         return self.profile
+
+    async def sector_local_history_rows(self, board_code: str, *, days: int = 60) -> list[dict]:
+        return []
 
     async def sector_member_rows(self, board_code: str, *, limit: int = 5000) -> list[dict]:
         return []
@@ -564,6 +579,8 @@ def _sector_day(trade_date: date, code: str, *, share: str = "0.05"):
         kind="industry",
         amount=Decimal(9000000000),
         share=Decimal(share),
+        crowd=None,
+        rank_pct=None,
         up_count=10,
         down_count=5,
         zt_count=1,
@@ -591,7 +608,7 @@ async def test_sector_board_rows_use_one_trade_date_for_whole_row() -> None:
         _sector_day(date(2026, 11, 20), "BK0475"),
     ]
     session = _StubSession(
-        [rows, date(2026, 11, 20), [_sector_flow_row(date(2026, 11, 20), "BK1201")]]
+        [rows, date(2026, 11, 20), [], [_sector_flow_row(date(2026, 11, 20), "BK1201")], False]
     )
     payload = await SqlSyncRepository(session).sector_board_rows(kind="industry")
 
@@ -617,3 +634,62 @@ async def test_sector_board_rows_gap_when_no_common_day() -> None:
     assert payload["boards"] == []
     assert payload["trade_date"] is None
     assert "共同交易日" in payload["gap"]
+
+
+async def test_sector_catalog_is_not_cut_to_daily_snapshot_coverage():
+    from types import SimpleNamespace
+
+    from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
+
+    day = date(2026, 12, 2)
+    snapshot = _sector_day(day, "BK0001")
+    snapshot.zt_count = None
+    catalog = [SimpleNamespace(board_code=code, board_name=code) for code in ("BK0001", "BK0002")]
+    session = _StubSession([[snapshot], day, catalog, [], True, [("BK0001", 2), ("BK0002", 0)]])
+    payload = await SqlSyncRepository(session).sector_board_rows(kind="concept")
+    assert payload["coverage"] == {"total": 2, "quoted": 1, "missing": 1}
+    rows = {row["board_code"]: row for row in payload["boards"]}
+    assert rows["BK0001"]["zt_count"] == 2
+    assert rows["BK0002"]["zt_count"] == 0
+    assert rows["BK0002"]["share"] is None and rows["BK0002"]["amount"] is None
+
+
+async def test_sector_board_rows_read_materialized_columns() -> None:
+    """历史已收盘日直接读 `sector_daily.crowd/rank_pct`，不再按 share 现算。"""
+    from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
+
+    day = date(2026, 12, 9)
+    hi = _sector_day(day, "BK0001", share="0.02")
+    hi.crowd = Decimal("3.0")  # 与 share 现算值不同，证明读的是列
+    hi.rank_pct = Decimal("1.0")
+    lo = _sector_day(day, "BK0002", share="0.01")
+    lo.crowd = Decimal("2.5")
+    lo.rank_pct = Decimal("0.0")
+    session = _StubSession([[hi, lo], day, [], [], False])
+    payload = await SqlSyncRepository(session).sector_board_rows(kind="industry")
+
+    rows = {row["board_code"]: row for row in payload["boards"]}
+    assert rows["BK0001"]["crowd"] == pytest.approx(3.0)
+    assert rows["BK0002"]["crowd"] == pytest.approx(2.5)
+    assert rows["BK0001"]["rank_pct"] == pytest.approx(1.0)
+    assert rows["BK0002"]["rank_pct"] == pytest.approx(0.0)
+
+
+async def test_sector_board_rows_compute_when_columns_null() -> None:
+    """当天盘中五列尚未刷新（NULL）时，crowd/rank_pct 必须回落现算。"""
+    from app.marketdata.infrastructure.sync_repository import SqlSyncRepository
+
+    latest = date(2026, 12, 9)
+    days = [latest - timedelta(days=offset) for offset in range(6)]
+    rows = []
+    for day in days:
+        rows.append(_sector_day(day, "BK0001", share="0.02" if day == latest else "0.01"))
+        rows.append(_sector_day(day, "BK0002", share="0.01" if day == latest else "0.005"))
+    session = _StubSession([rows, latest, [], [], False])
+    payload = await SqlSyncRepository(session).sector_board_rows(kind="industry")
+
+    by_code = {row["board_code"]: row for row in payload["boards"]}
+    assert by_code["BK0001"]["crowd"] == pytest.approx(2.0)
+    assert by_code["BK0002"]["crowd"] == pytest.approx(2.0)
+    assert by_code["BK0001"]["rank"] == 1 and by_code["BK0001"]["rank_pct"] == pytest.approx(1.0)
+    assert by_code["BK0002"]["rank"] == 2 and by_code["BK0002"]["rank_pct"] == pytest.approx(0.0)

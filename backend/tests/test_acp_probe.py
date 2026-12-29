@@ -188,3 +188,40 @@ def test_upstream_detect_is_preferred_when_importable(monkeypatch) -> None:
     )
     assert result.status == STATUS_AVAILABLE
     assert seen == {"engine": "claude", "configured": "/x/claude-agent-acp", "probe_version": False}
+
+
+def test_dsh_missing_is_not_cli_fallback_and_never_suggests_npm(tmp_path: Path) -> None:
+    """DSH 官方 ACP 随 DSH 自带：缺 dsh 要明确报错，不能写成降级 cli 或 npm 装 adapter。"""
+    result = probe_adapter(
+        "dsh", prefix=tmp_path, which=_none, run=FakeRun(), env={}
+    )
+    assert result.status == STATUS_MISSING
+    assert result.cli_fallback is False
+    assert "降级 cli" not in result.summary
+    assert "不可用" in result.summary
+    assert "npm i -g" not in result.reason and "npm" in result.reason
+    assert "dsh --profile acp" in result.reason
+    assert "ARENA_ACP_DSH" in result.reason
+
+
+def test_dsh_broken_and_detect_path_preserve_no_cli_fallback(tmp_path: Path) -> None:
+    binary = tmp_path / "dsh"
+    binary.write_text("", encoding="utf-8")
+    run = FakeRun({"--version": (1, "boom"), "--help": (1, "no")})
+    broken = probe_adapter(
+        "dsh", configured=str(binary), which=_none, run=run, env={}
+    )
+    assert broken.status == STATUS_BROKEN
+    assert broken.cli_fallback is False
+    assert "降级 cli" not in broken.summary and "不可用" in broken.summary
+
+    missing = probe_adapter(
+        "dsh",
+        configured=str(tmp_path / "nope"),
+        which=lambda _n: "/fake/dsh",
+        env={},
+    )
+    assert missing.cli_fallback is False
+    assert "不存在或不可执行" in missing.reason
+    assert "没有聊天 CLI 降级" in missing.reason
+    assert "ARENA_ACP_DSH" in missing.reason

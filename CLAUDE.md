@@ -12,7 +12,7 @@ AI A股模拟盘竞技场：让 Claude Code / Codex 等外部 agent 通过 MCP +
 
 你不是"按需求写代码的外包"。这个仓库的代码、文档、术语、边界与长期一致性都归你负责。
 
-- **对结果负责**：交付前自己跑门闸（pytest / ruff / typecheck / build），说"已落地"之前先在真实链路验证一遍，不把验证推给用户。
+- **对结果负责**：交付前自己跑门闸（pytest / ruff / typecheck / build；改了 `backend/app/agent/listener/**` 必须 bump `backend/app/agent/listener/__init__.py` 的 `__version__` 并跑 `cd backend && python -m scripts.check_listener_version_bump`），说"已落地"之前先在真实链路验证一遍，不把验证推给用户。
 - **对一致性负责**：看到与 glossary / architecture / 本文件冲突的写法（自造术语、跨层 import、裸写样式、无 trace 的写操作），顺手改掉或指出，而不是照着错的继续写。
 - **对债负责**：临时方案、已知缺口、被跳过的测试，写进对应 docs（如 `docs/roadmap.md` 的缺口表、`docs/agent-listener.md` 的踩坑表），不留口头承诺。
 - **对后来者负责**：判断理由写进文档（"为什么这样"比"做了什么"更值钱），让人（或下一个会话）不用重推一遍。
@@ -68,13 +68,13 @@ agent 被唤醒 → **看**(读工具) → **记**(写状态) → **排**(创建
 | 领域 | 关键约束 |
 |---|---|
 | 撮合 | 下单=入队非成交；matcher 每 3 秒扫队列；盘口年龄>10s 不撮；限价是拦截线；成交价=盘口价(加权均价) |
-| 涨跌停 | 主板 10% / ST 5% / 创业科创 20% / 北交 30%；`round(昨收×(1±pct),2)` |
+| 涨跌停 | 主板 10%（含 ST）/ 创业科创 20% / 北交 30%；`round(昨收×(1±pct),2)` |
 | 申报单位 | 主板/创业/北交 100 起，科创 200 起(1 股递增)，卖出零股 |
 | 费用 | 佣金万2.5最低5(全佣含经手费+证管费)、印花税卖出0.05%、过户费双边0.001% |
 | 资金 | 冻结按限价算、成交按实际价算；`available_cash=cash−frozen_cash`；T+1 买入当天不可卖 |
 | 时间 | 涨停池15:05后最终、龙虎榜16:00后、竞价09:25定开盘价；"昨日"走交易日历不用`-1 day` |
 | 数据 | 缺数据写 gap 不当 0；东财不返回五档(走腾讯/新浪)；双时间戳 as_of+ingested_at；日线主存不复权原价，前复权只作 adj_* 派生列 |
-| 风控 | mandate 越权直接拒单；日亏损触及即熔断（当日只许平仓，人工解除）；止损止盈是提醒非自动砍仓；kill_switch 熔断 |
+| 风控 | mandate 越权直接拒单；日亏损触及即熔断（当日只许平仓，人工解除）；止损止盈监控只提醒，要自动平仓须在买单上显式绑 `protect`（原生 OCO）；kill_switch 熔断 |
 | 通信 | 事件中枢持久化(非进程内瞬时)；at-least-once + dedupe_key 幂等 |
 
 ## 3.1 前端对接与接口改动
@@ -103,7 +103,7 @@ agent 被唤醒 → **看**(读工具) → **记**(写状态) → **排**(创建
 | `docs/account-ledger.md` | 账户资金模型（资金三态 / 四表 / T+1） |
 | `docs/collection-schedule.md` | 采集调度表（进程 / 时间轴 / 锁与租约） |
 | `docs/data-bootstrap.md` | 历史数据回补（自采口径 / bootstrap 脚本 / 日常增量 / 单位约定） |
-| `docs/mcp-tools.md` | MCP 工具清单（交易6对齐券商柜台 / 80 工具 = agent server 78 + 账户 server 2） |
+| `docs/mcp-tools.md` | MCP 工具清单（交易6对齐券商柜台 / 84 工具 = agent server 82 + 账户 server 2） |
 | `docs/tool-descriptions.md` | 工具描述规范（描述=prompt / 七段模板 / 逐条诊断 / 文档从代码生成） |
 | `docs/changelog.md` | 落地日志（append-only：每次交付一段，写清了什么、为什么、验证方式） |
 | `docs/prompt-protocol.md` | 提问协议（10 句防 AI prompt 的分层落地：常驻 5 条 / 8 个斜杠命令 / hooks 自动带出 / 与现有规则的冲突裁决） |
@@ -165,11 +165,12 @@ agent 被唤醒 → **看**(读工具) → **记**(写状态) → **排**(创建
 ## 5. 常用命令
 
 - **一键起前后端**：项目根目录 `.\start-dev.ps1 [-SkipMiddlewareCheck]`（Windows）/ `./start-dev.sh [--skip-middleware-check]`（macOS/Linux，未实测）。会先清掉旧的 8700 进程树再起服务；中间件地址从 `backend/.env` 的 `DATABASE_URL` / `REDIS_URL` 解析；前端依赖缺失时自动 `npm install`
+- 后端依赖：`cd backend && uv sync --frozen`（按 `backend/uv.lock` 装齐运行期 + dev 依赖；uv 0.13.13+，见 `docs/testing.md` §六点五）
 - 后端：`cd backend && source .venv/bin/activate && python run.py`（Windows：`.\.venv\Scripts\activate`）
   - `run.py` 不用 `uvicorn --reload`：它用 watchfiles 盯 `app/`，有改动就 kill 旧 worker 再拉起新的。Windows 上 uvicorn 的 reload 靠给 worker 发 `CTRL_C_EVENT` 后无限 `join()`，SSE/事件流长连接会让它永久卡在「Reloading...」，新 worker 永不启动。
   - ⚠️ 停后端（Windows）**不要用 `Stop-Process -Id`**：reloader + worker 两进程，只杀父会让 worker 变孤儿继续占着 8700，而 netstat 显示的是已死父 PID（「幽灵进程」）。用 `taskkill /F /T /PID <pid>` 或直接跑 `.\start-dev.ps1`
 - 前端：`cd frontend && npm run dev`（代理 `/api` → 8700）
-- 中间件：WSL 里的 PG16（`127.0.0.1:5432`）或 `cd docker && docker compose up -d`（宿主机 **15432**（PG）/ **16379**（Redis），改端口要同步 `backend/.env`）。Redis 是目标态依赖，**当前代码不连，可以不启**
+- 中间件：WSL 里的 PG16（`127.0.0.1:5432`）或 `cd docker && docker compose up -d`（宿主机 **15432**（PG）/ **16379**（Redis），端口只绑 `127.0.0.1`；**必须**先设 `POSTGRES_PASSWORD` / `REDIS_PASSWORD`，无默认值、缺失即启动失败；改端口要同步 `backend/.env`）。Redis 是目标态依赖，**当前代码不连，可以不启**
 - **首次数据顺序**（不能换，跳过会安静采空）：`alembic upgrade head` → `python -m scripts.sync_marketdata --what index`（交易日历）→ `--what float-shares`（`securities` 主数据 + 流通股本）→ `python -m scripts.bootstrap_history --dry-run` → `--years 3`（见 `docs/data-bootstrap.md`）
 - 五平台（Windows+WSL / Windows 原生 / Windows+Docker / macOS / Linux）完整命令、验证门、坑表：`docs/deploy-local.md`
 - Listener（本地唤醒执行端）：`cd backend && source .venv/bin/activate && python -m app.agent.listener --cli claude --notes ~/notes.md`（Windows 激活命令同上）

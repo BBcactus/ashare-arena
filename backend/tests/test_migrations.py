@@ -118,7 +118,107 @@ def test_single_head() -> None:
     revisions, parents = _chain()
     referenced = {parent for downs in parents.values() for parent in downs}
     heads = sorted(set(revisions) - referenced)
-    assert heads == ["20261258_leaderboard_snapshot"], heads
+    assert heads == ["20261316_strategy_execution"], heads
+    assert revisions["20261316_strategy_execution"] == "20261315_strategy_gate_shadow"
+    assert revisions["20261315_strategy_gate_shadow"] == "20261314_strategy_rules"
+    assert revisions["20261314_strategy_rules"] == "20261313_trial_fills"
+    assert revisions["20261313_trial_fills"] == "20261312_trial_budget"
+    assert revisions["20261312_trial_budget"] == "20261311_trade_journal"
+    assert revisions["20261311_trade_journal"] == "20261310_capability_upgrade"
+    assert revisions["20261310_capability_upgrade"] == "20261310_quote_partitions"
+    assert revisions["20261310_quote_partitions"] == "20261309_agenda_auto_closed"
+    assert revisions["20261310_quote_partitions"] == "20261309_agenda_auto_closed"
+    assert revisions["20261309_agenda_auto_closed"] == "20261308_bridge_local_state"
+    assert revisions["20261308_bridge_local_state"] == "20261307_agent_autonomy"
+    assert revisions["20261307_agent_autonomy"] == "20261306_model_catalog_preload"
+    assert revisions["20261306_model_catalog_preload"] == "20261305_agent_model_selection"
+    assert revisions["20261305_agent_model_selection"] == "20261304_chat_queue_priority"
+    assert revisions["20261304_chat_queue_priority"] == "20261303_chat_queue"
+    assert revisions["20261303_chat_queue"] == "20261303_run_context_usage"
+    assert revisions["20261303_run_context_usage"] == "20261302_recon_rel_diff"
+    assert revisions["20261302_recon_rel_diff"] == "20261301_commitment"
+    assert revisions["20261300_session_digest"] == "20261299_quiet_backlog"
+    assert revisions["20261301_commitment"] == "20261300_session_digest"
+    assert revisions["20261299_quiet_backlog"] == "20261298_session_policy"
+    assert revisions["20261298_session_policy"] == "20261297_trading_checks"
+    assert revisions["20261297_trading_checks"] == "20261296_retention_indexes"
+    assert revisions["20261296_retention_indexes"] == "20261295_cred_version_split"
+    assert (
+        revisions["20261295_cred_version_split"]
+        == "20261294_credential_token_ver"
+    )
+    assert (
+        revisions["20261294_credential_token_ver"]
+        == "20261293_user_token_version"
+    )
+    assert (
+        revisions["20261293_user_token_version"]
+        == "20261293_identity_purge_indexes"
+    )
+    assert (
+        revisions["20261293_identity_purge_indexes"]
+        == "20261292_order_replaced_by"
+    )
+    assert (
+        revisions["20261292_order_replaced_by"]
+        == "20261291_auth_throttle"
+    )
+    assert revisions["20261291_auth_throttle"] == "20261290_order_skip_visibility"
+    assert (
+        revisions["20261290_order_skip_visibility"]
+        == "20261289_board_rank_stale_codes"
+    )
+    assert revisions["20261289_board_rank_stale_codes"] == "20261288_board_rank_precision"
+    assert revisions["20261288_board_rank_precision"] == "20261287_auction_pending_fix"
+    assert (
+        revisions["20261287_auction_pending_fix"] == "20261286_box_breakout_subs"
+    )
+    assert revisions["20261286_box_breakout_subs"] == "20261285_screen_live_hit"
+    assert revisions["20261285_screen_live_hit"] == "20261284_room_message_dedupe"
+    assert revisions["20261284_room_message_dedupe"] == "20261283_auction_settlement_id"
+    assert revisions["20261283_auction_settlement_id"] == "20261282_sector_member_code_idx"
+    assert revisions["20261282_sector_member_code_idx"] == "20261210_indicator_daily"
+    assert revisions["20261210_indicator_daily"] == "20261281_auction_frame"
+    assert revisions["20261280_auction_settled_wake"] == "20261279_auction_matching"
+    assert revisions["20261281_auction_frame"] == "20261280_auction_settled_wake"
+    assert revisions["20261279_auction_matching"] == "20261279_screen_request"
+    assert revisions["20261279_screen_request"] == "20261278_fact_valuation"
+    assert revisions["20261278_fact_valuation"] == "20261278_sec_refresh01"
+    assert revisions["20261278_sec_refresh01"] == "20261277_lhb_drop_selfcheck"
+    assert (
+        revisions["20261277_lhb_drop_selfcheck"]
+        == "20261276_binding_owner_backfill"
+    )
+    assert (
+        revisions["20261276_binding_owner_backfill"]
+        == "20261275_channel_config_surface"
+    )
+    assert revisions["20261275_channel_config_surface"] == "20261274_trade_rule"
+    assert revisions["20261274_trade_rule"] == "20261273_agent_web_scope"
+    assert revisions["20261273_agent_web_scope"] == "20261272_news_url_severity"
+    assert revisions["20261272_news_url_severity"] == "20261271_oms_trigger_quote_id"
+    assert (
+        revisions["20261271_oms_trigger_quote_id"]
+        == "20261270_contest_prompt_presets"
+    )
+    assert revisions["20261270_contest_prompt_presets"] == "20261269_channel_binding"
+    assert revisions["20261269_channel_binding"] == "20261268_event_delivery"
+    assert (
+        revisions["20261268_event_delivery"]
+        == "20261267_mention_subscription"
+    )
+    assert (
+        revisions["20261267_mention_subscription"]
+        == "20261266_sector_member_history"
+    )
+    assert revisions["20261266_sector_member_history"] == "20261265_watch_execution_merge"
+    assert set(parents["20261265_watch_execution_merge"]) == {"20261264_execution_chain", "20261264_personal_watchlist"}
+    assert revisions["20261264_execution_chain"] == "20261263_etl_source_merge"
+    assert revisions["20261263_etl_source_merge"] == "20261262_market_data_gap"
+    assert revisions["20261262_market_data_gap"] == "20261261_market_data_provenance"
+    assert revisions["20261261_market_data_provenance"] == "20261260_market_source_health"
+    assert revisions["20261260_market_source_health"] == "20261259_market_source_catalog"
+    assert revisions["20261259_market_source_catalog"] == "20261258_leaderboard_snapshot"
     assert revisions["20261258_leaderboard_snapshot"] == "20261257_candidate_concepts"
     assert revisions["20261257_candidate_concepts"] == "20261256_agent_config_request"
     assert revisions["20261256_agent_config_request"] == "20261255_account_playbook"
@@ -279,3 +379,12 @@ def test_drift_align_sits_on_sysprompt() -> None:
     """item 230：两列 user_id 升 BigInteger + 两块比例收窄到 Numeric(7,4)，挂在链尾（只改类型）。"""
     revisions, _ = _chain()
     assert revisions["20261236_driftalign01"] == "20261235_sysprompt01"
+
+
+def test_trigger_quote_identity_sits_on_contest_prompt_presets() -> None:
+    """串号事故复盘：oms_order_trigger 补 last_quote_code/source/prev_close 三列。"""
+    revisions, _ = _chain()
+    assert (
+        revisions["20261271_oms_trigger_quote_id"]
+        == "20261270_contest_prompt_presets"
+    )

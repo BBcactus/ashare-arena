@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import datetime
 from typing import Any
 
 import pytest
@@ -14,8 +15,10 @@ from app.shared.events.application.subscription import (
     available_event_types,
 )
 from app.shared.events.domain.catalog import EVENT_ORIGIN_VALUES, EVENT_SEVERITY
+from app.shared.events.domain.matching import subscription_covers
 from app.shared.events.domain.models import WakePolicyRecord
 from app.shared.kernel.errors import InvalidArgument
+from app.shared.kernel.time import CN_TZ
 
 
 class FakeStore:
@@ -208,18 +211,21 @@ async def test_invalid_priority_rejected(priority: Any) -> None:
 @pytest.mark.parametrize(
     "budget",
     [
-        {"max_wakes_per_day": 0},
         {"max_wakes_per_day": -1},
         {"max_wakes_per_day": 1.5},
         {"max_wakes_per_day": "10"},
         {"max_wakes_per_day": True},
-        {"max_tokens_per_day": 0},
+        {"max_tokens_per_day": -1},
         {"coalesce_ms": -1},
         {"quiet_hours": [23]},
         {"quiet_hours": [24, 8]},
         {"quiet_hours": [23, 8, 9]},
         {"quiet_hours": ["23", 8]},
         {"quiet_hours": [True, 8]},
+        {"max_severity": 3},
+        {"max_severity": -1},
+        {"max_severity": "1"},
+        {"max_severity": True},
     ],
 )
 async def test_invalid_budget_rejected(budget: dict[str, Any]) -> None:
@@ -312,6 +318,27 @@ async def test_update_budget_merges_only_given_keys() -> None:
     assert store.upserts[-1].subscribe_on == ["market.limit_up", "agent.config_changed"]
 
 
+def test_subscription_covers_ignores_max_severity() -> None:
+    """`available_types` 的「已订阅」按类型算：级别上限是投递闸，不该让它显示成未订阅。"""
+    night = datetime(2026, 11, 24, 23, 30, tzinfo=CN_TZ)
+    policy = _policy(budget={"max_severity": 0})
+
+    assert subscription_covers(policy, "market.limit_up", now=night) is True
+
+
+async def test_update_budget_accepts_max_severity_and_none_clears_it() -> None:
+    store = FakeStore([_policy()])
+    data = await UpdateAgentSubscription(store).update_budget(
+        7, {"max_severity": 1}, by="user:owner"
+    )
+    assert data["budget"]["max_severity"] == 1
+
+    cleared = await UpdateAgentSubscription(store).update_budget(
+        7, {"max_severity": None}, by="user:owner"
+    )
+    assert "max_severity" not in cleared["budget"]
+
+
 async def test_update_budget_none_clears_the_key() -> None:
     """显式 `null` = 删掉这一项、回落平台默认，不是「改成 0」。"""
     store = FakeStore([_policy()])
@@ -339,7 +366,7 @@ async def test_update_budget_without_policy_creates_required_subscriptions() -> 
     [
         {"quiet_hours": [24, 8]},
         {"quiet_hours": [23]},
-        {"max_tokens_per_day": 0},
+        {"max_tokens_per_day": -1},
         {"coalesce_ms": -1},
     ],
 )
@@ -383,3 +410,10 @@ def test_available_types_carry_origin_and_default() -> None:
     assert types["risk.stop_loss"]["default"] is True
     assert types["agent.task_status"]["default"] is False
     assert all(item["origin"] in EVENT_ORIGIN_VALUES for item in types.values())
+
+
+async def test_zero_budget_is_saved_as_unlimited() -> None:
+    store = FakeStore([_policy()])
+    data = await UpdateAgentSubscription(store).update_budget(7, {"max_wakes_per_day": 0, "max_tokens_per_day": 0}, by="user:owner")
+    assert data["budget"]["max_wakes_per_day"] == 0
+    assert data["budget"]["max_tokens_per_day"] == 0

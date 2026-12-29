@@ -42,10 +42,17 @@ async def calendar(
     async with session_scope() as session:
         identity = SqlIdentityRepository(session)
         if agent_id is None:
-            agent_ids = [agent.id for agent in await ListMyAgents(identity).execute(user.user.id)]
+            agent_ids = [
+                agent.id
+                for agent in await ListMyAgents(identity).execute(
+                    user.user.id, include_deleted=True
+                )
+            ]
         else:
             # 归属检查：不是我的 agent → NotFound（404），与「不存在」同一个口径
-            await GetMyAgent(identity).execute(user.user.id, agent_id)
+            await GetMyAgent(identity).execute(
+                user.user.id, agent_id, include_deleted=True
+            )
             agent_ids = [agent_id]
         # 同一个仓储同时实现条目聚合与权益快照两个只读端口，共用一个 session
         repository = SqlCalendarRepository(session)
@@ -54,3 +61,26 @@ async def calendar(
         )
     # 与用户侧其它读接口一致：`data` 就是 fact 本身（gaps 在 fact 里），不套一层
     return api_ok(result.fact)
+
+
+@router.get("/calendar/portfolio")
+async def calendar_portfolio(user: UserDep, day: date, agent_id: UUID | None = None) -> dict:
+    """选中日的收益持仓卡片，与月历使用相同的 owner 归属检查。"""
+    from app.agent.application.calendar_portfolio import GetCalendarPortfolio
+
+    async with session_scope() as session:
+        identity = SqlIdentityRepository(session)
+        if agent_id is None:
+            agent_ids = [
+                agent.id
+                for agent in await ListMyAgents(identity).execute(
+                    user.user.id, include_deleted=True
+                )
+            ]
+        else:
+            await GetMyAgent(identity).execute(
+                user.user.id, agent_id, include_deleted=True
+            )
+            agent_ids = [agent_id]
+        result = await GetCalendarPortfolio(SqlCalendarRepository(session)).execute(agent_ids, day=day)
+    return api_ok(result)

@@ -10,14 +10,18 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
+import re
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
+
+from app.agent.listener.updater import is_valid_version
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +29,47 @@ logger = logging.getLogger(__name__)
 SSE_READ_TIMEOUT_SECONDS = 60.0
 #: 技能包下载上限：正常包几百 KB，超过这个数说明下到了错误页面/代理，直接拒绝
 MAX_SKILL_ZIP_BYTES = 8 * 1024 * 1024
+#: 运行包上限：正常包几 MB；超过说明响应不是运行包（或服务端异常），不落盘
+MAX_PACKAGE_BYTES = 64 * 1024 * 1024
+
+#: 「这轮回执已经过期」的服务端应答：新平台是 200 + `run_expired`；旧平台还是
+#: 409 `wake.run_replaced` / 422「此回执的运行编号已失效」。文案只给旧平台兜底，
+#: 主干判据是错误码。
+EXPIRED_DONE_CODES = frozenset({"wake.run_replaced"})
+EXPIRED_DONE_MARKERS = ("运行编号已失效",)
+
+
+def _expired_done_response(response: httpx.Response) -> bool:
+    """旧平台把过期回执当错误回：认出它，按「已丢弃」处理而不是抛异常。
+
+    错误信封是 `{code: <HTTP 状态码>, message, data: {code: "wake.run_replaced", ...}}`
+    （`shared/kernel/envelope.py`）：机器码在 `data.code`，顶层是数字。422 那条没带
+    机器码，只能按文案认。
+    """
+    if response.status_code not in (409, 422):
+        return False
+    try:
+        payload = response.json()
+    except ValueError:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    data = payload.get("data")
+    data = data if isinstance(data, dict) else {}
+    codes = {str(payload.get("code") or ""), str(data.get("code") or "")}
+    if codes & EXPIRED_DONE_CODES:
+        return True
+    message = " ".join(
+        str(part)
+        for part in (
+            payload.get("message"),
+            payload.get("detail"),
+            data.get("message"),
+            data.get("detail"),
+        )
+        if part
+    )
+    return any(marker in message for marker in EXPIRED_DONE_MARKERS)
 
 
 class ArenaError(RuntimeError):
@@ -179,12 +224,154 @@ class ArenaClient:
         except Exception:  # noqa: BLE001 - 记不住只是下一轮慢一点
             logger.warning("写 cli_session 失败（cli=%s）", cli)
 
+    async def set_cli_session_cas(
+        self,
+        cli: str,
+        session_id: str,
+        *,
+        expected: str,
+        batch_id: str = "",
+    ) -> bool:
+        """带 CAS 的 ACP 记录写回：只有服务端当前值仍是 `expected` 才写入。
+
+        返回 False 表示记录已被并发更新（通常是新的 `session_rotate` 请求），
+        调用方必须重读、合并后再试，不能把新请求覆盖掉。网络失败也返回 False：
+        本轮写不进去只是下一轮重新加载，丢请求会让用户以为换过了会话。
+        """
+        body: dict[str, Any] = {
+            "cli": cli,
+            "session_id": session_id,
+            "expected": expected,
+        }
+        if batch_id:
+            body["batch_id"] = batch_id
+        try:
+            fact = (await self._put("/cli-session", body)).get("fact") or {}
+        except Exception:  # noqa: BLE001 - 写回失败由调用方决定是否重试
+            logger.warning("CAS 写 cli_session 失败（cli=%s）", cli)
+            return False
+        return bool(fact.get("applied", True))
+
     async def _put(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         response = await self._shared().put(
             self._url(path), json=body, headers=self._headers
         )
         response.raise_for_status()
         return self._unwrap(response.json())
+
+    async def session_policy(self) -> dict[str, Any]:
+        """读服务端下发的会话策略；失败返回空 dict（按默认 `continuous` 跑）。
+
+        策略是优化，不是安全边界：拿不到时不能因此拒绝唤醒，也不能伪造「已重建」。
+        """
+        try:
+            response = await self._shared().get(
+                self._url("/agent/session-policy"), headers=self._headers
+            )
+            response.raise_for_status()
+            fact = self._unwrap(response.json()).get("fact") or {}
+            return fact if isinstance(fact, dict) else {}
+        except Exception:  # noqa: BLE001 - 服务端不可达时退回默认策略
+            logger.warning("读取 session_policy 失败，按默认策略继续")
+            return {}
+
+    async def model_selection(self) -> dict[str, Any]:
+        """读服务端保存的 ACP 模型选择；读不到返回空 dict（不发猜值）。"""
+        try:
+            response = await self._shared().get(
+                self._url("/agent/model-selection"), headers=self._headers
+            )
+            response.raise_for_status()
+            fact = self._unwrap(response.json()).get("fact") or {}
+            return fact if isinstance(fact, dict) else {}
+        except Exception:  # noqa: BLE001 - 读取失败不阻止唤醒，但绝不猜模型
+            logger.warning("读取模型选择失败，本轮不发送 model config option")
+            return {}
+
+    async def report_model_options(
+        self,
+        *,
+        config_options: list[dict[str, Any]],
+        observed: bool,
+        transport: str = "",
+        cli: str = "",
+        source: str = "turn_session",
+        at: float | None = None,
+    ) -> None:
+        """上报握手观测到的 configOptions（含来源与观测时间）；失败只记日志，不影响轮次。"""
+        body: dict[str, Any] = {
+            "config_options": config_options,
+            "observed": bool(observed),
+            "transport": transport,
+            "cli": cli,
+            "source": source,
+        }
+        if at is not None:
+            body["at"] = float(at)
+        try:
+            await self._post("/agent/model-selection/observed", body)
+        except Exception:  # noqa: BLE001 - 观测是解释性事实
+            logger.warning("上报模型选项观测失败（observed=%s）", observed)
+
+    async def report_session_switch(
+        self,
+        *,
+        reason: str,
+        mode: str = "",
+        transport: str = "",
+        session_id: str = "",
+    ) -> None:
+        """上报最近一次换会话原因（短句）；失败只记日志，不影响轮次。"""
+        try:
+            await self._post(
+                "/agent/session/switch",
+                {
+                    "reason": reason,
+                    "mode": mode,
+                    "transport": transport,
+                    "session_id": session_id,
+                },
+            )
+        except Exception:  # noqa: BLE001 - 只是解释性信息
+            logger.warning("上报 session switch 失败（reason=%s）", reason)
+
+    async def consume_session_rotate(
+        self, *, request_id: str = "", requested_at: float = 0.0, line: str = ""
+    ) -> dict[str, Any]:
+        """消费轮换标记（成功换会话后调用）；失败返回空 dict，下一轮会再尝试。"""
+        try:
+            response = await self._shared().post(
+                self._url("/agent/session/rotate/consume"),
+                json={"request_id": request_id, "requested_at": requested_at, "line": line},
+                headers=self._headers,
+            )
+            response.raise_for_status()
+            fact = self._unwrap(response.json()).get("fact") or {}
+            return fact if isinstance(fact, dict) else {}
+        except Exception:  # noqa: BLE001 - 消费失败不是轮次失败
+            logger.warning("消费 session rotate 失败（request_id=%s）", request_id)
+            return {}
+
+    async def room_messages(
+        self, room_id: int, *, limit: int = 8, before_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        """取当前房间会话线最近几条消息（交接卡用；只返回本房间可见消息）。"""
+        try:
+            params: dict[str, Any] = {"limit": max(1, min(int(limit), 50))}
+            if before_id is not None:
+                params["before_id"] = int(before_id)
+            response = await self._shared().get(
+                self._url(f"/agent/rooms/{int(room_id)}/messages"),
+                params=params,
+                headers=self._headers,
+            )
+            response.raise_for_status()
+            fact = self._unwrap(response.json()).get("fact") or {}
+            items = fact.get("items") if isinstance(fact, dict) else None
+            return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+        except Exception:  # noqa: BLE001 - 交接取不到就只给元数据，不能让轮次失败
+            logger.warning("读取房间 %s 消息失败（交接卡只给元数据）", room_id)
+            return []
 
     # -- 记忆文件快照（item 243 S4，`docs/agent-memory.md` §3）-------------
 
@@ -222,6 +409,16 @@ class ArenaClient:
                 str(payload.get("message") or "记忆版本冲突"),
                 current=detail.get("current") or {},
             )
+        response.raise_for_status()
+        return dict(self._unwrap(response.json()).get("fact") or {})
+
+    async def delete_memory_file(self, agent_id: str, *, path: str) -> dict[str, Any]:
+        """删一份服务端快照（幂等）；失败抛给调用方，不影响本轮其余文件。"""
+        response = await self._shared().delete(
+            self._url(f"/agents/{agent_id}/memory/files"),
+            params={"path": path},
+            headers=self._headers,
+        )
         response.raise_for_status()
         return dict(self._unwrap(response.json()).get("fact") or {})
 
@@ -278,6 +475,10 @@ class ArenaClient:
         active_runs: Sequence[int] = (),
         run_tokens: Mapping[int, int] | None = None,
         skill_version: str = "",
+        *,
+        model_catalog_preflight: bool = False,
+        model_catalog_refresh_ack_at: float | None = None,
+        local_state: Mapping[str, object] | None = None,
     ) -> dict | None:
         """打一次在线心跳（失败静默：在线只是观测，不影响干活）。
 
@@ -290,17 +491,33 @@ class ArenaClient:
 
         `skill_version`（item 199）是本机技能包版本，服务端拿它比对当前包并给出
         「skill 落后」提示；读不到 manifest 时传空串，服务端按「不知道」处理。
+
+        `model_catalog_preflight`（item 551）为真时追加 `model_catalog_preflight` 能力位
+        （只有实际启用预检的 cli/策略才声明，服务端据此决定是否给刷新入口）；
+        `model_catalog_refresh_ack_at` 回报已处理到的手动刷新请求时间戳，响应里会带
+        当前待处理的 `model_catalog_refresh_at`。
         """
         from app.agent.listener import CAPABILITIES, __version__
 
+        capabilities = list(CAPABILITIES)
+        if model_catalog_preflight:
+            from app.agent.domain.model_selection import PREFLIGHT_CAPABILITY
+
+            capabilities.append(PREFLIGHT_CAPABILITY)
         body: dict[str, Any] = {
             "endpoint": self.base_url,
             "version": __version__,
-            "capabilities": list(CAPABILITIES),
+            "capabilities": capabilities,
             "active_runs": sorted(active_runs),
         }
         if skill_version:
             body["skill_version"] = skill_version
+        if model_catalog_refresh_ack_at is not None:
+            body["model_catalog_refresh_ack_at"] = float(model_catalog_refresh_ack_at)
+        if local_state is not None:
+            # item 621：本机只读摘要（未解记忆冲突路径 + `tools/` 自建工具清单）；老平台
+            # 认不出该字段直接忽略，不上报时服务端保留上一次已知值。
+            body["local_state"] = dict(local_state)
         progress = {
             int(run_id): int(tokens)
             for run_id, tokens in (run_tokens or {}).items()
@@ -311,19 +528,93 @@ class ArenaClient:
 
         try:
             return await self._post("/agent/heartbeat", body)
-        except Exception:  # noqa: BLE001 - 心跳失败不该打断唤醒循环
+        except Exception as exc:  # noqa: BLE001 - 心跳失败不该打断唤醒循环
+            # 原因留给 DEBUG，是否对外可见由调用方（daemon 心跳循环）决定：失败第一次打
+            # warning、恢复打 info（item 569），连续失败每 10 次补一条，避免刷屏也不失声。
+            logger.debug("心跳请求失败：%r", exc)
             return None
 
-    async def download_package(self) -> bytes | None:
-        """下载运行包（自更新用）。失败返回 None，不抛异常。"""
+    async def _fetch_package_manifest(self) -> dict[str, Any] | None:
+        """取 `/listener/package/manifest`；旧平台没有这个端点（404）返回 None。"""
         try:
             response = await self._shared().get(
-                self._url("/listener/package"), headers=self._headers
+                self._url("/listener/package/manifest"),
+                headers={**self._headers, "cache-control": "no-store"},
+            )
+        except Exception:  # noqa: BLE001 - 取不到清单就是这次不更新
+            return None
+        if response.status_code == 404:
+            return None
+        try:
+            response.raise_for_status()
+            return self._unwrap(response.json())
+        except (httpx.HTTPError, ValueError, ArenaError):
+            return None
+
+    async def download_package(self, *, expected_version: str = "") -> bytes | None:
+        """下载运行包并按清单校验 version / size / sha256；任何不符都返回 None。
+
+        为什么不能只信响应体：自更新会把 zip 解到 `pkg/<version>/` 再切换启动目录，
+        下载链路被中间人换包（或代理返回错误页）等于在用户机器上执行任意代码。
+        这里先取清单，再下载，再用同一份字节重算 sha256，三者一致才交给 updater；
+        失败只记 warning，保持当前版本继续跑，下次心跳再试。
+        """
+        manifest = await self._fetch_package_manifest()
+        if not manifest:
+            logger.warning("拿不到运行包清单（/listener/package/manifest），拒绝自动更新")
+            return None
+        version = str(manifest.get("version") or "").strip()
+        sha = str(manifest.get("sha256") or "").strip().lower()
+        size = manifest.get("size")
+        if not is_valid_version(version):
+            logger.warning("运行包清单版本号非法：%r，拒绝自动更新", version)
+            return None
+        if expected_version and version != expected_version:
+            logger.warning(
+                "运行包清单版本 %s 与心跳下发的 %s 不一致，拒绝自动更新",
+                version,
+                expected_version,
+            )
+            return None
+        if not re.fullmatch(r"[0-9a-f]{64}", sha):
+            logger.warning("运行包清单 sha256 格式异常，拒绝自动更新")
+            return None
+        if not isinstance(size, int) or isinstance(size, bool) or not (0 < size <= MAX_PACKAGE_BYTES):
+            logger.warning("运行包清单 size 非法：%r，拒绝自动更新", size)
+            return None
+        try:
+            response = await self._shared().get(
+                self._url("/listener/package"),
+                headers={**self._headers, "accept": "application/zip, application/octet-stream"},
             )
             response.raise_for_status()
-            return response.content
         except Exception:  # noqa: BLE001 - 更新失败只是这次不更，下次心跳再试
             return None
+        data = response.content
+        if len(data) != size:
+            logger.warning(
+                "运行包大小与清单不一致（清单 %d，实际 %d），拒绝自动更新",
+                size,
+                len(data),
+            )
+            return None
+        actual = hashlib.sha256(data).hexdigest()
+        if actual != sha:
+            logger.warning(
+                "运行包 sha256 与清单不一致（清单 %s，实际 %s），拒绝自动更新",
+                sha[:12],
+                actual[:12],
+            )
+            return None
+        header_sha = (response.headers.get("x-package-sha256") or "").strip().lower()
+        header_version = (response.headers.get("x-listener-version") or "").strip()
+        if header_sha and header_sha != sha:
+            logger.warning("运行包响应头 sha256 与清单不一致，拒绝自动更新")
+            return None
+        if header_version and header_version != version:
+            logger.warning("运行包响应头版本与清单不一致，拒绝自动更新")
+            return None
+        return data
 
     async def bootstrap(self) -> dict[str, Any] | None:
         """服务端下发的启动自检包：版本 / 技能包地址与哈希 / MCP 挂载。
@@ -346,18 +637,46 @@ class ArenaClient:
             logger.debug("bootstrap 不可用：%s", response.status_code)
             return None
 
-    async def fetch_skill_zip(self, url: str) -> bytes | None:
-        """按 bootstrap 给的地址下载技能包；只允许平台自己的域名，失败返回 None。
+    def _skill_zip_url(self, url: str) -> str | None:
+        """把服务端给的技能包地址收敛到「本机 base + 同一路径」。
 
-        为什么要限域名：`skill_zip_url` 来自服务端响应，万一被改成外部地址，listener
-        会带着 apikey 去请求第三方——这里硬拦一道，只认 `base_url` 下的地址。
+        `skill_zip_url` 由服务端按 `PUBLIC_BASE_URL` 拼（公网入口，如
+        `http://<公网IP>:18080`），而 listener 常用局域网地址直连平台，两边域名天然不一致：
+        原来「必须以 base_url 开头」的硬比对会把技能包同步永久卡死（2026-12-22 现场）。
+
+        安全边界保持不变：**只接受平台 API 路径**（`/api/v1/skill.zip`），host 一律替换成
+        本机 `base_url` 再下载，绝不带着 apikey 去访问第三方域名。
         """
         base = self.base_url + "/"
-        if not url.startswith(base):
-            logger.warning("技能包地址不在平台域名下，拒绝下载：%s", url)
+        if url.startswith(base):
+            return url
+        try:
+            parsed_path = urlsplit(url).path or ""
+        except (ValueError, TypeError) as exc:
+            # 畸形 URL（如未闭合的 IPv6 方括号 `http://[/api/v1/skill.zip`）会让
+            # urlsplit 抛 ValueError：按「拿不到目标」处理（记 warning、返回 None），
+            # 不让异常冲出 `fetch_skill_zip` 的「失败返回 None」契约（调用方靠 None 退避）。
+            logger.warning(
+                "技能包地址无法解析，拒绝下载：%s（%s）",
+                url,
+                exc.__class__.__name__,
+            )
+            return None
+        path = quote(parsed_path, safe="/%")
+        if not path.startswith("/api/v1/"):
+            logger.warning("技能包地址不是平台 API 路径，拒绝下载：%s", url)
+            return None
+        rewritten = base + path.lstrip("/")
+        logger.info("技能包地址不在本机 base 下（%s），改用 %s 下载", url, rewritten)
+        return rewritten
+
+    async def fetch_skill_zip(self, url: str) -> bytes | None:
+        """按 bootstrap 给的地址下载技能包；失败返回 None（调用方退避重试）。"""
+        target = self._skill_zip_url(url)
+        if target is None:
             return None
         try:
-            response = await self._shared().get(url, headers=self._headers)
+            response = await self._shared().get(target, headers=self._headers)
             response.raise_for_status()
         except Exception:  # noqa: BLE001 - 下载失败由调用方退避重试
             return None
@@ -384,7 +703,7 @@ class ArenaClient:
         try:
             return await self._post(
                 f"/agent/rooms/{int(room_id)}/messages",
-                {"content": content[:4000], "batch_id": batch_id},
+                {"content": content, "batch_id": batch_id},
             )
         except Exception:  # noqa: BLE001 - 群聊回灌失败不该拖垮整轮
             return None
@@ -441,6 +760,9 @@ class ArenaClient:
         expected_run_id: int | None = None,
         usage: Mapping[str, int | str] | None = None,
         attempt_executed: bool = True,
+        failed: bool = False,
+        failure_code: str = "",
+        prompt_submitted: bool = False,
     ) -> dict[str, Any]:
         """收尾一轮。
 
@@ -451,6 +773,12 @@ class ArenaClient:
         `attempt_executed=False` = 上游根本没让这一轮跑起来（认证失败 / CLI 不存在）：
         服务端关掉 run 记真实原因、把 wake 按租约放回队列且**不消耗尝试额度**，
         所以这种收尾不能带 `run_id`（带了就等于宣告「跑过并交回执」）。
+
+        过期回执（run 已被超时代关、平台开了新一轮）服务端按 run_id 幂等拒绝：
+        新平台回 200 + `run_expired`，旧平台回 409/422。两种情况都归一成
+        `{"run_closed": False, "run_expired": True}` 返回，**不上抛**——这一轮的
+        结论已经没人要了，报错只会让旧包在日志里刷屏；也绝不能让本地误以为收尾
+        成功而去写对话（那会替新一轮发言）。
         """
         body: dict[str, Any] = {
             "session_id": session_id,
@@ -465,14 +793,28 @@ class ArenaClient:
             body.update(run_id=run_id, finish_attempt=True)
         if not attempt_executed:
             body["attempt_executed"] = False
+        if failed:
+            # 显式失败：服务端把 RunRecord 落成 state=failed + failure_reason（含类别），
+            # 不再停留在旧版 CompleteWake 的 state=ok / failure_reason=NULL。
+            body["failed"] = True
+            if failure_code:
+                body["failure_code"] = failure_code
+        if prompt_submitted:
+            # 批次缺逐事件回执时，服务端据此禁止 FailWake 自动重投（结果不确定）。
+            body["prompt_submitted"] = True
         if usage:
             body.update(usage)
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            response = await client.post(
-                self._url("/agent/wake/done"), json=body, headers=self._headers
-            )
-            response.raise_for_status()
-            return self._unwrap(response.json())
+        response = await self._shared().post(
+            self._url("/agent/wake/done"), json=body, headers=self._headers
+        )
+        if _expired_done_response(response):
+            logger.info("wake.done 回执已过期，丢弃（不重试）：%s", session_id)
+            return {"run_closed": False, "run_expired": True, "idempotent": True}
+        response.raise_for_status()
+        fact = self._unwrap(response.json())
+        if fact.get("run_expired"):
+            logger.info("wake.done 回执已过期，丢弃（不重试）：%s", session_id)
+        return fact
 
     async def pending_directives(
         self, *, after_id: int | None = None, limit: int = 50

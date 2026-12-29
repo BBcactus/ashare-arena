@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from app.agent.listener.prompt import (
     PROMPT_BUILD_VERSION,
+    PROMPT_CONTRACT_VERSION,
     PROMPT_SECTION_KEYS,
     build_prompt,
     rebuild_fingerprint,
@@ -178,8 +179,8 @@ def test_owner_without_pool_says_so() -> None:
 # -- 比赛段的渲染（item 368 片 2：清单 + 账户映射 + 规则指针）-------------------
 
 
-def test_competition_renders_slim_table_without_rule_text() -> None:
-    """只留一行清单：账户映射 + 裸规则摘要 + 两个指针；规则全文不进常驻层。"""
+def test_competition_renders_table_and_inlines_rule_text() -> None:
+    """清单表格 + 本场规则全文内联 + 动态补充（m02728：提醒词不能只藏在 contest_get）。"""
     prompt = build_prompt(
         _ctx(
             contests=[
@@ -195,11 +196,12 @@ def test_competition_renders_slim_table_without_rule_text() -> None:
         "| 十一月赛（contest #3） | account #41（A3） | 2026-11-01 ~ 2026-11-30 "
         "| 进行中 | 单票 ≤ 20%、总仓 ≤ 60%、日亏 ≤ 3%、每日 ≤ 5 笔、板块 主板、禁买 无 |"
     ) in prompt
-    # 规则全文（prompt_text）不内联：正文和旧版小标题都不出现
-    assert "单票不超过 20%" not in prompt
-    assert "#### 本场规则" not in prompt
-    assert "### 十一月赛" not in prompt
-    # 指针：下单前查该户 rules（执行口径），全文用 contest_get 取
+    # 规则全文（prompt_text）内联到常驻层，并附平台动态补充（纠正旧模板偏保守表述）
+    assert "本场规则全文（比赛提示词）" in prompt
+    assert "单票不超过 20%" in prompt
+    assert "平台动态补充" in prompt
+    assert "落后时必须在规则内主动调整策略" in prompt
+    # 指针：下单前查该户 rules（执行口径），全文也可用 contest_get 取
     assert "`account_query(account_id)`" in prompt
     assert "`contest_get`" in prompt
 
@@ -266,13 +268,15 @@ def test_missing_rules_text_marks_gap() -> None:
     assert "| 十一月赛（contest #3） |" in prompt
 
 
-def test_long_rules_text_never_reaches_system_prompt() -> None:
-    """几千字的 prompt_text 以前会截断后内联，现在一行都不进 system。"""
+def test_long_rules_text_is_capped_in_system_prompt() -> None:
+    """长规则全文内联但设上限：超过 CONTEST_PROMPT_TEXT_MAX 截断并指向 contest_get。"""
     prompt = build_prompt(
         _ctx(contests=[_contest(prompt_text="## 规则\n" + "很长的规则。" * 2000)])
     )
-    assert "很长的规则" not in prompt
-    assert "规则全文未绑定（gap）" not in prompt  # 全文是绑定的，只是不内联
+    assert "很长的规则" in prompt
+    assert "本场规则全文过长已截断" in prompt
+    assert prompt.count("很长的规则。") <= 700  # 4000 字符上限，不随全文线性膨胀
+    assert "规则全文未绑定（gap）" not in prompt
 
 
 # -- 签名 / 重建键 ------------------------------------------------------------
@@ -309,12 +313,34 @@ def test_signature_changes_when_entry_disappears() -> None:
 def test_rebuild_fingerprint_includes_competition_signature() -> None:
     me = _me()
     assert rebuild_fingerprint(me, "sig-a") != rebuild_fingerprint(me, "sig-b")
-    # v4（item 377）：competition 段加「处境 / 要求 / 赢才有意义」三行，必须让存量会话重建
-    assert PROMPT_BUILD_VERSION == 4
+    # v7（工具全放开 · S1）：tools 段改为全量渲染，存量会话要重建一次
+    # v8（工具全放开 · S2）：清掉「不在工具清单里」的旧可见性文案，同样要重建
+    # v10（主动记忆第一片）：每轮追加「本轮生效配置」动态段，软配置不再靠重建感知。
+    # v11（listener 2.0）：静态段加版本锚点与迁移边界，存量会话重建一次。
+    # v12（listener 2.1）：已知场景先由服务端准备动态段，静态段结构不变但缓存键要换。
+    # v13：m02728 比赛规则全文内联 + 比赛策略处方动态段，存量会话重建一次。
+    assert PROMPT_BUILD_VERSION == 14
 
 
-def test_rebuild_fingerprint_tracks_role_and_playbook_prompt_content() -> None:
-    """注入 system 的角色或打法名称变化时必须重建会话。"""
+def test_prompt_contract_version_anchor_is_in_static_section() -> None:
+    """listener 2.0：静态段必须带契约版本锚点，且 major 与 listener `__version__` 对齐。
+
+    锚点给人看（解释「为什么这一轮换了会话」），`PROMPT_BUILD_VERSION` 给缓存用（只在静态段
+    真变时 +1）。两者都从同一份发布版本派生，不能各写各的。
+    """
+    from app.agent.listener import __version__ as listener_version
+
+    assert PROMPT_CONTRACT_VERSION.split(".")[0] == listener_version.split(".")[0]
+    prompt = build_prompt(_ctx())
+    assert f"提示词契约版本 **{PROMPT_CONTRACT_VERSION}**" in prompt
+
+
+def test_rebuild_fingerprint_ignores_soft_role_and_playbook_copy() -> None:
+    """软文案（brief/打法名/订阅/盯盘数）不进重建指纹，交给每轮 current_config 对账。
+
+    第一片的设计（`docs/design/agent-proactive-memory.md` §2.8）把「普通文案变更」与
+    「权限/身份硬变更」拆开：改人设、改订阅、改显示名不换会话；权限边界一变必须换。
+    """
     base = _me()
     copy_changed = _me(
         brief={"tagline": "进取"},
@@ -323,14 +349,14 @@ def test_rebuild_fingerprint_tracks_role_and_playbook_prompt_content() -> None:
         watch_count=9,
     )
     assert base != copy_changed  # 字段确实多出来了
-    assert rebuild_fingerprint(base, "sig") != rebuild_fingerprint(copy_changed, "sig")
+    assert rebuild_fingerprint(base, "sig") == rebuild_fingerprint(copy_changed, "sig")
     # 权限边界一变就必须重建
     assert rebuild_fingerprint(base, "sig") != rebuild_fingerprint(
         _me(mandate={"max_position_pct": 0.1}), "sig"
     )
 
 
-def test_system_section_keys_are_the_eleven() -> None:
+def test_system_section_keys_are_the_twelve() -> None:
     assert PROMPT_SECTION_KEYS == (
         "platform",
         "who",
@@ -339,6 +365,7 @@ def test_system_section_keys_are_the_eleven() -> None:
         "role",
         "playbook",
         "capabilities",
+        "workspace",
         "tools",
         "subscriptions",
         "config",

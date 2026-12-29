@@ -71,18 +71,19 @@ def test_prompt_sections_are_in_order() -> None:
 
 
 def test_prompt_held_allows_limited_autonomy_in_continuous_session() -> None:
-    """item 129：held 不再是「不能下单」，而是「连续竞价内限量自主 + 竞价/收盘不可」。"""
+    """item 478/480：held 与 owner 指令同权挂单，只差 autoexec 总开关与撤单锁。"""
     held = build_prompt(_ctx(access="held"))
     full = build_prompt(_ctx(access="full"))
 
     assert "当次授权：held" in held
-    assert "连续竞价" in held and "自主下单" in held
-    assert "09:30–11:30 / 13:00–14:57" in held
+    assert "同权挂单" in held and "自主下单" in held
+    assert "09:15–09:30" in held
+    assert "能挂不能撤" in held
     assert "撤单" in held
     # item 243 S1a：这句是「当次授权」，必须活在 situation（动态段）；静态段里一个字都没有
-    assert "本次 held 额外限制" in held
+    assert "本次 held 说明" in held
     assert "risk.autoexec_disabled" in held
-    assert "本次 held 额外限制" not in split_prompt(_ctx(access="held")).static
+    assert "本次 held 说明" not in split_prompt(_ctx(access="held")).static
     # 续用轮（session/load 复用）也只发 delta，限制必须跟着走，否则 agent 会去撞
     # `risk.autoexec_disabled`（Codex review on #67）。
     assert "risk.autoexec_disabled" in build_resume_prompt(_ctx(access="held"))
@@ -91,11 +92,62 @@ def test_prompt_held_allows_limited_autonomy_in_continuous_session() -> None:
     assert "本次 held 额外限制" not in full
 
 
-def test_prompt_held_quota_comes_from_context() -> None:
-    """上限来自服务端（agent.max_held_orders_per_day），prompt 不自己编数。"""
-    assert "今天最多自主下 7 笔" in build_prompt(_ctx(access="held", max_held_orders_per_day=7))
-    # 拿不到（None）时不写具体数字，让 agent 以服务端返回为准
-    assert "每日自主下单上限以服务端返回为准" in build_prompt(_ctx(access="held"))
+def test_prompt_states_auction_window_rules() -> None:
+    """S3：平台段写对竞价五段口径——尤其 09:25–09:30 可挂可撤但不撮合。"""
+    prompt = build_prompt(_ctx(access="full"))
+
+    assert "09:15–09:20 可挂可撤" in prompt
+    assert "09:20–09:25 可挂**不可撤**" in prompt
+    assert "09:25 以开盘价一次性撮合" in prompt
+    assert "09:25–09:30 可挂可撤但不撮合" in prompt
+    assert "14:57–15:00 收盘竞价暂不撮合、不可撤" in prompt
+    assert "撤单任何时候都可以" not in prompt
+
+
+def test_auction_settled_wake_shows_open_price_and_volume() -> None:
+    """S3：9:25 结算唤醒直接给开盘价/量额，agent 不用再查 auction_get。"""
+    prompt = build_resume_prompt(
+        _ctx(
+            event_type="trading.auction_settled",
+            event_payload={
+                "code": "600000",
+                "status": "settled",
+                "open_price": "10.50",
+                "auction_volume": 123400,
+                "auction_amount": "1295700.00",
+                "filled_orders": 1,
+                "filled_qty": 100,
+                "source": "auction_daily",
+            },
+        )
+    )
+
+    assert "开盘集合竞价已结算" in prompt
+    assert "开盘价 `10.50` 元" in prompt
+    assert "竞价量 123400 股" in prompt
+    assert "竞价额 129.57万 元" in prompt
+    assert "成交 1 笔 / 100 股" in prompt
+    assert "不用再调 `auction_get`" in prompt
+
+
+def test_auction_settled_gap_wake_does_not_fake_price() -> None:
+    """缺口不当 0：没取到开盘价就说没取到，9:30 转连续竞价。"""
+    prompt = build_resume_prompt(
+        _ctx(
+            event_type="trading.auction_settled",
+            event_payload={"code": "600000", "status": "gap", "open_price": None},
+        )
+    )
+
+    assert "没能取到开盘价" in prompt
+    assert "9:30 转连续竞价" in prompt
+
+
+def test_prompt_held_has_no_quota() -> None:
+    """item 480：held 与 owner 同权，prompt 不再出现每日笔数或授权档位。"""
+    prompt = build_prompt(_ctx(access="held"))
+    assert "没有每日笔数或授权档位限制" in prompt
+    assert "今天最多自主下" not in prompt
 
 
 def _delta(
@@ -362,6 +414,9 @@ class FakeTurnClient:
         self.start_message_calls = 0
         self.say_calls = 0
         self.session_id = ""
+        # 按 key 存（`acp:<cli>` / `claude` / …）：CAS 写入要能读到「同一 key 的旧值」，
+        # 只回一个 `session_id` 会让 ACP 的记录写在别的 key 上、下一轮读空。
+        self.sessions: dict[str, str] = {}
         self.session_writes: list[str] = []
         # `rk:<cli>` 键存的会话重建键（item 273 S1 起；此前是 static 段指纹，item 227）
         self.rebuild_keys: dict[str, str] = {}
@@ -371,6 +426,21 @@ class FakeTurnClient:
         self.messages: list[dict] = []
         # batch → turn 状态（重投幂等检查用；默认「没跑过、没取消」）
         self.turn_states: dict[str, dict[str, bool]] = {}
+        # 会话策略/换会话上报/轮换消费：默认按「服务端未配置、消费成功」返回，
+        # 具体行为由各个用例覆盖（见 test_session_policy / test_acp_session_rotation）。
+        self.switch_reports: list[dict] = []
+        self.consumed_rotates: list[dict] = []
+        self.cas_conflicts = 0
+
+    async def session_policy(self) -> dict:
+        return {}
+
+    async def report_session_switch(self, **info: object) -> None:
+        self.switch_reports.append(dict(info))
+
+    async def consume_session_rotate(self, **info: object) -> dict:
+        self.consumed_rotates.append(dict(info))
+        return {"consumed": True}
 
     async def turn_state(self, batch_id: str) -> dict[str, bool]:
         return self.turn_states.get(
@@ -393,7 +463,7 @@ class FakeTurnClient:
     async def cli_session(self, cli: str) -> str:
         if cli.startswith("rk:"):
             return self.rebuild_keys.get(cli, "")
-        return self.session_id
+        return self.sessions.get(cli, self.session_id)
 
     async def chat_messages(self, limit: int = 8) -> list[dict]:
         if limit <= 0:
@@ -411,8 +481,26 @@ class FakeTurnClient:
             self.rebuild_keys[cli] = session_id
             return
         self.session_batch_id = batch_id
-        self.session_id = session_id
-        self.session_writes.append(session_id)
+        self.sessions[cli] = session_id
+        # 旧断言都读 `session_id`：只镜像会话记录键（`acp:<cli>` / 裸 cli 名），
+        # 别让模型选择、审计等派生键（`am:` …）把记录覆盖掉。
+        if ":" not in cli or cli.startswith("acp:"):
+            self.session_id = session_id
+            self.session_writes.append(session_id)
+
+    async def set_cli_session_cas(
+        self,
+        cli: str,
+        session_id: str,
+        *,
+        expected: str,
+        batch_id: str = "",
+    ) -> bool:
+        if expected != self.sessions.get(cli, ""):
+            self.cas_conflicts += 1
+            return False
+        await self.set_cli_session(cli, session_id, batch_id=batch_id)
+        return True
 
     async def done(
         self,
@@ -423,12 +511,24 @@ class FakeTurnClient:
         next_at: str | None = None,
         token_used: int = 0,
         usage: dict | None = None,
+        run_id: int | None = None,
+        expected_run_id: int | None = None,
+        attempt_executed: bool = True,
+        failed: bool = False,
+        failure_code: str = "",
+        prompt_submitted: bool = False,
     ) -> None:
         self.done_calls = getattr(self, "done_calls", 0) + 1
         self.done_token_used = token_used
         self.done_usage = dict(usage or {})
         self.done_outcome = outcome
         self.done_summary = summary
+        self.done_failed = failed
+        self.done_failure_code = failure_code
+        self.done_prompt_submitted = prompt_submitted
+        self.done_attempt_executed = attempt_executed
+        self.done_run_id = run_id
+        self.done_expected_run_id = expected_run_id
 
     def kinds(self) -> list[str]:
         return [event["kind"] for _, event in self.batches]
@@ -518,7 +618,8 @@ async def test_run_session_uses_turn_events_when_batch_present(
     assert client.kinds() == ["reset", "progress", "delta", "done"]
     assert client.batches[-1][1]["payload"]["text"] == "PONG"
     assert client.batches[-1][1]["payload"]["timing"]["resumed"] is False
-    assert client.session_writes == ["sid-1"]  # 会话号落库，下一轮可续用
+    # 会话号落库，下一轮可续用；同轮还会写重建键与结束时间元数据（JSON），不是会话号
+    assert [row for row in client.session_writes if not row.startswith("{")] == ["sid-1"]
 
 
 async def test_run_session_acp_emits_typed_turn_events(tmp_path: Path, monkeypatch) -> None:
@@ -691,6 +792,7 @@ async def _run_acp_turn(
     origin: str = "rule",
     run_result=None,
     capture_done: dict | None = None,
+    capture_finish: dict | None = None,
 ):
     """跑一轮 ACP：按需先流正文，再调 `wake_done`，返回 (outcome, client)。
 
@@ -753,7 +855,12 @@ async def _run_acp_turn(
         return (_ctx(origin=origin, event_payload=payload, event_receipts=batch_fact is not None),
                 EventDelta(window=2, new=2, since_last_wake=True), _REBUILD_KEY)
 
-    if capture_done is not None:
+    if capture_finish is not None and batch_fact is not None:
+        async def finish_capture(**params):
+            capture_finish.update(params)
+            return batch_fact
+        monkeypatch.setattr(client, "done", finish_capture)
+    elif capture_done is not None:
         async def record(**params):
             capture_done.update(params)
             return {"run_closed": True, "untried": True, "requeued": True,
@@ -786,6 +893,20 @@ async def test_batch_turn_only_emits_server_receipt(tmp_path, monkeypatch, serve
     assert outcome.outcome == server_outcome
     assert "delta" not in client.kinds()
     assert [e["payload"]["text"] for _, e in client.batches if e["kind"] == "done"] == [summary]
+
+
+async def test_batch_turn_drops_output_when_receipt_expired(tmp_path, monkeypatch):
+    """回执过期（平台已开了新一轮）：这一轮的产出整段丢弃，不替新一轮发言。"""
+    outcome, client = await _run_acp_turn(
+        tmp_path, monkeypatch,
+        text="这是过期那一轮的正文",
+        wake_args={"outcome": "acted"},
+        batch_fact={"run_closed": False, "run_expired": True, "idempotent": True},
+    )
+    kinds = client.kinds()
+    assert "done" not in kinds and "error" not in kinds
+    assert "delta" not in kinds
+    assert outcome.outcome == "partial"
 
 
 @pytest.mark.parametrize(
@@ -878,6 +999,126 @@ async def test_missing_command_reports_unexecuted(tmp_path: Path, monkeypatch) -
     assert outcome.outcome == "blocked"
     assert "run_id" not in captured and captured["attempt_executed"] is False
     assert "WinError 2" in captured["summary"]
+
+
+async def test_post_submit_quota_failure_reports_failed_with_redacted_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """session/prompt 已提交后 provider 报 quota：done 必须带 failed/code/prompt_submitted。"""
+    from app.agent.listener.runner import RunResult
+    from app.agent.listener.usage import TokenUsage
+
+    captured: dict = {}
+    outcome, client = await _run_acp_turn(
+        tmp_path,
+        monkeypatch,
+        text="",
+        wake_args=None,
+        run_result=RunResult(
+            exit_code=1,
+            stdout="",
+            stderr="Insufficient Balance (api_key=sk-topsecret)",
+            duration_s=0.2,
+            error_code="quota",
+            prompt_started=True,
+            token_usage=TokenUsage.unmeasured("acp"),
+        ),
+        capture_done=captured,
+    )
+
+    assert outcome.outcome == "blocked"
+    assert captured["failed"] is True
+    assert captured["failure_code"] == "quota"
+    assert captured["prompt_submitted"] is True
+    assert "Insufficient Balance" in captured["summary"]
+    assert "sk-topsecret" not in captured["summary"]
+    kinds = client.kinds()
+    assert "done" not in kinds and kinds[-1] == "error"
+    error = client.batches[-1][1]["payload"]
+    assert error["code"] == "quota"
+    assert error["prompt_submitted"] is True and error["uncertain"] is True
+    assert error["retryable"] is False
+    assert "Insufficient Balance" in error["message"]
+    assert "sk-topsecret" not in error["message"]
+
+
+async def test_pre_submit_failure_is_not_marked_prompt_submitted(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """prompt 尚未送出的失败与提交后区分：不提示结果不确定。"""
+    from app.agent.listener.runner import RunResult
+
+    captured: dict = {}
+    outcome, client = await _run_acp_turn(
+        tmp_path,
+        monkeypatch,
+        text="",
+        wake_args=None,
+        run_result=RunResult(
+            exit_code=1,
+            stdout="",
+            stderr="ACP prompt 发送前握手失败",
+            duration_s=0.1,
+            error_code="protocol",
+            prompt_started=False,
+        ),
+        capture_done=captured,
+    )
+
+    assert outcome.outcome == "blocked"
+    assert captured["failed"] is True
+    assert captured["failure_code"] == "protocol"
+    assert captured["prompt_submitted"] is False
+    error = client.batches[-1][1]["payload"]
+    assert error["code"] == "protocol"
+    assert error["prompt_submitted"] is False and error["uncertain"] is False
+
+
+async def test_receipt_quota_failure_closes_failed_and_emits_error_not_done(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """带回执批次：provider 报错时 done 交回执带 failed/run_id，writer 发 error 不伪造 done。"""
+    from app.agent.listener.runner import RunResult
+    from app.agent.listener.usage import TokenUsage
+
+    captured: dict = {}
+    batch_fact = {
+        "run_closed": True,
+        "outcome": "blocked",
+        "failed": True,
+        "failure_code": "quota",
+        "public_summary": "Insufficient Balance",
+    }
+    outcome, client = await _run_acp_turn(
+        tmp_path,
+        monkeypatch,
+        text="",
+        wake_args=None,
+        batch_fact=batch_fact,
+        run_result=RunResult(
+            exit_code=1,
+            stdout="",
+            stderr="Insufficient Balance",
+            duration_s=0.2,
+            error_code="quota",
+            prompt_started=True,
+            token_usage=TokenUsage.unmeasured("acp"),
+        ),
+        capture_finish=captured,
+    )
+
+    assert captured["run_id"] == 49
+    assert captured["failed"] is True
+    assert captured["failure_code"] == "quota"
+    assert captured["prompt_submitted"] is True
+    assert captured["outcome"] == "blocked"
+    assert outcome.outcome == "blocked"
+    kinds = client.kinds()
+    assert "done" not in kinds and kinds[-1] == "error"
+    payload = client.batches[-1][1]["payload"]
+    assert payload["code"] == "quota"
+    assert payload["prompt_submitted"] is True and payload["uncertain"] is True
+    assert "Insufficient Balance" in payload["message"]
 
 
 async def test_run_without_receipts_still_finishes_attempt(
@@ -1257,6 +1498,50 @@ async def test_run_session_auto_falls_back_to_cli_when_adapter_crashes(
     kinds = client.kinds()
     assert kinds[-1] == "done" and "delta" in kinds
     assert client.batches[-1][1]["payload"]["text"] == "PONG"
+
+
+async def test_run_session_does_not_degrade_after_acp_prompt_started(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """`session/prompt` 返回 Prompt is too long：不是 adapter 起不来，别再降级 cli 重跑。"""
+    from app.agent.listener import daemon as daemon_mod
+    from app.agent.listener.runner import RunResult
+
+    monkeypatch.setattr(
+        daemon_mod,
+        "detect_adapter",
+        lambda cli, configured="": {"available": True, "path": "/fake/adapter", "reason": "", "source": "PATH"},
+    )
+    calls: list[str] = []
+
+    async def fake_acp(**kwargs):
+        calls.append("acp")
+        return RunResult(
+            exit_code=1,
+            stdout="",
+            stderr="session/prompt 失败：Prompt is too long",
+            duration_s=0.1,
+            error_code="protocol",
+            prompt_started=True,
+        )
+
+    async def boom_cli(*args, **kwargs):
+        raise AssertionError("prompt 已开始后的失败不该降级 cli")
+
+    monkeypatch.setattr(daemon_mod, "run_acp_streaming", fake_acp)
+    monkeypatch.setattr(daemon_mod, "run_cli_streaming", boom_cli)
+    listener, client = _auto_listener(tmp_path)
+
+    outcome = await listener._run_session(
+        {"session_id": "wake:a3b", "run_id": 63, "agent_id": AGENT_7, "event_payload": {"batch_id": "turn-auto"}}
+    )
+
+    assert outcome is not None
+    assert calls == ["acp"]
+    messages = [e[1]["payload"].get("message", "") for e in client.batches]
+    assert not any("已降级 cli" in m for m in messages)
+    errors = [e["payload"] for _, e in client.batches if e["kind"] == "error"]
+    assert errors and "Prompt is too long" in errors[-1]["message"]
 
 
 async def test_run_session_cli_never_probes_adapter(tmp_path: Path, monkeypatch) -> None:
@@ -2021,7 +2306,7 @@ async def test_run_session_resumes_cli_session(tmp_path: Path, monkeypatch) -> N
     assert "## 你是谁" not in str(seen["prompt"])
     # 工作目录稳定在 agent 级（否则 --resume 找不到会话）
     assert str(seen["cwd"]).endswith("agent-d51d9b8e-4a3b-4733-9f2c-000000000007")
-    assert client.session_writes == ["sid-new"]
+    assert [row for row in client.session_writes if not row.startswith("{")] == ["sid-new"]
 
 
 async def test_run_session_retries_full_prompt_when_resume_fails(
@@ -2079,7 +2364,7 @@ async def test_run_session_retries_full_prompt_when_resume_fails(
     assert "## 你是谁" in commands[1][-1]
     assert "## 现在什么情况" in prompts[1]
     # 先清掉坏会话号，再写入新一轮的
-    assert client.session_writes == ["", "sid-2"]
+    assert [row for row in client.session_writes if not row.startswith("{")] == ["", "sid-2"]
     assert client.kinds().count("reset") == 2  # 重跑前 reset，覆盖半截内容
     assert client.batches[-1][1]["payload"]["text"] == "重跑成功"
 
@@ -2161,6 +2446,92 @@ async def test_cli_session_reads_fact_envelope() -> None:
 
     client._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     assert await client.cli_session("claude") == "sid-1"
+    await client.aclose()
+
+
+def test_expired_done_response_classification() -> None:
+    """只有「这轮回执过期」算可丢弃；别的错误照旧上抛，别把真问题一起吞了。"""
+    import httpx
+
+    from app.agent.listener.client import _expired_done_response
+
+    assert _expired_done_response(
+        httpx.Response(
+            409,
+            json={
+                "code": 409,
+                "message": "唤醒已经重新认领",
+                "data": {"code": "wake.run_replaced", "message": "唤醒已经重新认领"},
+            },
+        )
+    ), "旧平台的 run_replaced 409"
+    assert _expired_done_response(
+        httpx.Response(
+            422,
+            json={
+                "code": 422,
+                "message": "此回执的运行编号已失效",
+                "data": {"code": "invalid_argument", "message": "此回执的运行编号已失效"},
+            },
+        )
+    ), "旧平台的批次回执 422（只带文案）"
+    assert not _expired_done_response(
+        httpx.Response(
+            422,
+            json={"code": 422, "message": "回执含重复或不属于本批的事件编号", "data": None},
+        )
+    )
+    assert not _expired_done_response(
+        httpx.Response(
+            403, json={"code": 403, "message": "这个唤醒会话不属于当前 agent", "data": None}
+        )
+    ), "跨 agent 是 403 审计事件，不能当过期吞掉"
+    assert not _expired_done_response(httpx.Response(500, text="boom"))
+
+
+async def test_done_treats_replaced_run_as_dropped_receipt() -> None:
+    """旧平台 409 / 新平台 200+run_expired 都归一成「已丢弃」，不抛给 daemon 刷屏。"""
+    import json
+
+    import httpx
+
+    from app.agent.listener.client import ArenaClient
+
+    dropped = {"run_closed": False, "run_expired": True, "idempotent": True}
+    replies = [
+        httpx.Response(
+            409,
+            json={
+                "code": 409,
+                "message": "唤醒已经重新认领",
+                "data": {"code": "wake.run_replaced", "message": "唤醒已经重新认领"},
+            },
+        ),
+        httpx.Response(
+            200,
+            json={"code": 0, "message": "ok", "data": dict(dropped)},
+        ),
+        httpx.Response(
+            422,
+            json={"code": 422, "message": "回执含重复或不属于本批的事件编号", "data": None},
+        ),
+    ]
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return replies[len(bodies) - 1]
+
+    client = ArenaClient("http://arena.test")
+    client._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    assert await client.done(
+        session_id="wake:7", outcome="acted", expected_run_id=5
+    ) == dropped
+    assert await client.done(session_id="wake:7", outcome="partial", run_id=5) == dropped
+    with pytest.raises(httpx.HTTPStatusError):
+        await client.done(session_id="wake:7", outcome="acted", run_id=5)
+    assert bodies[0]["expected_run_id"] == 5
+    assert bodies[1]["run_id"] == 5 and bodies[1]["finish_attempt"] is True
     await client.aclose()
 
 
@@ -2250,9 +2621,92 @@ async def test_named_listener_checks_credential_before_opening_workspace(tmp_pat
         return {"agent_id": AGENT_4}
 
     monkeypatch.setattr(listener.client, "me", me)
-    with pytest.raises(ValueError, match="apikey"):
-        await listener.run()
+    # 身份不一致现在是 77 永久停（复审 P3-6）；关键不变：校验先于任何 workspace 落盘
+    assert await listener.run() == 77
     assert list(tmp_path.iterdir()) == []
+
+
+def _http_status_error(code: int) -> Exception:
+    import httpx
+
+    request = httpx.Request("GET", "http://test/api/v1/agent/me")
+    response = httpx.Response(code, request=request)
+    return httpx.HTTPStatusError(str(code), request=request, response=response)
+
+
+class _MeClient:
+    """run() 启动路径只需要 me() 与 aclose()：me() 抛预设异常，aclose() 无害。"""
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
+    async def me(self) -> dict:
+        raise self.error
+
+    async def aclose(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [401, 403])
+async def test_revoked_apikey_exits_77_and_stops_retry(tmp_path, code: int) -> None:
+    """apikey 失效/被吊销 → 退出码 77（永久停），supervisor 不再热拉（审计 P2-1）。"""
+    from app.agent.listener.daemon import Listener, ListenerConfig
+
+    listener = Listener(ListenerConfig(agent_id=AGENT_3, workdir=tmp_path))
+    listener.client = _MeClient(_http_status_error(code))
+    assert await listener.run() == 77
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [500, 503])
+async def test_transient_http_error_during_identity_is_not_77(tmp_path, code: int) -> None:
+    """网络 / 5xx 是临时故障：照旧抛异常（非零退出 → supervisor 重试），不映射成 77。"""
+    import httpx
+
+    from app.agent.listener.daemon import Listener, ListenerConfig
+
+    listener = Listener(ListenerConfig(agent_id=AGENT_3, workdir=tmp_path))
+    listener.client = _MeClient(_http_status_error(code))
+    with pytest.raises(httpx.HTTPStatusError):
+        await listener.run()
+
+
+@pytest.mark.asyncio
+async def test_network_error_during_identity_is_not_77(tmp_path) -> None:
+    import httpx
+
+    from app.agent.listener.daemon import Listener, ListenerConfig
+
+    listener = Listener(ListenerConfig(agent_id=AGENT_3, workdir=tmp_path))
+    listener.client = _MeClient(httpx.ConnectError("connection refused"))
+    with pytest.raises(httpx.ConnectError):
+        await listener.run()
+
+
+class _MePayloadClient:
+    """me() 返回固定 payload：构造 apikey 归属与 --agent-id 不一致的场景。"""
+
+    def __init__(self, payload: dict) -> None:
+        self.payload = payload
+
+    async def me(self) -> dict:
+        return self.payload
+
+    async def aclose(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_agent_id_mismatch_exits_77_and_stops_retry(tmp_path) -> None:
+    """apikey 与 --agent-id 不一致是永久配置错误 → 77，不再 5 秒热循环（复审 P3-6）。"""
+    import uuid
+
+    from app.agent.listener.daemon import Listener, ListenerConfig
+
+    listener = Listener(ListenerConfig(agent_id=AGENT_3, workdir=tmp_path))
+    listener.client = _MePayloadClient({"agent_id": str(uuid.uuid4())})
+    assert await listener.run() == 77
 
 
 # ---------------------------------------------------------------------------
@@ -2385,3 +2839,97 @@ async def test_soft_timeout_wrapup_failure_falls_back_to_hard_timeout(
     # 走的是既有硬超时文案（「跑到 <run_timeout>s 超时」），不是软收尾文案
     assert "跑到 900s 超时" in client.done_summary
     assert "软超时" not in client.done_summary
+
+
+async def test_acp_receives_server_scene_memory_dynamic_section_first_turn(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """平台快照里的场景记忆走动态 user 段交给 ACP：首轮就有，不需要模型先调工具。"""
+    from app.agent.listener import daemon as daemon_mod
+    from app.agent.listener.prompt import SCENE_MEMORY_TITLE
+    from app.agent.listener.runner import RunResult
+
+    monkeypatch.setattr(daemon_mod, "memory_sync_enabled", lambda: False)
+    monkeypatch.setattr(
+        daemon_mod,
+        "detect_adapter",
+        lambda cli, configured="": {
+            "available": True,
+            "path": "/fake/claude-agent-acp",
+            "kind": cli,
+            "version": "",
+            "reason": "找到 /fake/claude-agent-acp",
+            "source": "PATH",
+        },
+    )
+    snapshot = {
+        "snapshot_id": "snap-scene",
+        "run_id": 77,
+        "system": "SYS-IDENTITY",
+        "rebuild_key": "rk-scene",
+        "event_cursor": 9,
+        "local_tools_allowed": True,
+        "allow_web": False,
+        "session_decision": {},
+        "full": {
+            "inline": "FULL-INLINE",
+            "user": f"{SCENE_MEMORY_TITLE}\n\n- [核心认知] 复盘先看过程再看盈亏（id=d-review）",
+        },
+        "resume": {"inline": "RESUME-INLINE", "user": "RESUME-USER"},
+    }
+    seen: dict[str, object] = {}
+    acp_calls = 0
+
+    async def fake_acp(**kwargs):
+        nonlocal acp_calls
+        acp_calls += 1
+        seen.update(kwargs)
+        return RunResult(
+            exit_code=0, stdout="", stderr="", duration_s=0.1, first_output_s=0.1,
+            session_id="sess-scene", stop_reason="end_turn",
+        )
+
+    monkeypatch.setattr(daemon_mod, "run_acp_streaming", fake_acp)
+    listener = daemon_mod.Listener(
+        daemon_mod.ListenerConfig(agent_id=AGENT_7, cli="claude", workdir=tmp_path, transport="acp")
+    )
+    client = FakeTurnClient()
+
+    async def issued_prompt(run_id, inputs):
+        assert run_id == 77 and inputs["memory_enabled"] is False
+        return snapshot
+
+    client.issued_prompt = issued_prompt
+
+    async def report_delivery(run_id, body):
+        return {"ok": True}
+
+    client.report_delivery = report_delivery
+
+    async def done(**kwargs):
+        client.done_calls = getattr(client, "done_calls", 0) + 1
+        client.done_outcome = kwargs.get("outcome")
+
+    client.done = done
+    listener.client = client
+    outcome = await listener._run_session(
+        {
+            "session_id": "wake:scene",
+            "run_id": 77,
+            "agent_id": AGENT_7,
+            "event_type": "schedule.trading_review",
+            "event_payload": {},
+            "origin": "scheduler",
+            "access": "held",
+            "requires_snapshot": True,
+        }
+    )
+    assert outcome is not None and outcome.outcome == "acted"
+    # 模型实际收到的两段：system 只有身份契约，动态段含平台准备好的习惯与来源
+    assert seen["system_prompt"] == "SYS-IDENTITY"
+    assert SCENE_MEMORY_TITLE in str(seen["prompt_dynamic"])
+    assert "复盘先看过程再看盈亏" in str(seen["prompt_dynamic"])
+    assert SCENE_MEMORY_TITLE not in "SYS-IDENTITY"
+    # 同一轮没有额外 LLM 调用（场景准备是服务端确定性读取，不是第二次模型回合）
+    assert acp_calls == 1
+    assert client.done_outcome == "acted"

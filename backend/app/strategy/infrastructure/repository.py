@@ -3,12 +3,14 @@
 唯一约束冲突在这里转成领域异常（`PlaybookKeyConflict` / `RoleNameConflict`），
 API 层只管把它们映射成 409；并发下的竞态也由数据库约束兜住，不靠「先查再插」。
 """
+
 from __future__ import annotations
 
+import builtins
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,8 +20,12 @@ from app.strategy.domain.errors import (
     RoleNameConflict,
     RoleNotFound,
 )
-from app.strategy.domain.models import Playbook, Role
-from app.strategy.infrastructure.models import PlaybookRow, RoleRow
+from app.strategy.domain.models import Playbook, PlaybookVersion, Role
+from app.strategy.infrastructure.models import (
+    PlaybookRow,
+    PlaybookVersionRow,
+    RoleRow,
+)
 
 
 def _to_playbook(row: PlaybookRow) -> Playbook:
@@ -38,6 +44,37 @@ def _to_playbook(row: PlaybookRow) -> Playbook:
         shared=bool(row.shared),
         created_at=row.created_at,
         updated_at=row.updated_at,
+    )
+
+
+def _to_version(row: PlaybookVersionRow) -> PlaybookVersion:
+    return PlaybookVersion(
+        id=row.id,
+        playbook_key=row.playbook_key,
+        version=row.version,
+        name=row.name,
+        template=dict(row.template or {}),
+        description=row.description,
+        change_reason=row.change_reason,
+        effective_at=row.effective_at,
+        created_by=row.created_by,
+        created_at=row.created_at,
+    )
+
+
+def _synthetic_version(row: PlaybookRow) -> PlaybookVersion:
+    """历史行没有快照时（如迁移前版本 / 种子插入）用当前行兜底出一份只读快照。"""
+    return PlaybookVersion(
+        playbook_key=row.key,
+        version=row.version,
+        name=row.name,
+        template=dict(row.template or {}),
+        description=row.description,
+        change_reason=None,
+        effective_at=row.updated_at,
+        created_by=None,
+        id=None,
+        created_at=row.created_at,
     )
 
 
@@ -107,10 +144,18 @@ class SqlPlaybookRepository:
         return _to_playbook(row) if row is not None else None
 
     async def create(self, playbook: Playbook) -> Playbook:
+        # 删除后重建同一 key：历史版本快照仍保留，新版本号接续历史最大值，
+        # 否则会撞 `uq_playbook_version_key_version` 并丢掉旧版本的可追溯性。
+        latest_version = await self._session.scalar(
+            select(func.max(PlaybookVersionRow.version)).where(
+                PlaybookVersionRow.playbook_key == playbook.key
+            )
+        )
+        next_version = max(int(latest_version or 0) + 1, playbook.version)
         row = PlaybookRow(
             key=playbook.key,
             name=playbook.name,
-            version=playbook.version,
+            version=next_version,
             template=playbook.template,
             description=playbook.description,
             source=playbook.source,
@@ -128,6 +173,18 @@ class SqlPlaybookRepository:
             raise PlaybookKeyConflict(
                 f"打法 key {playbook.key} 已存在", detail={"key": playbook.key}
             ) from exc
+        # 版本化打法账本：新建即 v1 快照（只追加，不原地覆盖）。
+        self._session.add(
+            PlaybookVersionRow(
+                playbook_key=row.key,
+                version=row.version,
+                name=row.name,
+                template=dict(row.template or {}),
+                description=row.description,
+                change_reason=None,
+                created_by=playbook.source,
+            )
+        )
         await self._session.commit()
         await self._session.refresh(row)
         return _to_playbook(row)
@@ -141,6 +198,8 @@ class SqlPlaybookRepository:
         name: str | None = None,
         status: str | None = None,
         visibility: str | None = None,
+        change_reason: str | None = None,
+        created_by: str | None = None,
     ) -> Playbook:
         row = await self._session.scalar(
             select(PlaybookRow).where(PlaybookRow.key == key).with_for_update()
@@ -159,9 +218,54 @@ class SqlPlaybookRepository:
             row.visibility = visibility
             row.shared = visibility == "public"
         row.version += 1
+        # 每次修改都留一份新的版本快照（旧版本行不动），change_reason 记录为什么改。
+        self._session.add(
+            PlaybookVersionRow(
+                playbook_key=row.key,
+                version=row.version,
+                name=row.name,
+                template=dict(row.template or {}),
+                description=row.description,
+                change_reason=change_reason,
+                created_by=created_by,
+            )
+        )
         await self._session.commit()
         await self._session.refresh(row)
         return _to_playbook(row)
+
+    async def list_versions(self, key: str) -> builtins.list[PlaybookVersion]:
+        """版本历史（新→旧）；没有快照行的历史行用当前行兜底一份只读快照。"""
+        rows = (
+            (
+                await self._session.execute(
+                    select(PlaybookVersionRow)
+                    .where(PlaybookVersionRow.playbook_key == key)
+                    .order_by(PlaybookVersionRow.version.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if rows:
+            return [_to_version(row) for row in rows]
+        playbook_row = await self._session.scalar(select(PlaybookRow).where(PlaybookRow.key == key))
+        return [_synthetic_version(playbook_row)] if playbook_row is not None else []
+
+    async def get_version(self, key: str, version: int) -> PlaybookVersion | None:
+        """取指定版本快照；无快照行的历史行仅在 version==当前版本时兜底。"""
+        row = await self._session.scalar(
+            select(PlaybookVersionRow).where(
+                PlaybookVersionRow.playbook_key == key,
+                PlaybookVersionRow.version == version,
+            )
+        )
+        if row is not None:
+            return _to_version(row)
+        playbook_row = await self._session.scalar(select(PlaybookRow).where(PlaybookRow.key == key))
+        if playbook_row is not None and playbook_row.version == version:
+            return _synthetic_version(playbook_row)
+        return None
 
     async def delete(self, key: str) -> None:
         row = await self._session.scalar(

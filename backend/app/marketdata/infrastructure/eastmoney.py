@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from datetime import time as dt_time
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -31,6 +32,8 @@ from app.marketdata.domain.models import (
     Kline,
     LhbDetail,
     LhbSeat,
+    LiveScreenQuote,
+    LiveScreenQuoteBatch,
     MarginTradeRow,
     MarketFlowTickBatch,
     MinuteBar,
@@ -40,12 +43,16 @@ from app.marketdata.domain.models import (
     RankingPage,
     SectorFlow,
     SectorFlowPoint,
+    SectorKlinePoint,
     SectorMember,
     SecurityMaster,
+    SecurityStatusSnapshot,
     SprintStock,
     StockExtras,
     StockFlowRow,
     StockThemeRow,
+    ValuationBatch,
+    ValuationRow,
     ZbStock,
     ZtStock,
 )
@@ -117,6 +124,28 @@ INDEX_QUOTE_FIELDS = "f2,f3,f4,f6,f12,f13,f14,f15,f16,f17,f18,f124"
 INDEX_QUOTE_TTL = 10.0
 # 个股详情附加字段：换手率/市盈率/量比/总市值/流通市值/市净率/主力净流入/行业
 PROFILE_FIELDS = "f8,f9,f10,f12,f20,f21,f23,f62,f100"
+# 日频估值/量比/市值（S2，fact_valuation）：f9 市盈率(TTM) / f23 市净率 / f10 量比 /
+# f20 总市值(元) / f21 流通市值(元)；f2 现价 / f12 代码 / f13 市场 / f124 快照时点。
+# 2026-12-09 实测：单批 500 只仍 200（500 只里 6 只退市无返回），800 只 URL 过长 414；
+# 全市场 60 批 × 2.6s，连跑两轮无 429。
+VALUATION_FIELDS = "f2,f9,f10,f12,f13,f20,f21,f23,f124"
+#: 设计 §4.1 的批量口径：100 只/批；实测 300 只也稳定，但 100 留足余量。
+VALUATION_BATCH_SIZE = 100
+#: 单批失败后的重试间隔（设计 §4.1：5s / 30s / 2min）。
+VALUATION_RETRY_DELAYS: tuple[float, ...] = (5.0, 30.0, 120.0)
+#: 连续这么多批重试后仍失败就停手：上游整段不可用时，不能把 60 批 × 155s 全等完。
+VALUATION_MAX_CONSECUTIVE_FAILURES = 3
+# 盘中选股扫描（S1，live-market-screen §4.2）：f2 现价 / f3 涨跌幅% / f5 成交量(手) /
+# f6 成交额(元) / f10 量比 / f12 代码 / f14 名称 / f18 昨收 / f124 快照时点。与
+# `ULIST_FIELDS` 的区别是多要 f10（量比）；f5 是手，解析时 ×100 换成股。
+# S1-fix（S0 spike）：批量取数从 `ulist.np/get`（间歇整段断连）改为 `clist/get`
+# 全市场分页——clist 是 sector-flow-live 每 2 分钟在跑的稳定路径，同样返回
+# f18/f124（2026-12-11 实测 100/100 行非空）。
+LIVE_SCREEN_FIELDS = "f2,f3,f5,f6,f10,f12,f14,f15,f16,f17,f18,f124"
+#: `clist/get` 分页并发上限：60 页串行要 ~20s，超出一拍预算；并发 8 实测 ~2s。
+LIVE_SCREEN_PAGE_CONCURRENCY = 8
+#: 翻页兜底上限：全市场 A 股 ~6000 只 ≈ 60 页，200 页足够；只防上游 total 乱跳。
+LIVE_SCREEN_MAX_PAGES = 200
 QUOTE_FIELDS1 = "f1,f2,f3,f4,f5,f6"
 KLINE_FIELDS2 = "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
 # 日线回补只要主列 + 涨跌幅：f58 是**振幅**，f59 才是涨跌幅（11-23 实测），别取错。
@@ -143,6 +172,12 @@ _PERIOD_TO_KLT = {"1d": "101", "1w": "102", "1m": "103"}
 # 全市场排行：沪深京 A 股过滤条件与排序字段映射（docs/data-source-inventory.md §1.1）
 ALL_A_SHARE_FS = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048"
 RANKING_PAGE_SIZE = 100  # 上游 clist 每页硬上限，pz 调大也无效
+
+#: 风险警示板（ST/*ST）过滤条件：盘前只取这一批，避免每天 08:30 拉全市场 59 页。
+#: 设计 §4.2 的实测项：若上游不认这个 fs 而返回全市场，`complete` 会按「非 ST 行数
+#: 非常多」的兜底判定——结果仍是安全的（全市场完整列表），只是贵一点。
+RISK_WARNING_FS = "m:0+f:4,m:1+f:4"
+SECURITY_STATUS_FIELDS = "f12,f14"
 
 RANKING_SORT_FID = {
     "change_pct": "f3",
@@ -345,6 +380,14 @@ def secid_for_index(index: str) -> str:
     if c.startswith("000"):
         return f"1.{c}"
     raise InvalidArgument(f"未知指数: {index}")
+
+
+def _host_of(url: str) -> str:
+    """从请求 URL 里取 host；解析失败返回空串（上报失败不该反过来搞挂请求）。"""
+    try:
+        return urlsplit(url).hostname or ""
+    except ValueError:
+        return ""
 
 
 class EastmoneyAdapter:
@@ -558,6 +601,345 @@ class EastmoneyAdapter:
         if not out and failures:
             raise DataUnavailable("个股资金流整批缺失")
         return out
+
+    async def get_valuations(
+        self,
+        codes: Sequence[str],
+        *,
+        batch_size: int = VALUATION_BATCH_SIZE,
+        retry_delays: tuple[float, ...] = VALUATION_RETRY_DELAYS,
+    ) -> ValuationBatch:
+        """批量日频估值/量比/市值（`ulist.np/get`，S2）。
+
+        口径（2026-12-09 实测，见 docs/data-source-inventory.md）：
+
+        - `f9` 市盈率(TTM)、`f23` 市净率：可为负（亏损），停牌/退市返回 `"-"`；
+        - `f10` 量比（multiple，2.0 = 2 倍），非百分数；
+        - `f20` 总市值、`f21` 流通市值：单位元（建设银行 3.1 万亿 = 3107812531733）；
+        - `f12` 代码、`f124` 快照时间戳；`f2` 现价只用于核对。
+
+        失败语义：单批失败按 `retry_delays`（默认 5s/30s/2min）重试；重试后仍失败
+        的批次进入 `failed_batches/failed_codes`，由用例写 `market_data_gap`。
+        **一批都没拿到**才抛 `DataUnavailable`。连续多批重试后仍失败时提前收手，
+        避免上游整体不可用时把所有批次的退避时间叠加。
+        """
+        wanted = list(dict.fromkeys(normalize_code(c) for c in codes if str(c).strip()))
+        if not wanted:
+            return ValuationBatch(rows=(), requested=0)
+        chunks = [wanted[start : start + batch_size] for start in range(0, len(wanted), batch_size)]
+        rows: dict[str, ValuationRow] = {}
+        empty_codes: list[str] = []
+        pending = list(chunks)
+        consecutive_failures = 0
+
+        for attempt in range(len(retry_delays) + 1):
+            if attempt:
+                delay = retry_delays[attempt - 1]
+                if delay:
+                    await asyncio.sleep(delay)
+            retry_chunks: list[list[str]] = []
+            successes = 0
+            for chunk in pending:
+                try:
+                    payload = await self._get_json(
+                        f"{self._base}/api/qt/ulist.np/get",
+                        {
+                            "ut": PUSH2_UT,
+                            "fltt": "2",
+                            "invt": "2",
+                            "fields": VALUATION_FIELDS,
+                            "secids": ",".join(secid_for_code(c) for c in chunk),
+                        },
+                        endpoint="ulist.np/get",
+                    )
+                except DataUnavailable:
+                    retry_chunks.append(chunk)
+                    consecutive_failures += 1
+                    if consecutive_failures >= VALUATION_MAX_CONSECUTIVE_FAILURES and not successes:
+                        # 上游整段不可用：剩下的批次不再逐轮等退避，直接交给调用方记 gap。
+                        retry_chunks.extend(pending[pending.index(chunk) + 1 :])
+                        pending = retry_chunks
+                        return self._valuation_batch(
+                            rows, requested=len(wanted), empty_codes=empty_codes,
+                            failed_chunks=pending,
+                        )
+                    continue
+                successes += 1
+                consecutive_failures = 0
+                diff = (((payload or {}).get("data") or {}).get("diff")) or []
+                if isinstance(diff, dict):
+                    diff = list(diff.values())
+                returned: set[str] = set()
+                ingested = now_utc()
+                for item in diff:
+                    row = parse_valuation_row(item, ingested_at=ingested)
+                    if row is None:
+                        continue
+                    returned.add(row.code)
+                    if row.has_any_value():
+                        rows[row.code] = row
+                    else:
+                        empty_codes.append(row.code)
+                # 成功批次里没返回的代码是退市/停牌（实测 500 只里 6 只），不再重试。
+                missing = [c for c in chunk if c not in returned]
+                if missing:
+                    empty_codes.extend(missing)
+            pending = retry_chunks
+            if not pending:
+                break
+
+        if not rows and pending:
+            raise DataUnavailable("估值批量取数整批缺失")
+        return self._valuation_batch(
+            rows, requested=len(wanted), empty_codes=empty_codes, failed_chunks=pending
+        )
+
+    def _valuation_batch(
+        self,
+        rows: dict[str, ValuationRow],
+        *,
+        requested: int,
+        empty_codes: list[str],
+        failed_chunks: list[list[str]],
+    ) -> ValuationBatch:
+        failed_codes = tuple(code for chunk in failed_chunks for code in chunk)
+        return ValuationBatch(
+            rows=tuple(rows.values()),
+            requested=requested,
+            failed_batches=len(failed_chunks),
+            failed_codes=failed_codes,
+            # 去重：同一代码可能先空壳、后面批次又返回（不该发生，防御上游乱序）
+            empty_codes=tuple(dict.fromkeys(code for code in empty_codes if code not in rows)),
+        )
+
+    async def get_volume_ratios(self, codes: Sequence[str]) -> dict[str, Decimal]:
+        """批量量比（`f10`，multiple：2.0 = 2 倍），供 watch 30s 评估用。
+
+        复用估值 `ulist.np/get`，但不带 `VALUATION_RETRY_DELAYS`（最长 155s 退避会把
+        30s 的 watch 评估卡死）：单轮抓取，整批都没拿到才抛 `DataUnavailable`；
+        停牌/退市/`"-"` 的代码无值不返回（缺数据不当 0）。
+        """
+        batch = await self.get_valuations(codes, retry_delays=())
+        return {
+            row.code: row.volume_ratio
+            for row in batch.rows
+            if row.volume_ratio is not None
+        }
+
+    async def get_live_screen_quotes(
+        self,
+        codes: Sequence[str],
+        *,
+        batch_size: int = VALUATION_BATCH_SIZE,
+        retry_delays: tuple[float, ...] = VALUATION_RETRY_DELAYS,
+    ) -> LiveScreenQuoteBatch:
+        """盘中全市场选股扫描的批量快照（`clist/get` 全市场分页，S1-fix）。
+
+        S0 spike：`ulist.np/get` 按 secids 批量时约 30% 的批整段 `Server
+        disconnected`。`clist/get` 是 `sector-flow-live` 每 2 分钟在跑的路径，
+        改为按 `fs` 筛全市场、`f12` 升序固定顺序翻页（排序字段必须稳定，否则
+        盘中股票会跨页漂移，漏票/重票）。`batch_size` 保留为页大小（上游硬
+        上限 100）；页与页之间并发 `LIVE_SCREEN_PAGE_CONCURRENCY`。
+
+        口径（live-market-screen §4.2，与 S1 一致）：
+
+        - `f5` 成交量是**手**，这里 ×100 存**股**（S0 用 `f6/(f5×100×price)` 对 VWAP 校验）；
+        - `f10` 量比是 multiple（2.0 = 2 倍），原样保留；缺值留 `None`（不放行 C2）；
+        - `f3` 是百分数，解析成 ratio；`f124` 是快照时点（clist 同样返回），缺失
+          才回落采集时刻；
+        - 无价（停牌/退市，`f2` 为 `"-"`）的行不返回，代码进 `empty_codes`。
+
+        失败语义照 S1：页级失败按 `retry_delays`（默认 5s/30s/2min）重试，重试后
+        仍失败的页只计 `failed_batches`（由用例记 gap）；一轮重试里零成功说明
+        上游整段不可用，提前收手；**一页都没拿到**才抛 `DataUnavailable`。
+        有页失败时，未被 success 页覆盖的代码不放进 `empty_codes`——它们可能只是
+        在失败页上，不能当成上游「确实不返回」。
+        """
+        wanted = list(dict.fromkeys(normalize_code(c) for c in codes if str(c).strip()))
+        if not wanted:
+            return LiveScreenQuoteBatch(rows=(), requested=0)
+        wanted_set = set(wanted)
+        page_size = max(1, min(batch_size, RANKING_PAGE_SIZE))
+
+        quotes: dict[str, LiveScreenQuote] = {}
+        seen_codes: set[str] = set()
+        empty_codes: list[str] = []
+        as_of_stats: list[datetime] = []
+        failed_pages: list[int] = []
+        total: int | None = None
+
+        pending: list[int] = [1]
+        attempt = 0
+        semaphore = asyncio.Semaphore(LIVE_SCREEN_PAGE_CONCURRENCY)
+
+        async def _one(pn: int) -> dict[str, Any] | None:
+            async with semaphore:
+                return await self._fetch_live_screen_page(pn, page_size)
+
+        while pending:
+            if attempt:
+                if attempt - 1 >= len(retry_delays):
+                    failed_pages.extend(pending)
+                    break
+                delay = retry_delays[attempt - 1]
+                if delay:
+                    await asyncio.sleep(delay)
+
+            outcomes = await asyncio.gather(*(_one(pn) for pn in pending))
+            successes = 0
+            next_pending: list[int] = []
+            for pn, payload in zip(pending, outcomes):
+                if payload is None:
+                    next_pending.append(pn)
+                    continue
+                successes += 1
+                page_total = self._consume_live_screen_page(
+                    payload,
+                    quotes=quotes,
+                    seen_codes=seen_codes,
+                    empty_codes=empty_codes,
+                    as_of_stats=as_of_stats,
+                )
+                if total is None:
+                    total = page_total
+
+            if successes and pending == [1] and total is not None:
+                # 首页拿到 total：把剩余页补进本轮（并发），失败的下轮再重试。
+                pages = -(-total // page_size) if total > 0 else 1
+                if pages > LIVE_SCREEN_MAX_PAGES:
+                    raise DataUnavailable(
+                        f"盘中选股快照分页超过上限（total={total}，page_size={page_size}）"
+                    )
+                rest = list(range(2, pages + 1))
+                outcomes = await asyncio.gather(*(_one(pn) for pn in rest))
+                for pn, payload in zip(rest, outcomes):
+                    if payload is None:
+                        next_pending.append(pn)
+                        continue
+                    successes += 1
+                    self._consume_live_screen_page(
+                        payload,
+                        quotes=quotes,
+                        seen_codes=seen_codes,
+                        empty_codes=empty_codes,
+                        as_of_stats=as_of_stats,
+                    )
+            elif successes and pending == [1] and total is None:
+                # 没有 total 就不知道要翻几页；宁可报 gap，也不静默只交第一页。
+                raise DataUnavailable(
+                    "盘中选股快照首页缺少 total，无法确认全市场分页"
+                )
+
+            if not next_pending:
+                break
+            if attempt > 0 and not successes:
+                # 上游整段不可用：不能再把 60 页 × 155s 全等完，直接交给调用方记 gap。
+                failed_pages.extend(next_pending)
+                break
+            pending = next_pending
+            attempt += 1
+
+        # 全市场不重不漏：没有页级失败时，上游 total 必须与去重后的行数一致。
+        if total is not None and not failed_pages and len(seen_codes) < total:
+            raise DataUnavailable(
+                f"盘中选股快照分页不完整（已取 {len(seen_codes)}/{total}，page_size={page_size}）"
+            )
+
+        if not quotes and failed_pages:
+            raise DataUnavailable("盘中选股快照批量取数整批缺失")
+        # 没有页级失败时，requested 里上游确实没返回的代码（已退市/不在 fs 内）
+        # 记 empty_codes；有失败页时无法区分「不在市」与「没取到」，不误报。
+        if not failed_pages:
+            empty_codes.extend(code for code in wanted if code not in seen_codes)
+        # 全市场分页会带回调用方没要的代码，empty_codes 只保留 requested 内的。
+        empty_codes = [code for code in empty_codes if code in wanted_set]
+        rows = {
+            code: quote for code, quote in quotes.items() if code in wanted_set
+        }
+        return self._live_screen_batch(
+            rows,
+            requested=len(wanted),
+            empty_codes=empty_codes,
+            failed_batches=len(failed_pages),
+            as_of_stats=as_of_stats,
+        )
+
+    def _consume_live_screen_page(
+        self,
+        payload: dict[str, Any],
+        *,
+        quotes: dict[str, LiveScreenQuote],
+        seen_codes: set[str],
+        empty_codes: list[str],
+        as_of_stats: list[datetime],
+    ) -> int | None:
+        """解析一页 `clist/get` 快照，返回上游 `total`（首页用来定页数）。"""
+        data = (payload or {}).get("data") or {}
+        diff = data.get("diff") or []
+        if isinstance(diff, dict):  # 有的接口返回 { "0": {...} }
+            diff = list(diff.values())
+        ingested = now_utc()
+        batch_as_of: list[datetime] = []
+        for item in diff:
+            raw_code = str(item.get("f12") or "").strip()
+            if not raw_code.isdigit() or len(raw_code) > 6:
+                continue
+            seen_codes.add(normalize_code(raw_code))
+            quote = parse_live_screen_row(item, ingested_at=ingested)
+            if quote is None:
+                empty_codes.append(normalize_code(raw_code))
+                continue
+            quotes[quote.code] = quote
+            upstream_as_of = _epoch_to_cn(item.get("f124"))
+            if upstream_as_of is not None:
+                batch_as_of.append(upstream_as_of)
+        if batch_as_of:
+            as_of_stats.append(max(batch_as_of))
+        return _int(data.get("total"))
+
+    async def _fetch_live_screen_page(
+        self, pn: int, page_size: int
+    ) -> dict[str, Any] | None:
+        """`clist/get` 一页全市场快照；失败返回 `None`（由调用方记 failed 页）。"""
+        try:
+            return await self._get_json(
+                f"{self._base}/api/qt/clist/get",
+                {
+                    "pn": str(pn),
+                    "pz": str(page_size),
+                    "po": "0",
+                    "np": "1",
+                    "fltt": "2",
+                    "invt": "2",
+                    # 按代码升序：固定顺序才翻得动页，盘中按涨跌幅排序会跨页漂移。
+                    "fid": "f12",
+                    "fs": ALL_A_SHARE_FS,
+                    "fields": LIVE_SCREEN_FIELDS,
+                },
+                endpoint="clist/get/live-screen",
+            )
+        except DataUnavailable:
+            return None
+
+    def _live_screen_batch(
+        self,
+        rows: dict[str, LiveScreenQuote],
+        *,
+        requested: int,
+        empty_codes: list[str],
+        failed_batches: int,
+        as_of_stats: list[datetime],
+    ) -> LiveScreenQuoteBatch:
+        return LiveScreenQuoteBatch(
+            rows=tuple(rows.values()),
+            requested=requested,
+            failed_batches=failed_batches,
+            # 去重：同一代码可能先空壳、后面批次又返回（防御上游乱序）
+            empty_codes=tuple(
+                dict.fromkeys(code for code in empty_codes if code not in rows)
+            ),
+            as_of_stats=tuple(as_of_stats),
+        )
 
     async def get_market_flow_ticks(self, codes: list[str]) -> MarketFlowTickBatch:
         """盘中一拍：全市场逐只 `f62`（当日累计主力净额）+ `f6`（累计成交额）+ `f3`（涨跌幅）
@@ -956,6 +1338,63 @@ class EastmoneyAdapter:
             raise DataUnavailable("全市场证券主数据无数据")
         return out
 
+    async def get_security_status(self) -> SecurityStatusSnapshot:
+        """风险警示板 ST 快照（盘前 08:30 用，约 1–2 页）。
+
+        `complete=True` 必须同时满足：上游自报 `total` 存在且与返回条数一致；并且
+        返回行**要么全是 ST**（`fs` 生效），要么多到像全市场（`fs` 被忽略但列表完整）。
+        中间态（少量非 ST + total 对得上）说明 `fs` 语义可疑，标 `complete=False`，
+        上层宁可只置 true、不清 false。ST 判断看名称含 ST/*ST，不看板块。
+        """
+        as_of = now_utc()
+        out: list[SecurityMaster] = []
+        total_value: int | None = None
+        pn = 1
+        while True:
+            payload = await self._get_json(
+                f"{self._base}/api/qt/clist/get",
+                {
+                    "pn": str(pn),
+                    "pz": str(RANKING_PAGE_SIZE),
+                    "po": "0",
+                    "np": "1",
+                    "fltt": "2",
+                    "invt": "2",
+                    "fid": "f12",  # 按代码排序：固定顺序才翻得动页
+                    "fs": RISK_WARNING_FS,
+                    "fields": SECURITY_STATUS_FIELDS,
+                },
+                endpoint="clist/get/security-status",
+            )
+            data = (payload or {}).get("data") or {}
+            diff = data.get("diff") or []
+            if isinstance(diff, dict):  # 有的接口返回 { "0": {...} }
+                diff = list(diff.values())
+            for row in diff:
+                parsed = parse_security_master(row, as_of=as_of)
+                if parsed is not None:
+                    out.append(parsed)
+            total = data.get("total")
+            if isinstance(total, (int, float)) and total > 0:
+                total_value = int(total)
+            if not diff or (total_value is not None and pn * RANKING_PAGE_SIZE >= total_value):
+                break
+            pn += 1
+            await asyncio.sleep(0.9)
+        if not out:
+            raise DataUnavailable("风险警示板 ST 快照无数据")
+        non_st = sum(1 for row in out if not row.is_st)
+        complete = (
+            total_value is not None
+            and len(out) == total_value
+            # 全是 ST = 风险警示板过滤生效；全市场量级 = 过滤被忽略但列表完整，
+            # 两种都能安全清 false。少量非 ST 的中间态不确认，避免误清。
+            and (non_st == 0 or total_value >= 3000)
+        )
+        return SecurityStatusSnapshot(
+            rows=tuple(out), complete=complete, upstream_total=total_value
+        )
+
     # ------------------------------------------------------------------ 五档
     async def get_depth(self, code: str) -> Depth:  # 东财不提供五档 → 明确拒绝
         raise DataUnavailable(
@@ -1318,6 +1757,12 @@ class EastmoneyAdapter:
         sell_rows = await self._lhb_rows(
             "RPT_BILLBOARD_DAILYDETAILSSELL", trade_date, seat_columns
         )
+        # 前提（P8 复审登记，P9 加可见性）：席位行缺失（席位报表为空 / 未发布、席位
+        # 缺名被丢弃、TRADE_ID 归属不上）时按「这些记录没有席位」处理，明细照写、不记
+        # gap。三张报表独立发布，席位报表可能晚于明细——此时写入的明细没有席位，且库里
+        # 同日的旧席位会随 replace_lhb 的整日/按主键删除一起被带走。
+        # P9 起 `SyncLhb` 对「本批明细非空且未写入任何席位行」记 warning 并在 fact 标
+        # `seats_empty`（不区分成因）；是否升级成 gap 仍要产品定口径（docs/roadmap.md 三·六）。
         as_of = snapshot_as_of(trade_date, dt_time(16, 0))
         ingested = now_utc()
         # 席位按 trade_id 归属：同一只股票的多条上榜记录各自带自己的席位
@@ -1438,7 +1883,9 @@ class EastmoneyAdapter:
         fs = "m:90+t:2" if kind == "industry" else "m:90+t:3"
         collected: list[dict] = []
         total: int | None = None
-        for page in range(1, 6):  # 行业 ~86，概念 ~500
+        seen: set[str] = set()
+        # 页数由上游 total 决定，不能把概念板块截在前 5 页。
+        for page in range(1, 101):
             payload = await self._get_json(
                 f"{self._base}/api/qt/clist/get",
                 {
@@ -1462,10 +1909,20 @@ class EastmoneyAdapter:
                 total = _int(data.get("total")) or 0
             if not diff:
                 break
-            collected.extend(diff)
-            if len(collected) >= total or len(diff) < 100:
+            fresh = []
+            for row in diff:
+                code = str(row.get("f12") or "").strip()
+                if code and code not in seen:
+                    seen.add(code)
+                    fresh.append(row)
+            collected.extend(fresh)
+            if total and len(collected) >= total:
+                break
+            if not fresh or (not total and len(diff) < 100):
                 break
             await asyncio.sleep(0.9)
+        if total and len(collected) < total:
+            raise DataUnavailable(f"板块资金流分页不完整（kind={kind}，已取 {len(collected)}/{total}）")
         if not collected:
             raise DataUnavailable(f"板块资金流无数据（kind={kind}）")
         now = now_cn()
@@ -1582,6 +2039,59 @@ class EastmoneyAdapter:
             raise DataUnavailable(f"{sector_code} 无板块资金流历史")
         return points
 
+
+    async def get_sector_kline_history(
+        self, sector_code: str, days: int = 90
+    ) -> list[SectorKlinePoint]:
+        """板块日 K 历史（成交额/收盘/涨跌幅）。
+
+        与 `get_sector_flow_history` 的分工：资金流走 `fflow/daykline`，成交额只能走
+        `kline/get`（fflow 没有成交额字段）。secid 前缀固定 `90.`，与资金流一致。
+        """
+        code = sector_code.upper().strip()
+        if not code.startswith("BK"):
+            raise InvalidArgument(f"板块代码应为 BKxxxx: {sector_code}")
+        limit = max(1, min(int(days), 250))
+        payload = await self._get_json(
+            f"{self._his}/api/qt/stock/kline/get",
+            {
+                "secid": f"90.{code}",
+                "klt": "101",
+                "fqt": "1",
+                "lmt": str(limit),
+                "end": "20500101",
+                "fields1": "f1,f2,f3,f4,f5,f6",
+                "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
+                "ut": "fa5fd1943c7b386f172d6893dbfba10b",
+            },
+            endpoint="kline/get(sector)",
+        )
+        data = (payload or {}).get("data") or {}
+        points: list[SectorKlinePoint] = []
+        for line in data.get("klines") or []:
+            parts = str(line).split(",")
+            if len(parts) < 10:
+                continue
+            try:
+                trade_date = date.fromisoformat(parts[0])
+            except ValueError:
+                continue
+            amount = _dec(parts[6])
+            close = _dec(parts[2])
+            if amount is None or close is None:
+                continue
+            points.append(
+                SectorKlinePoint(
+                    trade_date=trade_date,
+                    amount=amount,
+                    close=close,
+                    change_pct=_ratio(parts[8]),
+                )
+            )
+        if not points:
+            raise DataUnavailable(f"{sector_code} 无板块日K历史")
+        return points
+
     # ------------------------------------------------------------- 两融北向
     async def get_margin_trades(self, days: int = 5) -> list[MarginTradeRow]:
         """融资融券历史汇总（datacenter `RPTA_RZRQ_LSHJ`，单位元，T+1 发布）。
@@ -1652,6 +2162,8 @@ class EastmoneyAdapter:
                 resp.raise_for_status()
                 payload = resp.json()
                 await self._save_raw(endpoint, params, payload, resp.status_code)
+                if isinstance(payload, dict) and payload.get("rc") not in (None, 0) and payload.get("data") is None:
+                    raise DataUnavailable(f"东财业务响应拒绝 endpoint={endpoint} rc={payload['rc']}", code="source_rejected")
                 return payload
             except UpstreamBlocked as exc:
                 # 上游闸门主动拦截（熔断冷却 / 限速等待超时）：一个字节都没发，
@@ -1664,6 +2176,11 @@ class EastmoneyAdapter:
                 break
             except (httpx.HTTPError, ValueError) as exc:
                 last_error = exc
+                if isinstance(
+                    exc, (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError)
+                ):
+                    # 连上了但被上游/边缘断掉：把当前钉子判坏，下一次重试换下一台
+                    edge.report_failure(_host_of(url))
                 logger.warning(
                     "eastmoney request failed endpoint=%s attempt=%s err=%s",
                     endpoint,
@@ -2152,6 +2669,98 @@ class EastmoneyCalendarAdapter:
         ]
         boundary = next(moment for moment in boundaries if moment > current)
         return max((boundary - current).total_seconds(), self.MIN_TTL_SECONDS)
+
+
+def parse_valuation_row(
+    data: dict[str, Any], *, ingested_at: datetime
+) -> ValuationRow | None:
+    """解析 `ulist.np/get` 的一行估值字段（S2，字段见 `VALUATION_FIELDS`）。
+
+    口径（2026-12-09 实测）：
+    - 停牌/退市/无数据的字段是字符串 `"-"`，一律 `None`，**不填 0**；
+    - PE/PB 亏损可为负，原样保留（`-57.61` 是有效事实）；
+    - 量比、市值 <= 0 视为缺失（上游偶发壳行），不写 0；
+    - 缺代码的行返回 `None`（调用方跳过），不插无主键的行。
+    """
+    raw_code = str(data.get("f12") or "").strip()
+    if not raw_code.isdigit():
+        return None
+    pe_ttm = _dec(data.get("f9"))
+    pb = _dec(data.get("f23"))
+    volume_ratio = _dec(data.get("f10"))
+    total_cap = _dec(data.get("f20"))
+    float_cap = _dec(data.get("f21"))
+    if volume_ratio is not None and volume_ratio <= 0:
+        volume_ratio = None
+    if total_cap is not None and total_cap <= 0:
+        total_cap = None
+    if float_cap is not None and float_cap <= 0:
+        float_cap = None
+    return ValuationRow(
+        code=normalize_code(raw_code),
+        pe_ttm=pe_ttm,
+        pb=pb,
+        volume_ratio=volume_ratio,
+        total_cap=total_cap,
+        float_cap=float_cap,
+        as_of=_epoch_to_cn(data.get("f124")) or ingested_at,
+    )
+
+
+def parse_live_screen_row(
+    data: dict[str, Any], *, ingested_at: datetime
+) -> LiveScreenQuote | None:
+    """解析 `clist/get` / `ulist.np/get` 的一行盘中选股快照（S1，字段见
+    `LIVE_SCREEN_FIELDS`；两个端点字段编号一致）。
+
+    口径：
+    - `f5` 是**手**，×100 存股；缺了留 `None`（不当 0）；
+    - `f3` 是百分数，÷100 存 ratio（4 位精度，与 `numeric(7,4)` 对齐）；缺失时
+      用 `f2/f18 - 1` 兜底，两者都缺才是 `None`；
+    - `f10` 是量比 multiple，`<= 0` 视为缺失（缺 f10 不放行 C2）；
+    - 无代码 / 无价（停牌、退市）→ `None`（调用方把代码记进 `empty_codes`）。
+    """
+    raw_code = str(data.get("f12") or "").strip()
+    if not raw_code.isdigit():
+        return None
+    price = _dec(data.get("f2"))
+    if price is None or price <= 0:
+        return None
+    prev_close = _dec(data.get("f18"))
+    change_pct = _percent_to_ratio(data.get("f3"))
+    if change_pct is not None:
+        change_pct = change_pct.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+    elif prev_close is not None and prev_close > 0:
+        change_pct = ((price / prev_close) - 1).quantize(
+            Decimal("0.0001"), rounding=ROUND_HALF_UP
+        )
+    volume_ratio = _dec(data.get("f10"))
+    if volume_ratio is not None and volume_ratio <= 0:
+        volume_ratio = None
+    volume_hands = _int(data.get("f5"))
+    open_price = _dec(data.get("f17"))
+    high_price = _dec(data.get("f15"))
+    low_price = _dec(data.get("f16"))
+    if open_price is not None and open_price <= 0:
+        open_price = None
+    if high_price is not None and high_price <= 0:
+        high_price = None
+    if low_price is not None and low_price <= 0:
+        low_price = None
+    return LiveScreenQuote(
+        code=normalize_code(raw_code),
+        name=str(data.get("f14") or "").strip(),
+        price=price,
+        change_pct=change_pct,
+        prev_close=prev_close,
+        volume=None if volume_hands is None else volume_hands * 100,
+        amount=_dec(data.get("f6")),
+        volume_ratio=volume_ratio,
+        as_of=_epoch_to_cn(data.get("f124")) or ingested_at,
+        open=open_price,
+        high=high_price,
+        low=low_price,
+    )
 
 
 def parse_stock_extras(data: dict[str, Any]) -> StockExtras:

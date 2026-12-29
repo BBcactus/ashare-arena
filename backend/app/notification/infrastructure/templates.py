@@ -33,6 +33,10 @@ NOTIFY_EVENT_TYPES: dict[str, str] = {
     "contest.finished": NotificationKind.CONTEST,
     # 执行端失联（item 204）：一轮失联一条（事件 dedupe_key 已按 episode 去重）
     "system.listener_lost": NotificationKind.LISTENER,
+    # 唤醒预算耗尽（item 583）：每 agent 每日一条摘要，事件侧按日去重
+    "agent.wake_budget_exhausted": NotificationKind.WAKE_BUDGET,
+    # 承诺未核验（item 622）：后台核验发现过了执行窗仍未兑现/无法核实，通知 owner
+    "agent.commitment_unfulfilled": NotificationKind.COMMITMENT,
 }
 
 # 风控事件的规则名（payload.rule 优先，异常暂停自带的规则名更具体）
@@ -41,6 +45,15 @@ _RISK_RULES: dict[str, str] = {
     "risk.take_profit": "止盈线",
     "risk.daily_loss_limit": "日亏损熔断",
     "risk.anomaly_pause": "异常下单暂停",
+}
+
+# 模板兜底处置文案：事件 payload 没带 `hint` 时也要让 owner 知道下一步做什么。
+# 日亏损熔断必须给自助解除入口（item 385），否则横幅只说「需人工解除」却没有去处。
+_RISK_HINTS: dict[str, str] = {
+    "risk.daily_loss_limit": (
+        "该账户当日只能平仓；在「我的 · 账户」页可自助解除熔断"
+        "（权益仍低于阈值时，开仓仍会被当日亏损 mandate 拦下）"
+    ),
 }
 
 _MISSING = "暂无"
@@ -67,6 +80,40 @@ def _pct(value: Any) -> str:
     return f"{sign}{pct:.2f}%"
 
 
+def _loss_pct(value: Any) -> str:
+    """亏损比例一律带负号：`0.2` → `-20.00%`。
+
+    不能复用 `_pct`：它给正数补 `+`，而 `loss_pct` 的语义是「亏了多少」，正数
+    乘出来就是 `+100.00%`，读起来像赚了一倍（item 385 的文案误报）。
+    """
+    try:
+        pct = Decimal(str(value)) * 100
+    except (ArithmeticError, TypeError, ValueError):
+        return _text(value)
+    return f"-{abs(pct):.2f}%"
+
+
+def _limit_pct(value: Any) -> str:
+    """阈值是中性的线，不带符号：`0.2` → `20.00%`。"""
+    try:
+        pct = Decimal(str(value)) * 100
+    except (ArithmeticError, TypeError, ValueError):
+        return _text(value)
+    return f"{pct:.2f}%"
+
+
+def _account_label(payload: dict[str, Any]) -> str:
+    """账户标签：名称 + id 前 8 位。熔断/风控按账户说清楚，别让 owner 以为是整只 agent。"""
+    name = payload.get("account_name")
+    account_id = payload.get("account_id")
+    short = f"{str(account_id)[:8]}…" if account_id else ""
+    if name and short:
+        return f"{name}（{short}）"
+    if name:
+        return str(name)
+    return f"账户 {short}" if short else ""
+
+
 def _agent_name(payload: dict[str, Any]) -> str:
     name = payload.get("agent_name")
     if name:
@@ -86,12 +133,16 @@ def _event_code(payload: dict[str, Any]) -> str:
 def _risk_alert(payload: dict[str, Any]) -> tuple[str, str]:
     event_type = str(payload.get("event_type") or "")
     rule = str(payload.get("rule") or _RISK_RULES.get(event_type, "风控规则"))
-    title = f"[风控] {_agent_name(payload)} 触发 {rule}（{_event_code(payload)}）"
+    account = _account_label(payload)
+    # 主体是账户的事件（日亏损熔断）把账户写进标题：只印 agent 名会读成「整个 agent 被熔断」
+    subject = f"{_agent_name(payload)} · {account}" if account else _agent_name(payload)
+    title = f"[风控] {subject} 触发 {rule}（{_event_code(payload)}）"
 
     lines: list[str] = []
     if payload.get("loss_pct") is not None:
         lines.append(
-            f"触发值：当日亏损 {_pct(payload['loss_pct'])}，阈值 {_pct(payload.get('limit_pct'))}"
+            f"触发值：当日亏损 {_loss_pct(payload['loss_pct'])}，"
+            f"阈值 {_limit_pct(payload.get('limit_pct'))}"
         )
     elif payload.get("count") is not None:
         lines.append(
@@ -107,7 +158,9 @@ def _risk_alert(payload: dict[str, Any]) -> tuple[str, str]:
             f"影响：账户权益 {_text(payload.get('equity'))}"
             f"（日初 {_text(payload.get('day_start_equity'))}）"
         )
-    lines.append(f"处置：{payload.get('hint') or '按 mandate 处理；止损止盈是提醒，不会自动砍仓'}")
+    # 日亏损熔断是账户级的可自助处置：解除入口写进正文，不依赖 payload 是否带 hint
+    default_hint = _RISK_HINTS.get(event_type, "按 mandate 处理；止损止盈是提醒，不会自动砍仓")
+    lines.append(f"处置：{payload.get('hint') or default_hint}")
     return title, "\n".join(lines)
 
 
@@ -174,6 +227,92 @@ def _listener(payload: dict[str, Any]) -> tuple[str, str]:
     return title, "\n".join(lines)
 
 
+def _system_alert(payload: dict[str, Any]) -> tuple[str, str]:
+    """平台运营告警（P5.6 日终数据新鲜度汇总）。
+
+    收件人是 owner/平台管理员，不是某个 agent 的主人——正文必须给「哪张表、哪条
+    任务、下一步去哪看」，否则运营侧只知道「数据有问题」却无从下手。同一交易日
+    只发一条（事件 dedupe_key 与通知 dedupe_key 同源）。
+    """
+    trade_date = _text(payload.get("trade_date"))
+    if payload.get("scope") == "daily_health":
+        title = f"[数据] {trade_date} 每日健康巡检未通过"
+    else:
+        title = f"[数据] {trade_date} 盘后新鲜度检查未通过"
+    tables = [str(item) for item in payload.get("tables") or []]
+    if tables:
+        shown = "、".join(tables[:8]) + (" 等" if len(tables) > 8 else "")
+    else:
+        shown = _MISSING
+    first = payload.get("first_alert")
+    first_line = _MISSING
+    if isinstance(first, dict):
+        first_line = (
+            f"{_text(first.get('kind'))} · {_text(first.get('table'))}："
+            f"{_text(first.get('message'))}"
+        )
+    lines = [
+        f"交易日：{trade_date}",
+        (
+            f"告警：共 {_text(payload.get('alert_count'))} 项"
+            f"，其中失败（fail）{_text(payload.get('fail_count'))} 项"
+        ),
+        f"涉及表 / 任务：{shown}",
+        f"首条失败：{first_line}",
+        (
+            "处置：到「管理后台 · 数据接口 / 后台任务」确认当日采集是否失败或为空；"
+            "本提醒按交易日去重，每天最多一条"
+        ),
+    ]
+    return title, "\n".join(lines)
+
+
+def _wake_budget(payload: dict[str, Any]) -> tuple[str, str]:
+    """唤醒预算耗尽摘要（item 583）：让 owner 知道 agent 今天被限流了，事件没丢。"""
+    day = _text(payload.get("day"))
+    limit = _text(payload.get("daily_wake_limit"))
+    used = _text(payload.get("wakes_used"))
+    skip_count = _text(payload.get("wake_skip_count"))
+    title = f"[唤醒预算] {_agent_name(payload)} 今日唤醒次数已用尽"
+    lines = [
+        f"日期：{day}",
+        f"今日已唤醒：{used} / 上限 {limit}",
+        f"今日因 wake_budget 跳过：{skip_count} 条（摘要：{_text(payload.get('summary'))}）",
+        "说明：事件已落库，agent 下次被唤醒时可读；在「我的 · 唤醒跳过」可用 wake_skip_list 查看逐条原因",
+        "去重：同一 agent 每个交易日只通知一次；此信号不消耗唤醒预算",
+    ]
+    return title, "\n".join(lines)
+
+
+def _commitment(payload: dict[str, Any]) -> tuple[str, str]:
+    """承诺未核验（item 622）：后台核验发现过了执行窗仍未兑现/无法核实。
+
+    文案说清哪条承诺、原定与截止时间、当前状态与原因；不把自述当核验成功，
+    并注明后续证据补齐时以最新状态为准（不改历史）。
+    """
+    label = _text(payload.get("title"))
+    status = payload.get("status_text") or payload.get("status") or _MISSING
+    reasons = payload.get("reason_text") or payload.get("reasons") or []
+    if isinstance(reasons, str):
+        reasons = [reasons]
+    reason_line = "、".join(str(item) for item in reasons if item) or _MISSING
+    claims = [str(item) for item in payload.get("claims") or [] if item]
+    lines = [
+        f"承诺：{label}（{_text(payload.get('commitment_id'))}）",
+        f"原定时间：{_text(payload.get('occurrence_at'))}，截止 {_text(payload.get('deadline'))}",
+        f"当前状态：{status}（已核验：{_text(payload.get('verified'))}）",
+        f"原因：{reason_line}",
+        f"自称/声明：{'、'.join(claims) if claims else _MISSING}",
+        (
+            "说明：过了执行窗仍未拿到可核验证据，仅自称完成不算核验通过；"
+            "后续证据补齐时以 commitment_list / 承诺页的最新状态为准（不改写历史）"
+        ),
+        "去重：同一承诺的同一期次与状态只通知一次；此信号不唤醒 agent、不消耗唤醒预算",
+    ]
+    title = f"[承诺核验] {_agent_name(payload)} 承诺未核验通过：{label}"
+    return title, "\n".join(lines)
+
+
 def _test(payload: dict[str, Any]) -> tuple[str, str]:
     """管理端手动的链路自检。
 
@@ -199,6 +338,9 @@ _RENDERERS: dict[str, Callable[[dict[str, Any]], tuple[str, str]]] = {
     NotificationKind.CONTEST.value: _contest,
     NotificationKind.ANOMALY.value: _anomaly,
     NotificationKind.LISTENER.value: _listener,
+    NotificationKind.SYSTEM_ALERT.value: _system_alert,
+    NotificationKind.WAKE_BUDGET.value: _wake_budget,
+    NotificationKind.COMMITMENT.value: _commitment,
     NotificationKind.TEST.value: _test,
 }
 

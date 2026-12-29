@@ -3,12 +3,15 @@ import {
   BookOpen,
   Bot,
   CalendarDays,
+  ListChecks,
   ChevronRight,
+  ClipboardList,
   Coins,
+  ShieldAlert,
   Users,
   Wallet,
 } from "lucide-react";
-import { Link } from "react-router-dom";
+import { Link } from "react-router";
 import { useQuery } from "@tanstack/react-query";
 
 import { Badge } from "@/components/ui/badge";
@@ -19,11 +22,18 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
+import { ErrorState } from "@/components/market/data-state";
 import { useOverview } from "@/lib/account-queries";
 import { monthOf, monthRange } from "@/lib/calendar-month";
 import { useCalendar } from "@/lib/calendar-queries";
 import { useCapitalPool } from "@/lib/capital-queries";
 import type { CapitalPool } from "@/lib/capital-types";
+import { filterRejections } from "@/lib/rejection-feed";
+import { useMyActivity } from "@/lib/user-queries";
+import { listJournals } from "@/lib/journal-api";
+import { listTrialBudgets } from "@/lib/trial-budget-api";
+import { listStrategyRules } from "@/lib/strategy-rule-api";
+import { journalCardCounts } from "@/lib/journal-model";
 import { listPlaybooks, listRoles } from "@/lib/strategy-api";
 import { isOwnStrategy } from "@/lib/strategy-ownership";
 import {
@@ -150,8 +160,68 @@ export function MePage() {
     queryFn: () => listPlaybooks(),
     staleTime: 60_000,
   });
+  const journals = useQuery({
+    queryKey: ["strategy", "journal"],
+    queryFn: () => listJournals({ limit: 100 }),
+    staleTime: 60_000,
+  });
+  const trialBudgets = useQuery({
+    queryKey: ["strategy", "trial-budgets", "summary"],
+    queryFn: () => listTrialBudgets({ limit: 100 }),
+    staleTime: 60_000,
+  });
+  const strategyRuleTotalQuery = useQuery({
+    queryKey: ["strategy", "rules", "count", "total"],
+    queryFn: () => listStrategyRules({ limit: 1 }),
+    staleTime: 60_000,
+  });
+  const strategyRuleActiveQuery = useQuery({
+    queryKey: ["strategy", "rules", "count", "active"],
+    queryFn: () => listStrategyRules({ status: "active", limit: 1 }),
+    staleTime: 60_000,
+  });
+  const strategyRuleShadowQuery = useQuery({
+    queryKey: ["strategy", "rules", "count", "shadow"],
+    queryFn: () => listStrategyRules({ status: "shadow", limit: 1 }),
+    staleTime: 60_000,
+  });
   const roleItems = roles.data?.fact?.items ?? [];
   const playbookItems = playbooks.data?.fact?.items ?? [];
+  const trialBudgetItems = trialBudgets.data?.fact?.items ?? [];
+  const strategyRuleTotal = strategyRuleTotalQuery.data?.fact?.total;
+  const trialBudgetTotal =
+    trialBudgets.data?.fact?.total ?? trialBudgetItems.length;
+  const trialBudgetTruncated = trialBudgetTotal > trialBudgetItems.length;
+  const trialBudgetActive = useQuery({
+    queryKey: ["strategy", "trial-budgets", "count", "active"],
+    queryFn: () => listTrialBudgets({ status: "active", limit: 1 }),
+    enabled: trialBudgetTruncated,
+    staleTime: 60_000,
+  });
+  const trialBudgetPaused = useQuery({
+    queryKey: ["strategy", "trial-budgets", "count", "paused"],
+    queryFn: () => listTrialBudgets({ status: "paused", limit: 1 }),
+    enabled: trialBudgetTruncated,
+    staleTime: 60_000,
+  });
+  const trialBudgetActiveCount = trialBudgetTruncated
+    ? trialBudgetActive.data?.fact?.total
+    : trialBudgetItems.filter((item) => item.status === "active").length;
+  const trialBudgetPausedCount = trialBudgetTruncated
+    ? trialBudgetPaused.data?.fact?.total
+    : trialBudgetItems.filter((item) => item.status === "paused").length;
+  const trialBudgetStoppedCount =
+    trialBudgetActiveCount != null && trialBudgetPausedCount != null
+      ? Math.max(0, trialBudgetTotal - trialBudgetActiveCount - trialBudgetPausedCount)
+      : trialBudgetItems.filter(
+          (item) => item.status !== "active" && item.status !== "paused",
+        ).length;
+  const trialBudgetCountPending =
+    trialBudgetTruncated &&
+    (trialBudgetActiveCount == null || trialBudgetPausedCount == null);
+  const journalCounts = journalCardCounts(
+    journals.data?.fact ?? { items: [], total: 0 },
+  );
   // 日历入口的统计就用「本月全部 agent 的并集」，跟点进去看到的第一屏一致
   const calendarRange = monthRange(monthOf(beijingToday()));
   const calendar = useCalendar(calendarRange.from, calendarRange.to, null);
@@ -167,6 +237,16 @@ export function MePage() {
     (day) => day.is_trading_day,
   ).length;
   const calendarPending = calendar.isLoading ? "—" : null;
+  // 卡片上的拒单统计跟拒单页同口径：最近一段交易唤醒里筛 trading.order_rejected。
+  const rejectionActivity = useMyActivity(null, 1, 50, true, "trade");
+  const rejections = filterRejections(rejectionActivity.data?.items ?? []);
+  const platformRejections = rejections.filter(
+    (row) => row.scope === "platform",
+  ).length;
+  const rejectionAgents = new Set(
+    rejections.map((row) => row.agentId).filter((id) => id !== null),
+  ).size;
+  const rejectionPending = rejectionActivity.isLoading ? "—" : null;
   const data = overview.data;
 
   if (overview.isLoading) {
@@ -203,9 +283,11 @@ export function MePage() {
         </CardHeader>
         <CardContent>
           {overview.error ? (
-            <div className="text-sm text-destructive">
-              {(overview.error as Error).message}
-            </div>
+            <ErrorState
+              inline
+              message={(overview.error as Error).message}
+              onRetry={() => void overview.refetch()}
+            />
           ) : (
             <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
               <Stat
@@ -276,6 +358,16 @@ export function MePage() {
         />
         <CapitalPoolCard pool={capital.data} />
         <EntryCard
+          to="/me/rejections"
+          icon={<ShieldAlert className="size-4" />}
+          title="风控拒单"
+          stats={[
+            { label: "最近拒单", value: rejectionPending ?? String(rejections.length) },
+            { label: "平台未授权", value: rejectionPending ?? String(platformRejections) },
+            { label: "涉及 agent", value: rejectionPending ?? String(rejectionAgents) },
+          ]}
+        />
+        <EntryCard
           to="/calendar"
           icon={<CalendarDays className="size-4" />}
           title="日历"
@@ -327,6 +419,63 @@ export function MePage() {
             {
               label: "我建的",
               value: String(playbookItems.filter(isOwnStrategy).length),
+            },
+          ]}
+        />
+        <EntryCard
+          to="/me/journal"
+          icon={<ClipboardList className="size-4" />}
+          title="交易日志"
+          stats={[
+            { label: "日志", value: String(journalCounts.total) },
+            { label: "已复盘", value: String(journalCounts.reviewed) },
+            { label: "待复盘", value: String(journalCounts.pending) },
+          ]}
+        />
+        <EntryCard
+          to="/me/trial-budgets"
+          icon={<ShieldAlert className="size-4" />}
+          title="试验预算"
+          stats={[
+            { label: "总数", value: String(trialBudgetTotal) },
+            {
+              label: "进行中",
+              value:
+                trialBudgetCountPending || trialBudgetActiveCount == null
+                  ? "—"
+                  : String(trialBudgetActiveCount),
+            },
+            {
+              label: "已停用",
+              value:
+                trialBudgetCountPending
+                  ? "—"
+                  : String(trialBudgetStoppedCount),
+            },
+          ]}
+        />
+        <EntryCard
+          to="/me/strategy-rules"
+          icon={<ListChecks className="size-4" />}
+          title="策略规则"
+          stats={[
+            {
+              label: "总数",
+              value: strategyRuleTotalQuery.isPending
+                ? "—"
+                : String(strategyRuleTotal ?? "—"),
+            },
+            {
+              label: "运行中",
+              value: strategyRuleActiveQuery.isPending
+                ? "—"
+                : String(strategyRuleActiveQuery.data?.fact?.total ?? "—"),
+            },
+            {
+              label: "影子",
+              value: strategyRuleShadowQuery.isPending
+                ? "—"
+                : String(strategyRuleShadowQuery.data?.fact?.total ?? "—"),
             },
           ]}
         />

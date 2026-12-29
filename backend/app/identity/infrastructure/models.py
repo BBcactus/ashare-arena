@@ -8,7 +8,17 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, ForeignKey, Index, UniqueConstraint, Uuid, func, text
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    ForeignKey,
+    Index,
+    Integer,
+    UniqueConstraint,
+    Uuid,
+    func,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -66,8 +76,8 @@ class Agent(Base):
         PCT, nullable=False, server_default=text("0.03")
     )
     max_trades_per_day: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("5"))
-    # 平台唤醒（held）会话每日自主下单上限；owner 指令不受此限（item 129）。
-    # server_default 让存量 agent 迁移即得默认值 10，不需要数据回填。
+    # 已退役（item 480）：held 每日自主笔数闸删除，代码不再读写本列。
+    # 列保留只因本片不改 schema；server_default 让存量行保持原值、新行照常插入。
     max_held_orders_per_day: Mapped[int] = mapped_column(
         ID, nullable=False, server_default=text("10")
     )
@@ -139,8 +149,39 @@ class UserAccount(Base):
     password_hash: Mapped[str] = mapped_column(TEXT, nullable=False)
     display_name: Mapped[str] = mapped_column(TEXT, nullable=False)
     status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'active'"))
+    #: JWT 失效水位（迁移 `20261293_user_token_version`）：改口令 / 重置时自增，
+    #: 旧 token 里的 `ver` 随之落伍，全部会话立即失效。
+    token_version: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
+    #: agent 凭据水位（迁移 `20261295_cred_version_split`）：管 apikey/配对码；
+    #: 口令重置默认也 +1，选择保留 agent 凭据时不动。
+    credential_version: Mapped[int] = mapped_column(
+        ID, nullable=False, server_default=text("0")
+    )
     last_login_at: Mapped[datetime | None] = mapped_column(TZ)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class AuthThrottle(Base):
+    """认证节流状态（VULN-05）：失败锁定或固定窗口配额，按 key 一行。
+
+    key 形如 `user-login:username:<name>` / `user-login:ip:<ip-hmac>` /
+    `register:ip:<ip-hmac>`（拼接函数在 `identity/domain/throttle.py`；IP 先经
+    `opaque_ip` 变成定长 HMAC，不落明文）。行按 `updated_at` 保留期清扫，
+    见 `SqlAuthThrottle.cleanup_expired`。
+    并发靠行锁（`SELECT ... FOR UPDATE`）串行化，跨进程 / 多实例生效。
+    """
+
+    __tablename__ = "auth_throttle"
+    __table_args__ = (Index("ix_auth_throttle_updated_at", "updated_at"),)
+
+    key: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    #: 失败锁定维度=窗口内失败次数；固定窗口配额维度=窗口内已消费次数。
+    failures: Mapped[int] = mapped_column(ID, nullable=False, server_default=text("0"))
+    window_started_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    locked_until: Mapped[datetime | None] = mapped_column(TZ)
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
 
 
 class ApiKey(Base):
@@ -161,6 +202,11 @@ class ApiKey(Base):
     last_used_at: Mapped[datetime | None] = mapped_column(TZ)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     revoked_at: Mapped[datetime | None] = mapped_column(TZ)
+    #: 签发时 owner 的 `user_account.credential_version`（迁移 `20261295_cred_version_split`）；
+    #: 与当前版本不等 → 该 key 已因口令重置（轮换 agent 凭据）失效。
+    user_credential_version: Mapped[int] = mapped_column(
+        ID, nullable=False, server_default=text("0")
+    )
 
 
 class PairingCode(Base):
@@ -180,6 +226,11 @@ class PairingCode(Base):
     expires_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
     used_at: Mapped[datetime | None] = mapped_column(TZ)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    #: 签发时 owner 的 `user_account.credential_version`；未兑换的码在口令重置
+    #:（且选择轮换凭据）后同样失效。
+    user_credential_version: Mapped[int] = mapped_column(
+        ID, nullable=False, server_default=text("0")
+    )
 
 
 class PrincipalSession(Base):
@@ -227,7 +278,76 @@ class BridgeChannel(Base):
     #: 后随心跳上报；服务端拿当前包版本比对，落后就在「我的 agent」/对话页头提示。
     skill_version: Mapped[str | None] = mapped_column(TEXT)
     capabilities: Mapped[list | None] = mapped_column(JSONB)
+    #: listener 心跳带来的本机只读状态摘要（item 621）：未解记忆冲突路径、本机自建工具清单
+    #: （只有名字/大小/修改时间）。不含正文、不执行；老 listener 不报 → NULL。
+    local_state: Mapped[dict | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class AgentCapabilityUpgrade(Base):
+    """平台能力（skill / listener）版本变化历史 + 给 agent 的告知投递账。
+
+    口径见 `app/identity/domain/capability_upgrade.py` 与 `docs/data-model.md`：
+    `seq=0` + `from_version IS NULL` 是首次观测基线（不算升级）；同状态重复心跳不写行；
+    每次真实变化（含回滚、以及离开后再次回到同一转换）写一行并令 `seq` 递增，
+    唯一口径是 `(agent_id, component, seq)` 而不是 `(from_version, to_version)`——
+    后者会把 A→B→A→B 的第二次 A→B 当重复吞掉。
+    `claimed_run_id` / `delivered_at` 由唤醒认领与成功收尾维护，不依赖订阅与唤醒预算。
+    """
+
+    __tablename__ = "agent_capability_upgrade"
+    __table_args__ = (
+        CheckConstraint(
+            "component IN ('skill', 'listener')",
+            name="ck_agent_capability_upgrade_component",
+        ),
+        CheckConstraint(
+            "from_version IS NULL OR from_version <> to_version",
+            name="ck_agent_capability_upgrade_changed",
+        ),
+        CheckConstraint(
+            "(from_version IS NULL AND seq = 0) "
+            "OR (from_version IS NOT NULL AND seq > 0)",
+            name="ck_agent_capability_upgrade_seq",
+        ),
+        Index(
+            "ix_agent_capability_upgrade_agent_time",
+            "agent_id",
+            "observed_at",
+            "id",
+        ),
+        Index(
+            "uq_agent_capability_upgrade_baseline",
+            "agent_id",
+            "component",
+            unique=True,
+            postgresql_where=text("from_version IS NULL"),
+        ),
+        Index(
+            "uq_agent_capability_upgrade_seq",
+            "agent_id",
+            "component",
+            "seq",
+            unique=True,
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    #: skill | listener（CHECK 约束在迁移里；domain 白名单另挡）
+    component: Mapped[str] = mapped_column(TEXT, nullable=False)
+    #: 每 (agent, component) 内的变化序号：0 = 基线，1..N = 按观察顺序的真实变化
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    #: 首次观测基线为 NULL（不是「从空版本升级」）
+    from_version: Mapped[str | None] = mapped_column(TEXT)
+    to_version: Mapped[str] = mapped_column(TEXT, nullable=False)
+    observed_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    #: 仅记录可信来源（目前只有 heartbeat）；不存路径/环境变量/密钥
+    source: Mapped[str | None] = mapped_column(TEXT)
+    #: 待告知被哪条 run 认领；成功收尾（`record_delivery` outcome=completed）才写 delivered_at
+    claimed_run_id: Mapped[int | None] = mapped_column(ID)
+    claimed_at: Mapped[datetime | None] = mapped_column(TZ)
+    delivered_at: Mapped[datetime | None] = mapped_column(TZ)
 
 
 # ---------------------------------------------------------------- 管理后台

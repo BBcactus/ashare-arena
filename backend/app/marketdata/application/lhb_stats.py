@@ -3,13 +3,15 @@
 口径（内部研究口径，遵守历史数据的硬规则）：
 - **一条 TRADE_ID 一条记录，金额不可跨记录相加**：个股统计只看该股的主记录
   （`is_primary`），多日/多榜原因并存时其余记录只保留原样；
-- 机构、北向、普通席位分桶净额各自求和，不互相抵消；
+- 机构、北向、普通席位分桶净额各自求和（跨买卖两榜按**完全相同行**去重，同一
+  席位两榜同现只计一次 net，见 `seat_type_net`），不互相抵消；
 - 拿不到的分桶留 None，不写 0。
 """
 from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import replace
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -19,10 +21,16 @@ from app.marketdata.domain.models import (
     LhbDetail,
     LhbMarketStatRow,
     LhbOrgRow,
+    LhbSeat,
     LhbSeatEvent,
     LhbSeatStatsRow,
     LhbStockStatRow,
 )
+from app.shared.kernel.lhb import (
+    INVESTOR_CATEGORY_SEAT_CODES,
+    INVESTOR_CATEGORY_SEAT_NAMES,
+)
+from app.shared.kernel.trading_rules import normalize_code
 
 _RATIO = Decimal("0.0001")
 _CENT = Decimal("0.01")
@@ -37,14 +45,19 @@ _GRADE_B = 0.69
 #: 与旧表同量级）。低于 8 次上榜的席位没有统计意义，写进去只会把评级池摊薄。
 _MIN_ACTIVE_BUY = 8
 _TAG_PREMIUM = Decimal("0.016")
-_TAG_LIANBAN = Decimal("0.08")
+#: 高连板：旧版 8% 在 2026-12 的 184 行里命中 69 家（37%），p75 才 10.7%，已经不算「高」。
+#: 提到 12% 命中 42 家（23%，接近旧表 48/184=26%），p90=16.7% 才落在头部。
+_TAG_LIANBAN = Decimal("0.12")
 _TAG_SINGLE_STOCK = Decimal("0.5")
 
 # 别名画像：行为标签与旧画像表一致；其余人工标签刷新时保留。
 _BEHAVIOR_TAGS = frozenset({"大资金", "净卖出", "高胜率", "无近期交易"})
 _ALIAS_WIN1 = Decimal("0.53")
 _ALIAS_BIG_GROSS = Decimal(20000000000)
-_ALIAS_GRADE_CUTS = ((Decimal(70), "A"), (Decimal(60), "B"), (Decimal(50), "C"))
+#: 别名 score 的绝对切分。旧的 70/60/50 在当前 92 个有分画像里 A 段为空
+#: （最高 69.8），等于「A 级」不可达；改成 65/55/45 后 A6/B12/C25/D50，
+#: 与席位分级（S3/A16/B38）的头部比例同量级。
+_ALIAS_GRADE_CUTS = ((Decimal(65), "A"), (Decimal(55), "B"), (Decimal(45), "C"))
 _STYLE_TAGS = {
     "短线打板": ("打板", "短线"),
     "量化打板": ("量化", "打板"),
@@ -83,62 +96,179 @@ def _sum(values) -> Decimal | None:
     return total if seen else None
 
 
+#: 东财「严重异常波动」榜（上榜原因含「严重异常期间」）不发行营业部席位，而是
+#: 投资者分类行：2026-11-30 300044 *ST赛为的 5 类同时出现，且
+#: 自然人 = 中小投资者 + 其他自然人（net −5,042,929.00 = 150,575,405.06 +
+#: (−155,618,334.06)）——逐行求和会把同一笔钱计两次。这些行不是席位，净额与
+#: 席位统计整行跳过。
+#: 判据以**稳定标识 seat_code** 为准（常量在 `shared/kernel/lhb.py`，数据健康
+#: 巡检用同一份判据发现上游换码——见 `system/domain/data_health.py`）：真实营业部
+#: code 在同一记录里从不多名共用，跨记录最多两个改名变体；普通榜的真实席位即使
+#: 名字恰好叫「自然人」，只要 code 是正常营业部代码就不会被剔。名称枚举只做
+#: **无 code 时的兜底**（上游若丢 `OPERATEDEPT_CODE`）：仅当 seat_code 缺失且名字
+#: 精确命中分类名才跳过，不单独决定剔除。见 docs/roadmap.md 三·六。
+
+
+def is_investor_category_seat(seat_code: str | None, seat_name: str | None) -> bool:
+    """是不是「严重异常波动」榜的投资者分类伪席位（判据以 `seat_code` 为准，名称仅兜底）。"""
+    if seat_code:
+        return seat_code in INVESTOR_CATEGORY_SEAT_CODES
+    return (seat_name or "") in INVESTOR_CATEGORY_SEAT_NAMES
+
+
+def seat_type_net(
+    buy_seats: Sequence[LhbSeat],
+    sell_seats: Sequence[LhbSeat],
+    seat_type: str | None = None,
+    active: AbstractSet[str] | None = None,
+) -> Decimal | None:
+    """某个席位类型在一条明细里的净额：跨买卖两榜按**完全相同行**去重后求和。
+
+    东财同一席位同时进买榜、卖榜时，两榜发的是同一份行（`buy/sell/net` 全同）；
+    旧实现把 `seats_buy + seats_sell` 的 `seat.net` 直接相加，这类席位的净额被
+    计两次（P12 修复的既有双计，真库 5 个交易日完全重复席位 425 个、双计毛差
+    ¥10,181,892,094.10）。去重键含金额：同名同代码但金额不同的行是不同席位
+    （「机构专用」全部同名、`seat_code` 恒为 0，只按名字合并会把不同机构并成
+    一个），必须都计。只在单榜出现的行带着自己的两列金额，按其自身 `net` 计入，
+    不丢对侧列。没有任何该类型席位（或 `net` 全为 None）时返回 None，不写 0。
+
+    去重键不含 `side` / `rank`：同一侧内完全相同的两行也会合并——这是防御性
+    行为（现库同侧同额重复 0 例，425 个完全重复三元组每个恰好 1 买 1 卖两行）；
+    若上游将来在同一榜发两行同额同席位，会被并成一份，按「同一行重复发布」处理。
+
+    `seat_type` / `active` 是两个可选过滤：`seat_type="inst"` 只看该类型席位；
+    `active={seat_code,…}` 只看活跃席位集合内的行（不按 seat_type 过滤——活跃
+    席位池是从 normal 席位画像里选出来的）；两者同时给时取交集。投资者分类行
+    （`is_investor_category_seat`，严重异常波动榜的伪席位）先于去重被跳过：类别
+    相互重叠（自然人 = 中小 + 其他自然人），求和口径对它们不成立。
+
+    真库逐席位手工重建验证（P12，不含投资者分类行）：north 210 / normal 389 条
+    primary 记录与该函数的结果 0 差异（互补行合成 买 − 卖、重复行取一份）。
+    """
+    seen: set[
+        tuple[str, str | None, Decimal | None, Decimal | None, Decimal | None]
+    ] = set()
+    nets: list[Decimal] = []
+    for seat in list(buy_seats) + list(sell_seats):
+        # 库里 seat_type 大小写不统一（历史行 INST/NORMAL/NORTH，新采集行小写），
+        # 按小写判定，否则历史区间的机构/北向净额会被当成「没有该类型席位」。
+        if seat_type is not None and (seat.seat_type or "").lower() != seat_type.lower():
+            continue
+        if active is not None and seat.seat_code not in active:
+            continue
+        if is_investor_category_seat(seat.seat_code, seat.name):
+            continue
+        key = (seat.name, seat.seat_code, seat.buy, seat.sell, seat.net)
+        if key in seen:
+            continue
+        seen.add(key)
+        if seat.net is not None:
+            nets.append(seat.net)
+    return sum(nets, Decimal(0)) if nets else None
+
+
 def _ratio(numerator: Decimal | None, denominator: Decimal | None) -> Decimal | None:
     if numerator is None or denominator is None or denominator == 0:
         return None
     return (numerator / denominator).quantize(_RATIO, rounding=ROUND_HALF_UP)
 
 
-def stock_stats(details: list[LhbDetail]) -> list[LhbStockStatRow]:
-    """每只上榜股票一行（取主记录）。"""
-    rows: list[LhbStockStatRow] = []
+def _primary_details(details: Sequence[LhbDetail]) -> list[LhbDetail]:
+    """按**归一 code** 去重的 primary 明细（保留第一条，批内顺序）。
+
+    一只票恰好一条 `is_primary` 是上游前提（东财按 code 的 |净额| 最大者标记）；
+    ≥2 条（含 `sh600000` / `600000` 混写）是异常，三个派生函数统一按归一 code
+    留第一条：与 `replace_lhb_derived` 的去重键一致，个股统计不再出现同一票两行、
+    市场家数与金额、营业部桶也不按混写重复计。0 条 primary 的票仍无统计（由
+    `primary_count_anomalies` 在用例层点名）。见 docs/roadmap.md 三·六。
+
+    **入参必须是单日明细**：三个派生函数只在 `derive_lhb` / `derive_lhb_by_day`
+    的按日分组上调用；若把跨日的同 code 明细混在一批传入，会被当成同一票折叠
+    （旧实现不会折叠跨日）。`SyncLhb` 自 P10 起只传目标日明细。
+    """
+    seen: set[str] = set()
+    primaries: list[LhbDetail] = []
     for detail in details:
         if not detail.is_primary:
             continue
-        seats = list(detail.seats_buy) + list(detail.seats_sell)
-        inst_net = _sum(seat.net for seat in seats if seat.seat_type == "inst")
-        north_net = _sum(seat.net for seat in seats if seat.seat_type == "north")
-        normal_net = _sum(seat.net for seat in seats if seat.seat_type == "normal")
+        code = normalize_code(detail.code)
+        if code in seen:
+            continue
+        seen.add(code)
+        primaries.append(detail)
+    return primaries
+
+
+def stock_stats(details: list[LhbDetail]) -> list[LhbStockStatRow]:
+    """每只上榜股票一行（取主记录，键为 `normalize_code` 后的 6 位码）。
+
+    前提（P8 复审登记）：每只票恰好一条 `is_primary` 记录——东财适配器按 code 的
+    |净额| 最大者标记。0 条让该票无个股统计、市场家数少算（只有**整批**都没有 primary
+    时 `market_stat` 才返回 None）；≥2 条（含 `sh600000` / `600000` 混写）按归一 code
+    去重、只留第一条，与 `replace_lhb_derived` 的仓储去重键一致——个股统计不会再以
+    同一票两行进入仓储被静默吞掉。异常本身由用例层在调用前用
+    `primary_count_anomalies` 点名（P9）。见 docs/roadmap.md 三·六。
+
+    分桶净额口径（P12）：`inst/north/normal` 各自 = 该类型席位跨买、卖两榜按
+    「完全相同行」去重后的 `net` 之和（`seat_type_net`）。同一席位两榜同现时
+    只计一次；互补行（买榜 sell=0、卖榜 buy=0）相加恰为 买 − 卖；同名同代码但
+    金额不同是不同席位、都计。
+
+    `top_buy_seat` / `concentration`（P13 复审）：只统计真实席位，投资者分类行
+    （`is_investor_category_seat`）与净额用同一判据跳过——严重异常波动榜的
+    「自然人」等分类行不会再成为买一或把集中度算成 100%；没有真实买席时两列
+    都留 NULL。
+    """
+    rows: list[LhbStockStatRow] = []
+    for detail in _primary_details(details):
+        inst_net = seat_type_net(detail.seats_buy, detail.seats_sell, "inst")
+        north_net = seat_type_net(detail.seats_buy, detail.seats_sell, "north")
+        normal_net = seat_type_net(detail.seats_buy, detail.seats_sell, "normal")
+        buy_seats = [
+            seat
+            for seat in detail.seats_buy
+            if not is_investor_category_seat(seat.seat_code, seat.name)
+        ]
         buys = sorted(
-            (seat for seat in detail.seats_buy if seat.buy is not None),
+            (seat for seat in buy_seats if seat.buy is not None),
             key=lambda seat: seat.buy or Decimal(0),
             reverse=True,
         )
-        total_buy = _sum(seat.buy for seat in detail.seats_buy)
+        total_buy = _sum(seat.buy for seat in buy_seats)
         top5_buy = _sum(seat.buy for seat in buys[:5])
-        seat_inst = _sum(seat.buy for seat in detail.seats_buy if seat.seat_type == "inst")
-        gap = None
-        if detail.buy_inst is not None and seat_inst is not None:
-            gap = (detail.buy_inst - seat_inst).copy_abs()
         rows.append(
             LhbStockStatRow(
-                code=detail.code,
+                code=normalize_code(detail.code),
                 primary_trade_id=detail.trade_id,
                 inst_net_amt=inst_net,
-                inst_gap=gap,
                 seat_inst_net_amt=inst_net,
                 north_net_amt=north_net,
                 active_net_amt=None,
                 normal_net_amt=normal_net,
                 top_buy_seat=buys[0].name if buys else None,
                 concentration=_ratio(top5_buy, total_buy),
-                seat_check="ok" if gap in (None, Decimal(0)) else "mismatch",
             )
         )
     return rows
 
 
 def market_stat(details: list[LhbDetail], trade_date: date) -> LhbMarketStatRow | None:
-    """全市场龙虎榜资金面（上榜家数、净买入、机构净额、资金状态）。"""
-    primaries = [detail for detail in details if detail.is_primary]
+    """全市场龙虎榜资金面（上榜家数、净买入、机构净额、资金状态）。
+
+    聚合用按归一 code 去重的 primary（留第一条）：`lhb_count` 是上榜**家数**，
+    混写（`sh600000` / `600000`）算一家，金额不按重复记录重复计。`record_count` /
+    `metrics` 仍是原始输入计数（含非 primary 与重复记录），用于排障对照。
+    `inst_net_amt` 与 `stock_stats` 同一口径（`seat_type_net`：跨两榜按完全相同
+    行去重后的 net 之和），不是 `buy_inst - sell_inst`（后者是买榜、卖榜毛额之差，
+    会丢掉单侧席位行上的对侧金额，见 docs/data-model.md）。
+    """
+    primaries = _primary_details(details)
     if not primaries:
         return None
     net_total = _sum(detail.net_buy for detail in primaries)
     inst_total = _sum(
-        seat.net
+        seat_type_net(detail.seats_buy, detail.seats_sell, "inst")
         for detail in primaries
-        for seat in list(detail.seats_buy) + list(detail.seats_sell)
-        if seat.seat_type == "inst"
     )
     score = _ratio(inst_total, net_total)
     state = None
@@ -156,7 +286,7 @@ def market_stat(details: list[LhbDetail], trade_date: date) -> LhbMarketStatRow 
     )[:10]
     return LhbMarketStatRow(
         trade_date=trade_date,
-        lhb_count=len({detail.code for detail in primaries}),
+        lhb_count=len(primaries),
         record_count=len(details),
         net_amt=net_total,
         inst_net_amt=inst_total,
@@ -165,7 +295,7 @@ def market_stat(details: list[LhbDetail], trade_date: date) -> LhbMarketStatRow 
         capital_state=state,
         top_net=tuple(
             {
-                "code": detail.code,
+                "code": normalize_code(detail.code),
                 "name": detail.name,
                 "net_buy": str(detail.net_buy) if detail.net_buy is not None else None,
                 "reason": detail.reason,
@@ -173,7 +303,7 @@ def market_stat(details: list[LhbDetail], trade_date: date) -> LhbMarketStatRow 
             for detail in top
         ),
         metrics={
-            "primary": len(primaries),
+            "primary": sum(1 for detail in details if detail.is_primary),
             "records": len(details),
             "seats": sum(len(detail.seats_buy) + len(detail.seats_sell) for detail in details),
         },
@@ -181,20 +311,37 @@ def market_stat(details: list[LhbDetail], trade_date: date) -> LhbMarketStatRow 
 
 
 def org_stats(details: list[LhbDetail]) -> list[LhbOrgRow]:
-    """机构/北向营业部按席位名聚合（买卖次数、净额、占该股成交比留空）。"""
+    """机构/北向营业部按归一 `(code, 席位名)` 聚合（买卖次数、净额、占该股成交比留空）。
+
+    金额口径：buy 桶累加买入侧席位的 `seat.buy`，sell 桶累加卖出侧席位的 `seat.sell`
+    （P11 修复：旧实现两侧都累加 `seat.buy`，卖出桶装的是买列金额——该列为 0 时表现为
+    `sell_amt=0`，非 0 时是错误非零值）；`net_amt = buy_amt - sell_amt`。
+
+    只统计按归一 code 去重后的 primary（留第一条），桶键与 `replace_lhb_derived`
+    的去重键一致：混写 `sh600000` / `600000` 不会出现同一票两桶、后一桶被仓储
+    静默吞掉或金额重复计。普通营业部（`normal`）不进本表。
+
+    投资者分类行（`is_investor_category_seat`，P14）：本表是**营业部**维度，分类行
+    不是营业部、也没有归属营业部，与净额用同一判据整行跳过——2026-11-30 300044 的
+    `深股通投资者`（seat_type=north）不再留下 `(300044, 深股通投资者)` 0/0 桶。
+    """
     buckets: dict[tuple[str, str], dict] = defaultdict(
         lambda: {"buy": Decimal(0), "sell": Decimal(0), "buy_times": 0, "sell_times": 0}
     )
-    for detail in details:
-        if not detail.is_primary:
-            continue
+    for detail in _primary_details(details):
+        code = normalize_code(detail.code)
         for side, seats in (("buy", detail.seats_buy), ("sell", detail.seats_sell)):
             for seat in seats:
-                if seat.seat_type not in ("inst", "north"):
+                if (seat.seat_type or "").lower() not in ("inst", "north"):
                     continue
-                key = (detail.code, seat.name)
+                if is_investor_category_seat(seat.seat_code, seat.name):
+                    continue
+                key = (code, seat.name)
                 bucket = buckets[key]
-                bucket[side] += seat.buy if seat.buy is not None else Decimal(0)
+                # sell 桶吃 sell 侧席位的卖出金额：东财席位行买卖两列都有值，
+                # 两侧都累加 `seat.buy` 会让卖出桶装进买列金额（常为 0、也可错误非零）。
+                amount = seat.buy if side == "buy" else seat.sell
+                bucket[side] += amount if amount is not None else Decimal(0)
                 bucket[f"{side}_times"] += 1
     rows: list[LhbOrgRow] = []
     for (code, seat_name), bucket in buckets.items():
@@ -217,7 +364,58 @@ def org_stats(details: list[LhbDetail]) -> list[LhbOrgRow]:
 def derive_lhb(
     details: list[LhbDetail], trade_date: date
 ) -> tuple[list[LhbStockStatRow], LhbMarketStatRow | None, list[LhbOrgRow]]:
+    """向后兼容的入口：整批按目标日派生（调用方保证明细只有目标日）。
+
+    混合交易日请用 `derive_lhb_by_day`：每行必须落在自己的交易日，不能把
+    另一天的净额/席位折进目标日。
+    """
     return stock_stats(details), market_stat(details, trade_date), org_stats(details)
+
+
+def primary_count_anomalies(details: Sequence[LhbDetail]) -> dict[str, int]:
+    """按**归一化 code** 统计 `is_primary` 条数，返回不为 1 的 `{code: 条数}`（0 与 ≥2 都是异常）。
+
+    计数键必须与 `replace_lhb_derived` 的去重键一致（`normalize_code(code)`）：同一只票
+    写成 `sh600000` / `600000` 各一条 primary 时，仓储会按归一 code 丢掉一行，按原始
+    写法计数却会数成两只各一条的正常票、漏报异常。本函数为发现「只有非 primary 行」的票，
+    对**全部**明细（不只 primary）归一 code：任何非法 code 都会在这里抛 `InvalidArgument`——
+    primary 的非法 code 即使没有这道检查也会在派生写入（归一 / 去重）时失败；非 primary
+    的非法 code 以前不进派生层，现在会更早失败。别读成「所有脏码都被静默处理」。
+
+    `stock_stats` / `market_stat` / `org_stats` 假设每票恰好一条 primary：0 条让该票
+    无个股统计、市场家数少算；≥2 条按归一 code 去重、只留第一条（三个派生函数统一，
+    见 `_primary_details`），不会重复计家数/金额。本函数不改派生结果，只让用例层在写库前
+    把异常点名（warning + 返回 fact），不因此把整批判失败。空输入返回空对象。
+    """
+    counts = Counter(
+        normalize_code(detail.code) for detail in details if detail.is_primary
+    )
+    codes = {normalize_code(detail.code) for detail in details}
+    return {code: counts.get(code, 0) for code in sorted(codes) if counts.get(code, 0) != 1}
+
+
+def derive_lhb_by_day(
+    details: list[LhbDetail],
+) -> dict[date, tuple[list[LhbStockStatRow], LhbMarketStatRow | None, list[LhbOrgRow]]]:
+    """按明细各自的 `trade_date` 分组派生，只返回本批实际出现的交易日。
+
+    返回 `(个股统计, 市场统计, 营业部统计)` 三元组按日期索引。P9 起目标日没有明细时
+    `SyncLhb` 直接跳过派生重写（保留既有行，与 raw 层同一 `no_target_rows` 守卫），
+    不再预置目标日空组——空组曾可被误用来「整日删掉目标日派生行」，去掉后键不存在，
+    误用会 `KeyError` 而不是静默清空。目标日判据统一由 `target_day_details` 表达。
+
+    `SyncLhb` 自 P10 起只派生目标日（`derive_lhb(target_details, target)`），不再调用
+    本函数——顺带日不进入派生计算，其脏 code 不影响本批。本函数当前没有生产调用方，
+    保留为逐日派生入口：每行必须落在自己的 `trade_date`（同 code 跨日各成一行，
+    不折叠），调用方按需从返回的字典取组。
+    """
+    groups: dict[date, list[LhbDetail]] = {}
+    for detail in details:
+        groups.setdefault(detail.trade_date, []).append(detail)
+    return {
+        day: derive_lhb(day_details, day)
+        for day, day_details in sorted(groups.items())
+    }
 
 
 # -- 席位画像 -------------------------------------------------------------
@@ -335,7 +533,7 @@ def seat_tags(
 
 
 def _limit_pct(code: str) -> Decimal:
-    """涨跌停幅度：创业/科创 20%，北交 30%，其余 10%（ST 5% 无法从代码判断）。"""
+    """涨跌停幅度：创业/科创 20%，北交 30%，其余 10%（含主板 ST）。"""
     bare = code[-6:]
     if bare.startswith(("30", "68")):
         return Decimal("0.20")
@@ -344,16 +542,44 @@ def _limit_pct(code: str) -> Decimal:
     return Decimal("0.10")
 
 
+def _return_basis(
+    base_row: tuple[date, Decimal | None, Decimal | None],
+    forward_row: tuple[date, Decimal | None, Decimal | None],
+) -> tuple[Decimal, Decimal] | None:
+    """取同一口径的 (基准价, 后续价)：两端都有 adj_close 才用复权价，否则都用原价。
+
+    不允许一端 adj、一端 close 地混算：kline_daily 的 adj_close 目前全库 NULL，
+    混算时段（回填到一半）会把除权跳空当成真实涨跌。全 NULL 时统一回退 close，
+    精度损失只发生在除权除息日。
+    """
+    base_close, base_adj = base_row[1], base_row[2]
+    forward_close, forward_adj = forward_row[1], forward_row[2]
+    if base_adj is not None and forward_adj is not None:
+        return base_adj, forward_adj
+    if base_close is not None and forward_close is not None:
+        return base_close, forward_close
+    return None
+
+
+def _pair_return(pair: tuple[Decimal, Decimal] | None) -> Decimal | None:
+    if pair is None or pair[0] == 0:
+        return None
+    ratio = (pair[1] - pair[0]) / pair[0]
+    return ratio.quantize(_RATIO, rounding=ROUND_HALF_UP)
+
+
 def seat_events_with_returns(
     events: Sequence[LhbSeatEvent],
     bars: Mapping[str, Sequence[tuple[date, Decimal | None, Decimal | None]]],
 ) -> list[LhbSeatEvent]:
     """用日线补每个事件的 T+1 / T+3 收盘收益与「连板」标记。
 
-    `bars[code]` 是按日期升序的 `(trade_date, close, adj_close)`；收益用 adj_close
-    （缺失时回退 close）。`next_lianban` = 次日与 T+2 连续收盘涨停（连板），
-    涨停用未复权 close 对比按板块幅度算出的涨停价；旧版 184 行的 `lianban_hit`
-    均值约 6%~10%，用「次日单日涨停」会高到 20%+，用连续两板才与旧口径同量级。
+    `bars[code]` 是按日期升序的 `(trade_date, close, adj_close)`；收益优先用
+    adj_close，但要求**基准日与后续日都有** adj_close 才用（详见 `_return_basis`），
+    否则两端统一回退 close（不复权，除权除息日会偏）。`next_lianban` = 次日与
+    T+2 连续收盘涨停（连板），涨停用未复权 close 对比按板块幅度算出的涨停价；
+    旧版 184 行的 `lianban_hit` 均值约 6%~10%，用「次日单日涨停」会高到 20%+，
+    用连续两板才与旧口径同量级。
     """
     indexes: dict[str, dict[date, int]] = {}
     for code, series in bars.items():
@@ -366,20 +592,12 @@ def seat_events_with_returns(
         if position is None:
             enriched.append(event)
             continue
-        base_close, base_adj = series[position][1], series[position][2]
-        base = base_adj if base_adj is not None else base_close
+        base_close = series[position][1]
         ret1 = ret3 = None
-        if base is not None:
-            if position + 1 < len(series):
-                adj1 = series[position + 1][2]
-                if base != 0 and adj1 is not None:
-                    ret1 = (adj1 - base) / base
-                    ret1 = ret1.quantize(_RATIO, rounding=ROUND_HALF_UP)
-            if position + 3 < len(series):
-                adj3 = series[position + 3][2]
-                if base != 0 and adj3 is not None:
-                    ret3 = (adj3 - base) / base
-                    ret3 = ret3.quantize(_RATIO, rounding=ROUND_HALF_UP)
+        if position + 1 < len(series):
+            ret1 = _pair_return(_return_basis(series[position], series[position + 1]))
+        if position + 3 < len(series):
+            ret3 = _pair_return(_return_basis(series[position], series[position + 3]))
         next_lianban = None
         if position + 2 < len(series) and base_close is not None:
             next_close = series[position + 1][1]
@@ -409,6 +627,10 @@ def seat_stats(
     """按席位聚合窗口内的龙虎榜行为，给 score/grade/tags。
 
     - 只统计 `seat_type == "normal"` 的席位（机构/北向另有画像，不能混进游资活跃度）；
+    - **投资者分类行不算席位**（`is_investor_category_seat`，P14 复审 P2-2）：五类分类行
+      共用 `seat_code=10000128629`，按 code 分组会拼出一个不存在的「营业部」（名字来自
+      一类、金额来自另一类）；与净额/营业部统计/展示层同一条判据整行跳过。`min_buy=0`
+      的别名成员口径（`refresh_seat_stats`）同样生效；
     - `min_buy` 是写入门槛（默认 8，见 `_MIN_ACTIVE_BUY`）；别名画像要拿全量成员，
       传 0 即可，避免活跃度不够的成员被误判成「无近期交易」；
     - 同一 `(trade_date, code)` 视为一次事件：同侧多榜单只取金额最大的一行，
@@ -423,6 +645,7 @@ def seat_stats(
         if event.seat_code
         and (event.seat_type or "").lower() == "normal"
         and window_start <= event.trade_date <= as_of
+        and not is_investor_category_seat(event.seat_code, event.seat_name)
     ]
     inst_keys = {
         (event.trade_date, event.code)
@@ -613,7 +836,8 @@ def alias_profile_tags(
     return tuple(tags)
 
 
-def _alias_grade(score: Decimal | None) -> str | None:
+def alias_grade(score: Decimal | None) -> str | None:
+    """别名画像的绝对分档（A/B/C/D）；无分（窗口内无成员统计）留 None。"""
     if score is None:
         return None
     for cut, grade in _ALIAS_GRADE_CUTS:
@@ -754,7 +978,7 @@ def alias_profiles(
                 **values,
                 activity_rank=ranks[index],
                 score=score,
-                grade=_alias_grade(score),
+                grade=alias_grade(score),
             )
         )
     return rows

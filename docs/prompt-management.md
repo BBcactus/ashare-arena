@@ -4,7 +4,7 @@ aliases: [prompt-management, prompt 审计, prompt 快照, 唤醒 prompt 查看]
 status: draft
 updated: 2026-11-29
 tags: [domain/agent, doc/design]
-code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/daemon.py, backend/app/agent/api/routes.py, backend/app/shared/events/api/routes.py, backend/app/agent/api/admin_agent_routes.py, backend/app/agent/api/admin_context_routes.py, backend/app/agent/application/context_audit.py, frontend/src/pages/admin/AdminAgentsPage.tsx, frontend/src/pages/admin/AdminContextTab.tsx, frontend/src/pages/admin/AdminContextSessionPage.tsx, frontend/src/lib/context-audit.ts]
+code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/daemon.py, backend/app/agent/api/routes.py, backend/app/shared/events/api/routes.py, backend/app/agent/api/admin_agent_routes.py, backend/app/agent/api/admin_context_routes.py, backend/app/agent/application/context_audit.py, frontend/src/admin-v2/pages/agents/AgentDetailPage.tsx, frontend/src/admin-v2/pages/agents/tabs/Context.tsx, frontend/src/admin-v2/pages/agents/ContextSessionPage.tsx, frontend/src/lib/context-audit.ts]
 ---
 
 # Prompt 管理
@@ -39,10 +39,10 @@ code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/d
 | 两个拼装函数：全量 `build_prompt`、续用 `build_resume_prompt` | `backend/app/agent/listener/prompt.py:321`、`backend/app/agent/listener/prompt.py:283` |
 | 调用与落盘：每轮先拼两份，写 `prompt.md`（重试时 `prompt.retry{n}.md`），**只有两份不同时**才额外写 `prompt.full.md` | `backend/app/agent/listener/daemon.py:1120-1140` |
 | 落盘目录 `<workdir>/agent-<id>/runs/<session>/`（`session` 里的 `:` 换成 `-`） | `backend/app/agent/listener/daemon.py:861-862` |
-| prompt 的输入事实：`WakeContext`（agent 名/mandate/会话号/origin/access/事件类型与 payload/每日自主额度/角色闸门） | `backend/app/agent/listener/prompt.py:70-90` |
+| prompt 的输入事实：`WakeContext`（agent 名/mandate/会话号/origin/access/事件类型与 payload/角色闸门；item 480 起无每日自主额度） | `backend/app/agent/listener/prompt.py:70-90` |
 | 唤醒来源与授权由平台给：`POST /wakes/claim` 返回 `origin/access/session_id/run_id/event_payload/run_limits` | `backend/app/shared/events/api/routes.py:423` |
 | 服务端只知道「这一轮跑过」：`run_record`（agent/session/state/outcome/token/origin/access/时间） | `backend/app/shared/events/infrastructure/models.py:94` |
-| 会话轮换（item 203）会在全量 prompt 后面**再挂一段交接摘要**（`## 交接摘要（上一会话已轮换…）`），它**不由 `build_prompt` 生成** | `backend/app/agent/listener/daemon.py:1104-1125`、`backend/app/agent/listener/acp/session_reuse.py:336` |
+| 换会话（轮换 / 每日或空闲策略 / 配置硬变化 / 恢复失败）会在本轮 prompt 后面**再挂一段交接卡**（`## 交接卡（上一会话已切换，你是接手的新会话）`），它**不由 `build_prompt` 生成** | `backend/app/agent/listener/handoff.py`、`backend/app/agent/listener/daemon.py` |
 
 **结论：prompt 正文 100% 在 agent 本机，服务端 0%。** 这不是「快照过期」，是根本没有。
 
@@ -64,8 +64,8 @@ code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/d
    管理端走权限点，owner 走「我的 agent」归属校验。
 6. **术语 `prompt_version` / `prompt_text` 已被占用**：`contest` 用它存「参赛通知」的提示词快照（`docs/data-model.md` 比赛节）。
    本设计的「唤醒 prompt 模板」必须另起名字（`wake_prompt_template`），否则两件事会混成一个词。
-7. **`docs/agent-wake-flow.md` §4.1 的段落表少了「交接摘要」**。item 203 之后，轮换轮的全量 prompt 末尾会多一段
-   `## 交接摘要（上一会话已轮换，你是接手的新会话）`，由 `daemon.py` 在 `build_prompt` 之外追加
+7. **`docs/agent-wake-flow.md` §4.1 的段落表少了「交接卡」**。item 203 / #362 之后，任何换会话轮的全量 prompt 末尾会多一段
+   `## 交接卡（上一会话已切换，你是接手的新会话）`，由 `daemon.py` 在 `build_prompt` 之外追加
    （`backend/app/agent/listener/daemon.py:1125`），来源是 `GET /chat/messages` 的最近 8 条（`ARENA_ACP_HANDOFF_TURNS`）。
    本 PR 在 §4.1 补一句说明并指向 [agent-listener](agent-listener.md)。
 
@@ -82,9 +82,10 @@ code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/d
 - **会话记录**：`agent_conversation.cli_sessions` 里 `acp:<cli>` 存 listener 写回的紧凑记录
   （`s/d/t/r/n/u/c/ra/rr`），`acp:<cli>:history` 环形 10 条（`backend/app/agent/application/acp_sessions.py:1-20`、`HISTORY_LIMIT=10`）。
 - **轮换链路已经通了**（item 203）：`rotate_verdict` 判「agent 请求 / 累计 token 到阈值」，命中后归档旧会话、
-  清键、按新会话走，并把交接摘要挂到全量 prompt 末尾（`backend/app/agent/listener/daemon.py:1064-1125`、
-  `backend/app/agent/listener/acp/session_reuse.py:295-390`）。agent 侧还有 `session_rotate` 工具主动请求，
-  落点是 `POST /api/v1/agent/session/rotate`（`backend/app/agent/api/routes.py:1082`），审计 `chat.session_rotate`。
+  清键、按新会话走，并把交接卡挂到全量 prompt 末尾（`backend/app/agent/listener/daemon.py`、
+  `backend/app/agent/listener/handoff.py`）。agent 侧还有 `session_rotate` 工具主动请求，
+  落点是 `POST /api/v1/agent/session/rotate`（`backend/app/agent/api/routes.py`），审计 `chat.session_rotate`；
+  请求按当前会话线 + `request_id` 幂等，listener 成功后 `rotate/consume` 消费，重启不重播。
   所以「是否轮换 / 为什么轮换」这些事实本轮只要**上报**，不需要新建机制。
 
 ## 3. 需求拆成可验收的六件事
@@ -95,7 +96,7 @@ code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/d
 | R2 | 按轮次列出 | 列表能按 agent / 时间 / origin / 变体过滤，显示 run、session、origin、access、字数、是否续用 |
 | R3 | 分段说明 | 详情能列出每段的标题、来源、字数、所在区间；全量与续用的段集合不同，一眼能分 |
 | R4 | 首次 vs 续用 | 有「新会话 / 续用」标记 + 复用判定原因（`reuse_verdict` 原文）+ 省下多少字 |
-| R5 | session 信息 | transport（cli/acp）、cli 名、listener 版本、session 前缀、是否轮换及轮换原因、是否被 agent 主动请求轮换 |
+| R5 | session 信息 | transport（cli/acp/native）、cli 名、listener 版本、session 前缀、是否轮换及轮换原因、是否被 agent 主动请求轮换 |
 | R6 | 两轮 diff | 任选两轮，按段给出增删改与字数差，并给出正文 unified diff |
 
 不做的（本轮明确排除）：模板编辑、prompt 下发、按 prompt 内容反查交易决策、把 prompt 当聊天记录渲染。
@@ -137,7 +138,7 @@ CREATE TABLE run_prompt (
     used              boolean     NOT NULL DEFAULT false,  -- 拼装时选中的那份
     fallback          boolean     NOT NULL DEFAULT false,  -- 事后被 transport 退回全量（P1.5 写回）
     rotated           boolean     NOT NULL DEFAULT false,  -- 本轮是否因轮换而新开会话（item 203）
-    transport         text        NOT NULL DEFAULT '',     -- cli | acp
+    transport         text        NOT NULL DEFAULT '',     -- cli | acp | native
     cli               text        NOT NULL DEFAULT '',
     listener_version  text        NOT NULL DEFAULT '',
     origin            text        NOT NULL DEFAULT '',
@@ -337,35 +338,39 @@ def render(sections: list[PromptSection]) -> str:   # "\n\n".join(text) + "\n"
 
 ### 7.2 段的实际清单（与 `docs/agent-wake-flow.md` §4.1 对齐）
 
-> **item 273 S1 起口径变了**：system 段 = 下面 11 段全部（`PROMPT_SECTION_KEYS`，
-> `STATIC_SECTION_KEYS == frozenset(PROMPT_SECTION_KEYS)`），判据从「静态文本哈希」换成
+> **item 273 S1 起口径变了**：system 段 = 下面 12 段全部（`PROMPT_SECTION_KEYS`，
+> `STATIC_SECTION_KEYS == frozenset(PROMPT_SECTION_KEYS) | {"room"}`——`room` 是群聊轮的
+> 条件静态段，见 §15.6 room_system_prompt 注记），判据从「静态文本哈希」换成
 > `rebuild_key`（见 §15.6）。「必稳 / 半稳」二分只在 S1 之前的历史记录里有效。
 
 | # | key | 标题 | source | 全量 | 续用 | 备注 |
 |---|---|---|---|---|---|---|
 | 1 | `platform` | `## 平台：A股模拟盘竞技场` | `static.prompt` | ✓ | — | 常量 `PLATFORM_SECTION`：虚拟资金、3 秒撮合、交易时段、受 mandate 约束、数据以工具为准 |
-| 2 | `who` | `## 你是谁` | `agent.me` | ✓ | — | 只有身份句 + 权限口径；brief / mandate / 授权不在这里。非交易角色走 `_who_non_trader` |
+| 2 | `who` | `## 你是谁` | `agent.me` | ✓ | — | 只有身份句 + 权限口径 + `WORK_PRINCIPLES`（goal-first / 独立调查可逆工作 / 证据与不确定性 / 少阻断式提问 / 硬闸不越权，2026-12-18 起 ≤4 条）；brief / mandate / 授权不在这里。非交易角色走 `_who_non_trader` |
 | 3 | `owner` | `## 你的 owner 与账户` | `agent.environment` | 有则 ✓ | — | **条件段**：没 owner 快照就整段消失；只给 display_name 与本金池，实时数字指向 `account_query` |
 | 4 | `competition` | `## 比赛` | `contest.snapshot` | 有则 ✓ | — | **条件段**：没 active 参赛整段消失；规则读 `contest.prompt_text`（版本化快照，标题降级嵌入）；>8 场截断给 `contest_list` 指针；账户映射异常记 gap |
 | 5 | `role` | `**角色设定**` | `agent.me` | 有则 ✓ | — | brief / 风格 / 持有周期 / 允许与禁止打法（mandate 已移到 `config`）；超出档位 `max_chars` 先截这一段 |
 | 6 | `playbook` | `## 这一轮怎么打` | `playbook`（listener 内置） | ✓ | — | 按事件类型选 `EVENT_PLAYBOOKS` 模板，角色档位 `playbooks` 可覆盖同名条目 |
-| 7 | `capabilities` | `## 你能做什么` | `agent.me` | ✓ | — | 六条：看 / 记 / 排 / 交易（可下单或只读）/ 本机 / 出网 + 技能包位置；由 `capabilities`、`trading_enabled`、`local_tools_allowed`、`allow_web` 拼 |
-| 8 | `tools` | `## 你能用什么工具` | `static.prompt` | ✓ | — | 静态常量，**必须与 `access` 无关**；非交易角色换 `_non_trader_tools` |
-| 9 | `subscriptions` | `## 你的订阅` | `agent.environment` | ✓ | — | `wake_policy` 快照：`on`（>12 条按域归并）/ `where` 摘要 / 优先级 |
-| 10 | `config` | `## 当前配置` | `agent.environment` + `agent.me` | ✓ | — | 角色 / 打法 / 附加打法 / mandate 四档 / 每日额度 / 自动执行 / 盯盘数 |
-| 11 | `closing` | `## 收尾（必须）` | `static.prompt` | ✓ | — | `CLOSING_RULES`；续用轮不再重发（S1 起它也在 system 里） |
+| 7 | `capabilities` | `## 你能做什么` | `agent.me` | ✓ | — | 看 / 记 / 排 / 主动用机制 / 交易（可下单或只读）/ 本机 / 出网 + 技能包位置；由 `capabilities`、`trading_enabled`、`local_tools_allowed`、`allow_web` 拼 |
+| 8 | `workspace` | `## 工作区与长期记忆` | `static.prompt` | ✓ | — | 文件用途（必读 / 按需 / 不要动）+ 记忆写在哪里；本机工具关闭时只保留「文件不可读写」说明 |
+| 9 | `tools` | `## 你能用什么工具` | `static.prompt` | ✓ | — | 静态常量，**必须与 `access` 无关**；非交易角色换 `_non_trader_tools` |
+| 10 | `subscriptions` | `## 你的订阅` | `agent.environment` | ✓ | — | `wake_policy` 快照：`on`（>12 条按域归并）/ `where` 摘要 / 优先级 |
+| 11 | `config` | `## 当前配置` | `agent.environment` + `agent.me` | ✓ | — | 角色 / 打法 / 附加打法 / mandate 四档 / 每日额度 / 自动执行 / 盯盘数；仅作会话建立时的快照，软配置以每轮动态段 `current_config` 为准 |
+| 12 | `closing` | `## 收尾（必须）` | `static.prompt` | ✓ | — | `CLOSING_RULES`；续用轮不再重发（S1 起它也在 system 里） |
 | — | `situation` | `## 现在什么情况` | `wake.claim` | ✓ | — | **动态段**：来源 / 事件 / 会话号 / 时间 / 事件增量 / 授权块（held/full） |
 | — | `owner_notes` | `## owner 的持久指令（只读，不许改）` | `owner.notes` | 有则 ✓ | 有则 ✓ | **动态段**：来自本机 `--notes` 文件 |
 | `delta` | `## 新的一轮唤醒…` | `wake.claim` | — | ✓ | 来源/事件/会话号/时间/授权/角色提示 |
-| `handoff` | `## 交接摘要（上一会话已轮换…）` | `session.handoff` | 轮换轮才有 | — | 由 `daemon.py` 追加（`daemon.py:1125`），**不在 `build_prompt` 里**；内容是最近 8 条 DM（`ARENA_ACP_HANDOFF_TURNS`，单条截 500 字） |
+| — | `## 本轮生效配置（覆盖会话里可能过期的同类文本）` | `agent.environment` + `agent.me` | — | ✓ | **动态段**：每轮按服务端当前软配置整份下发（名称/角色/brief/style/打法/订阅/预算/autoexec/盯盘/账户显示），连续编辑只取最终态；不触发重建 |
+| `handoff` | `## 交接卡（上一会话已切换，你是接手的新会话）` | `session.handoff` | 换会话轮才有 | — | 由 `daemon.py` / 服务端快照追加，**不在 `build_prompt` 里**；只给任务与规则引用、未决议程、进度/下一步、消息边界、隔离范围，最近 `handoff_turns` 条对话（默认 8，单条 500 字，整卡 ≤4000 字），不复制规则全文与旧行情 |
 | — | `closing` | `## 收尾（必须）` | `static.prompt` | ✓ | — | `CLOSING_RULES`；S1 起它也在 system 里，续用轮不再重发 |
 
 > 记忆（desk / 笔记）与最近事件**不再是段**（item 243-S4 起改由 `desk_get` / `note_list` / `event_list` 按需拉，
 > `situation` 只留计数与入口）。旧版这里的两行 `memory` / `recent` 已删除。
-> system 段 = `PROMPT_SECTION_KEYS` 的 11 段全部（`STATIC_SECTION_KEYS` 与它相等），session 内一次组装、
-> 之后逐字节不变；判据是 `rebuild_key`（`rebuild_fingerprint(me, competition_signature)`），不是静态文本哈希。
+> system 段 = `PROMPT_SECTION_KEYS` 的 12 段全部（外加群聊轮的条件段 `room`，所以
+> `STATIC_SECTION_KEYS` 比 12 段多这一个键），session 内一次组装、
+> 之后逐字节不变；判据是 `rebuild_key`（`rebuild_fingerprint(me, competition_signature, room_sig)`），不是静态文本哈希。
 
-> 续用只带动态段（`delta` / `owner_notes`，有交接轮再加 `handoff`），这正是「首次发送 vs 续用」在页面上的
+> 续用只带动态段（`delta` / `owner_notes` / `current_config`，有换会话轮再加 `handoff`），这正是「首次发送 vs 续用」在页面上的
 > 可见差异：同一个页面能算出「本轮省了 full 与 resume 的字数差」。
 
 **分段必须在 `daemon.py` 组装，不能只改 `prompt.py`**：`handoff` 是 `build_prompt` 之外追加的（`daemon.py:1125`），
@@ -382,7 +387,7 @@ def render(sections: list[PromptSection]) -> str:   # "\n\n".join(text) + "\n"
 | 本轮是哪个 session / run / origin / access | `run_record`（`session_id/origin/access/run_id`） |
 | 当前续用凭据 `acp:<cli>`、历史 10 条、`ra`（rotate 请求时间）/`rr`（原因） | `agent_conversation.cli_sessions`（`acp_sessions.py:98-99` 解码） |
 | `/new`、`/resume` 发生过 | `audit_log`：`chat.command.new` / `chat.command.resume`（`backend/app/agent/api/routes.py` 的 commands 端点） |
-| agent 主动请求轮换（`session_rotate` 工具 → `POST /api/v1/agent/session/rotate`） | `audit_log: chat.session_rotate`（`backend/app/agent/api/routes.py:1082-1106`）+ `acp:<cli>` 记录里的 `ra`/`rr` |
+| agent 主动请求轮换（`session_rotate` 工具 → `POST /api/v1/agent/session/rotate`） | `audit_log: chat.session_rotate`（`backend/app/agent/api/routes.py`）+ 当前会话线记录里的 `ra`/`rr`/`rq`；换会话后 `POST /agent/session/switch` 上报 `session_last_switch` |
 | listener 版本与能力 | 心跳 + listener 注册表（`listener_routes.py:100`） |
 
 ### 8.2 必须由 listener 新上报的（只此一处能拿到）
@@ -402,10 +407,10 @@ def render(sections: list[PromptSection]) -> str:   # "\n\n".join(text) + "\n"
 | 列 | 内容 |
 |---|---|
 | 时间 | `ingested_at`（北京时区），旁边小字 `run #id` |
-| 变体 | 徽章：`全量` / `续用` / `轮换`（全量 + 交接摘要）/ `全量(退回)` |
+| 变体 | 徽章：`全量` / `续用` / `轮换`（全量 + 交接卡）/ `全量(退回)` |
 | 会话 | `wake:1234` + 前缀 `9f3c1a2b`；前缀空 = 这一轮是新会话 |
 | 来源 | `origin` 中文名（`formatOrigin()`，别枚举死）+ `access` 徽章 |
-| 字数 | `content_chars`；续用行显示 `−{full−resume}`；轮换行显示交接摘要占多少字 |
+| 字数 | `content_chars`；续用行显示 `−{full−resume}`；换会话行显示交接卡占多少字；`config_version` 解释软配置是否更新 |
 | 组装 | 段数 + 端口（`acp`/`cli`）+ listener 版本 |
 
 详情页顶部一条「这一轮是怎么组出来的」：段表（标题/来源/字数/区间）+ 复用判定原文 + 会话事实 + 正文（可折叠，默认收起）。
@@ -529,8 +534,9 @@ def render(sections: list[PromptSection]) -> str:   # "\n\n".join(text) + "\n"
 ## 11. 敏感信息与保留（取舍写清）
 
 prompt 里有：mandate 比例、desk 主线判断、最近 3 条笔记（含 evidence）、owner 写的持久指令（`--notes` 文件，可能含策略与持仓偏好）、
-最近 10 条事件 payload（含个股与价格）；**轮换轮还多一段交接摘要，里面是上一会话最近 8 条 DM 原文**
-（`build_handoff_summary`，单条截 500 字，`session_reuse.py:336`）。**它就是 agent 的私有上下文**，
+最近 10 条事件 payload（含个股与价格）；**换会话轮还多一段交接卡，最近 8 条同会话线消息**
+（`build_handoff_summary`，单条 500 字、整卡 ≤4000 字；私聊仅在归属一致时复制，群聊只读房间消息）。
+**它就是 agent 的私有上下文**，
 而且是唯一一处会把「用户与 agent 的对话原文」带进 prompt 的地方——这一段进库等于聊天记录二次落库，权限必须和管理端一致。
 
 取舍与做法：
@@ -662,7 +668,7 @@ owner 要「一套 prompt 管理系统」，但**「能看」和「能改」是�
   `agentCapabilities.sessionCapabilities.systemPrompt` 也从没读过——所以「你是谁」「你能用什么工具」
   「收尾契约」这三段跨唤醒不变的文字，每轮都在用户消息里重念一遍。
 - **分层**（只按段 `key` 切，不复制渲染逻辑）：static = `who` / `tools` / `closing`；
-  dynamic = `situation` / `memory` / `recent` / `owner_notes`，交接摘要（`handoff`）也算 dynamic。
+  dynamic = `situation` / `memory` / `recent` / `owner_notes` / `current_config`，交接卡（`handoff`）也算 dynamic。
   `prompt.split_prompt()` 返回 `PromptSplit(full, static, dynamic, sections)`，`split_sections()` 是
   只看段列表的版本（daemon 上报时用它算 static 字数）。
 - **为什么不把 static + dynamic 拼回用户消息**：改造前段顺序是 who→situation→tools→memory→recent→
@@ -820,18 +826,22 @@ owner 要「一套 prompt 管理系统」，但**「能看」和「能改」是�
   改 brief / 风格 / 打法 / mandate 后指纹不变（动态变）；`who/tools/closing` 里不含 access、角色文本、mandate 数字；
   必留段在最小 profile 下仍出现；半稳截断不碰必稳段；打法模板按事件类型切换。全量门禁与输出见 `docs/changelog.md`。
 
-## 15.6 实现注记（item 273 S1，2026-11-27）：system 组装 11 段 + `rebuild_key`
+## 15.6 实现注记（item 273 S1，2026-11-27）：system 组装 12 段 + `rebuild_key`
 
 设计稿 `docs/design/system-prompt-composition.md` §8 S1。目标：agent 一醒来就知道「我是谁、给谁打工、
 有多少钱、在比什么赛、能干什么、订阅了什么、边界在哪」，这些**全部进 system**，session 内一次组装、
 之后逐字节不变（前缀缓存）；**要不要重建**改由 `rebuild_key` 判，不再看静态文本。
 
-- **11 段**（`backend/app/agent/listener/prompt.py` 的 `PROMPT_SECTION_KEYS`，顺序即渲染顺序）：
-  `platform` → `who` → `owner` → `competition` → `role` → `playbook` → `capabilities` → `tools` →
-  `subscriptions` → `config` → `closing`。`STATIC_SECTION_KEYS = frozenset(PROMPT_SECTION_KEYS)`；
+- **12 段**（`backend/app/agent/listener/prompt.py` 的 `PROMPT_SECTION_KEYS`，顺序即渲染顺序）：
+  `platform` → `who` → `owner` → `competition` → `role` → `playbook` → `capabilities` →
+  `workspace` → `tools` → `subscriptions` → `config` → `closing`。
+  `STATIC_SECTION_KEYS = frozenset(PROMPT_SECTION_KEYS) | {"room"}`（`room` 是群聊轮的
+  条件静态段，不进角色档位白名单，见下条）；
   `DYNAMIC_SECTION_KEYS` = `situation` / `market_stream` / `event_delta` / `config_delta` /
   `capital_delta` / `owner_notes` / `handoff`（后四个是 S2/S3 的预留键）。标题全部去编号。
-- **`owner` / `competition` 是条件段**：没有快照就整段不出现（连标题都没有），不硬凑。
+- **`owner` / `competition` / `room` 是条件段**：没有快照（`room` 是 payload 没有 `room_id`）
+  就整段不出现（连标题都没有），不硬凑。`room` 段紧跟 `owner`，内容只有房间名 / 成员 / @ 规则 /
+  群聊规则；本轮消息与「谁 @ 了我」走动态段（`_room_event_lines`）。
 - **`competition` 不新造规则文案**：直接读 `contest.prompt_text`（版本化快照，`prompt_version` 一起渲染），
   一级标题去掉、`##`→`####` 嵌入；无 active 参赛返回空串；多赛事按 `(start_date, contest_id)` 排序，
   超 8 场只展开最近 8 场 + `contest_list` 指针；`ContestEntry.account_id` 映射坏了记 gap 行（不静默丢一场）。
@@ -839,11 +849,16 @@ owner 要「一套 prompt 管理系统」，但**「能看」和「能改」是�
   的 `environment_snapshot`，只组装时调一次）给 owner / 本金池 / 比赛账户 / 订阅 / 配置；
   `GET /api/v1/agent/environment/rebuild-key`（`contest_rows`，轻查询，不读 `prompt_text`）每轮调。
   后者仅返回 `competition_signature`，避免每轮把规则全文搬一遍。
-- **`rebuild_key`**：`rebuild_fingerprint(me, competition_signature)` = 对
-  `{v, role, role_kind, trading_enabled, capabilities, mandate, local_tools_allowed, allow_web,
-  owner_user_id, competition, sections, max_chars}` 做 `json.dumps(sort_keys)` 后 sha256 前 12 位。
+- **`rebuild_key`**：`rebuild_fingerprint(me, competition_signature, room_sig)` = 对
+  `{v, role, role_kind, trading_enabled, capabilities, mandate, local_tools_allowed, allow_web, permission_mode,
+  owner_user_id, competition, room, sections, max_chars}` 做 `json.dumps(sort_keys)` 后 sha256 前 12 位。
+  `permission_mode` 是本轮生效档位（默认 full / 显式档位 / DSH 空）；改档位或 source 变即重建会话，
+  不当提示词执法内容（真实执行在 ACP adapter）。`PROMPT_BUILD_VERSION` 当前 13（2026-12-18 加
+  `WORK_PRINCIPLES`），段结构再变就 +1。
+  `room` 是 `room_prompt_signature(payload)`：`(room_id, room_name, sorted(members))` 哈希，
+  DM / 交易轮为空串；换房间 / 改名 / 成员进出 → 重建（2026-12-04，`PROMPT_BUILD_VERSION` 5→6）。
   **不含** brief / 打法文案 / 订阅 / 盯盘 / 净值名次——这些变只通知（S2a），不重建（owner 拍板：
-  不为文案更新扔掉 18 万 token 前缀缓存）。`PROMPT_BUILD_VERSION = 1`，段结构再变就 +1。
+  不为文案更新扔掉 18 万 token 前缀缓存）。`PROMPT_BUILD_VERSION = 6`，段结构再变就 +1。
 - **`competition_signature`**：每场取 `(contest_id, account_id, account_name, prompt_version)`，
   按 `(contest_id, account_id or 0)` 排序后哈希；无参赛 = 空串。报名 / 退赛 / 结算 / 换比赛账户 /
   规则升版 → 签名变 → 重建；赛事改名、净值名次资金变 → 不变。

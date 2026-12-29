@@ -31,6 +31,40 @@ WORKSPACE_SYNC_ROOT_PATHS = frozenset({"AGENTS.md", "SOUL.md", MEMORY_ROOT_PATH}
 MEMORY_DIR_PREFIX = "memory/"
 #: 冲突时服务端版本另存到本地的后缀：`MEMORY.server.md` / `memory/notes/a.server.md`。
 MEMORY_SERVER_SUFFIX = ".server.md"
+#: 纪律与习惯的保留命名空间：只能由纪律用例（owner 确认 / 复盘提案）写，普通记忆写入、
+#: 上传与删除同步都不得改写或撤销已确认项；读取/list 仍可见，避免黑盒。
+RESERVED_MEMORY_DIR = "memory/disciplines/"
+#: 归档备份命名空间（listener 2.0）：平台模板（`AGENTS.md` 等）被 agent/owner 改过、
+#: 升级刷新前另存到这里的副本。它**是留档不是现行记忆**——普通记忆索引、图谱、
+#: `memory_search` 与场景召回都默认排除；要回看用 Read 打开具体文件。
+ARCHIVE_MEMORY_DIR = "memory/archive/"
+
+
+def is_reserved_memory_path(path: str) -> bool:
+    """是否落在保留的纪律命名空间（先按已归一化路径判断）。"""
+    return path.startswith(RESERVED_MEMORY_DIR)
+
+
+def is_archive_path(path: str) -> bool:
+    """是否落在归档备份命名空间（先按已归一化路径判断）。
+
+    归档副本（`memory/archive/**`）只作本机/服务端留档：不参与普通记忆索引、图谱、
+    `memory_search(source="topic")` 与场景召回，否则「归档」会被当成现行结论读回来。
+    """
+    return path.startswith(ARCHIVE_MEMORY_DIR)
+
+
+def ensure_memory_path_writable(path: str, *, allow_reserved: bool = False) -> None:
+    """普通记忆写/删入口的命名空间守卫：保留目录只能走纪律用例。"""
+    from app.shared.kernel.errors import InvalidArgument
+
+    if is_reserved_memory_path(path) and not allow_reserved:
+        raise InvalidArgument(
+            f"`{RESERVED_MEMORY_DIR}` 是纪律与习惯的保留命名空间，普通记忆写入/删除/同步不能改写或撤销；"
+            "复盘教训请用 discipline_propose，确认/撤销由有权限用户在纪律入口操作",
+            code="memory.reserved_path",
+            detail={"path": path, "reserved_prefix": RESERVED_MEMORY_DIR},
+        )
 
 
 @dataclass(frozen=True, slots=True)

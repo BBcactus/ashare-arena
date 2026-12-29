@@ -14,7 +14,8 @@
 #   bash .claude/skills/arena-verify/scripts/verify.sh --all      # 全量跑（不按改动裁剪）
 #   bash .claude/skills/arena-verify/scripts/verify.sh --base main
 #
-# 退出码：0 全绿；1 有门禁红；2 环境问题（找不到 python / npm）。
+# 退出码：0 全绿；1 有门禁红；2 环境问题（找不到 python / npm）；
+#         3 迁移锁被另一路 alembic 进程持有（等它结束后重跑，见 docs/deployment.md §四·补·2）。
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -77,7 +78,7 @@ if [ "$MODE" = "all" ]; then
   BACKEND=1; MIGRATION=1; FRONTEND=1; DOCS=1
 else
   BACKEND=0; MIGRATION=0; FRONTEND=0; DOCS=0
-  has '^backend/(app|tests|alembic)/|^backend/pyproject\.toml|^backend/alembic\.ini' && BACKEND=1
+  has '^backend/(app|tests|alembic)/|^backend/pyproject\.toml|^backend/uv\.lock|^backend/\.python-version|^backend/alembic\.ini' && BACKEND=1
   has '^backend/alembic/' && MIGRATION=1
   has '^frontend/' && FRONTEND=1
   has '^docs/|^scripts/|\.md$|^CLAUDE\.md$' && DOCS=1
@@ -97,9 +98,54 @@ run() { echo; echo "▶ (cd $1 && ${*:2})"; ( cd "$ROOT/$1" && shift && "$@" ); 
 
 # ---------- 后端 ----------
 if [ "$BACKEND" = "1" ]; then
+  # listener 包（会被下发到用户机器）改了就必须 bump __version__，否则已安装的 agent
+  # 一直跑旧包。包内注释/docstring 与资源变化同样要求提升版本；--all 没有 diff 基线时跳过。
+  if [ "$MODE" = "all" ]; then
+    echo "▶ 跳过 listener 版本门禁（--all 没有 diff 基线）"
+  else
+    run backend "$PY" -m scripts.check_listener_version_bump --base "$BASE_REF"
+  fi
+
+  # 后端依赖锁定在 backend/uv.lock（docs/testing.md §六点五）：本地门禁必须与 CI 同等严格。
+  if ! command -v uv >/dev/null 2>&1; then
+    echo "✗ 需要 uv 0.13.13+（<0.14）校验 backend/uv.lock 与当前 venv；未安装 uv（安装方式见 docs/deploy-local.md）" >&2
+    exit 2
+  fi
+  run backend uv lock --check
+
+  # 当前 venv 必须就是 lock 环境：uv sync --frozen --dry-run 列出将要增删的包，非空说明
+  # 测试会跑在旧包上（假绿），判环境问题退出并给出对齐命令。worktree 共用主 checkout 的
+  # .venv 时，仅 ashare-arena editable 的项目路径差异（`- ashare-arena==0.1.0 (from file://...)`
+  # 与 `+ ashare-arena @ file://...` 两种输出）属正常，不视为漂移。
+  venv_dir="$(cd "$(dirname "$PY")/.." 2>/dev/null && pwd || true)"
+  if [ -z "$venv_dir" ] || [ ! -f "$venv_dir/pyvenv.cfg" ]; then
+    echo "✗ $PY 不是项目 venv（$venv_dir 缺 pyvenv.cfg）：cd backend && uv sync --frozen 先建 lock 环境" >&2
+    exit 2
+  fi
+  echo
+  echo "▶ (cd backend && UV_PROJECT_ENVIRONMENT=$venv_dir uv sync --frozen --dry-run)"
+  if ! dry_out="$( cd "$ROOT/backend" && UV_PROJECT_ENVIRONMENT="$venv_dir" uv sync --frozen --dry-run 2>&1 )"; then
+    echo "$dry_out" >&2
+    exit 2
+  fi
+  drift="$(printf '%s\n' "$dry_out" | grep -E '^ [+-] ' | grep -vE '^ [+-] ashare-arena(==| @)' || true)"
+  if [ -n "$drift" ]; then
+    echo "$drift"
+    echo "✗ 当前 venv（$venv_dir）与 backend/uv.lock 不一致；先在对应 backend 下执行 uv sync --frozen 对齐后再跑门禁" >&2
+    exit 2
+  fi
+
   run backend "$PY" -m ruff check app tests
 
-  run backend "$PY" -m alembic upgrade head
+  echo; echo "▶ (cd backend && $PY -m alembic upgrade head)"
+  ( cd "$ROOT/backend" && "$PY" -m alembic upgrade head ) || {
+    mig_rc=$?
+    if [ "$mig_rc" -eq 3 ]; then
+      echo "✗ 迁移锁被另一路 alembic 进程持有（退出码 3）；等它结束后重跑本门禁，见 docs/deployment.md §四·补·2。" >&2
+      exit 3
+    fi
+    exit "$mig_rc"
+  }
   echo "▶ (cd backend && alembic heads)"
   ( cd "$ROOT/backend" && "$PY" -m alembic heads > /tmp/arena_heads.$$ 2>&1 ) || {
     cat /tmp/arena_heads.$$ >&2; rm -f /tmp/arena_heads.$$; exit 1; }

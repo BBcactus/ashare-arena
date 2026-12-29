@@ -16,9 +16,15 @@ from __future__ import annotations
 from datetime import time
 from typing import Any, Protocol
 
+from app.marketdata.domain.source_catalog import (
+    BuiltinSourceCatalog,
+    SourceCatalogPort,
+)
+from app.marketdata.domain.source_health import SourceHealth, SourceHealthStorePort
 from app.shared.audit.records import AuditRecord
+from app.shared.kernel.data_capability import DataCapability
 from app.shared.kernel.errors import Conflict, InvalidArgument
-from app.shared.kernel.time import now_cn
+from app.shared.kernel.time import now_cn, to_beijing_iso
 from app.system.application.config import ConfigRepositoryPort, SetConfig
 from app.system.domain.config import SCOPE_GLOBAL, infer_value_type, values_equal
 from app.system.domain.datasource import (
@@ -117,7 +123,9 @@ class CollectionSwitch:
         spec = endpoint_for_job(job_name)
         if spec is None:
             return True
-        return bool(self._params.get(spec.id, {}).get(PARAM_ENABLED, True))
+        # 未配置时回退注册表默认（`auction_process` 等 shadow 端点默认关），
+        # 不能写死 True，否则「默认关」在 admin 页上永远开不了也看不出来。
+        return bool(self._params.get(spec.id, {}).get(PARAM_ENABLED, spec.enabled))
 
     def job_interval(self, job_name: str, default: float) -> float:
         spec = endpoint_for_job(job_name)
@@ -172,14 +180,98 @@ def _latest_health(
     }
 
 
+def endpoint_capabilities(spec: EndpointSpec) -> tuple[DataCapability, ...]:
+    """端点用到的能力（主能力 + 附加能力）；本地派生端点为空的。"""
+    if spec.capability is None:
+        return ()
+    return (spec.capability, *spec.extra_capabilities)
+
+
+async def degradation_options(
+    spec: EndpointSpec, catalog: SourceCatalogPort
+) -> list[str]:
+    """按能力反查可选备用源：去重、排除端点主源、保持目录优先级顺序。"""
+    options: list[str] = []
+    for capability in endpoint_capabilities(spec):
+        for source in await catalog.endpoint_options(capability):
+            if source != spec.source and source not in options:
+                options.append(source)
+    return options
+
+
+def validate_degradation(
+    spec: EndpointSpec, value: Any, *, options: list[str]
+) -> list[str]:
+    """降级链只能选该能力下真实存在的源：不含主源、不重复。
+
+    校验留在应用层（P1 起领域层不再持有静态源清单），`options` 由能力目录反查。
+    """
+    if not isinstance(value, (list, tuple)):
+        raise InvalidArgument(
+            "degradation 必须是数据源 id 数组",
+            code="datasource.invalid_param",
+            detail={"id": spec.id, "param": PARAM_DEGRADATION, "value": value},
+        )
+    chain: list[str] = []
+    for item in value:
+        source = str(item).strip()
+        if source not in options:
+            available = "、".join(SOURCE_LABELS.get(o, o) for o in options) or "无"
+            raise InvalidArgument(
+                f"{spec.kind} 没有可用的降级源 {source!r}（可选：{available}）",
+                code="datasource.degradation_not_supported",
+                detail={"id": spec.id, "source": source, "options": options},
+            )
+        if source in chain:
+            raise InvalidArgument(
+                f"降级链重复：{source}",
+                code="datasource.invalid_param",
+                detail={"id": spec.id, "param": PARAM_DEGRADATION, "value": value},
+            )
+        chain.append(source)
+    return chain
+
+
+def _source_health_item(
+    spec: EndpointSpec, source_health: dict[tuple[str, DataCapability], SourceHealth] | None
+) -> dict[str, Any] | None:
+    """端点主源的源级健康（P2.5）；能力级路由看 `source_health`，进冷却期就是漂移中。"""
+    if source_health is None or spec.capability is None:
+        return None
+    row = source_health.get((spec.source, spec.capability))
+    if row is None:
+        return None
+    return {
+        "source": row.source,
+        "capability": row.capability.value,
+        "status": row.status,
+        "consecutive_failures": row.consecutive_failures,
+        "consecutive_successes": row.consecutive_successes,
+        "latency_ms_ewma": row.latency_ms_ewma,
+        "last_ok_at": to_beijing_iso(row.last_ok_at) if row.last_ok_at else None,
+        "last_error_kind": row.last_error_kind,
+        "cooldown_until": (
+            to_beijing_iso(row.cooldown_until) if row.cooldown_until else None
+        ),
+        "switches_24h": row.switches_24h,
+    }
+
+
 def build_item(
     spec: EndpointSpec,
     *,
     overrides: dict[str, Any],
     health: dict[str, dict[str, Any]],
     scheduler_up: bool,
+    options: list[str] | None = None,
+    source_health: dict[tuple[str, DataCapability], SourceHealth] | None = None,
 ) -> dict[str, Any]:
     effective = merge_params(spec, overrides)
+    defaults = spec.defaults()
+    limits = spec.limits()
+    if options is not None:
+        defaults[PARAM_DEGRADATION] = []
+        limits[PARAM_DEGRADATION] = {"options": list(options)}
     return {
         "id": spec.id,
         "source": spec.source,
@@ -188,19 +280,27 @@ def build_item(
         "description": spec.description,
         "url": spec.url,
         "schedule": spec.schedule,
-        "schedule_label": SCHEDULE_LABELS.get(spec.schedule, spec.schedule),
+        "schedule_label": (
+            "每周时点" if spec.weekly else SCHEDULE_LABELS.get(spec.schedule, spec.schedule)
+        ),
+        # 周更任务：本周尚无成功记录时按交易日补跑，成功后本周不再跑
+        "weekly": spec.weekly,
         # 展示「生效时点」而不是注册表默认：后台改了就立刻在这里看到
         "at": effective.get(PARAM_AT) or _at_label(spec.at),
         "job_names": list(spec.job_names),
         # stored=config 表里的覆盖值（None=未覆盖），前端做 old_value 乐观锁与「已改」标记
         "stored": {param: overrides.get(param) for param in spec.editable_params},
         "effective": effective,
-        "defaults": spec.defaults(),
+        "defaults": defaults,
         "editable": list(spec.editable_params),
-        "limits": spec.limits(),
+        "limits": limits,
         "config_keys": {param: spec.config_key(param) for param in spec.editable_params},
         "note": spec.note,
+        "capability": spec.capability.value if spec.capability else None,
+        "extra_capabilities": [cap.value for cap in spec.extra_capabilities],
+        "routing": list(options or ()),
         "health": _latest_health(spec, health, scheduler_up=scheduler_up),
+        "source_health": _source_health_item(spec, source_health),
     }
 
 
@@ -210,20 +310,34 @@ class ListDatasources:
         repo: ConfigRepositoryPort,
         *,
         scheduler: SchedulerPort | None = None,
+        catalog: SourceCatalogPort | None = None,
+        source_health: SourceHealthStorePort | None = None,
     ) -> None:
         self._repo = repo
         self._scheduler = scheduler
+        self._catalog = catalog or BuiltinSourceCatalog()
+        self._source_health = source_health
 
     async def execute(self) -> dict[str, Any]:
         entries = await self._repo.list_entries(CONFIG_GROUP)
         overrides = overrides_from_entries(entries)
         health = self._scheduler.health() if self._scheduler is not None else {}
+        snapshot = (
+            {(row.source, row.capability): row for row in self._source_health.snapshot()}
+            if self._source_health is not None
+            else None
+        )
+        options = {
+            spec.id: await degradation_options(spec, self._catalog) for spec in ENDPOINTS
+        }
         items = [
             build_item(
                 spec,
                 overrides=overrides.get(spec.id, {}),
                 health=health,
                 scheduler_up=self._scheduler is not None,
+                options=options[spec.id],
+                source_health=snapshot,
             )
             for spec in ENDPOINTS
         ]
@@ -254,10 +368,12 @@ class UpdateDatasource:
         *,
         switch: CollectionSwitch | None = None,
         scheduler: SchedulerPort | None = None,
+        catalog: SourceCatalogPort | None = None,
     ) -> None:
         self._repo = repo
         self._switch = switch
         self._scheduler = scheduler
+        self._catalog = catalog or BuiltinSourceCatalog()
 
     async def execute(
         self,
@@ -274,8 +390,12 @@ class UpdateDatasource:
             raise InvalidArgument("没有要修改的参数", code="datasource.params_required")
 
         normalized: dict[str, Any] = {}
+        options = await degradation_options(spec, self._catalog)
         for param, value in params.items():
-            normalized[param] = validate_param(spec, param, value)
+            if param == PARAM_DEGRADATION:
+                normalized[param] = validate_degradation(spec, value, options=options)
+            else:
+                normalized[param] = validate_param(spec, param, value)
 
         # 当前值（config 覆盖或 None=未覆盖），用于乐观锁比对
         current: dict[str, Any] = {}
@@ -339,11 +459,13 @@ class UpdateDatasource:
         entries = await self._repo.list_entries(CONFIG_GROUP)
         overrides = overrides_from_entries(entries).get(spec.id, {})
         health = self._scheduler.health() if self._scheduler is not None else {}
+        options = await degradation_options(spec, self._catalog)
         return build_item(
             spec,
             overrides=overrides,
             health=health,
             scheduler_up=self._scheduler is not None,
+            options=options,
         )
 
 

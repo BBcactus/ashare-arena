@@ -2,7 +2,7 @@
 title: 成本计量与预算硬闸
 aliases: [Cost Budget, token 预算, 成本闸]
 status: implemented
-updated: 2026-11-24
+updated: 2026-12-20
 tags: [doc/spec, domain/agent, domain/events]
 code_anchor: [backend/app/shared/events/domain/budget.py, backend/app/shared/events/domain/usage.py, backend/app/agent/listener/usage.py, backend/app/shared/events/application/wake.py]
 ---
@@ -37,9 +37,10 @@ listener 的知识，服务端不该随 CLI 版本变化改代码；且 listener
 |---|---|---|---|
 | claude | `claude -p --output-format stream-json --verbose --include-partial-messages` | 流式 `message_start.message.usage`；收尾 `result.usage` | `input + cache_creation + cache_read + output` |
 | codex | `codex exec --json -` | `turn.completed.usage` | `input + output`（`cached_input_tokens` 是 input 子集，先扣出再计入 cache_read） |
+| dsh | `dsh --profile acp` | ACP `usage_update` 只给上下文；token 分项读 DSH 本地会话日志 `session.v4.jsonl[.zstd]`（见 agent-listener §7.1.6） | `input + output + cache_read + cache_write` |
 | 其它 / raw | — | 没有结构化 usage | 未计量（估算入账） |
 
-三条用真实 CLI 输出验过的口径（数字来自本机实跑，见 changelog）：
+四条用真实 CLI 输出验过的口径（数字来自本机实跑，见 changelog）：
 
 - **Anthropic 的 `input_tokens` 不含缓存**：同一会话第二轮 `input_tokens=198`、
   `cache_read_input_tokens=32256`。只加 input+output 会把命中缓存的三万 token 记成 0，
@@ -48,9 +49,12 @@ listener 的知识，服务端不该随 CLI 版本变化改代码；且 listener
   再单独加一遍就是重复计费。`from_raw` 先把 cached 从 input 扣掉，两条 CLI 因此共用「四项相加」。
 - **codex `turn.completed` 是累计快照**：同一会话第二轮 input ≈ 首轮两倍。同一次调用内 `grown`（逐项取大），
   跨调用才 `plus`（相加）；一律相加会把第二轮算成三轮。
+- **DSH 分项在本地会话日志、不在 ACP 响应里**：`usage_update` 只有上下文 `used/size`；Listener 按
+  prompt 前 baseline 只认本轮完整 `turn/start…turn/end` 的真实 `input/output/cacheRead/cacheWrite`，
+  四桶互不重叠直接相加，`usage_source=dsh_session`；缺日志/字段不全/无法对应轮次时保持 `unmeasured`。
 
 `usage_source` 记口径来源，排障时一眼看出这行数字哪来的：
-`claude-result` / `claude-stream` / `codex-turn` / `cutoff:*`（被单 run 闸掐断前测到的）/ `unmeasured` / `legacy`（回填的历史行）。
+`claude-result` / `claude-stream` / `codex-turn` / `dsh_session` / `cutoff:*`（被单 run 闸掐断前测到的）/ `unmeasured` / `legacy`（回填的历史行）。
 
 ## 3. 三级硬闸：拦在哪、为什么拦在那儿
 

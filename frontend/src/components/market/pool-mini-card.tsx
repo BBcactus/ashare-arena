@@ -1,8 +1,10 @@
+import { Link } from "react-router";
 import { CardTitle, Card, CardContent, CardHeaderRow } from "@/components/ui/card";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import { changeClass, formatRatioPct } from "@/lib/format"
+import { marketLoadErrorMessage } from "@/lib/market-messages"
 import type { PoolFact, ToolResult } from "@/lib/types"
 
 interface PoolMiniCardProps {
@@ -18,14 +20,14 @@ interface PoolMiniCardProps {
 
 /** 行情首页右栏的池子小卡（炸板股 / 跌停股），点击进个股详情。 */
 export function PoolMiniCard({ title, data, isLoading, onSelect, hint, error, onRetry }: PoolMiniCardProps) {
-  if (error) return <ErrorState message={error.message} onRetry={onRetry} />;
+  if (error) return <ErrorState message={marketLoadErrorMessage("stock-list")} onRetry={onRetry} />;
   const fact = data?.fact
   const rows = fact?.stocks ?? []
 
   return (
-    <Card size="auto">
+    <Card size="auto" className="relative">
       <CardHeaderRow>
-        <CardTitle className="text-sm">{title}</CardTitle>
+        <CardTitle className="text-sm"><Link className="after:absolute after:inset-0 after:rounded-xl" to={`/market/limit-up?pool=${title.includes("炸") ? "zb" : "dt"}${fact?.trade_date ? `&date=${fact.trade_date}` : ""}`}>{title}</Link></CardTitle>
         <span className="text-[11px] text-muted-foreground">
           {fact?.trade_date ?? "-"} · {fact?.count ?? 0} 只
         </span>
@@ -41,16 +43,16 @@ export function PoolMiniCard({ title, data, isLoading, onSelect, hint, error, on
             variant="ghost"
             size="sm"
             onClick={() => onSelect(row.code)}
-            className="h-auto w-full justify-between gap-2 px-1 py-1 text-xs font-normal"
+            className="relative z-10 h-auto w-full justify-between gap-2 px-1 py-1 text-xs font-normal"
           >
             <span className="min-w-0 truncate">
               {row.name} <span className="tabular-nums text-muted-foreground">{row.code}</span>
             </span>
-            <span className="flex shrink-0 items-center gap-2">
+            <span className="flex min-w-0 shrink items-center gap-2">
               {hint?.(row) ? (
-                <span className="text-[11px] text-muted-foreground">{hint(row)}</span>
+                <span className="min-w-0 truncate text-[11px] text-muted-foreground">{hint(row)}</span>
               ) : null}
-              <span className={`tabular-nums ${changeClass(row.change_pct)}`}>
+              <span className={`shrink-0 tabular-nums ${changeClass(row.change_pct)}`}>
                 {row.change_pct == null ? "-" : formatRatioPct(row.change_pct)}
               </span>
             </span>
