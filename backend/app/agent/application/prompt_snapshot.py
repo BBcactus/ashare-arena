@@ -27,6 +27,7 @@ from app.agent.application.session_digest import (
     EnqueueSessionDigest,
 )
 from app.agent.application.session_settings import NEW_SESSION_REASON
+from app.agent.domain.discipline import SCENE_ALWAYS
 from app.agent.domain.models import AgendaStatus
 from app.agent.domain.session_recall import (
     RecallMessage,
@@ -58,6 +59,7 @@ from app.agent.listener.acp.session_reuse import (
 from app.agent.listener.config_snapshot import config_fingerprint
 from app.agent.listener.memory_files import memory_index_from_files
 from app.agent.listener.prompt import (
+    SCENE_TEXT_EVENT_TYPES,
     EventDelta,
     build_resume_sections,
     rebuild_fingerprint,
@@ -574,6 +576,10 @@ async def issue_prompt(
     scene_memory: dict[str, Any] | None = None
     wake_event_type = str(payload.get("event_type") or "")
     scenes = scenes_for_wake(wake_event_type, event_payload)
+    if memory_enabled and not scenes and wake_event_type in SCENE_TEXT_EVENT_TYPES:
+        # 普通对话/议程到点未命中明确意图词：仍把「三个场景全部生效」的通用纪律
+        # 注入首轮，避免常驻习惯只在带「买入/复盘」关键词时才出现。
+        scenes = (SCENE_ALWAYS,)
     prepared_scenes: list[dict[str, Any]] = []
     prepared_audits: list[tuple[str, UUID | None, dict[str, Any]]] = []
     if memory_enabled and scenes:

@@ -1282,3 +1282,23 @@ async def test_write_and_delete_reject_server_generated_digest_paths() -> None:
         await DeleteMemoryFile(repo).execute(agent_id=AGENT_ID, path="memory/session/x.md")
     assert raised.value.code == "memory.server_generated"
     assert repo.files == {}
+
+def test_index_lists_all_bullets_under_resident_and_topic_sections(tmp_path: Path) -> None:
+    """常驻小节用 `- ` 列表（标题可带后缀）且普通小节一行一条时，所有条目都要进索引。"""
+    (tmp_path / "MEMORY.md").write_text(
+        "# MEMORY 索引\n一行一主题。\n\n"
+        "## 常驻（先看这几条）\n"
+        "- 每日流程：先跑 wake_brief\n"
+        "- 现行口径总闸：收益率第一\n\n"
+        "## 现行主题\n"
+        "- [[playbook|次日剧本]] — 剧本六步\n"
+        "- [[lessons|教训台账]] — 已验证七条\n",
+        encoding="utf-8",
+    )
+    index = build_memory_index(tmp_path)
+    assert "常驻：每日流程：先跑 wake_brief" in index
+    assert "常驻：现行口径总闸：收益率第一" in index
+    assert "现行主题：[[playbook|次日剧本]] — 剧本六步" in index
+    assert "现行主题：[[lessons|教训台账]] — 已验证七条" in index
+    assert index.index("常驻：每日流程") < index.index("现行主题：[[playbook")
+    assert "小节太多" not in index
