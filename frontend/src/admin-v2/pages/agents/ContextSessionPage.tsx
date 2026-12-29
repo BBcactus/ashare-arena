@@ -448,7 +448,7 @@ function ToolTimeline({
   return (
     <div className="space-y-2">
       {repeatedText ? (
-        <div className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/30 px-3 py-2 text-xs">
           <Badge variant="destructive" className="font-normal">
             同轮重复调用
           </Badge>
@@ -574,7 +574,7 @@ function toolsMeta(data: AdminContextRunContext): string {
   const base = data.tools.truncated
     ? `共 ${data.tools.count} 次，显示前 ${data.tools.items.length} 次`
     : `共 ${data.tools.count} 次`;
-  return repeated ? `${base} · 重复：${repeated}` : base;
+  return repeated ? `${base} · 同名多次：${repeated}` : base;
 }
 
 function TurnDetailBody({
@@ -1211,10 +1211,12 @@ function ContextSessionView({ detail }: { detail: AdminContextSessionDetail }) {
                         {row.tools}
                         {turn.repeated_tools?.length ? (
                           <div
-                            className="text-[10px] font-normal text-destructive"
-                            title={`同轮重复调用：${repeatedToolsLabel(turn.repeated_tools)}`}
+                            className="text-[10px] font-normal text-muted-foreground"
+                            title={`同轮同名工具多次调用（可能参数不同）：${repeatedToolsLabel(
+                              turn.repeated_tools,
+                            )}`}
                           >
-                            重复
+                            同名多次
                           </div>
                         ) : null}
                       </TableCell>

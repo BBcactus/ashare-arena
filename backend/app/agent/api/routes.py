@@ -3013,8 +3013,8 @@ async def append_turn_events(batch_id: str, body: TurnEventsBody, identity: Agen
                 name: count for name, count in tool_call_counts.items() if count > 1
             }
             if repeated_tools:
-                logger.warning(
-                    "同轮重复工具调用：agent=%s batch=%s repeated=%s",
+                logger.info(
+                    "同轮同名工具多次调用：agent=%s batch=%s counts=%s",
                     agent_id,
                     batch_id,
                     repeated_tools,
