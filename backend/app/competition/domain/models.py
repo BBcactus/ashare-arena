@@ -28,6 +28,8 @@ CONTEST_RANK_MOVED_EVENT = "contest.rank_moved"
 CONTEST_SESSION_OPEN_EVENT = "contest.session_open"
 CONTEST_SESSION_CLOSE_EVENT = "contest.session_close"
 CONTEST_RIVAL_ACTION_EVENT = "contest.rival_action"
+#: 盘中追赶提醒（m02728）：落后选手在 10:30 / 13:45 收到差距与行动处方。
+CONTEST_CATCHUP_EVENT = "contest.catchup"
 
 
 def canonical_stale_codes(codes: Iterable[str]) -> tuple[str, ...]:
@@ -64,6 +66,7 @@ CONTEST_AUTONOMY_EVENTS: tuple[str, ...] = (
     CONTEST_SESSION_OPEN_EVENT,
     CONTEST_SESSION_CLOSE_EVENT,
     CONTEST_RIVAL_ACTION_EVENT,
+    CONTEST_CATCHUP_EVENT,
 )
 
 

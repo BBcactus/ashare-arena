@@ -11,6 +11,13 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：比赛 agent 落后追赶机制（m02728，2026-12-29）
+
+- **比赛策略处方自动注入**：新增 `backend/app/agent/application/contest_pressure.py`，按实时账户快照与排名计算 `gap_to_leader`、剩余交易日、追平所需总/日均收益、`pressure_tier`（领先/落后/大幅落后/末段追赶）、`strategy_directive`；prompt 每轮新增动态段 `contest_pressure`（`PROMPT_BUILD_VERSION` 13→14），同会话经 `agent_context_delivery` 按内容 hash 去重。
+- **规则不再只藏在工具里**：`_competition` 将本场 `prompt_text` 全文内联进 system（上限 4000 字符，超长截断并指向 `contest_get`），附平台动态补充，纠正旧模板偏保守表述；`CONTEST_PROMPT_VERSION` 2→3，1w/1m/1q 模板加入落后主动调整、不熟先去研究、末段落后必须冲刺等条款。
+- **盘中追赶事件与调度**：新增 `contest.catchup`（catalog P1/scheduler、`CONTEST_AUTONOMY_EVENTS`、EVENT_PLAYBOOKS），`ContestCatchupScan` 在 10:30 / 13:45 两个 daily job 给排名 >1 的参赛 agent 发差距/剩余交易日/账户状态/策略处方；`session_open`/`session_close`/`rank_moved` payload 也带处方与账户状态。
+- **验证**：新增 `tests/test_contest_pressure.py`；prompt/contest/mcp/event 相关测试通过；文档 `docs/agent-wake-flow.md`、`docs/event-catalog.md` 同步。
+
 ### ✅ 已落地：agent 话语→动作闭环全量实施（2026-12-29）
 
 - **平台抽取台账**：新增 `agent_utterance_action`（迁移 `20261317_agent_actions_context`）；`verbal_commitment.extract_utterance_actions` 规则抽取 promise/trigger/decision/self_directive；`append_turn_events` 自动幂等落账，本轮已调用登记工具（含 `promise_add`）的承诺标 converted。

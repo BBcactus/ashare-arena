@@ -228,12 +228,8 @@ def test_static_prompt_stays_small() -> None:
 # ---------------------------------------------------------------- 7. 段瘦身（item 368）
 
 
-def test_tools_and_competition_sections_are_slim() -> None:
-    """常驻层只放「工具名」与「比赛清单」：描述与规则全文留在按需查询里。
-
-    tools 段的内联描述合计约 3 万字符、competition 段每场规则可达 4000 字符——这两笔
-    是 static 段最大的噪声。这里锁住「即使目录/快照里有全文，系统提示词里也不出现」。
-    """
+def test_tools_are_slim_and_competition_rules_are_inlined() -> None:
+    """工具描述仍在按需查询里；比赛规则全文按 m02728 内联并附动态补充。"""
     context, full_kwargs, _ = CASES["contest_slim_layers"]
     prompt = build_prompt(context, **full_kwargs)
     # tools：分类标题 + 工具名，没有 ` — 描述`
@@ -245,9 +241,10 @@ def test_tools_and_competition_sections_are_slim() -> None:
     assert "| 比赛 | 比赛账户 | 赛期 | 状态 | 规则摘要 |" in prompt
     assert "| 十一月赛（contest #3） | account #41（A3） | 2026-11-01 ~ 2026-11-30 | 进行中 |" in prompt
     assert "单票 ≤ 20%、总仓 ≤ 60%" in prompt
-    # 规则全文（prompt_text）与旧版小标题都不进 system
-    assert "单票不超过 20%" not in prompt
-    assert "#### 本场规则" not in prompt
+    # m02728：规则全文进 system（否则 agent 不调 contest_get 就等于没看到）
+    assert "单票不超过 20%" in prompt
+    assert "本场规则全文（比赛提示词）" in prompt
+    assert "平台动态补充" in prompt
 
 
 def test_split_sections_partitions_without_render() -> None:

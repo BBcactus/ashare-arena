@@ -19,6 +19,7 @@ from app.agent.application.acp_sessions import (
     rotate_intent_key,
 )
 from app.agent.application.chat import ListMessages
+from app.agent.application.contest_pressure import contest_pressure_text
 from app.agent.application.context_delivery import (
     already_delivered,
     content_hash,
@@ -737,15 +738,25 @@ async def issue_prompt(
             "unclosed actions prompt failed agent=%s", agent.id, exc_info=True
         )
         unclosed_actions = ""
-    # 上下文增量投递（Phase 2）：同一 provider session 复用时，记忆索引与场景记忆
-    # 只在版本变化时重发；新会话/重建轮走 full（pid 未知），下一轮首次复用会补发
-    # 一次并记账，此后同版本不再重复占用上下文。
+    # 比赛策略处方（m02728）：只要在参加 running 赛事就每轮计算当前名次差距与追赶
+    # 处方。新会话/full 必带；同一 provider session 复用且内容不变时不重复注入，
+    # 变化（名次/仓位/成交/剩余天数变了）才重发并记账。
+    contest_pressure = ""
+    try:
+        contest_pressure = await contest_pressure_text(session, agent_id=agent.id, now=now)
+    except Exception:
+        logger.warning("contest pressure prompt failed agent=%s", agent.id, exc_info=True)
+        contest_pressure = ""
+    # 上下文增量投递（Phase 2）：同一 provider session 复用时，记忆索引/场景记忆/
+    # 比赛处方只在版本变化时重发；新会话/重建轮走 full（pid 未知），下一轮首次复用会
+    # 补发一次并记账，此后同版本不再重复占用上下文。
     memory_for_resume = memory
     scene_for_resume = scene_memory
+    pressure_for_resume = contest_pressure
     delivered_items: list[tuple[str, str, str]] = []
     delivery_session = str(record.session_id) if reuse_possible and record is not None else ""
-    if memory_enabled and delivery_session:
-        if memory.strip():
+    if delivery_session:
+        if memory_enabled and memory.strip():
             mh = content_hash(memory)
             if await already_delivered(
                 session,
@@ -758,7 +769,7 @@ async def issue_prompt(
                 memory_for_resume = ""
             else:
                 delivered_items.append(("memory_index", "MEMORY.md", mh))
-        if scene_memory is not None:
+        if memory_enabled and scene_memory is not None:
             import json as _json
 
             sh = content_hash(
@@ -775,6 +786,19 @@ async def issue_prompt(
                 scene_for_resume = None
             else:
                 delivered_items.append(("scene_memory", "scene", sh))
+        if contest_pressure.strip():
+            ch = content_hash(contest_pressure)
+            if await already_delivered(
+                session,
+                agent_id=agent.id,
+                context_session_id=delivery_session,
+                item_kind="contest_pressure",
+                item_key="current",
+                version_hash=ch,
+            ):
+                pressure_for_resume = ""
+            else:
+                delivered_items.append(("contest_pressure", "current", ch))
         if delivered_items:
             try:
                 await mark_delivered(
@@ -795,6 +819,7 @@ async def issue_prompt(
         recall=recall,
         scene_memory=scene_memory,
         unclosed_actions=unclosed_actions,
+        contest_pressure=contest_pressure,
         handoff=handoff,
     )
     resume = split_sections(
@@ -807,6 +832,7 @@ async def issue_prompt(
             scene_memory=scene_for_resume,
             last_notes_hash=last_notes_hash if candidate_key == key else "",
             unclosed_actions=unclosed_actions,
+            contest_pressure=pressure_for_resume,
         )
     )
     decision_payload: dict[str, Any] = {

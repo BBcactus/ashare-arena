@@ -235,6 +235,13 @@ EVENT_PLAYBOOKS: dict[str, str] = {
         "- 先写一条 note：今天做了什么、假设验没验证、哪里判断错了。\n"
         "- 再用 `agenda_add` 排明天的研究议程；有对手线索就去查，没线索就收尾。"
     ),
+    "contest.catchup": (
+        "比赛盘中追赶提醒：你现在落后，平台按实时账户算出差距与剩余交易日。\n"
+        "- 先看下方「比赛策略处方」里的差距、所需日均收益与当前仓位。\n"
+        "- 本轮必须给出可执行动作：按计划买入/加仓/调仓/换方向；若等触发条件，立刻用 "
+        "`watch_create` 或 `agenda_add` 挂上带价格的叫醒。\n"
+        "- 禁止用「不熟不做」当空仓借口：不熟就现在查清；禁止只写观察不行动。"
+    ),
     "contest.rank_moved": (
         "你的名次跨过了阈值：先查为什么，再决定改不改计划。\n"
         "- 是自己回撤还是对手上来了？用 `contest_leaderboard` / 对手持仓交割单核对。\n"
@@ -305,6 +312,7 @@ DYNAMIC_SECTION_KEYS: tuple[str, ...] = (
     "current_config",
     "memory",
     "scene_memory",
+    "contest_pressure",
     "recall",
     "market_stream",
     "event_delta",
@@ -317,6 +325,11 @@ DYNAMIC_SECTION_KEYS: tuple[str, ...] = (
 
 #: 未结动作/承诺固定提醒段的标题（`render_unclosed_actions` 用同一标题）。
 UNCLOSED_ACTIONS_TITLE = "## ⚠️ 未结动作与承诺（平台自动注入，收尾前必须处理）"
+
+#: 比赛策略处方动态段标题（`contest_pressure_text` 用同一标题）。
+#: 本场规则全文进 system 的最大字符数；超过截断并指向 contest_get（m02728）。
+CONTEST_PROMPT_TEXT_MAX = 4000
+CONTEST_PRESSURE_TITLE = "## 🏁 比赛策略处方（平台自动计算）"
 
 #: 全部段键（含「这一轮」的拼接顺序）。`sections` 只认这里面的名字，白名单防 typo 静默失效。
 ALL_SECTION_KEYS: tuple[str, ...] = PROMPT_SECTION_KEYS + DYNAMIC_SECTION_KEYS
@@ -401,7 +414,7 @@ def static_fingerprint(static_text: str) -> str:
 #: v13（owner 2026-12-18）：身份骨架补轻量工作原则（目标优先 / 独立查证并完成可逆工作 /
 #: 证明结果 / 少阻断式提问 / 反复纠正落结构或测试 / 真实性・不确定性・记忆范围・硬闸）。
 #: 静态契约文本变了，存量会话重建一次；不增加独立段，避免 prompt 膨胀。
-PROMPT_BUILD_VERSION = 13
+PROMPT_BUILD_VERSION = 14
 
 #: 静态提示/技能契约的**语义版本**（与 listener `__version__` 的 major 对齐）。
 #: 写进平台段作版本锚点：值变化说明静态契约（角色/能力/行为边界）改了，需要换一次会话
@@ -1356,7 +1369,7 @@ def _competition(ctx: WakeContext) -> str:
         "## 比赛",
         "",
         "- 本段是会话创建时的比赛快照（赛期 / 账户映射固定）；实时状态、净值、名次用 `contest_me` 查。",
-        "- 下单前先 `account_query(account_id)` 看该户 `rules`（可执行口径，与 mandate 同时生效取更严）；规则全文用 `contest_get` 取。",
+        "- 下单前先 `account_query(account_id)` 看该户 `rules`（可执行口径，与 mandate 同时生效取更严）；本场规则全文见本段下方（也可用 `contest_get`）。",
         (
             "- 比赛账户不会被自动兜底：下单/查持仓/查委托/撤单操作比赛户时，"
             "必须显式传上表的账户 id（不传只会落到个人默认账户）。"
@@ -1384,6 +1397,7 @@ def _competition(ctx: WakeContext) -> str:
         ]
     )
     gaps: list[str] = []
+    prompt_full: list[str] = []
     for item in shown:
         contest_id = int(item.get("contest_id") or 0)
         account_id = item.get("account_id")
@@ -1415,13 +1429,35 @@ def _competition(ctx: WakeContext) -> str:
             )
             + " |"
         )
-        if not str(item.get("prompt_text") or "").strip():
+        prompt_text = str(item.get("prompt_text") or "").strip()
+        if len(prompt_text) > CONTEST_PROMPT_TEXT_MAX:
+            prompt_text = (
+                prompt_text[:CONTEST_PROMPT_TEXT_MAX]
+                + "\n\n（本场规则全文过长已截断，完整内容用 `contest_get` 查看。）"
+            )
+        if not prompt_text:
             gaps.append(
                 f"- 比赛 #{contest_id} 规则全文未绑定（gap），先按该户 `rules` 执行。"
+            )
+        else:
+            prompt_full.append(
+                f"#### {name}（contest #{contest_id}）本场规则全文\n\n{prompt_text}"
             )
     if gaps:
         lines.append("")
         lines.extend(gaps)
+    if prompt_full:
+        lines.extend(["", "### 本场规则全文（比赛提示词）", ""])
+        lines.extend(prompt_full)
+        lines.extend(
+            [
+                "",
+                ("**平台动态补充（优先于旧模板中偏保守的表述）**：比赛目标是争第1名、提高收益率，"
+                "不是保本；「不熟悉不做」应理解为先去研究清楚再做决定，不是默认空仓的借口；"
+                "「控制回撤」是底线而不是不进攻；落后时必须在规则内主动调整策略、提高进攻性。"
+                "每轮实时的名次差距、剩余交易日与策略处方见动态段「比赛策略处方」。"),
+            ]
+        )
     return "\n".join(lines)
 
 
@@ -1620,8 +1656,38 @@ CONTEST_AUTONOMY_EVENT_TYPES: frozenset[str] = frozenset(
         "contest.session_close",
         "contest.rank_moved",
         "contest.rival_action",
+        "contest.catchup",
     }
 )
+
+
+def _contest_pressure_lines(payload: Mapping[str, Any]) -> list[str]:
+    """把落后的压力字段渲染成 1-2 行；老事件没有这些字段时返回空。"""
+    directive = str(payload.get("strategy_directive") or "").strip()
+    if not directive:
+        return []
+    lines: list[str] = []
+    tier = payload.get("pressure_tier")
+    gap = _fmt_pct(payload.get("gap_to_leader"), signed=False)
+    parts = []
+    if tier:
+        parts.append(f"压力等级：{tier}")
+    if payload.get("days_left") is not None:
+        parts.append(f"剩余 {payload.get('days_left')} 个交易日")
+    if gap != "—":
+        parts.append(f"落后第1名 {gap}")
+    if payload.get("required_daily_return") is not None:
+        try:
+            parts.append(
+                f"追上需总涨约 {float(payload.get('required_total_return') or 0) * 100:.1f}%"
+                f"（日均约 {float(payload.get('required_daily_return') or 0) * 100:.2f}%）"
+            )
+        except (TypeError, ValueError):
+            pass
+    if parts:
+        lines.append("  - " + "；".join(parts))
+    lines.append(f"  - 策略处方：{directive}")
+    return lines
 
 
 def contest_autonomy_lines(event_type: str, payload: Mapping[str, Any]) -> list[str]:
@@ -1652,6 +1718,7 @@ def contest_autonomy_lines(event_type: str, payload: Mapping[str, Any]) -> list[
             )
         if hint:
             lines.append(f"  - 今日日程：{hint}")
+        lines.extend(_contest_pressure_lines(payload))
         return lines
 
     if event_type == "contest.session_close":
@@ -1662,6 +1729,7 @@ def contest_autonomy_lines(event_type: str, payload: Mapping[str, Any]) -> list[
         )
         if hint:
             lines.append(f"  - 今日日程：{hint}")
+        lines.extend(_contest_pressure_lines(payload))
         return lines
 
     if event_type == "contest.rank_moved":
@@ -1679,6 +1747,25 @@ def contest_autonomy_lines(event_type: str, payload: Mapping[str, Any]) -> list[
             ),
             f"  - 当前收益率 {ret}；前一名领先 {gap_prev}，领先后一名 {gap_next}。",
         ]
+        lines.extend(_contest_pressure_lines(payload))
+        return lines
+
+    if event_type == "contest.catchup":
+        slot = str(payload.get("slot") or "")
+        lines = [
+            f"- 比赛「{name}」盘中追赶提醒（交易日 {trade_date}{'，时段 ' + slot if slot else ''}）：",
+            f"  - 当前名次：{placement}；收益率 {ret}。",
+        ]
+        if payload.get("cash") is not None and payload.get("position_ratio") is not None:
+            try:
+                lines.append(
+                    f"  - 账户：现金 ¥{float(payload.get('cash')):.2f}，仓位约 "
+                    f"{float(payload.get('position_ratio')) * 100:.0f}%，"
+                    f"持仓 {payload.get('positions', '—')} 只，今日成交 {payload.get('trades_today', '—')} 笔。"
+                )
+            except (TypeError, ValueError):
+                pass
+        lines.extend(_contest_pressure_lines(payload))
         return lines
 
     # contest.rival_action
@@ -3619,6 +3706,7 @@ def build_resume_sections(
     last_notes_hash: str = "",
     scene_memory: Mapping[str, Any] | None = None,
     unclosed_actions: str = "",
+    contest_pressure: str = "",
 ) -> list[PromptSection]:
     """续用会话时的增量 prompt 分段（`docs/agent-chat-latency.md` 优化项 C）。
 
@@ -3816,6 +3904,15 @@ def build_resume_sections(
                 text="## owner 的持久指令（只读，不许改）\n" + owner_notes.strip(),
             )
         )
+    if contest_pressure.strip():
+        sections.append(
+            PromptSection(
+                key="contest_pressure",
+                title=CONTEST_PRESSURE_TITLE,
+                source="platform.contest",
+                text=contest_pressure.strip(),
+            )
+        )
     if unclosed_actions.strip():
         sections.append(
             PromptSection(
@@ -3838,6 +3935,7 @@ def build_resume_prompt(
     last_notes_hash: str = "",
     scene_memory: Mapping[str, Any] | None = None,
     unclosed_actions: str = "",
+    contest_pressure: str = "",
 ) -> str:
     """续用会话时的增量 prompt 字符串（薄壳，内容由 `build_resume_sections` 决定）。"""
     return render(
@@ -3847,6 +3945,7 @@ def build_resume_prompt(
             event_delta=event_delta,
             memory_index=memory_index,
             scene_memory=scene_memory,
+            contest_pressure=contest_pressure,
             recall=recall,
             last_notes_hash=last_notes_hash,
             unclosed_actions=unclosed_actions,
@@ -3910,6 +4009,7 @@ def build_prompt_sections(
     recall: str = "",
     scene_memory: Mapping[str, Any] | None = None,
     unclosed_actions: str = "",
+    contest_pressure: str = "",
 ) -> list[PromptSection]:
     """拼出一次唤醒的完整 prompt 分段（system 12 段 + 动态段）。
 
@@ -4155,6 +4255,15 @@ def build_prompt_sections(
                 "## owner 的持久指令（只读，不许改）\n\n" + owner_notes.strip(),
             )
         )
+    if contest_pressure.strip():
+        sections.append(
+            PromptSection(
+                "contest_pressure",
+                CONTEST_PRESSURE_TITLE,
+                "platform.contest",
+                contest_pressure.strip(),
+            )
+        )
     if unclosed_actions.strip():
         sections.append(
             PromptSection(
@@ -4176,6 +4285,7 @@ def build_prompt(
     recall: str = "",
     scene_memory: Mapping[str, Any] | None = None,
     unclosed_actions: str = "",
+    contest_pressure: str = "",
 ) -> str:
     """拼出一次唤醒的完整 prompt 字符串（薄壳，内容由 `build_prompt_sections` 决定）。"""
     return render(
@@ -4187,6 +4297,7 @@ def build_prompt(
             recall=recall,
             scene_memory=scene_memory,
             unclosed_actions=unclosed_actions,
+            contest_pressure=contest_pressure,
         )
     )
 
@@ -4249,6 +4360,7 @@ def split_prompt(
     recall: str = "",
     scene_memory: Mapping[str, Any] | None = None,
     unclosed_actions: str = "",
+    contest_pressure: str = "",
 ) -> PromptSplit:
     """拼出一次唤醒的两层 prompt（item 227）。
 
@@ -4264,6 +4376,7 @@ def split_prompt(
             recall=recall,
             scene_memory=scene_memory,
             unclosed_actions=unclosed_actions,
+            contest_pressure=contest_pressure,
         )
     )
     full = render(sections)

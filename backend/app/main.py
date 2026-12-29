@@ -109,6 +109,7 @@ from app.analysis.infrastructure.repository import (
 from app.competition.api.admin_routes import router as admin_contest_router
 from app.competition.api.routes import router as competition_router
 from app.competition.application.contest_autonomy import (
+    ContestCatchupScan,
     ContestSessionClose,
     ContestSessionOpen,
 )
@@ -1422,8 +1423,19 @@ async def lifespan(app: FastAPI):
             repo, directory, accounts = _contest_autonomy_repos(session)
             return await ContestSessionClose(repo, directory, accounts).execute()
 
+    async def _contest_catchup(slot: str) -> dict:
+        async with session_scope() as session:
+            repo, directory, accounts = _contest_autonomy_repos(session)
+            return await ContestCatchupScan(repo, directory, accounts).execute(slot=slot)
+
     scheduler.add_daily_job("contest-session-open", time(9, 15), _contest_session_open)
     scheduler.add_daily_job("contest-session-close", time(15, 10), _contest_session_close)
+    scheduler.add_daily_job(
+        "contest-catchup-1030", time(10, 30), lambda: _contest_catchup("10:30")
+    )
+    scheduler.add_daily_job(
+        "contest-catchup-1345", time(13, 45), lambda: _contest_catchup("13:45")
+    )
 
     # 赛期推进（审计 P2-06）：库内 status 跟日期走（applying→running、running→settling），
     # 发 contest.status_changed 并给已报名者下发 contest.announced——复用管理员手动开赛
