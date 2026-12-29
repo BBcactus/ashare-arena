@@ -12,7 +12,7 @@ import {
   uniqueGraphNodes,
 } from "@/lib/memory-graph";
 import { cn } from "@/lib/utils";
-import { MEMORY_STATUS_COLORS, chartTokens } from "./chart-theme";
+import { chartTokens, memoryNodeColor } from "./chart-theme";
 
 interface MemoryGraphChartProps {
   graph: AgentMemoryGraph;
@@ -30,14 +30,20 @@ interface MemoryGraphChartProps {
 }
 
 const LABEL_ALL_THRESHOLD = 40;
-const TOP_LABEL_COUNT = 12;
+const TOP_LABEL_COUNT = 8;
+const LABEL_MAX_CHARS = 12;
 
 /**
- * 节点大小按当前子图度数放大，但封顶——一个被引 30 次的主题不该把图撑散。
- * 孤立主题（degree 0）给最小号，保证标签不互相压。
+ * 节点大小按当前子图度数开方放大（7px → 最大 ~25px），比线性放大更克制：
+ * 高互引主题仍然突出，但不再出现 50px 的大圆把力导向布局撑开。
  */
-function symbolSize(degree: number, selected: boolean, matched: boolean): number {
-  return 18 + Math.min(degree, 8) * 4 + (selected ? 4 : 0) + (matched ? 3 : 0);
+export function memoryGraphSymbolSize(
+  degree: number,
+  selected: boolean,
+  matched: boolean,
+): number {
+  const base = 6.5 + Math.min(15, Math.sqrt(Math.max(degree, 0)) * 2.7);
+  return Math.round((base + (selected ? 4 : 0) + (matched ? 2 : 0)) * 10) / 10;
 }
 
 /**
@@ -67,6 +73,15 @@ function buildOption(
       .slice(0, TOP_LABEL_COUNT)
       .map((node) => node.slug),
   );
+  const activeNeighbors = new Set<string>();
+  if (activeSlug) {
+    activeNeighbors.add(activeSlug);
+    for (const edge of edges) {
+      if (edge.source === activeSlug) activeNeighbors.add(edge.target);
+      if (edge.target === activeSlug) activeNeighbors.add(edge.source);
+    }
+  }
+  const hasSelection = activeNeighbors.size > 0;
 
   return {
     // 力导向每帧重排，动画只会让「点开的是哪个」难对上；交互热区随数据变化。
@@ -74,6 +89,11 @@ function buildOption(
     tooltip: {
       trigger: "item",
       confine: true,
+      backgroundColor: tokens.surface,
+      borderColor: tokens.grid,
+      borderWidth: 1,
+      textStyle: { color: tokens.text, fontSize: 12 },
+      extraCssText: "box-shadow: 0 8px 24px rgba(0,0,0,0.18); border-radius: 8px;",
       formatter: (params: unknown) => memoryTooltipHtml(params, graph),
     },
     series: [
@@ -82,66 +102,86 @@ function buildOption(
         layout: "force",
         roam: true,
         draggable: true,
-        scaleLimit: { min: 0.2, max: 4 },
+        scaleLimit: { min: 0.25, max: 4 },
         // 节点 id 用 slug（同名主题已在上游收敛），显示名走 title——主题名可能重名。
         data: nodes.map((node) => {
           const degree = degrees.get(node.slug) ?? node.degree;
           const selected = node.slug === activeSlug;
           const matched = hasHighlight ? highlightSlugs!.has(node.slug) : false;
-          const dimmed = hasHighlight && !matched;
+          const dimmed = (hasHighlight && !matched) || (hasSelection && !activeNeighbors.has(node.slug));
           const showLabel = showEveryLabel || matched || selected || topLabelSlugs.has(node.slug);
+          const color = memoryNodeColor(node);
+          const inactive = node.status !== "active";
           return {
             id: node.slug,
             name: node.slug,
-            symbolSize: symbolSize(degree, selected, matched),
+            symbolSize: memoryGraphSymbolSize(degree, selected, matched),
             itemStyle: {
-              color: MEMORY_STATUS_COLORS[node.status],
-              opacity: dimmed ? 0.22 : 1,
-              borderColor: selected || matched ? tokens.text : "transparent",
-              borderWidth: selected ? 3 : matched ? 2 : 0,
+              color,
+              opacity: dimmed ? 0.16 : inactive ? 0.8 : 0.95,
+              borderColor: selected || matched ? tokens.text : tokens.surface,
+              borderWidth: selected ? 2.4 : matched ? 1.4 : 0.8,
+              shadowBlur: selected ? 16 : matched ? 10 : 0,
+              shadowColor: color,
             },
             label: {
               show: showLabel,
-              opacity: dimmed ? 0.35 : 1,
+              color: selected || matched ? tokens.text : tokens.muted,
+              fontWeight: selected ? 600 : 400,
+              opacity: dimmed ? 0.25 : 1,
             },
           };
         }),
-        links: edges.map((edge) => ({
-          source: edge.source,
-          target: edge.target,
-          lineStyle: {
-            opacity: hasHighlight
-              ? highlightSlugs!.has(edge.source) || highlightSlugs!.has(edge.target)
-                ? 0.7
-                : 0.1
-              : 0.85,
-          },
-        })),
+        links: edges.map((edge) => {
+          const touchesSelected =
+            hasSelection && (edge.source === activeSlug || edge.target === activeSlug);
+          const dimmedByQuery =
+            hasHighlight && !highlightSlugs!.has(edge.source) && !highlightSlugs!.has(edge.target);
+          const dimmedBySelection = hasSelection && !touchesSelected;
+          return {
+            source: edge.source,
+            target: edge.target,
+            lineStyle: {
+              color: touchesSelected ? tokens.muted : tokens.grid,
+              opacity: dimmedByQuery || dimmedBySelection ? 0.12 : touchesSelected ? 0.85 : 0.5,
+              width: touchesSelected ? 1.8 : 1,
+            },
+          };
+        }),
         label: {
           show: false,
           position: "right",
-          color: tokens.text,
-          fontSize: 11,
-          formatter: (params: { name?: string }) =>
-            titles.get(params.name ?? "") ?? params.name ?? "",
+          distance: 4,
+          color: tokens.muted,
+          fontSize: 10,
+          formatter: (params: { name?: string }) => {
+            const title = titles.get(params.name ?? "") ?? params.name ?? "";
+            const chars = Array.from(title);
+            return chars.length > LABEL_MAX_CHARS
+              ? `${chars.slice(0, LABEL_MAX_CHARS).join("")}…`
+              : title;
+          },
         },
         labelLayout: { hideOverlap: true },
-        lineStyle: { color: tokens.grid, width: 1.2, curveness: 0.08, opacity: 0.85 },
+        lineStyle: { color: tokens.grid, width: 1, curveness: 0.12, opacity: 0.5 },
         edgeSymbol: ["none", "arrow"],
-        edgeSymbolSize: 6,
+        edgeSymbolSize: 4,
         emphasis: {
           focus: "adjacency",
-          label: { show: true, fontWeight: "bold" },
-          lineStyle: { width: 2.4 },
+          scale: 1.15,
+          label: { show: true, fontWeight: "bold", color: tokens.text },
+          lineStyle: { width: 2.2, opacity: 0.9 },
         },
         blur: {
-          itemStyle: { opacity: 0.2 },
-          lineStyle: { opacity: 0.08 },
+          itemStyle: { opacity: 0.15 },
+          lineStyle: { opacity: 0.06 },
+          label: { opacity: 0.2 },
         },
         force: {
-          repulsion: nodes.length > 120 ? 340 : nodes.length > 60 ? 280 : 230,
-          edgeLength: nodes.length > 120 ? [70, 150] : [90, 180],
-          gravity: 0.08,
+          repulsion: nodes.length > 120 ? 420 : nodes.length > 60 ? 320 : 240,
+          edgeLength: nodes.length > 120 ? [70, 140] : [85, 165],
+          gravity: 0.12,
+          friction: 0.62,
         },
       },
     ],
@@ -149,7 +189,8 @@ function buildOption(
 }
 
 /**
- * 记忆互引图：节点=主题（按 status 着色），边=`[[link]]` / frontmatter `related`。
+ * 记忆互引图（2D）：节点=主题（现行按主标签着色、归档灰、过时琥珀），
+ * 边=`[[link]]` / frontmatter `related`。
  *
  * 单击节点回调 slug 供面板显示详情 / 局部聚焦；双击直接打开主题。右上角提供
  * 放大 / 缩小 / 复位三个控件（ECharts `graphRoam`），全屏由外层容器控制。

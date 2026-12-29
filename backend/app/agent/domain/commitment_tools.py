@@ -56,6 +56,7 @@ READ_ONLY_MCP_TOOLS: frozenset[str] = frozenset(
         "limit_up_ladder_get",
         "market_temperature_get",
         "memory_search",
+        "memory_graph_search",
         "minute_get",
         "news_get",
         "note_list",

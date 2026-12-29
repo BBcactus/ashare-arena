@@ -11,6 +11,14 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：记忆图谱检索增强与 2D/3D 图谱视觉升级（m03283，2026-12-29）
+
+- **服务端记忆图谱检索**：新增 `app/agent/domain/memory_graph_search.py`（关键词/中文 2–4 字窗口确定性打分 + `[[slug]]`/related 无向 BFS 0–2 跳邻域带出）与 `app/agent/application/memory_graph_search.py`（`SearchMemoryGraph`、`render_memory_graph_prompt`）；REST `GET /api/v1/agents/{agent_id}/memory/graph/search` 与 MCP 工具 `memory_graph_search` 上线，只读不返回全文（按 path 用 Read）。
+- **Prompt 自动注入**：`issue_prompt` 用本轮事件文本作为查询，每轮动态尾部注入「记忆图谱命中」（最多 5 条、≤1400 字）；同 provider session 经 `agent_context_delivery` 按内容 hash 去重（`item_kind="memory_graph"`）。MCP 工具总数 151→152，`docs/mcp-tools.md` 同步。
+- **图谱视觉**：`chart-theme.ts` 改为 10 色低饱和分组色板（`memoryNodeColor`/`stableTagHash` 跨 2D/3D 一致），节点尺寸改为按度数开方克制放大、标签最多显示 top 8 并截断 12 字；2D ECharts 同步配色与 `hideOverlap`。
+- **3D 视图**：新增 `MemoryGraph3DChart.tsx`（Canvas 透视投影，无新增依赖：轻量 3D 力导向 + 自动旋转；拖动旋转、滚轮缩放、单击选中、双击打开、悬停 tooltip、标签避让；支持全屏/搜索/标签/聚焦/隐藏孤立/全部标签）；`GraphWorkspace` 工具栏加 `2D / 3D` 切换开关，状态保留。
+- **验证**：后端新增 `tests/test_memory_graph_search.py`（5 passed，含无空格中文窗口）、MCP/prompt/inventory 等 300+ 相关测试与 `check_docs.py` 通过；前端 typecheck、lint（新增 0）、1363 tests、build 通过；真实 DB 检索与 `/ego-browser` 2D/3D/全屏截图验证。
+
 ### ✅ 已落地：比赛 agent 落后追赶机制（m02728，2026-12-29）
 
 - **比赛策略处方自动注入**：新增 `backend/app/agent/application/contest_pressure.py`，按实时账户快照与排名计算 `gap_to_leader`、剩余交易日、追平所需总/日均收益、`pressure_tier`（领先/落后/大幅落后/末段追赶）、`strategy_directive`；prompt 每轮新增动态段 `contest_pressure`（`PROMPT_BUILD_VERSION` 13→14），同会话经 `agent_context_delivery` 按内容 hash 去重。

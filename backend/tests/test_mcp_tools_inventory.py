@@ -67,7 +67,7 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: 2026-12-25 策略规则 S4（item 642）：strategy_rule_signals/stats：142 → 144。
 #: 2026-12-28 动态分析补全：sector_trend_matrix_get/sector_rotation_get/theme_validation_get/forward_return_get：144 → 148。
 #: 2026-12-29 全量闭环：promise_add/action_resolve/action_metrics_get：148 → 151。
-EXPECTED_TOOL_COUNT = 151
+EXPECTED_TOOL_COUNT = 152
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -158,6 +158,7 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "agent_config_request": ("POST", "/api/v1/agent/config-requests"),
     # 自主进化 Phase 3 片 C：检索自己的主题记忆（只读）
     "memory_search": ("GET", "/api/v1/agents/{agent_id}/memory/search"),
+    "memory_graph_search": ("GET", "/api/v1/agents/{agent_id}/memory/graph/search"),
     # 记忆删除传播：删自己的一份服务端快照（幂等；本地文件不动）
     "memory_file_delete": ("DELETE", "/api/v1/agents/{agent_id}/memory/files"),
     # 审计缺口 #14：板块概况 + 板块资金历史（#11 指数 K 线/分时复用 kline_get/minute_get）
@@ -268,6 +269,7 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
         "reason": "研究角色需要开仓权限",
     },
     "memory_search": {"q": "风控"},
+    "memory_graph_search": {"q": "风控"},
     "memory_file_delete": {"path": "memory/2026-11-30-结论.md"},
     # 片 B：agent 自设交易规则
     "rule_add": {"rule_type": "max_position_pct", "params": {"max_pct": 20}, "note": "单票别押太重"},
@@ -391,7 +393,7 @@ async def test_catalog_read_tools_still_registered() -> None:
     """角色/打法目录读 4 个仍在注册表里（工具全放开后可见性分层下线，注册面不变）。"""
     names = set(await _tool_names())
     assert {"role_list", "role_get", "playbook_list", "playbook_get"} <= names
-    assert EXPECTED_TOOL_COUNT == 151
+    assert EXPECTED_TOOL_COUNT == 152
 
 
 async def test_all_new_tools_registered() -> None:

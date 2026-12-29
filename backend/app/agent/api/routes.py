@@ -65,6 +65,7 @@ from app.agent.application.memory_files import (
     ListMemoryFiles,
     WriteMemoryFile,
 )
+from app.agent.application.memory_graph_search import SearchMemoryGraph
 from app.agent.application.memory_search import SearchMemoryFiles
 from app.agent.application.model_selection import (
     ClearModelSelection,
@@ -1715,6 +1716,31 @@ async def search_memory_files(
     return ok(
         fact=fact,
         evidence="agent_memory_file 服务端快照；只搜 memory/**/*.md（不含 MEMORY.md/AGENTS.md/SOUL.md/*.server.md）",
+    )
+
+
+@router.get("/agents/{agent_id}/memory/graph/search")
+async def search_memory_graph_files(
+    agent_id: UUID,
+    identity: AgentIdentityDep,
+    q: Annotated[
+        str, Query(min_length=1, max_length=500, description="关键词或本轮事件文本（长句自动切词）")
+    ],
+    max_hops: Annotated[int, Query(ge=0, le=2, description="沿互引边扩展几跳（0-2）")] = 1,
+    limit: Annotated[int, Query(ge=1, le=50, description="最多返回几个主题")] = 10,
+    status: Annotated[
+        str | None, Query(description="active / archived / outdated / all，缺省 active")
+    ] = "active",
+):
+    """沿该 agent 自己的记忆图谱检索：命中主题 + 0–2 跳互引邻居（只读，不返回全文）。"""
+    _require_own_agent(identity, agent_id)
+    async with session_scope() as session:
+        fact = await SearchMemoryGraph(SqlAgentRepository(session)).execute(
+            agent_id, q=q, max_hops=max_hops, limit=limit, status=status
+        )
+    return ok(
+        fact=fact,
+        evidence="agent_memory_file 记忆图谱（主题节点 + 互引边）；命中附邻域与正文片段，全文用 Read",
     )
 
 

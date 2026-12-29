@@ -26,6 +26,10 @@ from app.agent.application.context_delivery import (
     mark_delivered,
 )
 from app.agent.application.disciplines import PrepareSceneContext
+from app.agent.application.memory_graph_search import (
+    SearchMemoryGraph,
+    render_memory_graph_prompt,
+)
 from app.agent.application.memory_search import SearchMemoryFiles
 from app.agent.application.prompt_report import ReportPrompt
 from app.agent.application.session_digest import (
@@ -747,12 +751,34 @@ async def issue_prompt(
     except Exception:
         logger.warning("contest pressure prompt failed agent=%s", agent.id, exc_info=True)
         contest_pressure = ""
+    # 记忆图谱自动检索：用本轮事件文本作为查询，命中 + 1 跳互引注入动态尾部，
+    # 让 agent 不用先想起来调 memory_search。新会话/full 必带；同 session 同内容
+    # 不重复注入（delivery ledger）。
+    memory_graph = ""
+    try:
+        graph_query = " ".join(
+            part
+            for part in (
+                str((payload or {}).get("event_type") or ""),
+                _trigger_text(event_payload),
+            )
+            if part.strip()
+        ).strip()
+        if memory_enabled and graph_query:
+            graph_result = await SearchMemoryGraph(SqlAgentRepository(session)).execute(
+                agent.id, q=graph_query, max_hops=1, limit=5, status="active"
+            )
+            memory_graph = render_memory_graph_prompt(graph_result)
+    except Exception:
+        logger.warning("memory graph prompt failed agent=%s", agent.id, exc_info=True)
+        memory_graph = ""
     # 上下文增量投递（Phase 2）：同一 provider session 复用时，记忆索引/场景记忆/
     # 比赛处方只在版本变化时重发；新会话/重建轮走 full（pid 未知），下一轮首次复用会
     # 补发一次并记账，此后同版本不再重复占用上下文。
     memory_for_resume = memory
     scene_for_resume = scene_memory
     pressure_for_resume = contest_pressure
+    memory_graph_for_resume = memory_graph
     delivered_items: list[tuple[str, str, str]] = []
     delivery_session = str(record.session_id) if reuse_possible and record is not None else ""
     if delivery_session:
@@ -799,6 +825,19 @@ async def issue_prompt(
                 pressure_for_resume = ""
             else:
                 delivered_items.append(("contest_pressure", "current", ch))
+        if memory_graph.strip():
+            gh = content_hash(memory_graph)
+            if await already_delivered(
+                session,
+                agent_id=agent.id,
+                context_session_id=delivery_session,
+                item_kind="memory_graph",
+                item_key="current",
+                version_hash=gh,
+            ):
+                memory_graph_for_resume = ""
+            else:
+                delivered_items.append(("memory_graph", "current", gh))
         if delivered_items:
             try:
                 await mark_delivered(
@@ -820,6 +859,7 @@ async def issue_prompt(
         scene_memory=scene_memory,
         unclosed_actions=unclosed_actions,
         contest_pressure=contest_pressure,
+        memory_graph=memory_graph,
         handoff=handoff,
     )
     resume = split_sections(
@@ -833,6 +873,7 @@ async def issue_prompt(
             last_notes_hash=last_notes_hash if candidate_key == key else "",
             unclosed_actions=unclosed_actions,
             contest_pressure=pressure_for_resume,
+            memory_graph=memory_graph_for_resume,
         )
     )
     decision_payload: dict[str, Any] = {

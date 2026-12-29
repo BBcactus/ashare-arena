@@ -322,6 +322,7 @@ def test_resolve_prompt_profile_defaults_and_clamps() -> None:
         "current_config",
         "memory",
         "scene_memory",
+        "memory_graph",
         "contest_pressure",
         "recall",
         "market_stream",

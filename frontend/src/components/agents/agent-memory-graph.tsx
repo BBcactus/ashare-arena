@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ExternalLink, Maximize2, Minimize2, X } from "lucide-react";
 
+import { MemoryGraph3DChart } from "@/components/charts/MemoryGraph3DChart";
 import { MemoryGraphChart } from "@/components/charts/MemoryGraphChart";
 import { EmptyState, ErrorState } from "@/components/market/data-state";
 import { Badge } from "@/components/ui/badge";
@@ -150,6 +151,7 @@ function GraphWorkspace({
   const [tag, setTag] = useState("");
   const [hideIsolated, setHideIsolated] = useState(false);
   const [showAllLabels, setShowAllLabels] = useState(false);
+  const [is3D, setIs3D] = useState(false);
   const [selectedSlug, setSelectedSlug] = useState<string | null>(null);
   const [focusSlug, setFocusSlug] = useState<string | null>(null);
   const [focusDepth, setFocusDepth] = useState(1);
@@ -282,11 +284,36 @@ function GraphWorkspace({
             </Button>
           </span>
         ) : null}
+        <span
+          className="ml-auto inline-flex items-center rounded-md border p-0.5"
+          role="group"
+          aria-label="图谱维度切换"
+        >
+          <Button
+            type="button"
+            size="sm"
+            variant={is3D ? "ghost" : "default"}
+            className="h-6 px-2 text-xs"
+            aria-pressed={!is3D}
+            onClick={() => setIs3D(false)}
+          >
+            2D
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={is3D ? "default" : "ghost"}
+            className="h-6 px-2 text-xs"
+            aria-pressed={is3D}
+            onClick={() => setIs3D(true)}
+          >
+            3D
+          </Button>
+        </span>
         <Button
           type="button"
           size="sm"
           variant="outline"
-          className="ml-auto"
           aria-label={fullscreen ? "退出全屏" : "全屏查看图谱"}
           onClick={() => setFullscreen((value) => !value)}
         >
@@ -317,17 +344,31 @@ function GraphWorkspace({
             </div>
           ) : (
             <div className="relative h-full">
-              <MemoryGraphChart
-                graph={displayedGraph}
-                activeSlug={selectedSlug}
-                onSelect={selectSlug}
-                onOpen={onOpenTopic}
-                highlightSlugs={highlightSlugs}
-                showAllLabels={showAllLabels}
-                className={
-                  fullscreen ? "h-full min-h-[240px] w-full" : "h-[360px] w-full sm:h-[460px]"
-                }
-              />
+              {is3D ? (
+                <MemoryGraph3DChart
+                  graph={displayedGraph}
+                  activeSlug={selectedSlug}
+                  onSelect={selectSlug}
+                  onOpen={onOpenTopic}
+                  highlightSlugs={highlightSlugs}
+                  showAllLabels={showAllLabels}
+                  className={
+                    fullscreen ? "h-full min-h-[240px] w-full" : "h-[360px] w-full sm:h-[460px]"
+                  }
+                />
+              ) : (
+                <MemoryGraphChart
+                  graph={displayedGraph}
+                  activeSlug={selectedSlug}
+                  onSelect={selectSlug}
+                  onOpen={onOpenTopic}
+                  highlightSlugs={highlightSlugs}
+                  showAllLabels={showAllLabels}
+                  className={
+                    fullscreen ? "h-full min-h-[240px] w-full" : "h-[360px] w-full sm:h-[460px]"
+                  }
+                />
+              )}
             </div>
           )}
         </div>

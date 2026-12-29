@@ -3961,6 +3961,47 @@ async def memory_search(
 
 
 @server.tool(
+    description="沿自己的记忆图谱检索：先按关键词/事件文本命中最相关的主题，再沿 `[[slug]]` 互引边带出 0–2 跳邻居。"
+    "何时用：事件/问题触发时快速定位「我以前记过哪些相关主题、它们互相怎么引」；比 memory_search 多邻域上下文，少漏关联。"
+    "只读，不返回全文；需要全文按返回的 path 用 Read。"
+    "参数：q 必填（关键词或整句事件文本，长句自动切 2–4 字窗口）；max_hops 默认 1、0–2；limit 默认 10、上限 50；"
+    "status 默认 active（archived/outdated 是旧结论；all 看全部）。"
+    "返回：fact.hits[]（slug/path/title/description/tags/status/score/hop/seed/matched_terms/snippet/degree/neighbors）"
+    "+ count + terms + graph_nodes + graph_edges。平台每轮也会按触发事件自动检索并注入「记忆图谱命中」动态段。"
+)
+async def memory_graph_search(
+    q: Annotated[
+        str,
+        Field(
+            description="关键词或整句事件文本（长句自动切词）",
+            min_length=1,
+            max_length=500,
+        ),
+    ],
+    max_hops: Annotated[
+        int, Field(description="沿互引边扩展几跳（0-2），默认 1", ge=0, le=2)
+    ] = 1,
+    limit: Annotated[int, Field(description="最多几个主题，默认 10，上限 50", ge=1, le=50)] = 10,
+    status: Annotated[
+        str | None, Field(description="active / archived / outdated / all；省略=active")
+    ] = "active",
+) -> dict[str, Any]:
+    try:
+        agent_id = await _my_agent_id()
+        params: dict[str, Any] = {
+            "q": q,
+            "max_hops": max_hops,
+            "limit": limit,
+            "status": status or "active",
+        }
+        return await _request(
+            "GET", f"/api/v1/agents/{agent_id}/memory/graph/search", params=params
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
     description="在你**本来可见**的已保存对话里按原话检索（`chat_message` / `chat_room_message`）。"
     "何时用：用户问「上次你答应我什么」「之前你自己说过」、或你要核对某句原话/某个决定时；"
     "和 `memory_search` 分工：那个查你写的主题记忆（结论/口径），这个查当时的原始对话（谁说、什么时候、原句片段）。"
