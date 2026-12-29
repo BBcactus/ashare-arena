@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-12-25
+updated: 2026-12-29
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -2070,6 +2070,42 @@ updated_at      timestamptz default now()
 检查 version >= 1；size >= 0
 ```
 > **为什么要有这张表，而不用现有的四张表**：agent 用 Read/Write/Grep 直接改文件最顺手，也天然带上下文；服务端只做跨机器、跨 workdir 的快照与审计。`desk` / `note` / `plan` / `agenda_item` 仍是**结构化**记忆，职责不变，这张表**不替代也不镜像**它们。冲突口径是 owner 定的「保留两份」：上传带 `base_version`，对不上 409，listener 把服务端正文另存成本地 `MEMORY.server.md`，本地版本原样保留，谁也不自动覆盖（见 `docs/agent-memory.md` §7）。口径细节：`docs/agent-memory.md` §3。
+
+### agent_utterance_action（平台话语→动作台账，闭环 Phase 1）
+```
+agent_utterance_action   -- 从 agent 回复/产出抽取的承诺/触发/判断/自我要求
+id                bigint PK
+agent_id          uuid      -- 归属 agent
+source_message_id bigint NULL   -- 来源对话消息 id
+source_kind       text default 'reply'  -- reply / output / ...
+kind              text      -- promise / trigger / decision / self_directive
+text              text      -- 抽取出的原句（≤500）
+status            text default 'open'  -- open / converted / dismissed / verified / refuted
+dedup_key         text      -- agent_id+message+kind+句 的幂等键
+due_at            timestamptz NULL
+verify_at         timestamptz NULL     -- 判断类默认次日 15:10 复核
+converted_kind    text NULL            -- registration_tool / promise / commitment
+converted_id      text NULL
+resolution_note   text NULL
+meta              jsonb default '{}'
+created_at / updated_at / resolved_at timestamptz
+唯一 (agent_id, dedup_key)；索引 (agent_id, status, kind)
+```
+> 由 `append_turn_events` 在回复落库后自动抽取写入；prompt 动态尾部固定注入未结动作；承诺草稿未登记时 `wake_done` 返回 409 `wake.unclosed_promises`。已登记（本轮调用 commitment_add/promise_add/wake_schedule/agenda_add）的承诺直接标 converted；判断/触发可用 `action_resolve` 回写。属历史表（删号软删保留）。
+
+### agent_context_delivery（上下文增量投递账本，闭环 Phase 2）
+```
+agent_context_delivery   -- 同一 session 已投递过的动态段版本（避免每轮重发）
+id                   bigint PK
+agent_id             uuid
+context_session_id   text      -- provider/ACP session id
+item_kind            text      -- memory_index / scene_memory / ...
+item_key             text
+version_hash         text      -- 内容 sha256[:16]
+delivered_at         timestamptz default now()
+唯一 (agent_id, context_session_id, item_kind, item_key, version_hash)
+```
+> `prompt_snapshot.issue_prompt` 在会话复用且账本已有同 hash 时不再重发 `memory_index`/`scene_memory`；内容版本变化或新 session 重新注入。属运行时账本，随 agent 删除清理。
 
 ### agent_session_digest（每条会话线的摘要水位，主动记忆第二片）
 ```

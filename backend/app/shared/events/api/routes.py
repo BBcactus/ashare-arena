@@ -22,6 +22,10 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.agent.application.prompt_claim import freeze_prompt_claim
+from app.agent.application.utterance_actions import (
+    pending_unclosed_promises,
+    resolve_actions,
+)
 from app.analysis.application.wake_snapshot import GetWakeQuoteSnapshot, payload_or_none
 from app.analysis.infrastructure.wake_snapshot_repository import SqlWakeSnapshotRepository
 from app.core.config import settings
@@ -98,7 +102,13 @@ from app.shared.events.infrastructure.models import WakeQueue
 from app.shared.events.infrastructure.sql_store import SqlEventStore
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
-from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound, RateLimited
+from app.shared.kernel.errors import (
+    Conflict,
+    Forbidden,
+    InvalidArgument,
+    NotFound,
+    RateLimited,
+)
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.result import jsonable
 from app.shared.kernel.schemas import AwareDateTime
@@ -188,6 +198,13 @@ class EventReceipt(BaseModel):
     summary: str = Field("", max_length=1000)
 
 
+class ActionResolution(BaseModel):
+    id: int = Field(gt=0)
+    action: str = Field(..., min_length=1, max_length=32)
+    note: str = Field("", max_length=500)
+    commitment_id: str | None = Field(None, max_length=128)
+
+
 class WakeDoneBody(BaseModel):
     expected_run_id: int | None = Field(None, gt=0)
     run_id: int | None = Field(None, gt=0)
@@ -225,6 +242,11 @@ class WakeDoneBody(BaseModel):
     context_source: str = Field("", max_length=64)
     #: listener 侧观察到快照的 Unix 秒（UTC）；转成带时区时间落库。
     context_updated_at: float | None = Field(None, ge=0)
+    #: 本轮对平台抽取的未结动作/承诺草稿的明确处置；未处置的承诺会使收尾被拒
+    #: （`wake.unclosed_promises`），除非 outcome=blocked 或 failed。
+    promise_resolutions: list[ActionResolution] | None = Field(None, max_length=20)
+    #: 给平台/审计看的未解决说明（不代替登记，仅留痕）。
+    unresolved: list[str] = Field(default_factory=list, max_length=10)
 
     def to_usage(self) -> TokenUsage:
         """归一成 domain 的 `TokenUsage`；一个计数都没给就是未计量。"""
@@ -1103,6 +1125,28 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
                     wake.status if wake is not None else None,
                 )
                 return api_ok(expired_receipt_fact())
+        # 收尾前先落明确处置，再检查是否仍有未结承诺草稿；平台不以空 summary 放行。
+        if body.promise_resolutions:
+            await resolve_actions(
+                session,
+                agent_id=identity.agent.id,
+                resolutions=[item.model_dump() for item in body.promise_resolutions],
+            )
+        if (
+            body.attempt_executed
+            and not body.failed
+            and outcome != WakeOutcome.BLOCKED
+        ):
+            pending_promises = await pending_unclosed_promises(
+                session, agent_id=identity.agent.id
+            )
+            if pending_promises:
+                raise Conflict(
+                    "还有未登记/未关闭的口头承诺草稿，先把它们登记为承诺或说明不做"
+                    "（promise_resolutions / promise_add）后再收尾",
+                    code="wake.unclosed_promises",
+                    detail={"promises": pending_promises},
+                )
         advance_after_wake = False
         skip_complete = False
         used_receipts = False

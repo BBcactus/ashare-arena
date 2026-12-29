@@ -4,6 +4,7 @@ from __future__ import annotations
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
+from typing import Any
 
 from sqlalchemy import (
     BigInteger,
@@ -21,6 +22,7 @@ from sqlalchemy import (
     func,
     text,
 )
+from sqlalchemy import text as sa_text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -936,3 +938,83 @@ class AgentSessionDigestItem(Base):
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now(), onupdate=func.now()
     )
+
+
+class AgentUtteranceAction(Base):
+    """平台从 agent 回复/产出中规则抽取的「话语动作」台账（未结承诺/判断/触发/自我要求）。
+
+    不是业务事实源：承诺经 `promise_add` 登记后仍落 `agent_commitment`；这里只保证
+    「说过但未闭环」在下一轮固定出现在 prompt 里，且 wake_done 收尾可核验。
+    """
+
+    __tablename__ = "agent_utterance_action"
+    __table_args__ = (
+        UniqueConstraint(
+            "agent_id", "dedup_key", name="uq_agent_utterance_action_dedup"
+        ),
+        Index(
+            "ix_agent_utterance_action_open",
+            "agent_id",
+            "status",
+            "kind",
+            "created_at",
+        ),
+        Index(
+            "ix_agent_utterance_action_message",
+            "agent_id",
+            "source_message_id",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    source_message_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    source_kind: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=sa_text("'reply'"))
+    kind: Mapped[str] = mapped_column(TEXT, nullable=False)
+    text: Mapped[str] = mapped_column(TEXT, nullable=False)
+    status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=sa_text("'open'"))
+    dedup_key: Mapped[str] = mapped_column(TEXT, nullable=False)
+    due_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    verify_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    converted_kind: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    converted_id: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    resolution_note: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, server_default=sa_text("'{}'::jsonb"))
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+
+
+class AgentContextDelivery(Base):
+    """上下文投递账本：同一 provider session 内，同一块材料（记忆索引/场景记忆等）只发一次快照。
+
+    键 = (agent_id, context_session_id, item_kind, item_key, version_hash)。换会话或
+    版本变化→ 新行；同会话同版本再出现→ 平台可只发 delta（不再整块重发）。
+    """
+
+    __tablename__ = "agent_context_delivery"
+    __table_args__ = (
+        UniqueConstraint(
+            "agent_id",
+            "context_session_id",
+            "item_kind",
+            "item_key",
+            "version_hash",
+            name="uq_agent_context_delivery",
+        ),
+        Index(
+            "ix_agent_context_delivery_agent",
+            "agent_id",
+            "context_session_id",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    context_session_id: Mapped[str] = mapped_column(TEXT, nullable=False)
+    item_kind: Mapped[str] = mapped_column(TEXT, nullable=False)
+    item_key: Mapped[str] = mapped_column(TEXT, nullable=False)
+    version_hash: Mapped[str] = mapped_column(TEXT, nullable=False)
+    delivered_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())

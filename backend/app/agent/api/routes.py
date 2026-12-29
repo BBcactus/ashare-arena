@@ -100,6 +100,12 @@ from app.agent.application.turns import (
     SetCliSession,
     web_egress_calls,
 )
+from app.agent.application.utterance_actions import (
+    action_metrics,
+    open_actions_for_prompt,
+    record_reply_actions,
+    resolve_actions,
+)
 from app.agent.application.wake import CreateSelfTrigger, ExpirePlans, ScheduleWake
 from app.agent.application.wake_skips import (
     DEFAULT_LIMIT as DEFAULT_SKIP_LIMIT,
@@ -2887,9 +2893,31 @@ async def append_turn_events(batch_id: str, body: TurnEventsBody, identity: Agen
         )
         # 「本轮」= 该 batch 已落库的全部事件（含先前 POST 的工具调用；reset 之后口径
         # 由 AppendTurnEvents 统一算好），不能只看本次请求的 turn_events。
+        tool_names = [str(name) for name in (fact.get("tool_names") or [])]
+        # 平台侧话语→动作台账：不等 agent 自觉登记，先抽出来；下一轮自动置顶，
+        # wake_done 收尾阻塞直到登记或明确 dismissed。
+        if reply_text.strip():
+            reply_message_id = (
+                reply.get("id") if isinstance(reply, dict) else None
+            )
+            try:
+                await record_reply_actions(
+                    session,
+                    agent_id=agent_id,
+                    message_id=int(reply_message_id)
+                    if reply_message_id is not None
+                    else None,
+                    text=reply_text,
+                    tool_names=tool_names,
+                    meta={"batch_id": batch_id, "conversation_id": fact.get("conversation_id")},
+                )
+            except Exception:
+                logger.warning(
+                    "书面动作抽取失败：agent=%s batch=%s", agent_id, batch_id, exc_info=True
+                )
         signal = verbal_commitment_signal(
             reply_text=reply_text,
-            tool_names=[str(name) for name in (fact.get("tool_names") or [])],
+            tool_names=tool_names,
         )
         if signal is not None:
             logger.warning(
@@ -3138,3 +3166,38 @@ async def list_wake_skips(
             until=until,
         )
     return api_ok(result.to_dict())
+
+
+class ActionResolveItemBody(BaseModel):
+    id: int = Field(..., ge=1)
+    action: str = Field(..., min_length=1, max_length=32)
+    note: str = Field("", max_length=500)
+    commitment_id: str | None = Field(None, max_length=128)
+
+
+class ActionResolveBody(BaseModel):
+    resolutions: list[ActionResolveItemBody] = Field(default_factory=list, max_length=20)
+
+
+@router.get("/actions")
+async def list_my_actions(identity: AgentIdentityDep):
+    """当前 agent 的未结动作/承诺草稿 + 闭环指标（平台抽取，不是业务事实源）。"""
+    async with session_scope() as session:
+        actions, commitments = await open_actions_for_prompt(
+            session, agent_id=identity.agent.id
+        )
+        metrics = await action_metrics(session, agent_id=identity.agent.id)
+    return ok(fact={"actions": actions, "commitments": commitments, "metrics": metrics})
+
+
+@router.post("/actions/resolve")
+async def resolve_my_actions(body: ActionResolveBody, identity: AgentIdentityDep):
+    """回写动作处理结果（verified/refuted/dismissed/registered/converted）。"""
+    async with session_scope() as session:
+        result = await resolve_actions(
+            session,
+            agent_id=identity.agent.id,
+            resolutions=[item.model_dump() for item in body.resolutions],
+        )
+        await session.commit()
+    return ok(fact=result)

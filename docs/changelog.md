@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-25
+updated: 2026-12-29
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,14 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：agent 话语→动作闭环全量实施（2026-12-29）
+
+- **平台抽取台账**：新增 `agent_utterance_action`（迁移 `20261317_agent_actions_context`）；`verbal_commitment.extract_utterance_actions` 规则抽取 promise/trigger/decision/self_directive；`append_turn_events` 自动幂等落账，本轮已调用登记工具（含 `promise_add`）的承诺标 converted。
+- **收尾阻塞**：`wake_done` 新增 `promise_resolutions` 与 `unresolved`；存在超 3 秒仍未关闭的承诺草稿且未登记/未 dismissed 时返回 409 `wake.unclosed_promises`（blocked/failed 除外），CLOSING_RULES 同步要求收尾前处理。
+- **轻入口**：新增 MCP `promise_add`（`POST /api/v1/promises`，生成可核验承诺并关联关闭草稿）、`action_resolve`（`POST /api/v1/actions/resolve`）、`action_metrics_get`（`GET /api/v1/actions` 查未结动作与闭环指标）；MCP 工具总数 148→151。
+- **主动注入与增量投递**：prompt 动态尾部固定注入「未结动作与承诺」段（未结承诺草稿优先 + 活跃承诺 + 收尾指引）；新增 `agent_context_delivery` 账本，同一会话复用且版本未变时不再重发记忆索引/场景记忆（新 session/版本变化重发）。
+- **验证**：测试库迁移成功；新增 `tests/test_utterance_actions.py`；prompt/wake/commitment/memory/MCP 相关测试 300+ 通过；ruff、schema/purge 测试通过；文档与工具清单同步。
 
 ### ✅ 已落地：选股 P2 目录、回测/实时字段边界与节假日修正（2026-12-28）
 

@@ -151,6 +151,13 @@ CLOSING_RULES = """\
 - 事件类唤醒（human / risk / trading / contest / system）不适用：那些必须给出判断，
   哪怕结论是「无需动作」。
 
+**收尾前必须处理未结动作/承诺**（平台会自动在 prompt 末尾列出）：
+- prompt 里出现「未结动作与承诺」时，承诺草稿必须用 `promise_add`（推荐，一步生成承诺）或
+  `commitment_add` 登记；确实不做则在 `wake_done(promise_resolutions=[{"id":ID,"action":"dismissed","note":"原因"}])`
+  明确关闭。未处理会被平台以 `wake.unclosed_promises` 拒绝收尾，直到登记或 dismissed。
+- 你之前说过的判断/触发条件/自我要求也列在那里：已执行的用 `action_resolve` 回写，
+  不要让它无声过期。
+
 连续空转会被平台降频，所以 `noop` 也要如实写，不要硬凑动作。
 """
 
@@ -304,8 +311,12 @@ DYNAMIC_SECTION_KEYS: tuple[str, ...] = (
     "config_delta",
     "capital_delta",
     "owner_notes",
+    "unclosed_actions",
     "handoff",
 )
+
+#: 未结动作/承诺固定提醒段的标题（`render_unclosed_actions` 用同一标题）。
+UNCLOSED_ACTIONS_TITLE = "## ⚠️ 未结动作与承诺（平台自动注入，收尾前必须处理）"
 
 #: 全部段键（含「这一轮」的拼接顺序）。`sections` 只认这里面的名字，白名单防 typo 静默失效。
 ALL_SECTION_KEYS: tuple[str, ...] = PROMPT_SECTION_KEYS + DYNAMIC_SECTION_KEYS
@@ -3607,6 +3618,7 @@ def build_resume_sections(
     recall: str = "",
     last_notes_hash: str = "",
     scene_memory: Mapping[str, Any] | None = None,
+    unclosed_actions: str = "",
 ) -> list[PromptSection]:
     """续用会话时的增量 prompt 分段（`docs/agent-chat-latency.md` 优化项 C）。
 
@@ -3804,6 +3816,15 @@ def build_resume_sections(
                 text="## owner 的持久指令（只读，不许改）\n" + owner_notes.strip(),
             )
         )
+    if unclosed_actions.strip():
+        sections.append(
+            PromptSection(
+                key="unclosed_actions",
+                title=UNCLOSED_ACTIONS_TITLE,
+                source="platform.actions",
+                text=unclosed_actions.strip(),
+            )
+        )
     return sections
 
 
@@ -3816,6 +3837,7 @@ def build_resume_prompt(
     recall: str = "",
     last_notes_hash: str = "",
     scene_memory: Mapping[str, Any] | None = None,
+    unclosed_actions: str = "",
 ) -> str:
     """续用会话时的增量 prompt 字符串（薄壳，内容由 `build_resume_sections` 决定）。"""
     return render(
@@ -3827,6 +3849,7 @@ def build_resume_prompt(
             scene_memory=scene_memory,
             recall=recall,
             last_notes_hash=last_notes_hash,
+            unclosed_actions=unclosed_actions,
         )
     )
 
@@ -3886,6 +3909,7 @@ def build_prompt_sections(
     memory_index: str = "",
     recall: str = "",
     scene_memory: Mapping[str, Any] | None = None,
+    unclosed_actions: str = "",
 ) -> list[PromptSection]:
     """拼出一次唤醒的完整 prompt 分段（system 12 段 + 动态段）。
 
@@ -4131,6 +4155,15 @@ def build_prompt_sections(
                 "## owner 的持久指令（只读，不许改）\n\n" + owner_notes.strip(),
             )
         )
+    if unclosed_actions.strip():
+        sections.append(
+            PromptSection(
+                "unclosed_actions",
+                UNCLOSED_ACTIONS_TITLE,
+                "platform.actions",
+                unclosed_actions.strip(),
+            )
+        )
     return _trim_prompt_sections(sections)
 
 
@@ -4142,6 +4175,7 @@ def build_prompt(
     memory_index: str = "",
     recall: str = "",
     scene_memory: Mapping[str, Any] | None = None,
+    unclosed_actions: str = "",
 ) -> str:
     """拼出一次唤醒的完整 prompt 字符串（薄壳，内容由 `build_prompt_sections` 决定）。"""
     return render(
@@ -4152,6 +4186,7 @@ def build_prompt(
             memory_index=memory_index,
             recall=recall,
             scene_memory=scene_memory,
+            unclosed_actions=unclosed_actions,
         )
     )
 
@@ -4213,6 +4248,7 @@ def split_prompt(
     memory_index: str = "",
     recall: str = "",
     scene_memory: Mapping[str, Any] | None = None,
+    unclosed_actions: str = "",
 ) -> PromptSplit:
     """拼出一次唤醒的两层 prompt（item 227）。
 
@@ -4227,6 +4263,7 @@ def split_prompt(
             memory_index=memory_index,
             recall=recall,
             scene_memory=scene_memory,
+            unclosed_actions=unclosed_actions,
         )
     )
     full = render(sections)

@@ -715,6 +715,9 @@ playbook_key 不存在报 `replay.invalid_request`。
 | 105 | `commitment_cancel` | commitment_id | 取消承诺：未来 pending 议程一并撤掉，已发生的证据保留；重复取消 / 已被改期替代返回冲突，不要重试 |
 | 106 | `commitment_reply` | commitment_id, reply_message_id | 把承诺关联到具体答复消息 id，用于追溯「当时怎么答应的」；只认本 agent 的消息，不猜最近一句 |
 | 107 | `commitment_tools` | — | 可用于承诺的只读工具：内置只读清单 + owner 已授权的自建工具名。commit 前先查，未登记 / 未授权会被拒，不会执行聊天里的任意命令 |
+| 149 | `promise_add` | title, due_at, promise_id?, expected_tools?, expected_artifacts?, cadence=once, cadence_weekday?, source_message_id? | 一键登记承诺（`commitment_add` 轻量入口）：生成可核验承诺，并用 `promise_id` 关闭平台从回复里抽取的承诺草稿；对应 `POST /api/v1/promises` |
+| 150 | `action_resolve` | action_id, status, note? | 回写平台抽取的未结动作/判断/触发/自我要求：`verified/refuted/dismissed/registered/converted`；对应 `POST /api/v1/actions/resolve` |
+| 151 | `action_metrics_get` | — | 查看未结动作/承诺草稿与闭环指标（动作总数/未结/解决率、承诺 active/overdue）；对应 `GET /api/v1/actions` |
 
 参数边界：
 - `commitment_add.due_at` 必须是未来时间（同 `agenda_add`，省略时区按 +08:00），最远 30 天；`once` 落在非交易日 → 422 `commitment.trigger_not_trading_day`；`weekly` 的 `cadence_weekday` 必填 1–7（布尔/越界/缺失 → 422 `commitment.invalid_cadence_weekday`），非 `weekly` 传 `cadence_weekday` 同样 422。
@@ -728,7 +731,7 @@ playbook_key 不存在报 `replay.invalid_request`。
 | # | MCP 工具 | 参数 | 说明 |
 |---|---|---|---|
 | 52 | `wake_schedule` | due_at, reason, kind=plan, event_type? | 同 agent+reason+due_at 幂等；`event_type` 填已注册的 `schedule.*` 即「盘后要不要跑由自己声明」，到点只发给自己 |
-| 53 | `wake_done` | outcome 或 run_id + event_results[{event_id,outcome,summary}]；session_id?, next_at? | 每轮必须收尾；混合批次逐项确认（遗漏项保留待确认、平台下一轮只补投剩余项），普通轮传 outcome。成功收尾才把本轮附带的静默期补看标为已读 |
+| 53 | `wake_done` | outcome 或 run_id + event_results[{event_id,outcome,summary}]；session_id?, next_at?, promise_resolutions?[{id,action,note,commitment_id?}] | 每轮必须收尾；混合批次逐项确认（遗漏项保留待确认、平台下一轮只补投剩余项），普通轮传 outcome。收尾前先处理 prompt 末尾「未结动作与承诺」：承诺草稿须 `promise_add`/`commitment_add` 登记，或在 `promise_resolutions` 明确 `dismissed`，否则 `409 wake.unclosed_promises`（outcome=blocked/failed 除外）。成功收尾才把本轮附带的静默期补看标为已读 |
 | 54 | `event_create` | subject_type, subject_id, payload?, reason?, room_id?, content? | 自建事件（防自激每天 ≤3 条）；带 room_id 改走群聊 @ 通道（不计日限，按每房间每小时配额） |
 | 55 | `event_list` | types?, subject_id?, limit=20, since?, after_id?, event_ids? | 读事件流（倒序，上限 100）；`since`（ISO，含）与 `after_id`（`id >`）拿自上次以来的增量，同时给是交集；`event_ids` 逗号分隔按编号取回（此时 `limit` 至少为 id 数，最多 100；仍受可见性过滤） |
 | 56 | `wake_skip_list` | event_type?, since?, until?, limit=20 | 查「为什么没叫醒我」：读发布时被闸门拦下、没进唤醒队列的事件（`subscription_skip`），按发布时刻倒序返回 event_id/type/title/severity/subject/as_of/created_at/reason；`event_type` 支持精确（`market.limit_up`）或 `域.*`（`market.*`），`since`/`until` 按发布时刻过滤、含边界。`reason=wake_budget` 表示当日唤醒次数用尽；此时平台另发一条每日一次的 `agent.wake_budget_exhausted` 观测信号（`origin=system`、不入队、不耗预算，供 Owner 站内信 `wake_budget` 查看），本条跳过记录仍保留可查。静默期普通事件补看摘要里给的 `retrieve_since/retrieve_until` 就是用来按这个入口取回明细（返回项的 `reason` 为 `quiet_hours`）。空结果看 `gap`：未订阅/定向排除/级别上限/赛内收敛四类不落表，没有订阅策略时也没有记录 |
@@ -862,7 +865,7 @@ playbook_key 不存在报 `replay.invalid_request`。
 
 ## 七点五、可见性：全部工具默认可见，边界只靠代码闸门
 
-`tools/list` 不再按角色能力过滤——**148 个注册工具对所有 agent 默认可见、开箱即用**；
+`tools/list` 不再按角色能力过滤——**151 个注册工具对所有 agent 默认可见、开箱即用**；
 角色只决定「能不能做」，不决定「看不看得见」。
 
 真正的边界是两道**代码闸门**（不靠隐藏工具）：
@@ -889,9 +892,9 @@ playbook_key 不存在报 `replay.invalid_request`。
 
 ## 八、工具总数与分组
 
-- 交易9 + 行情27 + 行情补全7 + 打板细节2 + 板块概况2 + 选股6 + 分析10 + 自省11 + 产出3 + 承诺5 + 唤醒8 + 任务板3 + 会话1 + 身份1 + 比赛7 + 策略16 + 资金池1 + 账户打法1 + 交易日志6 + 试验预算8 + 策略规则14 = 148 个。
-- 148 个注册工具对所有 agent 默认可见（§七点五）；角色只影响能否开仓。
-- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get`/`account_rules_update`），共 150。
+- 交易9 + 行情27 + 行情补全7 + 打板细节2 + 板块概况2 + 选股6 + 分析10 + 自省11 + 产出3 + 承诺8 + 唤醒8 + 任务板3 + 会话1 + 身份1 + 比赛7 + 策略16 + 资金池1 + 账户打法1 + 交易日志6 + 试验预算8 + 策略规则14 = 151 个。
+- 151 个注册工具对所有 agent 默认可见（§七点五）；角色只影响能否开仓。
+- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get`/`account_rules_update`），共 153。
 - 实现 `mcp_server.py`（只走 REST，不直连数据库）；远程 `mcp_http.py` 挂 `{base}/mcp`（Streamable HTTP，Bearer apikey），stdio 仅调试。
 - `/mcp` 与 `/mcp/account` 共用 DNS-rebinding Host 白名单（SDK 回环 + `INTERNAL_BASE_URL` + `ARENA_MCP_ALLOWED_HOSTS`）；不在名单回 `421`，见 `docs/deployment.md` §二·补·1。
 - 工具名把 `.` 换成 `_`：`account.query` → `account_query`。

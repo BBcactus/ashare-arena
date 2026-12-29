@@ -328,6 +328,7 @@ def test_resolve_prompt_profile_defaults_and_clamps() -> None:
         "config_delta",
         "capital_delta",
         "owner_notes",
+        "unclosed_actions",
         "handoff",
     ]
     assert default["max_chars"] > 0

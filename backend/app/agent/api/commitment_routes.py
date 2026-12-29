@@ -22,6 +22,7 @@ from app.agent.application.commitments import (
     RescheduleCommitment,
     RevokeReadOnlyTool,
 )
+from app.agent.application.utterance_actions import link_promise_action
 from app.agent.domain.commitment import Cadence
 from app.agent.infrastructure.commitment_repository import (
     SqlCommitmentEvidenceRepository,
@@ -89,6 +90,7 @@ async def _create(
     owner_user_id: UUID | None,
     body: CommitmentBody,
     now: datetime | None = None,
+    promise_id: int | None = None,
 ) -> dict:
     async with session_scope() as session:
         fact = await CreateCommitment(SqlAgentRepository(session)).execute(
@@ -108,6 +110,15 @@ async def _create(
             reply_message_id=body.reply_message_id,
             now=now,
         )
+        linked = False
+        if promise_id is not None:
+            linked = await link_promise_action(
+                session,
+                agent_id=agent_id,
+                action_id=promise_id,
+                commitment_id=fact["commitment"]["commitment_id"],
+                now=now,
+            )
         await audit_record(
             session,
             AuditRecord(
@@ -123,6 +134,8 @@ async def _create(
                     "cadence_weekday": body.cadence_weekday,
                     "due_at": body.due_at.isoformat(),
                     "scheduled": fact["scheduled"],
+                    "promise_id": promise_id,
+                    "promise_linked": linked,
                 },
                 trace_id=get_trace_id(),
             ),
@@ -325,6 +338,24 @@ async def agent_create_commitment(body: CommitmentBody, identity: AgentIdentityD
         agent_id=identity.agent.id,
         owner_user_id=identity.agent.owner_user_id,
         body=body,
+    )
+
+
+class PromiseCreateBody(CommitmentBody):
+    """简化承诺登记：在 commitment 字段上只加 promise_id 关闭对应的口头承诺草稿。"""
+
+    promise_id: int | None = Field(None, ge=1, description="平台抽取的承诺草稿 id")
+
+
+@router.post("/promises")
+async def agent_create_promise(body: PromiseCreateBody, identity: AgentIdentityDep):
+    """一键登记承诺（commitment_add 的轻量入口）：生成可核验承诺并关闭草稿。"""
+    payload = CommitmentBody.model_validate(body.model_dump(exclude={"promise_id"}))
+    return await _create(
+        agent_id=identity.agent.id,
+        owner_user_id=identity.agent.owner_user_id,
+        body=payload,
+        promise_id=body.promise_id,
     )
 
 

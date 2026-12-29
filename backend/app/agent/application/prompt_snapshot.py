@@ -19,6 +19,11 @@ from app.agent.application.acp_sessions import (
     rotate_intent_key,
 )
 from app.agent.application.chat import ListMessages
+from app.agent.application.context_delivery import (
+    already_delivered,
+    content_hash,
+    mark_delivered,
+)
 from app.agent.application.disciplines import PrepareSceneContext
 from app.agent.application.memory_search import SearchMemoryFiles
 from app.agent.application.prompt_report import ReportPrompt
@@ -27,6 +32,10 @@ from app.agent.application.session_digest import (
     EnqueueSessionDigest,
 )
 from app.agent.application.session_settings import NEW_SESSION_REASON
+from app.agent.application.utterance_actions import (
+    open_actions_for_prompt,
+    render_unclosed_actions,
+)
 from app.agent.domain.discipline import SCENE_ALWAYS
 from app.agent.domain.models import AgendaStatus
 from app.agent.domain.session_recall import (
@@ -715,6 +724,69 @@ async def issue_prompt(
                 logger.warning(
                     "scene memory audit failed agent=%s scene=%s", agent.id, scene, exc_info=True
                 )
+    # 未结动作/承诺：平台从历史回复抽取的未闭环事项，固定置于动态尾部；不依赖
+    # 模型自己想起调 note/commitment_list，也不进静态段（不破 session 前缀）。
+    unclosed_actions = ""
+    try:
+        open_actions, active_commitments = await open_actions_for_prompt(
+            session, agent_id=agent.id
+        )
+        unclosed_actions = render_unclosed_actions(open_actions, active_commitments)
+    except Exception:
+        logger.warning(
+            "unclosed actions prompt failed agent=%s", agent.id, exc_info=True
+        )
+        unclosed_actions = ""
+    # 上下文增量投递（Phase 2）：同一 provider session 复用时，记忆索引与场景记忆
+    # 只在版本变化时重发；新会话/重建轮走 full（pid 未知），下一轮首次复用会补发
+    # 一次并记账，此后同版本不再重复占用上下文。
+    memory_for_resume = memory
+    scene_for_resume = scene_memory
+    delivered_items: list[tuple[str, str, str]] = []
+    delivery_session = str(record.session_id) if reuse_possible and record is not None else ""
+    if memory_enabled and delivery_session:
+        if memory.strip():
+            mh = content_hash(memory)
+            if await already_delivered(
+                session,
+                agent_id=agent.id,
+                context_session_id=delivery_session,
+                item_kind="memory_index",
+                item_key="MEMORY.md",
+                version_hash=mh,
+            ):
+                memory_for_resume = ""
+            else:
+                delivered_items.append(("memory_index", "MEMORY.md", mh))
+        if scene_memory is not None:
+            import json as _json
+
+            sh = content_hash(
+                _json.dumps(scene_memory, sort_keys=True, ensure_ascii=False, default=str)
+            )
+            if await already_delivered(
+                session,
+                agent_id=agent.id,
+                context_session_id=delivery_session,
+                item_kind="scene_memory",
+                item_key="scene",
+                version_hash=sh,
+            ):
+                scene_for_resume = None
+            else:
+                delivered_items.append(("scene_memory", "scene", sh))
+        if delivered_items:
+            try:
+                await mark_delivered(
+                    session,
+                    agent_id=agent.id,
+                    context_session_id=delivery_session,
+                    items=delivered_items,
+                )
+            except Exception:
+                logger.warning(
+                    "context delivery ledger failed agent=%s", agent.id, exc_info=True
+                )
     full = split_prompt(
         ctx,
         owner_notes=owner_notes,
@@ -722,6 +794,7 @@ async def issue_prompt(
         memory_index=memory,
         recall=recall,
         scene_memory=scene_memory,
+        unclosed_actions=unclosed_actions,
         handoff=handoff,
     )
     resume = split_sections(
@@ -729,10 +802,11 @@ async def issue_prompt(
             ctx,
             owner_notes=owner_notes,
             event_delta=delta,
-            memory_index=memory,
+            memory_index=memory_for_resume,
             recall=recall,
-            scene_memory=scene_memory,
+            scene_memory=scene_for_resume,
             last_notes_hash=last_notes_hash if candidate_key == key else "",
+            unclosed_actions=unclosed_actions,
         )
     )
     decision_payload: dict[str, Any] = {

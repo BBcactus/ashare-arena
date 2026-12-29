@@ -65,7 +65,9 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: 2026-12-25 策略规则 S2（item 640）：strategy_rule_run_gate/shadow/activate：135 → 138。
 #: 2026-12-25 策略规则 S3（item 641）：strategy_rule_pause/resume/retire/health：138 → 142。
 #: 2026-12-25 策略规则 S4（item 642）：strategy_rule_signals/stats：142 → 144。
-EXPECTED_TOOL_COUNT = 148
+#: 2026-12-28 动态分析补全：sector_trend_matrix_get/sector_rotation_get/theme_validation_get/forward_return_get：144 → 148。
+#: 2026-12-29 全量闭环：promise_add/action_resolve/action_metrics_get：148 → 151。
+EXPECTED_TOOL_COUNT = 151
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -108,6 +110,10 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "sector_trend_matrix_get": ("GET", "/api/v1/market/sector-trend-matrix"),
     "sector_rotation_get": ("GET", "/api/v1/market/sector-rotation"),
     "theme_validation_get": ("GET", "/api/v1/market/theme-validation"),
+    # 2026-12-29 全量闭环：简化承诺登记 + 平台动作台账
+    "promise_add": ("POST", "/api/v1/promises"),
+    "action_resolve": ("POST", "/api/v1/actions/resolve"),
+    "action_metrics_get": ("GET", "/api/v1/actions"),
     "forward_return_get": ("GET", "/api/v1/market/forward-returns"),
     "limit_up_ladder_get": ("GET", "/api/v1/market/limit-up-ladder"),
     "auction_get": ("GET", "/api/v1/market/auction"),
@@ -218,6 +224,8 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
 
 #: 必填参数（调用时补上，其它工具全用默认值）。
 REQUIRED_ARGS: dict[str, dict[str, Any]] = {
+    "promise_add": {"title": "明早提醒我看盘", "due_at": "2026-12-30T09:30:00+08:00"},
+    "action_resolve": {"action_id": 1, "status": "dismissed"},
     "pool_get": {"kind": "zt"},
     "candidate_get": {"code": "600519"},
     "minute_get": {"code": "600519"},
@@ -383,7 +391,7 @@ async def test_catalog_read_tools_still_registered() -> None:
     """角色/打法目录读 4 个仍在注册表里（工具全放开后可见性分层下线，注册面不变）。"""
     names = set(await _tool_names())
     assert {"role_list", "role_get", "playbook_list", "playbook_get"} <= names
-    assert EXPECTED_TOOL_COUNT == 148
+    assert EXPECTED_TOOL_COUNT == 151
 
 
 async def test_all_new_tools_registered() -> None:

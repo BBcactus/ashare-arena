@@ -3096,6 +3096,70 @@ async def commitment_tools() -> dict[str, Any]:
 
 
 @server.tool(
+    description="登记一条你答应过的事（promise_add，承诺的轻量入口）：调用 POST /api/v1/promises 生成"
+    "可核验承诺（同 commitment_add），并可用 promise_id 关闭平台从你回复里抽取的承诺草稿。"
+    "何时用：prompt 末尾「未结动作与承诺」出现承诺草稿，或你刚在回复里答应了未来动作时立刻调；"
+    "expected_tools 可填到点必须调用的只读工具名，expected_artifacts 可填 note/report 等产物。"
+    "返回 fact.commitment.commitment_id 与 fact.promise_linked；失败按 gap 处理，不要假称已登记。"
+)
+async def promise_add(
+    title: Annotated[str, Field(description="答应要做什么（一句话）", min_length=1, max_length=200)],
+    due_at: Annotated[str, Field(description="到点/到期时间 ISO 8601（带时区或按 +08:00）")],
+    promise_id: Annotated[int | None, Field(description="要关闭的平台承诺草稿 id（prompt 里有）", ge=1)] = None,
+    expected_tools: Annotated[list[str] | None, Field(description="到点必须调用的只读工具名（可选）")] = None,
+    expected_artifacts: Annotated[list[str] | None, Field(description="到点必须产出的产物种类（可选）")] = None,
+    cadence: Annotated[str, Field(description="once|every_trading_day|weekly，默认 once")] = "once",
+    cadence_weekday: Annotated[int | None, Field(description="weekly 时必填：1=周一…7=周日", ge=1, le=7)] = None,
+    source_message_id: Annotated[int | None, Field(description="用户原话消息 id（可选）")] = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "title": title,
+        "due_at": due_at,
+        "cadence": cadence,
+        "required_tools": expected_tools or [],
+        "required_artifacts": expected_artifacts or [],
+    }
+    if promise_id is not None:
+        body["promise_id"] = promise_id
+    if cadence_weekday is not None:
+        body["cadence_weekday"] = cadence_weekday
+    if source_message_id is not None:
+        body["source_message_id"] = source_message_id
+    try:
+        return await _request("POST", "/api/v1/promises", json=body)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="回写平台抽取的未结动作/判断/触发/自我要求（POST /api/v1/actions/{id} 或 /actions/resolve）："
+    "action 取 verified（判断兑现）/refuted（证伪）/dismissed（不做/不适用）/registered/converted（已转承诺）。"
+    "何时用：prompt 末尾列出未结动作时；或你之前说过的判断到期后拿到证据时。"
+)
+async def action_resolve(
+    action_id: Annotated[int, Field(description="未结动作 id（prompt 里的 #id）", ge=1)],
+    status: Annotated[str, Field(description="verified|refuted|dismissed|registered|converted")],
+    note: Annotated[str, Field(description="证据/原因", max_length=500)] = "",
+) -> dict[str, Any]:
+    body = {"resolutions": [{"id": action_id, "action": status, "note": note}]}
+    try:
+        return await _request("POST", "/api/v1/actions/resolve", json=body)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="查看未结动作/承诺草稿与闭环指标（GET /api/v1/actions）：action 总数/未结/解决率、"
+    "承诺 active/overdue。何时用：新会话开头、收尾前核对，或 owner 问「你还有什么事没闭环」。"
+)
+async def action_metrics_get() -> dict[str, Any]:
+    try:
+        return await _request("GET", "/api/v1/actions")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
     description="收尾一件惦记的事：pending/due → done。执行完一件议程就立刻调这个，"
     "否则它会一直挂在未结议程里，还会一直占据记忆快照。首轮 agent.agenda_due 只派发一次；"
     "过了宽限期仍未收尾会被逾期扫描再次投递 agent.agenda_due（payload.overdue=true、"
@@ -3398,6 +3462,9 @@ async def room_noop(
     "不调则按超时分档回收（agent 会话档默认 6 小时，到时记 timeout 并重排）。"
     "token 用量不在这里报：listener 进程退出时带着 CLI 自报的 usage 回写，"
     "所以本工具先关的账是「未计量」，真实用量稍后补上（不用你操心，也别自己编数）。"
+    "收尾前先处理 prompt 末尾「未结动作与承诺」：承诺草稿用 promise_add/commitment_add 登记，"
+    "或传 promise_resolutions=[{id,action:'dismissed',note:'原因'}] 明确关闭；未处理会被 "
+    "wake.unclosed_promises 拒绝（outcome=blocked 或 failed 除外）。"
     "返回：fact.session_id/status。失败：session 已关也返回成功（幂等）；"
     "没有会话上下文且没传 session_id 时返回 gap 说明，不要反复重试。"
 )
@@ -3414,6 +3481,7 @@ async def wake_done(
     ] = None,
     run_id: Annotated[int | None, Field(description="批次 Prompt 给出的 receipt_run_id")] = None,
     event_results: Annotated[list[dict] | None, Field(description="批内逐项 {event_id,outcome,summary}。需告知用户的结果写 summary。可分次确认。")] = None,
+    promise_resolutions: Annotated[list[dict] | None, Field(description="对平台抽取的未结承诺草稿的处置：[{id, action:'registered'|'dismissed'|'verified'|'refuted'|'converted', note, commitment_id?}]")] = None,
 ) -> dict[str, Any]:
     resolved_session = (session_id or _CTX_SESSION.get() or SESSION_ID or "").strip()
     if not resolved_session:
@@ -3433,6 +3501,8 @@ async def wake_done(
         "summary": summary,
         "next_at": next_at,
     }
+    if promise_resolutions is not None:
+        body["promise_resolutions"] = promise_resolutions
     try:
         return await _request("POST", "/api/v1/agent/wake/done", json=body)
     except ArenaError as exc:
