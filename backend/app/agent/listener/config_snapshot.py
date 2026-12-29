@@ -24,7 +24,9 @@ from typing import Any
 CURRENT_CONFIG_TITLE = "## 本轮生效配置（覆盖会话里可能过期的同类文本）"
 
 #: 单个长文本字段的上限（brief 区块 / 风格 / 持有周期）。
-FIELD_MAX_CHARS = 800
+FIELD_MAX_CHARS = 360
+#: 角色设定五个区块合计上限（完整值仍可用 agent_whoami 查）
+BRIEF_TOTAL_MAX_CHARS = 900
 #: 整段上限；配置再长也不能把 prompt 撑爆。
 SECTION_MAX_CHARS = 6000
 
@@ -172,17 +174,43 @@ def current_config_text(ctx: Any) -> str:
     ]
     brief = config["brief"]
     if brief:
-        parts = [f"{label}：{brief[key]}" for key, label in _BRIEF_LABELS if brief.get(key)]
-        lines.append("- 角色设定：" + "；".join(parts))
+        parts: list[str] = []
+        remaining = BRIEF_TOTAL_MAX_CHARS
+        for key, label in _BRIEF_LABELS:
+            value = brief.get(key)
+            if not value or remaining <= 0:
+                continue
+            text = str(value)
+            room = max(0, min(len(text), remaining - len(label) - 2))
+            if room <= 0:
+                continue
+            clipped = text if len(text) <= room else text[: max(1, room - 1)] + "…"
+            parts.append(f"{label}：{clipped}")
+            remaining -= len(clipped)
+        if parts:
+            lines.append("- 角色设定：" + "；".join(parts))
     if config["style"]:
         lines.append(f"- 风格：{config['style']}")
     if config["horizon"]:
         lines.append(f"- 持有周期：{config['horizon']}")
+    mandate = getattr(ctx, "mandate", None)
+    if isinstance(mandate, Mapping) and mandate:
+        def _pct(key: str) -> str:
+            value = mandate.get(key)
+            return f"{value:.0%}" if isinstance(value, (int, float)) and not isinstance(value, bool) else "?"
+        trades = mandate.get("max_trades_per_day", "?")
+        lines.append(
+            "- 委托边界（mandate，越权拒单）："
+            f"单票 ≤ {_pct('max_position_pct')}、总仓 ≤ {_pct('max_gross_pct')}、"
+            f"日亏 ≤ {_pct('max_daily_loss_pct')}、每日 ≤ {trades} 笔"
+        )
     if _is_trader(ctx):
         allowed = config["allowed_playbooks"]
         forbidden = config["forbidden"]
+        boards = [str(item).strip() for item in (getattr(ctx, "allowed_boards", None) or []) if str(item).strip()]
         lines.append(
-            f"- 允许打法：{' / '.join(allowed) if allowed else '不限'}；"
+            f"- 允许板块：{' / '.join(boards) if boards else '主板'}；"
+            f"允许打法：{' / '.join(allowed) if allowed else '不限'}；"
             f"禁止：{' / '.join(forbidden) if forbidden else '无'}"
         )
     playbook = config["playbook"] or "（未设主打法）"
@@ -231,6 +259,8 @@ def current_config_text(ctx: Any) -> str:
                 label += f" 打法 {pb}"
             elif pb:
                 label += f" 打法跟随({pb})"
+            else:
+                label += " 打法跟随(agent)"
             if account["allowed_playbooks"]:
                 label += f" 允许打法 {'/'.join(account['allowed_playbooks'][:8])}"
             if account["forbidden"]:
@@ -238,17 +268,12 @@ def current_config_text(ctx: Any) -> str:
             account_parts.append(label)
         lines.append("- 账户（显示与软打法）：" + "；".join(account_parts))
     lines.append(
-        "- 纪律与习惯：复盘/选股/买入/盘前等已知场景到达时，平台已把该 Agent 有效核心提醒/"
-        "检查习惯自动准备进本轮输入；要看候选或被反例暂停的条目再用 `memory_scene`"
-        "（scene=screen/buy/review，或 `discipline_list`）直取；近 60 日收盘涨停是"
-        "可选筛选字段 `limit_up_seal_60d` 与买入必要条件规则 `require_limit_up_within`"
-        "（只作用已绑定且明确选择的账户，默认不启用，owner 确认后生效）；"
-        "绑定账户选股用 `screen_query(query, account_id=...)` 自动套用有效约束。"
+        "- 纪律/场景记忆：已知场景由平台自动准备；候选条目用 `memory_scene` / "
+        "`discipline_list` 查。选股可选 `limit_up_seal_60d` / `require_limit_up_within`"
+        "（绑定账户且 owner 确认后生效；`screen_query(account_id=...)` 自动套用）。"
     )
     lines.append(
-        "- 本段每轮按服务端当前值整份下发，**优先于会话里较早的 system / 配置 / 订阅 / "
-        "角色文案**：连续修改只反映最终有效值，配置事件丢失也会在下一轮对账。"
-        "权限、mandate、允许板块与工具契约不在此段；它们变了会重建会话并在交接卡里说明。"
+        "- 本段每轮为最新权威值，优先于较早的 system/配置/角色文案；工具契约与权限硬变化会重建会话。"
     )
     text = "\n".join(lines)
     if len(text) > SECTION_MAX_CHARS:

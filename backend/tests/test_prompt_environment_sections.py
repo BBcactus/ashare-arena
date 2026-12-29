@@ -151,12 +151,11 @@ def test_owner_section_renders_each_account_rules_and_playbook_details() -> None
             },
         )
     )
-    assert "#### 账户 A（account_id=acct-a）（默认账户）" in prompt
-    assert "#### 账户 B（account_id=acct-b）" in prompt
-    assert "Breakout" in prompt and "breakout" in prompt
-    assert "volume breakout" in prompt
-    assert "below moving average" in prompt
-    assert "总仓 ≤ 30%" in prompt
+    assert "账户 A（account_id=acct-a，默认）" in prompt
+    assert "账户 B（account_id=acct-b）" in prompt
+    # 每个账户的完整规则与打法模板不再进常驻 prompt；软配置/账户细节以每轮 current_config 为准。
+    assert "总仓 ≤ 30%" not in prompt
+    assert "volume breakout" not in prompt
 
 
 def test_platform_agent_owner_wording() -> None:
@@ -197,10 +196,10 @@ def test_competition_renders_table_and_inlines_rule_text() -> None:
         "| 进行中 | 单票 ≤ 20%、总仓 ≤ 60%、日亏 ≤ 3%、每日 ≤ 5 笔、板块 主板、禁买 无 |"
     ) in prompt
     # 规则全文（prompt_text）内联到常驻层，并附平台动态补充（纠正旧模板偏保守表述）
-    assert "本场规则全文（比赛提示词）" in prompt
+    assert "规则全文" in prompt
     assert "单票不超过 20%" in prompt
-    assert "平台动态补充" in prompt
-    assert "落后时必须在规则内主动调整策略" in prompt
+    assert "平台补充（优先于旧模板偏保守处）" in prompt
+    assert "落后时在规则内主动调整、提高进攻性" in prompt
     # 指针：下单前查该户 rules（执行口径），全文也可用 contest_get 取
     assert "`account_query(account_id)`" in prompt
     assert "`contest_get`" in prompt
@@ -227,7 +226,7 @@ def test_competition_truncates_beyond_sixteen_with_pointer() -> None:
         for i in range(1, 19)
     ]
     prompt = build_prompt(_ctx(contests=contests))
-    assert "另有 2 场比赛未在这里展开" in prompt
+    assert "另有 2 场未展开" in prompt
     assert "`contest_list`" in prompt
     # 只展开最近 16 场（按日期）：16 起清单每场一行，阈值从 8 放宽到 16
     assert "第17场（contest #17）" in prompt
@@ -274,7 +273,7 @@ def test_long_rules_text_is_capped_in_system_prompt() -> None:
         _ctx(contests=[_contest(prompt_text="## 规则\n" + "很长的规则。" * 2000)])
     )
     assert "很长的规则" in prompt
-    assert "本场规则全文过长已截断" in prompt
+    assert "全文过长已截断" in prompt
     assert prompt.count("很长的规则。") <= 700  # 4000 字符上限，不随全文线性膨胀
     assert "规则全文未绑定（gap）" not in prompt
 
@@ -319,7 +318,7 @@ def test_rebuild_fingerprint_includes_competition_signature() -> None:
     # v11（listener 2.0）：静态段加版本锚点与迁移边界，存量会话重建一次。
     # v12（listener 2.1）：已知场景先由服务端准备动态段，静态段结构不变但缓存键要换。
     # v13：m02728 比赛规则全文内联 + 比赛策略处方动态段，存量会话重建一次。
-    assert PROMPT_BUILD_VERSION == 14
+    assert PROMPT_BUILD_VERSION == 15
 
 
 def test_prompt_contract_version_anchor_is_in_static_section() -> None:

@@ -2180,3 +2180,9 @@ ACP 的 JSON-RPC 走管道，CLI 的 prompt 也走管道，语义不变
 ### 2026-12-03 运行包版本门禁
 
 `python -m scripts.check_listener_version_bump` 比较基线与工作区（`--staged` 比较暂存区）。`backend/app/agent/listener/**` 内任一纳入版本控制的文件变化都要求 `__version__` 提升，包括资源、注释、docstring 和删除文件；Python 缓存除外。AST 分类只解释差异，不提供豁免。CI 已调用该门禁。运行包版本为 2.1.1。
+
+
+## 2026-12-30：listener 2.3.0
+
+- `__version__` 2.2.33 → **2.3.0**；提示词契约版本 2.3（`PROMPT_CONTRACT_VERSION`）。
+- 新协议只维护单轨 prompt：`config_delta` 增量段已删除，配置以每轮 `current_config` 为权威；平台建议所有 agent 升级到 2.3.0 以获得最新 prompt 与去重能力。

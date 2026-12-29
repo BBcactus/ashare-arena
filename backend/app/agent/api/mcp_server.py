@@ -3870,42 +3870,35 @@ async def note_list(
 
 @server.tool(
     description="我的议程（到点要做的事：pending/due/done/dropped）。"
-    "何时用：被 agenda 时间唤醒时，先看这一轮该干什么；新建议程用 agenda_add。"
-    "参数：include_closed 默认 false（不返回 done/dropped，只看还要做的）；"
-    "status 可精确筛某一状态（给了 status 就忽略 include_closed）；limit 默认 50、上限 200。"
-    "返回：fact.items[]（agenda_id/kind/question/due_at/priority/status/result_note_id/"
-    "overdue_reminder_count/last_overdue_reminded_at）+ count。"
-    "status=due 且 overdue_reminder_count>0 表示已经发过逾期再提醒，仍等 agenda_done 收尾；"
-    "失败：空 items 表示没有待办议程，不是接口错误。"
+    "何时用：被 agenda 时间唤醒时先看这一轮该干什么；新建议程用 agenda_add。"
+    "参数：默认只返回待办（pending/due）并压缩字段（compact=true），limit 默认 20、上限 50；"
+    "include_closed=true 才包含已完成/已放弃；status 可精确筛某一状态（给 status 时忽略 include_closed）；"
+    "offset 分页（默认 0）。"
+    "返回：fact.items[]（agenda_id/kind/question/due_at/status/priority/overdue 或 result_note_id）"
+    "+ count + total/has_more；空 items 时带 closed_count 与 hint（提示 include_closed=true）。"
+    "status=due 且 overdue=true 表示已发过逾期提醒，仍等 agenda_done 收尾；空 items 是没待办，不是接口错误。"
 )
 async def agenda_list(
     include_closed: Annotated[bool, Field(description="是否包含已完成/已放弃的议程")] = False,
     status: Annotated[
         str | None, Field(description="pending/due/done/dropped；省略=按 include_closed 过滤")
     ] = None,
-    limit: Annotated[int, Field(description="最多几条，默认 50，上限 200", ge=1, le=200)] = 50,
+    limit: Annotated[int, Field(description="最多几条，默认 20，上限 50", ge=1, le=50)] = 20,
+    offset: Annotated[int, Field(description="分页偏移，默认 0", ge=0)] = 0,
+    compact: Annotated[bool, Field(description="是否返回精简字段（默认 true）")] = True,
 ) -> dict[str, Any]:
+    params: dict[str, Any] = {
+        "limit": limit,
+        "offset": offset,
+        "compact": compact,
+        "include_closed": include_closed,
+    }
     if status:
-        try:
-            return await _request(
-                "GET", "/api/v1/agenda", params={"status": status, "limit": limit}
-            )
-        except ArenaError as exc:
-            return _gap(exc)
-    # 未按状态筛时要自己过滤掉已关闭的：REST 只能按单一 status 查，取满上限再裁。
+        params["status"] = status
     try:
-        data = await _request("GET", "/api/v1/agenda", params={"limit": 200})
+        return await _request("GET", "/api/v1/agenda", params=params)
     except ArenaError as exc:
         return _gap(exc)
-    fact = data.get("fact") or {}
-    items = list(fact.get("items") or [])
-    if not include_closed:
-        items = [item for item in items if item.get("status") not in ("done", "dropped")]
-        # 这一支把 done/dropped 过滤掉了，而 REST 的 total 是全部状态的全量数——透出去会被
-        # 读成「待办总数」（页里 3 条、total 40 条）。只留这一页的 count，别让 agent 猜。
-        fact = {k: v for k, v in fact.items() if k != "total"}
-    items = items[:limit]
-    return {**data, "fact": {**fact, "items": items, "count": len(items)}}
 
 
 @server.tool(

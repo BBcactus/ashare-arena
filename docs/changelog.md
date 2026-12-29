@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-29
+updated: 2026-12-30
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,13 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：Prompt 瘦身与上下文协议单轨（m03990，2026-12-30）
+
+- **P0 去重/降噪**：`unclosed_actions` 显示承诺的下一次到期 `next_due_at`（按未完成议程实例，不再拿首次 due_at 误报），文本截断 160 字、时间统一北京时间；`current_config` 纳入同会话投递账本，配置未变时只发短锚点；盘后行情流去掉「已过期 Xs」秒数并走 `market_stream` delivery 去重；`agenda_list` 默认待办、compact、limit 20/offset 分页、空结果返回 `closed_count` + `hint`，`include_closed=true` 才查已关闭。
+- **P1 System prompt 瘦身**：`PROMPT_BUILD_VERSION` 14→15；`CLOSING_RULES`、角色段（只留交易边界，详细角色/风格/打法/账户/订阅统一到每轮 `current_config`）、owner 段、比赛段、能力段、工作区段全部压缩；`tools` 从 150 个工具名平铺改为分组摘要 + 常用入口（完整定义见客户端 MCP 工具 schema / skill tools-index）；`current_config` 压 brief 总预算（900 字）、补 mandate 行与允许板块/打法/禁止行。
+- **P1.5 协议单轨**：`PROMPT_CONTRACT_VERSION` 2.0→2.3，listener `__version__` 2.2.33→2.3.0；删除 `config_delta` 动态段/渲染函数和双轨提示（`agent.config_changed` 以本轮生效配置为权威）；不再为旧协议维护增量配置块。
+- **验证**：`py_compile`/ruff 通过；prompt/listener/utterance/MCP inventory/snapshot 相关 141+571 passed；`prompt_golden.json` 按新版本重算；文档同步更新。
 
 ### ✅ 已落地：同会话动态上下文去重（m03787，2026-12-29）
 

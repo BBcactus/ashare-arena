@@ -80,6 +80,7 @@ from app.agent.listener.prompt import (
     SCENE_TEXT_EVENT_TYPES,
     EventDelta,
     build_resume_sections,
+    market_stream_text,
     rebuild_fingerprint,
     room_context_from_payload,
     room_prompt_signature,
@@ -788,6 +789,12 @@ async def issue_prompt(
     memory_graph_for_resume = memory_graph
     unclosed_for_resume = unclosed_actions
     config_for_resume: str | None = None
+    try:
+        stream_text = market_stream_text(ctx)
+    except Exception:
+        logger.warning("market stream prompt failed agent=%s", agent.id, exc_info=True)
+        stream_text = ""
+    stream_for_resume: str | None = stream_text
     delivered_items: list[tuple[str, str, str]] = []
     delivery_session = str(record.session_id) if reuse_possible and record is not None else ""
     if delivery_session:
@@ -823,6 +830,19 @@ async def issue_prompt(
                     delivered_items.append(("scene_memory", "scene", sh))
             else:
                 scene_for_resume = None
+        if stream_text.strip():
+            mh_stream = content_hash(stream_text)
+            if await already_delivered(
+                session,
+                agent_id=agent.id,
+                context_session_id=delivery_session,
+                item_kind="market_stream",
+                item_key="current",
+                version_hash=mh_stream,
+            ):
+                stream_for_resume = ""
+            else:
+                delivered_items.append(("market_stream", "current", mh_stream))
         if contest_pressure.strip():
             ch = content_hash(contest_pressure)
             if await already_delivered(
@@ -914,6 +934,7 @@ async def issue_prompt(
             contest_pressure=pressure_for_resume,
             memory_graph=memory_graph_for_resume,
             current_config=config_for_resume,
+            market_stream=stream_for_resume,
         )
     )
     decision_payload: dict[str, Any] = {

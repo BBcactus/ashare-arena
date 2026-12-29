@@ -251,9 +251,12 @@ def test_static_text_has_no_access_text() -> None:
     static = _static(_ctx())
     for leak in ("risk.autoexec_disabled", "本次 held", "当次授权来源"):
         assert leak not in static, leak
-    # 反过来：role 文本与 mandate 在 system 里，一个字段都不能少。
-    for text in ("龙虎榜猎手", "激进短线", "1-3 天", "dragon_head", "averaging_down", "单票 ≤ 20%"):
-        assert text in static, text
+    # 软设定与 mandate 现在只在每轮 current_config 动态段下发（system 里只留边界指针）。
+    split = split_prompt(_ctx())
+    for text in ("龙虎榜猎手", "激进短线", "1-3 天", "单票 ≤ 20%"):
+        assert text in split.full, text
+        assert text not in static, text
+    assert "允许打法" in static and "允许板块" in static
 
 
 def test_playbook_follows_event_type() -> None:
@@ -286,7 +289,7 @@ def test_required_sections_survive_minimal_profile() -> None:
 
 def test_truncation_never_touches_other_system_sections() -> None:
     """超上限只截 role / playbook，其它 system 段一字不动，且同样输入 → 同样输出。"""
-    profile = {"max_chars": 200}
+    profile = {"max_chars": 150}
     tight = split_prompt(_ctx(prompt_profile=profile))
     again = split_prompt(_ctx(prompt_profile=profile))
 
@@ -307,7 +310,7 @@ def test_zero_max_chars_means_no_role_cap() -> None:
     split = split_prompt(_ctx(prompt_profile={"max_chars": 0}))
     role = next(section for section in split.sections if section.key == "role")
     assert role.truncated is False
-    assert "龙虎榜猎手" in role.text
+    assert "允许板块" in role.text
 
 
 def test_playbook_override_from_profile_replaces_template() -> None:
@@ -331,7 +334,6 @@ def test_resolve_prompt_profile_defaults_and_clamps() -> None:
         "recall",
         "market_stream",
         "event_delta",
-        "config_delta",
         "capital_delta",
         "owner_notes",
         "unclosed_actions",
@@ -388,24 +390,23 @@ def test_allowed_boards_render_in_role_section() -> None:
     ctx = _ctx(allowed_boards=["main", "gem", "star", "bse"])
     split = split_prompt(ctx)
 
-    assert "- **允许板块**：主板 / 创业板 / 科创板 / 北交所" in split.full
+    assert "- 允许板块：主板 / 创业板 / 科创板 / 北交所" in split.full
     role = next(section for section in split.sections if section.key == "role")
-    assert "允许板块" in role.text
-    # 动态「本轮生效配置」只说明「权限、mandate、允许板块不在此段」；具体板块只在 role。
-    assert "允许板块：主板" not in split.dynamic
-    assert "- **允许板块**" not in split.dynamic
+    assert "允许板块：主板 / 创业板 / 科创板 / 北交所" in role.text
+    # 「本轮生效配置」也会下发同一份允许板块（每轮对账权威值）。
+    assert "- 允许板块：" in split.full
 
 
 def test_empty_allowed_boards_default_to_main() -> None:
     """老服务端不回 / 账户未配 → 空列表 → 按主板渲染（fail-closed，不是全放开）。"""
     full = split_prompt(_ctx(allowed_boards=[])).full
-    assert "- **允许板块**：主板\n" in full
+    assert "- 允许板块：主板\n" in full
 
 
 def test_empty_allowed_playbooks_render_unlimited() -> None:
     """账户打法白名单空数组 = 不限，明确写出来，避免 agent 以为「没有可用的」。"""
     full = split_prompt(_ctx(allowed_playbooks=[])).full
-    assert "- **允许打法**：不限" in full
+    assert "- 允许打法：不限" in full
 
 
 def test_unknown_board_token_is_kept_visible() -> None:
@@ -419,8 +420,9 @@ def test_mandate_lives_in_config_not_role() -> None:
     by_key = {section.key: section for section in split_prompt(_full_ctx()).sections}
 
     assert "委托边界" not in by_key["role"].text
-    assert "委托边界" in by_key["config"].text
-    assert "单票 ≤ 20%" in by_key["config"].text
+    dynamic = "\n".join(section.text for section in split_prompt(_full_ctx()).sections if section.key == "current_config")
+    assert "委托边界（mandate" in dynamic
+    assert "单票 ≤ 20%" in dynamic
 
 
 def test_config_renders_wake_budget() -> None:

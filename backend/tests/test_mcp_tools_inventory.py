@@ -985,20 +985,34 @@ async def test_agenda_list_hides_closed_by_default(calls: _Recorder) -> None:
         "evidence": "stub",
         "as_of": None,
     }
-    # 默认只看还要做的：done/dropped 被过滤掉
     result = await mcp_server.agenda_list()
-    assert [item["agenda_id"] for item in result["fact"]["items"]] == [1]
-    assert result["fact"]["count"] == 1
-    assert calls.calls[-1]["params"] == {"limit": 200}
-    # include_closed=True 时全给
-    result = await mcp_server.agenda_list(include_closed=True)
     assert result["fact"]["count"] == 3
+    assert calls.calls[-1]["params"] == {
+        "limit": 20,
+        "offset": 0,
+        "compact": True,
+        "include_closed": False,
+    }
+    # include_closed=True 透传给 REST，由服务端决定包含已关闭项
+    await mcp_server.agenda_list(include_closed=True, limit=50)
+    assert calls.calls[-1]["params"] == {
+        "limit": 50,
+        "offset": 0,
+        "compact": True,
+        "include_closed": True,
+    }
 
 
 async def test_agenda_list_status_passthrough(calls: _Recorder) -> None:
     calls.response = {"fact": {"items": [], "count": 0}, "gap": None, "evidence": "stub", "as_of": None}
     await mcp_server.agenda_list(status="due")
-    assert calls.calls[-1]["params"] == {"status": "due", "limit": 50}
+    assert calls.calls[-1]["params"] == {
+        "status": "due",
+        "limit": 20,
+        "offset": 0,
+        "compact": True,
+        "include_closed": False,
+    }
 
 
 # --------------------------------------------------- 技能包里的工具清单

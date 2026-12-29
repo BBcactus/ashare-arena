@@ -565,19 +565,50 @@ async def set_desk(body: DeskBody, identity: AgentIdentityDep):
 async def list_agenda(
     identity: AgentIdentityDep,
     status: Annotated[AgendaStatus | None, Query()] = None,
+    include_closed: Annotated[bool, Query()] = False,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0, le=10000)] = 0,
+    compact: Annotated[bool, Query()] = False,
 ):
     async with session_scope() as session:
         repo = SqlAgentRepository(session)
         items = await ListAgenda(repo).execute(
-            agent_id=identity.agent.id, status=status, limit=limit
+            agent_id=identity.agent.id,
+            status=status,
+            limit=limit,
+            offset=offset,
+            include_closed=include_closed,
+            compact=compact,
         )
-        # total 是独立的 count(*)：count 只是这一页的条数，别当总数用
-        total = await repo.count_agenda(agent_id=identity.agent.id, status=status)
-    return ok(
-        fact={"items": items, "count": len(items), "total": total},
-        evidence="agenda_item 表",
-    )
+        if status is not None:
+            total = await repo.count_agenda(agent_id=identity.agent.id, status=status)
+        elif include_closed:
+            total = await repo.count_agenda(agent_id=identity.agent.id)
+        else:
+            total = offset + len(items)
+            # 只有一页且返回数等于请求上限时，无法确定是否还有更多。
+            if len(items) >= limit:
+                total = None  # type: ignore[assignment]
+        fact = {
+            "items": items,
+            "count": len(items),
+            "total": total,
+            "include_closed": include_closed,
+            "has_more": len(items) >= limit,
+        }
+        if not items:
+            closed_done = await repo.count_agenda(agent_id=identity.agent.id, status="done")
+            closed_dropped = await repo.count_agenda(
+                agent_id=identity.agent.id, status="dropped"
+            )
+            closed_total = closed_done + closed_dropped
+            fact["closed_count"] = closed_total
+            if status is None and not include_closed and closed_total:
+                fact["hint"] = (
+                    f"没有待办议程；另有 {closed_total} 条已关闭（done {closed_done} / "
+                    f"dropped {closed_dropped}），需要历史用 include_closed=true（建议配 limit/offset）。"
+                )
+    return ok(fact=fact, evidence="agenda_item 表")
 
 
 @router.post("/agenda")

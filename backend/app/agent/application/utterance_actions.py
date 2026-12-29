@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.domain.verbal_commitment import (
@@ -24,7 +24,7 @@ from app.agent.domain.verbal_commitment import (
     extract_utterance_actions,
 )
 from app.agent.infrastructure.models import AgendaItem, AgentCommitment, AgentUtteranceAction
-from app.shared.kernel.time import now_cn
+from app.shared.kernel.time import now_cn, to_cn
 
 _ALLOWED_RESOLUTIONS: dict[str, str] = {
     "registered": "converted",
@@ -152,16 +152,62 @@ async def open_actions_for_prompt(
             )
         ).all()
     )
+    next_due = await _next_due_map(session, agent_id, [item.id for item in commitments])
     commitment_rows = [
         {
             "id": item.id,
             "title": item.title,
             "cadence": item.cadence,
             "due_at": item.due_at.isoformat() if item.due_at else None,
+            # 循环承诺的 due_at 是首次触发时间；prompt 展示下一次尚未执行的实例。
+            "next_due_at": (
+                next_due[item.id].isoformat()
+                if next_due.get(item.id) is not None
+                else (item.due_at.isoformat() if item.due_at else None)
+            ),
         }
         for item in commitments
     ]
     return actions, commitment_rows
+
+
+async def _next_due_map(
+    session: AsyncSession, agent_id: UUID, commitment_ids: Iterable[str]
+) -> dict[str, datetime]:
+    ids = [item for item in commitment_ids if item]
+    if not ids:
+        return {}
+    rows = (
+        await session.execute(
+            select(AgendaItem.commitment_id, func.min(AgendaItem.due_at))
+            .where(
+                AgendaItem.agent_id == agent_id,
+                AgendaItem.commitment_id.in_(ids),
+                AgendaItem.status.in_(("pending", "due")),
+            )
+            .group_by(AgendaItem.commitment_id)
+        )
+    ).all()
+    return {str(cid): due for cid, due in rows if cid and due is not None}
+
+
+def _clip_action_text(value: Any, limit: int = 160) -> str:
+    text = " ".join(str(value or "").split())
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1] + "…"
+
+
+def _display_dt(value: Any) -> str:
+    if not value:
+        return "未排期"
+    text = str(value)
+    try:
+        return to_cn(datetime.fromisoformat(text)).strftime(
+            "%Y-%m-%d %H:%M"
+        )
+    except ValueError:
+        return text
 
 
 def render_unclosed_actions(
@@ -178,23 +224,24 @@ def render_unclosed_actions(
         kind = item.get("kind")
         if kind == "promise":
             lines.append(
-                f"- [承诺草稿 #{item['id']}] {item.get('text', '')}\n"
+                f"- [承诺草稿 #{item['id']}] {_clip_action_text(item.get('text'))}\n"
                 f"  → 登记：`commitment_add`（可核验承诺）或 `promise_add(title=…, due_at=…, promise_id={item['id']})`；"
                 f"确实不做则在 `wake_done(promise_resolutions=[{{id:{item['id']}, action:\"dismissed\", note:\"原因\"}}])` 明确关闭。"
             )
         elif kind == "decision":
             lines.append(
-                f"- [判断待复核 #{item['id']}] {item.get('text', '')}（复核时点 {item.get('verify_at') or '到期'}）\n"
+                f"- [判断待复核 #{item['id']}] {_clip_action_text(item.get('text'))}（复核时点 {_display_dt(item.get('verify_at')) if item.get('verify_at') else '到期'}）\n"
                 f"  → 用 `action_resolve(action_id={item['id']}, status=\"verified\"|\"refuted\", note=\"证据\")` 回写。"
             )
         else:
             lines.append(
-                f"- [未结动作 #{item['id']}·{kind}] {item.get('text', '')}\n"
+                f"- [未结动作 #{item['id']}·{kind}] {_clip_action_text(item.get('text'))}\n"
                 f"  → 已执行/已转承诺/不适用：用 `action_resolve(action_id={item['id']}, status=…)` 回写。"
             )
     for item in commitments or []:
         lines.append(
-            f"- [活跃承诺 {item.get('id')}] {item.get('title')}（{item.get('cadence')}，下一次 {item.get('due_at')}）"
+            f"- [活跃承诺 {item.get('id')}] {item.get('title')}（{item.get('cadence')}，"
+            f"下一次 {_display_dt(item.get('next_due_at') or item.get('due_at'))}）"
         )
     lines.append(
         "注意：有未结承诺草稿时，`wake_done` 会被平台以 `wake.unclosed_promises` 拦下，"
@@ -422,6 +469,8 @@ async def action_metrics(session: AsyncSession, *, agent_id: UUID) -> dict[str, 
             ).all()
         )
     overdue = [c for c in active if c.id in overdue_ids]
+    next_due_map = await _next_due_map(session, agent_id, active_ids)
+    next_commitment_due = min(next_due_map.values()) if next_due_map else None
     open_promises = sum(
         1 for row in rows if row.kind == "promise" and row.status == "open"
     )
@@ -436,6 +485,10 @@ async def action_metrics(session: AsyncSession, *, agent_id: UUID) -> dict[str, 
         "commitments_total": len(commitments),
         "commitments_active": len(active),
         "commitments_overdue": len(overdue),
+        "commitments_next_due_at": (
+            next_commitment_due.isoformat() if next_commitment_due else None
+        ),
+        "commitments_overdue_ids": [c.id for c in overdue],
         "closed_loop_rate": round(
             (resolved / total) if total else 1.0, 4
         ),
