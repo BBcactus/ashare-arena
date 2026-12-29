@@ -23,7 +23,7 @@ from app.agent.domain.verbal_commitment import (
     canonical_tool_name,
     extract_utterance_actions,
 )
-from app.agent.infrastructure.models import AgentCommitment, AgentUtteranceAction
+from app.agent.infrastructure.models import AgendaItem, AgentCommitment, AgentUtteranceAction
 from app.shared.kernel.time import now_cn
 
 _ALLOWED_RESOLUTIONS: dict[str, str] = {
@@ -298,6 +298,21 @@ async def pending_unclosed_promises(
     ]
 
 
+async def open_promise_action_exists(
+    session: AsyncSession, *, agent_id: UUID, action_id: int
+) -> bool:
+    """校验 promise_id 指向本 agent 的 open 承诺草稿；不存在或非承诺返回 False。"""
+    hit = await session.scalar(
+        select(AgentUtteranceAction.id).where(
+            AgentUtteranceAction.id == action_id,
+            AgentUtteranceAction.agent_id == agent_id,
+            AgentUtteranceAction.kind == "promise",
+            AgentUtteranceAction.status == "open",
+        )
+    )
+    return hit is not None
+
+
 async def link_promise_action(
     session: AsyncSession,
     *,
@@ -357,7 +372,26 @@ async def action_metrics(session: AsyncSession, *, agent_id: UUID) -> dict[str, 
     )
     active = [c for c in commitments if c.canceled_at is None and c.superseded_at is None]
     now = now_cn()
-    overdue = [c for c in active if c.due_at is not None and c.due_at < now]
+    # 逾期按「未完成的具体一次」判定：循环承诺的 due_at 是首次触发时间，
+    # 不能用它判逾期；以 agenda_item 里 pending/due 且已过期的实例为准。
+    active_ids = [c.id for c in active]
+    overdue_ids: set[str] = set()
+    if active_ids:
+        overdue_ids = set(
+            (
+                await session.scalars(
+                    select(AgendaItem.commitment_id)
+                    .where(
+                        AgendaItem.agent_id == agent_id,
+                        AgendaItem.commitment_id.in_(active_ids),
+                        AgendaItem.status.in_(("pending", "due")),
+                        AgendaItem.due_at < now,
+                    )
+                    .distinct()
+                )
+            ).all()
+        )
+    overdue = [c for c in active if c.id in overdue_ids]
     open_promises = sum(
         1 for row in rows if row.kind == "promise" and row.status == "open"
     )

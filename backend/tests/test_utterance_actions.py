@@ -14,12 +14,14 @@ from app.agent.application.utterance_actions import (
     action_metrics,
     link_promise_action,
     open_actions_for_prompt,
+    open_promise_action_exists,
     pending_unclosed_promises,
     record_reply_actions,
     render_unclosed_actions,
     resolve_actions,
 )
 from app.agent.domain.verbal_commitment import extract_utterance_actions
+from app.agent.infrastructure.models import AgendaItem, AgentCommitment
 from app.shared.infra.db import get_engine
 from app.shared.kernel.time import now_cn
 
@@ -145,3 +147,72 @@ async def test_registered_tool_marks_promise_converted_and_resolve() -> None:
         )
         assert result["count"] == 1
         assert await pending_unclosed_promises(session, agent_id=agent_id, now=now) == []
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_action_metrics_overdue_uses_open_occurrence_not_initial_due() -> None:
+    async with _session() as session:
+        agent_id = await _agent(session)
+        now = now_cn()
+        commitment = AgentCommitment(
+            id=f"cm-{uuid.uuid4().hex}",
+            agent_id=agent_id,
+            owner_user_id=uuid.uuid4(),
+            title="循环承诺",
+            cadence="every_trading_day",
+            due_at=now - timedelta(days=3),
+            execution_window_seconds=3600,
+            required_tools=[],
+            required_artifacts=[],
+            created_by="agent",
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(commitment)
+        await session.flush()
+        session.add(
+            AgendaItem(
+                agent_id=agent_id,
+                kind="plan",
+                question="下一次",
+                due_at=now + timedelta(days=1),
+                status="pending",
+                commitment_id=commitment.id,
+            )
+        )
+        await session.flush()
+        metrics = await action_metrics(session, agent_id=agent_id)
+        assert metrics["commitments_active"] == 1
+        assert metrics["commitments_overdue"] == 0
+
+        session.add(
+            AgendaItem(
+                agent_id=agent_id,
+                kind="plan",
+                question="已过期",
+                due_at=now - timedelta(hours=1),
+                status="pending",
+                commitment_id=commitment.id,
+            )
+        )
+        await session.flush()
+        metrics = await action_metrics(session, agent_id=agent_id)
+        assert metrics["commitments_overdue"] == 1
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_open_promise_action_existence_checks_agent_kind_and_status() -> None:
+    async with _session() as session:
+        agent_id = await _agent(session)
+        other = await _agent(session)
+        rows = await record_reply_actions(
+            session,
+            agent_id=agent_id,
+            message_id=303,
+            text="明早9:30我帮你查一下大盘情绪。",
+            tool_names=[],
+        )
+        aid = rows[0]["id"]
+        assert await open_promise_action_exists(session, agent_id=agent_id, action_id=aid)
+        assert not await open_promise_action_exists(session, agent_id=other, action_id=aid)
+        assert not await open_promise_action_exists(session, agent_id=agent_id, action_id=99999999)

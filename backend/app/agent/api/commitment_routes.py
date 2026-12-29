@@ -22,7 +22,10 @@ from app.agent.application.commitments import (
     RescheduleCommitment,
     RevokeReadOnlyTool,
 )
-from app.agent.application.utterance_actions import link_promise_action
+from app.agent.application.utterance_actions import (
+    link_promise_action,
+    open_promise_action_exists,
+)
 from app.agent.domain.commitment import Cadence
 from app.agent.infrastructure.commitment_repository import (
     SqlCommitmentEvidenceRepository,
@@ -33,6 +36,7 @@ from app.shared.audit.records import AuditRecord
 from app.shared.audit.store import record as audit_record
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
+from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.query import reject_unknown_query_params
 from app.shared.kernel.result import ok as _tool_ok
 from app.shared.kernel.schemas import AwareDateTime
@@ -93,6 +97,14 @@ async def _create(
     promise_id: int | None = None,
 ) -> dict:
     async with session_scope() as session:
+        if promise_id is not None and not await open_promise_action_exists(
+            session, agent_id=agent_id, action_id=promise_id
+        ):
+            raise InvalidArgument(
+                "promise_id 不存在、不是本 agent 的承诺草稿或已处理",
+                code="promise.not_open",
+                detail={"promise_id": promise_id},
+            )
         fact = await CreateCommitment(SqlAgentRepository(session)).execute(
             agent_id=agent_id,
             owner_user_id=owner_user_id,
