@@ -131,6 +131,11 @@ const VARIANT_BADGE_VARIANT: Record<
 
 const DIFF_LINE_LIMIT = 400;
 
+function repeatedToolsLabel(tools?: { name: string; count: number }[]): string {
+  if (!tools?.length) return "";
+  return tools.map((tool) => `${tool.name}×${tool.count}`).join("、");
+}
+
 function timeLabel(iso: string | null | undefined): string {
   return formatBeijingTime(iso, { date: true, fallback: "—" });
 }
@@ -211,6 +216,15 @@ function PromptSectionRow({
           >
             {open ? <ChevronUp className="shrink-0" /> : <ChevronDown className="shrink-0" />}
             <span>{title}</span>
+            {section.anchor ? (
+              <Badge
+                variant="outline"
+                className="ml-1 whitespace-nowrap px-1.5 py-0 text-[10px] font-normal text-muted-foreground"
+                title="去重后只发短锚点（同会话内容未变）"
+              >
+                锚点
+              </Badge>
+            ) : null}
           </Button>
         </TableCell>
         <TableCell>
@@ -420,16 +434,30 @@ function ToolResultBody({ runId, pair }: { runId: number; pair: AdminContextTool
 function ToolTimeline({
   runId,
   tools,
+  repeated,
 }: {
   runId: number;
   tools: AdminContextRunContext["tools"];
+  repeated?: AdminContextRunContext["repeated_tools"];
 }) {
   const [expanded, setExpanded] = useState<string[]>([]);
   if (!tools.items.length) {
     return <p className="text-xs text-muted-foreground">这一轮没有工具调用。</p>;
   }
+  const repeatedText = repeatedToolsLabel(repeated);
   return (
     <div className="space-y-2">
+      {repeatedText ? (
+        <div className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs">
+          <Badge variant="destructive" className="font-normal">
+            同轮重复调用
+          </Badge>
+          <span className="break-all font-mono">{repeatedText}</span>
+          <span className="text-muted-foreground">
+            同一轮里反复调同一个工具，可能是浪费上下文或 agent 在空转。
+          </span>
+        </div>
+      ) : null}
       <Table className="min-w-[600px] table-fixed">
         <TableHeader>
           <TableRow>
@@ -542,10 +570,11 @@ function RawEvents({ runId }: { runId: number }) {
 
 function toolsMeta(data: AdminContextRunContext): string {
   if (!data.tools.count) return "无调用";
-  if (data.tools.truncated) {
-    return `共 ${data.tools.count} 次，显示前 ${data.tools.items.length} 次`;
-  }
-  return `共 ${data.tools.count} 次`;
+  const repeated = repeatedToolsLabel(data.repeated_tools);
+  const base = data.tools.truncated
+    ? `共 ${data.tools.count} 次，显示前 ${data.tools.items.length} 次`
+    : `共 ${data.tools.count} 次`;
+  return repeated ? `${base} · 重复：${repeated}` : base;
 }
 
 function TurnDetailBody({
@@ -601,6 +630,10 @@ function TurnDetailBody({
       </div>
 
       <ContextTokenStats usage={data.run?.tokens} />
+      <p className="text-xs text-muted-foreground">
+        输入/输出为本轮累计（同一轮内多步工具调用逐次累加），不是单次 prompt 长度；单次
+        prompt 实际字数见下方「实际发送」。
+      </p>
       {data.gap ? <p className="text-xs text-muted-foreground">{data.gap}</p> : null}
 
       <SectionBlock title="① 实际发送" meta={sent.length ? `${sent.length} 条` : "无"}>
@@ -655,7 +688,7 @@ function TurnDetailBody({
       </SectionBlock>
 
       <SectionBlock title="③ 工具时间线" meta={toolsMeta(data)}>
-        <ToolTimeline runId={runId} tools={data.tools} />
+        <ToolTimeline runId={runId} tools={data.tools} repeated={data.repeated_tools} />
       </SectionBlock>
 
       <SectionBlock
@@ -1176,6 +1209,14 @@ function ContextSessionView({ detail }: { detail: AdminContextSessionDetail }) {
                       </TableCell>
                       <TableCell className="text-right text-xs tabular-nums">
                         {row.tools}
+                        {turn.repeated_tools?.length ? (
+                          <div
+                            className="text-[10px] font-normal text-destructive"
+                            title={`同轮重复调用：${repeatedToolsLabel(turn.repeated_tools)}`}
+                          >
+                            重复
+                          </div>
+                        ) : null}
                       </TableCell>
                       <TableCell className="max-w-[18rem] text-xs">
                         <span

@@ -3344,6 +3344,11 @@ export interface AdminContextVariantBrief {
 }
 
 /** 会话详情里的一轮（最近一轮在前）。 */
+export interface AdminRepeatedTool {
+  name: string;
+  count: number;
+}
+
 export interface AdminContextTurn {
   run_id: number | null;
   session_id: string;
@@ -3375,6 +3380,8 @@ export interface AdminContextTurn {
   resume_supported?: boolean | null;
   resume_method?: string | null;
   tool_calls: number | null;
+  /** 同轮同名工具调用 > 1 次的项（按次数降序）。 */
+  repeated_tools?: AdminRepeatedTool[];
 }
 
 export interface AdminContextSessionDetail {
@@ -3401,6 +3408,8 @@ export interface AdminContextSection {
   truncated: boolean;
   /** 静态段（你是谁 / 工具 / 收尾）还是动态段。 */
   segment: "static" | "dynamic";
+  /** 去重后的短锚点段（配置未变/清单未变），不是完整内容。 */
+  anchor?: boolean;
   text?: string;
 }
 
@@ -3496,6 +3505,8 @@ export interface AdminContextRunContext {
     page_note: string;
   };
   events: { count: number; by_kind: Record<string, number> };
+  /** 同轮同名工具调用 > 1 次的项（按次数降序）。 */
+  repeated_tools?: AdminRepeatedTool[];
   include_content: boolean;
   /** 「这轮为什么没东西看」的后端原文（无 used / 无分段 / 无 user 消息）。 */
   gap: string | null;

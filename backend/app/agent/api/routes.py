@@ -3003,6 +3003,39 @@ async def append_turn_events(batch_id: str, body: TurnEventsBody, identity: Agen
                     },
                 ),
             )
+        # 同轮重复工具调用审计：同一 batch 内同名工具调用 > 1 次记一条，供排查
+        # 「agent 在一轮里反复查同一个工具」（如 agenda_list 调 4 次）的上下文浪费。
+        if tool_names:
+            from collections import Counter
+
+            tool_call_counts = Counter(tool_names)
+            repeated_tools = {
+                name: count for name, count in tool_call_counts.items() if count > 1
+            }
+            if repeated_tools:
+                logger.warning(
+                    "同轮重复工具调用：agent=%s batch=%s repeated=%s",
+                    agent_id,
+                    batch_id,
+                    repeated_tools,
+                )
+                await audit_record(
+                    session,
+                    AuditRecord(
+                        actor_type="agent",
+                        actor_id=str(agent_id),
+                        action="turn.repeated_tools",
+                        subject_type="agent_conversation",
+                        subject_id=str(fact["conversation_id"]),
+                        trace_id=get_trace_id(),
+                        result="success",
+                        detail={
+                            "batch_id": batch_id,
+                            "repeated": repeated_tools,
+                            "total_calls": len(tool_names),
+                        },
+                    ),
+                )
         # S3：出网 = 安全事件，纯读也记（「纯读不记审计」的唯一例外）。逐次调用落一条，
         # 与 turn.events 分开，便于按 action 过滤出「所有出网记录」。
         for call in egress_calls:

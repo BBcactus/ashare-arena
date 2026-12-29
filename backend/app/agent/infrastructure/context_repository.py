@@ -365,6 +365,40 @@ class SqlContextReader:
             for row in (await self.db.execute(statement)).mappings()
         }
 
+    async def tool_name_counts(
+        self, agent_id: UUID, batch_ids: list[str]
+    ) -> dict[str, dict[str, int]]:
+        """每个 batch 按工具名统计调用次数（按 call_id 去重，看同轮是否重复调用）。"""
+        if not batch_ids:
+            return {}
+        name_expr = AgentConversationEvent.payload["name"].astext
+        statement = (
+            select(
+                AgentConversationEvent.batch_id,
+                name_expr.label("name"),
+                func.count(sa.distinct(_call_id_expr())).label("calls"),
+            )
+            .join(
+                AgentConversation,
+                AgentConversation.id == AgentConversationEvent.conversation_id,
+            )
+            .where(
+                AgentConversation.agent_id == agent_id,
+                AgentConversationEvent.batch_id.in_(batch_ids),
+                AgentConversationEvent.kind == "tool_call",
+                name_expr.is_not(None),
+            )
+            .group_by(AgentConversationEvent.batch_id, name_expr)
+        )
+        out: dict[str, dict[str, int]] = {}
+        for row in (await self.db.execute(statement)).mappings():
+            batch = str(row["batch_id"])
+            name = str(row["name"] or "")
+            if not name:
+                continue
+            out.setdefault(batch, {})[name] = int(row["calls"] or 0)
+        return out
+
     # ------------------------------------------------------------ 单轮上下文
 
     async def prompts_for_run(self, run_id: int) -> list[RunPrompt]:
