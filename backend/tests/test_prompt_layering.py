@@ -19,6 +19,10 @@ from dataclasses import replace
 
 import pytest
 
+from app.agent.listener.config_snapshot import (
+    config_fingerprint,
+    current_config_unchanged_text,
+)
 from app.agent.listener.prompt import (
     PROMPT_SECTION_KEYS,
     STATIC_SECTION_KEYS,
@@ -429,3 +433,44 @@ def test_config_renders_wake_budget() -> None:
 
     default = split_prompt(_full_ctx(wake_budget={})).full
     assert "唤醒预算：按平台默认" in default
+
+
+def test_resume_current_config_accepts_compact_anchor() -> None:
+    """同会话配置未变时，prompt_snapshot 传锚点：段仍在但不重发 2KB 全文。"""
+    from app.agent.listener.prompt import build_resume_sections
+
+    ctx = _ctx()
+    full_sections = build_resume_sections(ctx)
+    full_config = next(s for s in full_sections if s.key == "current_config")
+    anchor = current_config_unchanged_text(ctx)
+    assert config_fingerprint(ctx) in anchor
+    assert len(anchor) < len(full_config.text) // 4
+
+    compact = build_resume_sections(ctx, current_config=anchor)
+    compact_config = next(s for s in compact if s.key == "current_config")
+    assert compact_config.text == anchor
+
+
+def test_scene_memory_text_ignores_unrendered_metadata() -> None:
+    """scene_memory 按渲染文本哈希：未渲染字段变化不得被当成新内容重发。"""
+    from app.agent.listener.prompt import scene_memory_text
+
+    scene_a = {
+        "scene": "review",
+        "items": [
+            {
+                "id": "d-1",
+                "kind": "habit",
+                "title": "复盘先看竞价弱转强",
+                "reason": "弱转强只在竞价确认后才参与",
+            }
+        ],
+        "candidate_count": 3,
+        "item_ids": ["d-1"],
+        "source": "agent.discipline",
+    }
+    scene_b = {**scene_a, "candidate_count": 11, "item_ids": ["d-1", "d-x"], "source": "other"}
+    text_a = scene_memory_text(scene_a)
+    assert text_a and "竞价弱转强" in text_a
+    assert scene_memory_text(scene_b) == text_a
+    assert scene_memory_text(None) == ""

@@ -18,6 +18,7 @@ from app.agent.application.utterance_actions import (
     pending_unclosed_promises,
     record_reply_actions,
     render_unclosed_actions,
+    render_unclosed_actions_anchor,
     resolve_actions,
 )
 from app.agent.domain.verbal_commitment import extract_utterance_actions
@@ -216,3 +217,22 @@ async def test_open_promise_action_existence_checks_agent_kind_and_status() -> N
         assert await open_promise_action_exists(session, agent_id=agent_id, action_id=aid)
         assert not await open_promise_action_exists(session, agent_id=other, action_id=aid)
         assert not await open_promise_action_exists(session, agent_id=agent_id, action_id=99999999)
+
+
+def test_unclosed_actions_anchor_is_compact_and_counts_pending_items() -> None:
+    actions = [
+        {"id": 7, "kind": "promise", "text": "明早9:30核对集合竞价弱转强，并写进复盘文件。"},
+        {"id": 8, "kind": "decision", "text": "今夜外围大跌，明早大概率低开，先看承接再决定。"},
+    ]
+    commitments = [
+        {"id": "cm-1", "title": "盘前核对持仓风险", "cadence": "every_trading_day", "due_at": "2026-12-30"},
+    ]
+    full = render_unclosed_actions(actions, commitments)
+    anchor = render_unclosed_actions_anchor(actions, commitments)
+    assert anchor
+    assert len(anchor) < len(full)
+    assert "未结动作 2 条" in anchor and "promise 1" in anchor and "decision 1" in anchor
+    assert "活跃承诺 1 条" in anchor
+    assert "明早9:30核对集合竞价" not in anchor
+    assert "wake.unclosed_promises" in anchor
+    assert render_unclosed_actions_anchor([], []) == ""

@@ -3277,6 +3277,16 @@ def _scene_memory_section(scene_memory: Mapping[str, Any] | None) -> PromptSecti
     return PromptSection("scene_memory", SCENE_MEMORY_TITLE, source, "\n".join(lines))
 
 
+def scene_memory_text(scene_memory: Mapping[str, Any] | None) -> str:
+    """场景记忆最终进入 prompt 的文本（供投递账本按「渲染后的文本」计算哈希）。
+
+    不能用整个 scene_memory dict 序列化做哈希：dict 里带有 candidate_count /
+    item_ids / source 等未渲染字段，每轮会变，导致渲染文本相同也被当成新内容反复重发。
+    """
+    section = _scene_memory_section(scene_memory)
+    return section.text if section is not None else ""
+
+
 def _situation(ctx: WakeContext) -> str:
     now_text = _now_text(ctx, fallback="（见 MCP 工具返回的 as_of，不要凭记忆猜时间）")
     lines = [
@@ -3712,6 +3722,7 @@ def build_resume_sections(
     memory_graph: str = "",
     unclosed_actions: str = "",
     contest_pressure: str = "",
+    current_config: str | None = None,
 ) -> list[PromptSection]:
     """续用会话时的增量 prompt 分段（`docs/agent-chat-latency.md` 优化项 C）。
 
@@ -3769,14 +3780,18 @@ def build_resume_sections(
     ]
     # 软配置每轮权威下发（续用轮也补）：旧 system 里的角色文案/订阅/预算可能已过期，
     # 事件丢失时靠这一段对账；硬字段变化会重建会话，不靠这里。
-    sections.append(
-        PromptSection(
-            key="current_config",
-            title=CURRENT_CONFIG_TITLE,
-            source="agent.current",
-            text=current_config_text(ctx),
+    # current_config 由调用方（prompt_snapshot）传入：同会话配置未变时是压缩锚点，
+    # 变化/无账本时是完整 current_config_text(ctx)。
+    config_text = current_config_text(ctx) if current_config is None else current_config
+    if config_text.strip():
+        sections.append(
+            PromptSection(
+                key="current_config",
+                title=CURRENT_CONFIG_TITLE,
+                source="agent.current",
+                text=config_text.strip(),
+            )
         )
-    )
     # 承诺到点（owner 2026-12-17）：续用轮只发动态段，任务/工具/截止必须在这里补，
     # 否则提前建好的会话里只有一句 dict repr。普通议程该函数返回空串。
     commitment_text = _commitment_task(ctx)
@@ -3951,6 +3966,7 @@ def build_resume_prompt(
     memory_graph: str = "",
     unclosed_actions: str = "",
     contest_pressure: str = "",
+    current_config: str | None = None,
 ) -> str:
     """续用会话时的增量 prompt 字符串（薄壳，内容由 `build_resume_sections` 决定）。"""
     return render(
@@ -3965,6 +3981,7 @@ def build_resume_prompt(
             recall=recall,
             last_notes_hash=last_notes_hash,
             unclosed_actions=unclosed_actions,
+            current_config=current_config,
         )
     )
 

@@ -11,6 +11,13 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：同会话动态上下文去重（m03787，2026-12-29）
+
+- **未结动作与承诺**：`utterance_actions.render_unclosed_actions_anchor` 提供约 200 字的压缩锚点（保留计数与工具入口），同 provider session 下完整清单 hash 未变时 `resume` 只发锚点，不再每轮重发 1–1.9KB 条文明细；新增/结清后 hash 变化自动恢复全量。
+- **本轮配置**：`config_snapshot.current_config_unchanged_text` 生成版本号锚点；`current_config` 纳入 `agent_context_delivery`（`item_kind="current_config"`），同会话配置指纹不变时只发约百字锚点，软配置变化才重发完整 2KB+ 段。
+- **场景记忆**：投递哈希改为按渲染后文本 `scene_memory_text` 计算（不再序列化带 `candidate_count/item_ids/source` 的整个 dict），未渲染元数据变化不再误触发重发。
+- **测试**：`tests/test_utterance_actions.py` 增加锚点单测，`tests/test_prompt_layering.py` 增加配置锚点与场景渲染哈希单测；prompt/记忆/prompt_snapshot 等 215 passed, 13 skipped。
+
 ### ✅ 已落地：记忆图谱检索增强与 2D/3D 图谱视觉升级（m03283，2026-12-29）
 
 - **服务端记忆图谱检索**：新增 `app/agent/domain/memory_graph_search.py`（关键词/中文 2–4 字窗口确定性打分 + `[[slug]]`/related 无向 BFS 0–2 跳邻域带出）与 `app/agent/application/memory_graph_search.py`（`SearchMemoryGraph`、`render_memory_graph_prompt`）；REST `GET /api/v1/agents/{agent_id}/memory/graph/search` 与 MCP 工具 `memory_graph_search` 上线，只读不返回全文（按 path 用 Read）。

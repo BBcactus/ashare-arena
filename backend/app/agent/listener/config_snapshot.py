@@ -133,6 +133,27 @@ def config_fingerprint(ctx: Any) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
+def current_config_unchanged_text(ctx: Any) -> str:
+    """续用轮配置未变时的压缩锚点（约百字，替代 2KB+ 的整段重发）。
+
+    会话上下文里保留着早前注入的完整「本轮生效配置」；这里只给版本号与入口，
+    既防模型忘了配置存在，又避免同会话重复占用上下文。内容变化时调用方会
+    改用 `current_config_text(ctx)` 全量重发并记账。
+    """
+    fp = config_fingerprint(ctx)
+    return "\n".join(
+        [
+            CURRENT_CONFIG_TITLE,
+            "",
+            f"- 配置未变（版本 `{fp}`）：完整配置已在本会话早前给出，不重复列出。",
+            (
+                "- 需要核对当前值用 `agent_whoami`；若角色/权限/mandate/工具契约等硬配置变化，"
+                "平台会重建会话并在交接卡里说明。"
+            ),
+        ]
+    )
+
+
 def _is_trader(ctx: Any) -> bool:
     """与 prompt 的 `is_trader` 同口径的只读近似：交易被关掉就不渲染交易软字段。"""
     if getattr(ctx, "trading_enabled", True) is False:

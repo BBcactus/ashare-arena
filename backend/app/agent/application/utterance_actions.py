@@ -203,6 +203,36 @@ def render_unclosed_actions(
     return "\n".join(lines)
 
 
+def render_unclosed_actions_anchor(
+    actions: list[dict[str, Any]], commitments: list[dict[str, Any]] | None = None
+) -> str:
+    """清单未变时的压缩锚点：保留标题/计数/入口，不重复整段条目正文。
+
+    续用会话里上下文早已有上一份完整清单；同哈希只发这一段（约 200 字），
+    内容一旦新增/状态变化（哈希变化）调用方会重新发完整清单。
+    """
+    if not actions and not commitments:
+        return ""
+    parts: list[str] = []
+    if actions:
+        by_kind: dict[str, int] = {}
+        for item in actions:
+            kind = str(item.get("kind") or "action")
+            by_kind[kind] = by_kind.get(kind, 0) + 1
+        detail = "、".join(f"{kind} {count}" for kind, count in sorted(by_kind.items()))
+        parts.append(f"未结动作 {len(actions)} 条（{detail}）")
+    if commitments:
+        parts.append(f"活跃承诺 {len(commitments)} 条")
+    return "\n".join(
+        [
+            "## ⚠️ 未结动作与承诺（平台自动注入，收尾前必须处理）",
+            f"- 清单未变：{'；'.join(parts)}。完整条目与操作指引已在本会话早前给出，不重复列出。",
+            "- 收尾前仍须逐条处理；记不清时用 `action_metrics_get` / `commitment_list` 查看。",
+            "- 有未结承诺草稿时，`wake_done` 仍会被平台以 `wake.unclosed_promises` 拦下。",
+        ]
+    )
+
+
 def _as_dict(item: Any) -> dict[str, Any]:
     if isinstance(item, Mapping):
         return dict(item)
