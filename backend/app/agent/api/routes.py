@@ -65,6 +65,7 @@ from app.agent.application.memory_files import (
     ListMemoryFiles,
     WriteMemoryFile,
 )
+from app.agent.application.memory_graph_search import SearchMemoryGraph
 from app.agent.application.memory_search import SearchMemoryFiles
 from app.agent.application.model_selection import (
     ClearModelSelection,
@@ -564,19 +565,50 @@ async def set_desk(body: DeskBody, identity: AgentIdentityDep):
 async def list_agenda(
     identity: AgentIdentityDep,
     status: Annotated[AgendaStatus | None, Query()] = None,
+    include_closed: Annotated[bool, Query()] = False,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0, le=10000)] = 0,
+    compact: Annotated[bool, Query()] = False,
 ):
     async with session_scope() as session:
         repo = SqlAgentRepository(session)
         items = await ListAgenda(repo).execute(
-            agent_id=identity.agent.id, status=status, limit=limit
+            agent_id=identity.agent.id,
+            status=status,
+            limit=limit,
+            offset=offset,
+            include_closed=include_closed,
+            compact=compact,
         )
-        # total 是独立的 count(*)：count 只是这一页的条数，别当总数用
-        total = await repo.count_agenda(agent_id=identity.agent.id, status=status)
-    return ok(
-        fact={"items": items, "count": len(items), "total": total},
-        evidence="agenda_item 表",
-    )
+        if status is not None:
+            total = await repo.count_agenda(agent_id=identity.agent.id, status=status)
+        elif include_closed:
+            total = await repo.count_agenda(agent_id=identity.agent.id)
+        else:
+            total = offset + len(items)
+            # 只有一页且返回数等于请求上限时，无法确定是否还有更多。
+            if len(items) >= limit:
+                total = None  # type: ignore[assignment]
+        fact = {
+            "items": items,
+            "count": len(items),
+            "total": total,
+            "include_closed": include_closed,
+            "has_more": len(items) >= limit,
+        }
+        if not items:
+            closed_done = await repo.count_agenda(agent_id=identity.agent.id, status="done")
+            closed_dropped = await repo.count_agenda(
+                agent_id=identity.agent.id, status="dropped"
+            )
+            closed_total = closed_done + closed_dropped
+            fact["closed_count"] = closed_total
+            if status is None and not include_closed and closed_total:
+                fact["hint"] = (
+                    f"没有待办议程；另有 {closed_total} 条已关闭（done {closed_done} / "
+                    f"dropped {closed_dropped}），需要历史用 include_closed=true（建议配 limit/offset）。"
+                )
+    return ok(fact=fact, evidence="agenda_item 表")
 
 
 @router.post("/agenda")
@@ -1715,6 +1747,31 @@ async def search_memory_files(
     return ok(
         fact=fact,
         evidence="agent_memory_file 服务端快照；只搜 memory/**/*.md（不含 MEMORY.md/AGENTS.md/SOUL.md/*.server.md）",
+    )
+
+
+@router.get("/agents/{agent_id}/memory/graph/search")
+async def search_memory_graph_files(
+    agent_id: UUID,
+    identity: AgentIdentityDep,
+    q: Annotated[
+        str, Query(min_length=1, max_length=500, description="关键词或本轮事件文本（长句自动切词）")
+    ],
+    max_hops: Annotated[int, Query(ge=0, le=2, description="沿互引边扩展几跳（0-2）")] = 1,
+    limit: Annotated[int, Query(ge=1, le=50, description="最多返回几个主题")] = 10,
+    status: Annotated[
+        str | None, Query(description="active / archived / outdated / all，缺省 active")
+    ] = "active",
+):
+    """沿该 agent 自己的记忆图谱检索：命中主题 + 0–2 跳互引邻居（只读，不返回全文）。"""
+    _require_own_agent(identity, agent_id)
+    async with session_scope() as session:
+        fact = await SearchMemoryGraph(SqlAgentRepository(session)).execute(
+            agent_id, q=q, max_hops=max_hops, limit=limit, status=status
+        )
+    return ok(
+        fact=fact,
+        evidence="agent_memory_file 记忆图谱（主题节点 + 互引边）；命中附邻域与正文片段，全文用 Read",
     )
 
 
@@ -2946,6 +3003,39 @@ async def append_turn_events(batch_id: str, body: TurnEventsBody, identity: Agen
                     },
                 ),
             )
+        # 同轮重复工具调用审计：同一 batch 内同名工具调用 > 1 次记一条，供排查
+        # 「agent 在一轮里反复查同一个工具」（如 agenda_list 调 4 次）的上下文浪费。
+        if tool_names:
+            from collections import Counter
+
+            tool_call_counts = Counter(tool_names)
+            repeated_tools = {
+                name: count for name, count in tool_call_counts.items() if count > 1
+            }
+            if repeated_tools:
+                logger.info(
+                    "同轮同名工具多次调用：agent=%s batch=%s counts=%s",
+                    agent_id,
+                    batch_id,
+                    repeated_tools,
+                )
+                await audit_record(
+                    session,
+                    AuditRecord(
+                        actor_type="agent",
+                        actor_id=str(agent_id),
+                        action="turn.repeated_tools",
+                        subject_type="agent_conversation",
+                        subject_id=str(fact["conversation_id"]),
+                        trace_id=get_trace_id(),
+                        result="success",
+                        detail={
+                            "batch_id": batch_id,
+                            "repeated": repeated_tools,
+                            "total_calls": len(tool_names),
+                        },
+                    ),
+                )
         # S3：出网 = 安全事件，纯读也记（「纯读不记审计」的唯一例外）。逐次调用落一条，
         # 与 turn.events 分开，便于按 action 过滤出「所有出网记录」。
         for call in egress_calls:

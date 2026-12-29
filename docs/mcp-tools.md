@@ -718,6 +718,7 @@ playbook_key 不存在报 `replay.invalid_request`。
 | 149 | `promise_add` | title, due_at, promise_id?, expected_tools?, expected_artifacts?, cadence=once, cadence_weekday?, source_message_id? | 一键登记承诺（`commitment_add` 轻量入口）：生成可核验承诺，并用 `promise_id` 关闭平台从回复里抽取的承诺草稿；对应 `POST /api/v1/promises` |
 | 150 | `action_resolve` | action_id, status, note? | 回写平台抽取的未结动作/判断/触发/自我要求：`verified/refuted/dismissed/registered/converted`；对应 `POST /api/v1/actions/resolve` |
 | 151 | `action_metrics_get` | — | 查看未结动作/承诺草稿与闭环指标（动作总数/未结/解决率、承诺 active/overdue）；对应 `GET /api/v1/actions` |
+| 152 | `memory_graph_search` | q, max_hops=1, limit=10, status=active | 沿**自己**的记忆图谱检索：q 先命中主题节点（标题/描述/标签/正文，长句自动切 2–4 字窗口），再沿 `[[slug]]` 互引边带出 0–2 跳邻居；返回 `hits[]`（slug/path/title/description/tags/status/score/hop/seed/matched_terms/snippet/degree/neighbors）+ terms/graph_nodes/graph_edges；只读、不返回全文（全文用 `Read path`）；status 默认 active，`all` 看归档/过期。平台每轮也会按事件文本自动注入「记忆图谱命中」动态段。对应 `GET /api/v1/agents/{agent_id}/memory/graph/search` |
 
 参数边界：
 - `commitment_add.due_at` 必须是未来时间（同 `agenda_add`，省略时区按 +08:00），最远 30 天；`once` 落在非交易日 → 422 `commitment.trigger_not_trading_day`；`weekly` 的 `cadence_weekday` 必填 1–7（布尔/越界/缺失 → 422 `commitment.invalid_cadence_weekday`），非 `weekly` 传 `cadence_weekday` 同样 422。
@@ -865,7 +866,7 @@ playbook_key 不存在报 `replay.invalid_request`。
 
 ## 七点五、可见性：全部工具默认可见，边界只靠代码闸门
 
-`tools/list` 不再按角色能力过滤——**151 个注册工具对所有 agent 默认可见、开箱即用**；
+`tools/list` 不再按角色能力过滤——**152 个注册工具对所有 agent 默认可见、开箱即用**；
 角色只决定「能不能做」，不决定「看不看得见」。
 
 真正的边界是两道**代码闸门**（不靠隐藏工具）：
@@ -892,9 +893,9 @@ playbook_key 不存在报 `replay.invalid_request`。
 
 ## 八、工具总数与分组
 
-- 交易9 + 行情27 + 行情补全7 + 打板细节2 + 板块概况2 + 选股6 + 分析10 + 自省11 + 产出3 + 承诺8 + 唤醒8 + 任务板3 + 会话1 + 身份1 + 比赛7 + 策略16 + 资金池1 + 账户打法1 + 交易日志6 + 试验预算8 + 策略规则14 = 151 个。
-- 151 个注册工具对所有 agent 默认可见（§七点五）；角色只影响能否开仓。
-- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get`/`account_rules_update`），共 153。
+- 交易9 + 行情27 + 行情补全7 + 打板细节2 + 板块概况2 + 选股6 + 分析10 + 自省12 + 产出3 + 承诺8 + 唤醒8 + 任务板3 + 会话1 + 身份1 + 比赛7 + 策略16 + 资金池1 + 账户打法1 + 交易日志6 + 试验预算8 + 策略规则14 = 152 个。
+- 152 个注册工具对所有 agent 默认可见（§七点五）；角色只影响能否开仓。
+- 另有账户 server（`/mcp/account`，用户 JWT）2 个工具（`account_rules_get`/`account_rules_update`），共 154。
 - 实现 `mcp_server.py`（只走 REST，不直连数据库）；远程 `mcp_http.py` 挂 `{base}/mcp`（Streamable HTTP，Bearer apikey），stdio 仅调试。
 - `/mcp` 与 `/mcp/account` 共用 DNS-rebinding Host 白名单（SDK 回环 + `INTERNAL_BASE_URL` + `ARENA_MCP_ALLOWED_HOSTS`）；不在名单回 `421`，见 `docs/deployment.md` §二·补·1。
 - 工具名把 `.` 换成 `_`：`account.query` → `account_query`。

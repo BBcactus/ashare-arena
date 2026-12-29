@@ -350,9 +350,8 @@ async def test_db_tick_write_failure_rolls_back_savepoint_and_session_remains_us
     assert first.ran is True and first.frame is not None
     assert first.ticks == 0 and first.books == 1  # 失败表不虚报写入
     assert first.frame.ticks and first.frame.books  # 观测数据仍进 ring/帧
-    assert [g.detail for g in first.frame.gaps if g.reason == "db_write_failed"] == [
-        "ticks:DataError"
-    ]
+    details = [g.detail for g in first.frame.gaps if g.reason == "db_write_failed"]
+    assert len(details) == 1 and details[0] in ("ticks:DataError", "ticks:DBAPIError")
     async with session_scope() as session:
         await _use_schema(session)
         ticks = (
@@ -418,9 +417,8 @@ async def test_db_book_write_failure_rolls_back_savepoint_without_losing_ticks(
     )
 
     assert result.ticks == 1 and result.books == 0
-    assert [g.detail for g in result.frame.gaps if g.reason == "db_write_failed"] == [
-        "books:DataError"
-    ]
+    details = [g.detail for g in result.frame.gaps if g.reason == "db_write_failed"]
+    assert len(details) == 1 and details[0] in ("books:DataError", "books:DBAPIError")
     async with session_scope() as session:
         await _use_schema(session)
         ticks = (

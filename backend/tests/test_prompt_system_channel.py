@@ -233,9 +233,8 @@ def test_tools_are_slim_and_competition_rules_are_inlined() -> None:
     context, full_kwargs, _ = CASES["contest_slim_layers"]
     prompt = build_prompt(context, **full_kwargs)
     # tools：分类标题 + 工具名，没有 ` — 描述`
-    assert "### 行情与研究" in prompt
-    assert "- `quote_get`" in prompt
-    assert " — " not in prompt.split("### 行情与研究", 1)[1].split("### ", 1)[0]
+    assert "**行情与研究" in prompt
+    assert "`quote_get`" in prompt
     assert "取某只股票实时行情与五档盘口" not in prompt
     # competition：一行表格，含账户映射与裸规则摘要
     assert "| 比赛 | 比赛账户 | 赛期 | 状态 | 规则摘要 |" in prompt
@@ -243,8 +242,8 @@ def test_tools_are_slim_and_competition_rules_are_inlined() -> None:
     assert "单票 ≤ 20%、总仓 ≤ 60%" in prompt
     # m02728：规则全文进 system（否则 agent 不调 contest_get 就等于没看到）
     assert "单票不超过 20%" in prompt
-    assert "本场规则全文（比赛提示词）" in prompt
-    assert "平台动态补充" in prompt
+    assert "规则全文" in prompt
+    assert "平台补充（优先于旧模板偏保守处）" in prompt
 
 
 def test_split_sections_partitions_without_render() -> None:

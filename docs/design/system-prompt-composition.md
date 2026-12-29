@@ -7,6 +7,8 @@ tags: [domain/agent, domain/prompt, doc/design, doc/wake, domain/events]
 code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/listener/daemon.py, backend/app/agent/listener/acp/session_reuse.py, backend/app/shared/events/domain/catalog.py, backend/app/shared/events/api/routes.py, backend/app/analysis/application/wake_snapshot.py, backend/app/identity/api/routes.py, backend/app/identity/application/agents.py, backend/app/agent/api/admin_agent_routes.py, backend/app/agent/api/mcp_server.py, backend/app/competition/domain/models.py, backend/app/competition/domain/contest_prompt.py, backend/app/competition/application/contests.py, backend/app/trading/domain/models.py, docs/design/wake-cost-and-dynamic-prompt.md]
 ---
 
+> **2026-12-30 变更（m03990）**：`config_delta` 已退役并删除，配置以每轮 `current_config` 单轨下发；`PROMPT_BUILD_VERSION=15`、`PROMPT_CONTRACT_VERSION=2.3`、listener 最低版本 2.3.0。`tools`、角色、比赛段已压缩，下文历史章节保留作背景。
+
 # System prompt 构成重构（item 273）
 
 ## 0. 结论

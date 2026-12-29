@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-29
+updated: 2026-12-30
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,29 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：Prompt 瘦身与上下文协议单轨（m03990，2026-12-30）
+
+- **P0 去重/降噪**：`unclosed_actions` 显示承诺的下一次到期 `next_due_at`（按未完成议程实例，不再拿首次 due_at 误报），文本截断 160 字、时间统一北京时间；`current_config` 纳入同会话投递账本，配置未变时只发短锚点；盘后行情流去掉「已过期 Xs」秒数并走 `market_stream` delivery 去重；`agenda_list` 默认待办、compact、limit 20/offset 分页、空结果返回 `closed_count` + `hint`，`include_closed=true` 才查已关闭。
+- **P1 System prompt 瘦身**：`PROMPT_BUILD_VERSION` 14→15；`CLOSING_RULES`、角色段（只留交易边界，详细角色/风格/打法/账户/订阅统一到每轮 `current_config`）、owner 段、比赛段、能力段、工作区段全部压缩；`tools` 从 150 个工具名平铺改为分组摘要 + 常用入口（完整定义见客户端 MCP 工具 schema / skill tools-index）；`current_config` 压 brief 总预算（900 字）、补 mandate 行与允许板块/打法/禁止行。
+- **P1.5 协议单轨**：`PROMPT_CONTRACT_VERSION` 2.0→2.3，listener `__version__` 2.2.33→2.3.0；删除 `config_delta` 动态段/渲染函数和双轨提示（`agent.config_changed` 以本轮生效配置为权威）；不再为旧协议维护增量配置块。
+- **P2 上下文可观测性**：Admin 上下文页对同轮重复工具调用告警（轮次表标「重复」、单轮详情列出 `name×count`），去重后的短段标「锚点」；单轮 token 指标注明为本轮多步累计值（非单次 prompt 长度）。`append_turn_events` 对同轮同名工具调用 >1 次写 `turn.repeated_tools` 审计与 warning 日志。
+- **验证**：`py_compile`/ruff 通过；prompt/listener/utterance/MCP inventory/snapshot 相关 141+571 passed；`prompt_golden.json` 按新版本重算；文档同步更新。
+
+### ✅ 已落地：同会话动态上下文去重（m03787，2026-12-29）
+
+- **未结动作与承诺**：`utterance_actions.render_unclosed_actions_anchor` 提供约 200 字的压缩锚点（保留计数与工具入口），同 provider session 下完整清单 hash 未变时 `resume` 只发锚点，不再每轮重发 1–1.9KB 条文明细；新增/结清后 hash 变化自动恢复全量。
+- **本轮配置**：`config_snapshot.current_config_unchanged_text` 生成版本号锚点；`current_config` 纳入 `agent_context_delivery`（`item_kind="current_config"`），同会话配置指纹不变时只发约百字锚点，软配置变化才重发完整 2KB+ 段。
+- **场景记忆**：投递哈希改为按渲染后文本 `scene_memory_text` 计算（不再序列化带 `candidate_count/item_ids/source` 的整个 dict），未渲染元数据变化不再误触发重发。
+- **测试**：`tests/test_utterance_actions.py` 增加锚点单测，`tests/test_prompt_layering.py` 增加配置锚点与场景渲染哈希单测；prompt/记忆/prompt_snapshot 等 215 passed, 13 skipped。
+
+### ✅ 已落地：记忆图谱检索增强与 2D/3D 图谱视觉升级（m03283，2026-12-29）
+
+- **服务端记忆图谱检索**：新增 `app/agent/domain/memory_graph_search.py`（关键词/中文 2–4 字窗口确定性打分 + `[[slug]]`/related 无向 BFS 0–2 跳邻域带出）与 `app/agent/application/memory_graph_search.py`（`SearchMemoryGraph`、`render_memory_graph_prompt`）；REST `GET /api/v1/agents/{agent_id}/memory/graph/search` 与 MCP 工具 `memory_graph_search` 上线，只读不返回全文（按 path 用 Read）。
+- **Prompt 自动注入**：`issue_prompt` 用本轮事件文本作为查询，每轮动态尾部注入「记忆图谱命中」（最多 5 条、≤1400 字）；同 provider session 经 `agent_context_delivery` 按内容 hash 去重（`item_kind="memory_graph"`）。MCP 工具总数 151→152，`docs/mcp-tools.md` 同步。
+- **图谱视觉**：`chart-theme.ts` 改为 10 色低饱和分组色板（`memoryNodeColor`/`stableTagHash` 跨 2D/3D 一致），节点尺寸改为按度数开方克制放大、标签最多显示 top 8 并截断 12 字；2D ECharts 同步配色与 `hideOverlap`。
+- **3D 视图**：新增 `MemoryGraph3DChart.tsx`（Canvas 透视投影，无新增依赖：轻量 3D 力导向 + 自动旋转；拖动旋转、滚轮缩放、单击选中、双击打开、悬停 tooltip、标签避让；支持全屏/搜索/标签/聚焦/隐藏孤立/全部标签）；`GraphWorkspace` 工具栏加 `2D / 3D` 切换开关，状态保留。
+- **验证**：后端新增 `tests/test_memory_graph_search.py`（5 passed，含无空格中文窗口）、MCP/prompt/inventory 等 300+ 相关测试与 `check_docs.py` 通过；前端 typecheck、lint（新增 0）、1363 tests、build 通过；真实 DB 检索与 `/ego-browser` 2D/3D/全屏截图验证。
 
 ### ✅ 已落地：比赛 agent 落后追赶机制（m02728，2026-12-29）
 

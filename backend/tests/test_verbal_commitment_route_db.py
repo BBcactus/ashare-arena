@@ -244,3 +244,32 @@ async def test_tool_call_before_reset_does_not_count(
         )
         # reset 之后调了登记工具 → 本轮算已登记
         assert await _audit_count(session, after_reset) == 0
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_repeated_tool_call_in_same_turn_writes_audit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _session(monkeypatch) as session:
+        agent_id = await _spawn(session)
+        identity = _identity(agent_id)
+        batch_id = f"turn-dup-{uuid4().hex[:8]}"
+        body = _body(
+            ("tool_call", {"call_id": "dup-1", "name": "agenda_list"}),
+            ("tool_call", {"call_id": "dup-2", "name": "agenda_list"}),
+            ("done", {"text": "查完了，没有要做的。"}),
+        )
+        await append_turn_events(batch_id, body, identity)
+        rows = (
+            await session.execute(
+                text(
+                    "select detail from audit_log where action = 'turn.repeated_tools' "
+                    "and detail->>'batch_id' = :b"
+                ),
+                {"b": batch_id},
+            )
+        ).scalars().all()
+        assert len(rows) == 1
+        assert rows[0]["repeated"] == {"agenda_list": 2}
+        assert rows[0]["total_calls"] == 2
+        await session.rollback()
