@@ -56,6 +56,7 @@ from app.agent.application.context_cleanup import PurgeAgentContext
 from app.agent.application.housekeeping import DispatchMemoryHousekeeping
 from app.agent.application.screen_requests import ExpireScreenRequests
 from app.agent.application.session_digest import RunSessionDigests
+from app.agent.application.style_evaluation import ComputeStyleSnapshots
 from app.agent.application.trading_review import DispatchTradingReview
 from app.agent.application.wake import (
     AgendaDispatcher,
@@ -1466,6 +1467,17 @@ async def lifespan(app: FastAPI):
             return {"contests": results}
 
     scheduler.add_daily_job("contest-ecosystem-scan", time(15, 42), _contest_ecosystem_scan)
+
+    # 风格指纹快照（Phase 3）：收盘后计算各账户最近窗口行为风格与角色评估。
+    async def _style_snapshot_scan() -> dict:
+        async with session_scope() as session:
+            result = await ComputeStyleSnapshots(session).run()
+            return {
+                "trade_date": str(result.get("trade_date", "")),
+                "computed": int(result.get("computed", 0)),
+            }
+
+    scheduler.add_daily_job("style-snapshot-scan", time(15, 48), _style_snapshot_scan)
     # 盘中追赶扫描默认关闭（autonomy_contest_prescriptions_enabled=false）；
     # 打开开关才注册作业，作为旧行为的回滚路径。
     register_contest_catchup_jobs(scheduler, _contest_catchup)

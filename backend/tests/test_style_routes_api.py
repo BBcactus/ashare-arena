@@ -350,3 +350,40 @@ async def test_owner_and_admin_style_report_and_run(
         f"/api/v1/admin/agents/{f.agent_id}/style-report?foo=bar", headers=f.admin_headers
     )
     assert bad.status_code in {400, 422}
+
+
+async def test_admin_mentor_benchmark_upsert_and_list(
+    api_client: AsyncClient, fixture: Fixture
+) -> None:
+    f = fixture
+    unauth = await api_client.get("/api/v1/admin/style/mentor-benchmarks")
+    assert unauth.status_code in {401, 403}
+    created = await api_client.post(
+        "/api/v1/admin/style/mentor-benchmarks",
+        headers=f.admin_headers,
+        json={
+            "seat_code": f"TEST-{f.tag}",
+            "seat_name": f"示例席位-{f.tag}",
+            "mentor_alias": f.mentor_alias,
+            "style_tags": ["打板", "短线"],
+            "feature_distribution": {"turnover": 0.25, "short_holding": 0.75},
+            "source": "龙虎榜示例",
+            "confidence": 0.72,
+            "coverage_start": "2026-01-01",
+            "coverage_end": "2026-12-31",
+            "version": 1,
+        },
+    )
+    assert created.status_code == 200, created.text
+    bench = created.json()["data"]["benchmark"]
+    assert bench["mentor_alias"] == f.mentor_alias
+    assert bench["confidence"] == 0.72
+    assert bench["feature_distribution"]["turnover"] == 0.25
+    listed = await api_client.get(
+        "/api/v1/admin/style/mentor-benchmarks",
+        headers=f.admin_headers,
+        params={"mentor_alias": f.mentor_alias},
+    )
+    assert listed.status_code == 200, listed.text
+    items = listed.json()["data"]["items"]
+    assert any(item["mentor_alias"] == f.mentor_alias for item in items)

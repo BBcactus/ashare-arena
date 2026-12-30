@@ -3543,7 +3543,7 @@ stamp→续跑→check」完整复现。
 
 ## 13. 风格评估（自主成长 Phase 3）
 
-### 13.1 `agent_style_snapshot`
+### agent_style_snapshot（风格评估快照，Phase 3）
 
 每个 agent 每个评估窗口一行的行为/风格指纹快照（迁移 `20261320_style_evaluation`）。
 唯一键 `(agent_id, trade_date, window_days)`，重复计算按该约束 upsert；索引
@@ -3575,7 +3575,7 @@ stamp→续跑→check」完整复现。
 口径：只反馈事实，不指导下单；无可靠导师映射时 `mentor_similarity` 恒为 NULL，绝不用 0 或猜测值代替；
 自创/混合模式不将导师相似度作为主指标；孵化期不做统一模板打分。
 
-### 13.2 `mentor_benchmark_profile`
+### mentor_benchmark_profile（导师基准映射，Phase 3）
 
 龙虎榜席位 → 导师别名与风格特征分布的基准映射数据集（允许空表；迁移不伪造真实个人映射）。
 
@@ -3596,10 +3596,11 @@ stamp→续跑→check」完整复现。
 
 唯一键 `(seat_code, mentor_alias, version)`；索引 `mentor_alias` 与 `seat_code`。
 
-### 13.3 报告与触发入口
+### 13.3 报告与触发入口（只读 API 与计算）
 
 - 只读：`GET /api/v1/agents/{agent_id}/style-report`（owner/self）、
   `GET /api/v1/admin/agents/{agent_id}/style-report`、`GET /api/v1/admin/style/evaluation-overview`。
 - 计算触发：`POST /api/v1/admin/style-evaluation/run` 或
   `backend/scripts/compute_style_snapshots.py [--trade-date] [--agent-id] [--window-days]`。
 - 每日调度未强制写入 `main.py`，由部署侧 cron 调用上述脚本（避免跨 phase 冲突）。
+- 导师基准维护：`GET /api/v1/admin/style/mentor-benchmarks`（查看，可按 `mentor_alias`/`seat` 过滤）、`POST /api/v1/admin/style/mentor-benchmarks`（按 `(seat_code, mentor_alias, version)` upsert，需 `agent:agent:write`）；无可靠映射保持 `is_active=false` 或低置信度，不输出数值。

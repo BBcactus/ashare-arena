@@ -1,3 +1,12 @@
+---
+title: 自主化 A/B 实验与基线报告操作手册
+aliases: [autonomy-ab-runbook, 自主化AB实验, 自主化实验手册]
+status: implemented
+updated: 2026-12-30
+tags: [domain/agent, doc/runbook, doc/design]
+code_anchor: [backend/app/agent/application/autonomy_experiment.py, backend/app/agent/application/autonomy_experiment_report.py, backend/app/agent/api/experiment_routes.py, backend/scripts/autonomy_baseline_report.py]
+---
+
 # 自主化 A/B 实验与基线报告操作手册（Phase 5）
 
 本手册对应《自主成长型 Agent 实施计划》Phase 5，配套实现位于 `backend/app/agent/application/autonomy_experiment.py`、`autonomy_experiment_report.py`、`backend/app/agent/api/experiment_routes.py` 与 `backend/scripts/autonomy_baseline_report.py`。

@@ -11,6 +11,14 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：自主成长型 Agent Phase 2–5（角色模板/风格评估/养蛊生态/A-B 实验，2026-12-30）
+
+- **Phase 2**：新增三个角色启动模板（apprentice/self_created/hybrid，`strategy/domain/role_templates.py`）、ROLE.md 角色卡解析/状态（`role_cards.py`）与 `role.template_key`（迁移 `20261319_role_cards_templates`）；API `GET /strategy/role-templates`、`POST /strategy/role-templates/{key}/instantiate`、`GET /agents/{id}/role-card`；`scripts/migrate_role_seeds.py` 已对生产 26 个旧角色补 seed、11 个已绑定 agent 补工作区文件（只补缺失不覆盖）。
+- **Phase 3**：新增 `agent_style_snapshot` / `mentor_benchmark_profile`（迁移 `20261320_style_evaluation`）；风格指纹/自洽度/稳定性/差异化/置信度纯域计算与报告 API（owner/admin）、管理端风格 tab；导师相似度仅学徒模式+可靠映射（置信度≥0.6、覆盖区间、样本达标）数值，否则 null+状态；每日 15:48 `style-snapshot-scan` 调度作业 + `scripts/compute_style_snapshots.py`。
+- **Phase 4**：新增 `contest_ecosystem_snapshot`（迁移 `20261321_contest_ecosystem`）与 `ecosystem-v1` 风险调整评分/相对排名/孵化池/探索配额/资源建议；API evaluate/latest/history、15:42 调度、后台养蛊生态卡片与文档；资源重分配只出建议不改账户。
+- **Phase 5**：新增 `autonomy_experiment_assignment`（迁移 `20261322_ab_experiments`）、`resolve_autonomy_flags` 与 control/treatment 行为接线（prompt 注入、wake_done 门禁）、`autonomy_experiment_report` 指标报告、admin/agent API 与 runbook 文档；至少一个完整评估窗口的真实 A/B 观察待运行。
+- **验证**：合并后相关回归 853 passed/1 skipped；迁移/schema/purge 117 passed；前端 typecheck + 1368 tests 通过；ruff/py_compile/check_docs 0 error 0 warning；生产迁移至 20261322 并重启。
+
 ### ✅ 已落地：自主成长型 Agent Phase 1（角色种子/ROLE.md/去处方化，2026-12-30）
 
 - **Role 模板扩展**：`role` 新增 `seed_files`、`seed_version`、`mentor_benchmark`、`evaluation_contract`（迁移 `20261318_role_seed_contract`）；API 创建/更新可读写，更新保留未提交字段。

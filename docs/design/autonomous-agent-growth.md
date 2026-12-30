@@ -292,8 +292,7 @@ code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/applicatio
   映射置信度 ≥0.6 + 覆盖区间内 + 样本达标时输出数值，否则只给状态说明。
 - API：`GET /api/v1/agents/{agent_id}/style-report`、`GET /api/v1/admin/agents/{agent_id}/style-report`、
   `GET /api/v1/admin/style/evaluation-overview`、`POST /api/v1/admin/style-evaluation/run`；
-  脚本 `backend/scripts/compute_style_snapshots.py`。未在 `main.py` 加 scheduler job（避免与其他 phase
-  冲突），部署侧用 cron 每日收盘后调用脚本。
+  脚本 `backend/scripts/compute_style_snapshots.py`；`main.py` 已注册每日 15:48 的 `style-snapshot-scan` 调度作业（也可由部署侧 cron 手动触发脚本）。
 - 管理端只读展示：Agent 详情「资产 → 风格评估」tab（`frontend/src/admin-v2/pages/agents/tabs/Style.tsx`），
   展示模式/状态/样本量/置信度/指标/声明 vs 实际/导师映射说明，不显示投资建议。
 - 数据质量限制：龙虎榜为不完整公开数据且有幸存者偏差，映射只做分布层统计参照；早期样本不足标
