@@ -232,6 +232,8 @@ class RoleRow(Base):
     evaluation_contract: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
+    #: 启动包模板 key（apprentice / self_created / hybrid）；非模板创建为 NULL。
+    template_key: Mapped[str | None] = mapped_column(TEXT)
     source: Mapped[str] = mapped_column(TEXT, nullable=False)  # preset / user / agent
     agent_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid

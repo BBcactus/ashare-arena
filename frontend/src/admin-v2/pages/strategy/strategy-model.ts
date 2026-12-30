@@ -76,6 +76,10 @@ export interface RoleForm {
   brief: BriefForm;
   source: StrategySource;
   status: StrategyStatus;
+  /** 启动模板 key（apprentice / self_created / hybrid），空表示未用模板。 */
+  template_key: string;
+  /** evaluation_contract JSON 文本；空表示沿用/不设置。 */
+  evaluation_contract: string;
 }
 
 export const EMPTY_ROLE_FORM: RoleForm = {
@@ -92,6 +96,8 @@ export const EMPTY_ROLE_FORM: RoleForm = {
   brief: { ...EMPTY_BRIEF },
   source: "user",
   status: "active",
+  template_key: "",
+  evaluation_contract: "",
 };
 
 export const MANDATE_ERROR = "mandate 四个字段都要填数字";
@@ -179,6 +185,8 @@ export interface RoleFormFieldErrors {
   readonly max_gross_pct?: string;
   readonly max_daily_loss_pct?: string;
   readonly max_trades_per_day?: string;
+  readonly template_key?: string;
+  readonly evaluation_contract?: string;
   /** footer 汇总错误（与旧页同序：mandate 先于角色名）。 */
   readonly form?: string;
 }
@@ -195,18 +203,25 @@ export function validateRoleForm(form: RoleForm): RoleFormFieldErrors {
   const daily = requiredNumberError(form.max_daily_loss_pct);
   const trades = requiredNumberError(form.max_trades_per_day);
   const name = form.name.trim() ? undefined : ROLE_NAME_ERROR;
+  const contractText = form.evaluation_contract.trim();
+  let contractError: string | undefined;
+  if (contractText) {
+    const parsed = parseTemplateText(contractText);
+    if (!parsed.ok) contractError = `评估契约：${parsed.message}`;
+  }
   const mandateInvalid = Boolean(position || gross || daily || trades);
   const formError = mandateInvalid
     ? MANDATE_ERROR
     : name
       ? ROLE_NAME_ERROR
-      : undefined;
+      : contractError;
   return {
     ...(name ? { name } : {}),
     ...(position ? { max_position_pct: position } : {}),
     ...(gross ? { max_gross_pct: gross } : {}),
     ...(daily ? { max_daily_loss_pct: daily } : {}),
     ...(trades ? { max_trades_per_day: trades } : {}),
+    ...(contractError ? { evaluation_contract: contractError } : {}),
     ...(formError ? { form: formError } : {}),
   };
 }
@@ -221,6 +236,8 @@ export interface RolePayloadFields {
   readonly horizon: string | null;
   readonly brief: StrategyBrief | null;
   readonly status: StrategyStatus;
+  readonly template_key?: string | null;
+  readonly evaluation_contract?: Record<string, unknown>;
 }
 
 export type FormPayloadResult<T> =
@@ -234,6 +251,20 @@ function buildRolePayloadFields(
   if (typeof mandate === "string") return { ok: false, error: mandate };
   const name = form.name.trim();
   if (!name) return { ok: false, error: ROLE_NAME_ERROR };
+  const templateKey = form.template_key.trim();
+  const contractText = form.evaluation_contract.trim();
+  const extra: {
+    template_key?: string | null;
+    evaluation_contract?: Record<string, unknown>;
+  } = {};
+  if (templateKey) extra.template_key = templateKey;
+  if (contractText) {
+    const parsed = parseTemplateText(contractText);
+    if (!parsed.ok) {
+      return { ok: false, error: `评估契约：${parsed.message}` };
+    }
+    extra.evaluation_contract = parsed.value;
+  }
   return {
     ok: true,
     input: {
@@ -246,6 +277,7 @@ function buildRolePayloadFields(
       horizon: form.horizon.trim() || null,
       brief: buildBrief(form.brief),
       status: form.status,
+      ...extra,
     },
   };
 }
@@ -276,6 +308,10 @@ export function buildRoleUpdateInput(
     brief: rest.brief,
     status: rest.status,
   };
+  if (rest.template_key !== undefined) body.template_key = rest.template_key;
+  if (rest.evaluation_contract !== undefined) {
+    body.evaluation_contract = rest.evaluation_contract;
+  }
   if (name !== originalName) body.name = name;
   return { ok: true, input: body };
 }
@@ -301,6 +337,11 @@ export function roleFormFromRole(role: StrategyRole): RoleForm {
     brief: briefToForm(role.brief),
     source: role.source,
     status: role.status,
+    template_key: role.template_key ?? "",
+    evaluation_contract:
+      role.evaluation_contract && Object.keys(role.evaluation_contract).length
+        ? JSON.stringify(role.evaluation_contract, null, 2)
+        : "",
   };
 }
 
@@ -327,7 +368,9 @@ export function roleFormIsDirty(form: RoleForm, base: RoleForm): boolean {
     form.horizon !== base.horizon ||
     !briefEquals(form.brief, base.brief) ||
     form.source !== base.source ||
-    form.status !== base.status
+    form.status !== base.status ||
+    form.template_key !== base.template_key ||
+    form.evaluation_contract !== base.evaluation_contract
   );
 }
 

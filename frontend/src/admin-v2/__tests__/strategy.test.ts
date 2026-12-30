@@ -1273,6 +1273,67 @@ test("StrategyPage SSR：?tab=journal 只读交易日志与统计归因（post_h
   assert.equal(html.includes("新建打法"), false);
 });
 
+test("strategy-model：template_key 与 evaluation_contract 透传、校验与摘要展示", () => {
+  const form = {
+    ...model.EMPTY_ROLE_FORM,
+    name: "自创角色",
+    template_key: " self_created ",
+    evaluation_contract: '{"mode":"self_created","min_sample":10}',
+  };
+  const created = model.buildRoleCreateInput(form);
+  assert.equal(created.ok, true);
+  if (created.ok) {
+    assert.equal(created.input.template_key, "self_created");
+    assert.deepEqual(created.input.evaluation_contract, {
+      mode: "self_created",
+      min_sample: 10,
+    });
+  }
+  const updated = model.buildRoleUpdateInput(form, "自创角色");
+  assert.equal(updated.ok, true);
+  if (updated.ok) {
+    assert.equal(updated.input.template_key, "self_created");
+    assert.deepEqual(updated.input.evaluation_contract, {
+      mode: "self_created",
+      min_sample: 10,
+    });
+  }
+
+  const bad = model.validateRoleForm({
+    ...form,
+    evaluation_contract: "{bad",
+  });
+  assert.ok(bad.evaluation_contract);
+  assert.ok(bad.form);
+
+  const role: StrategyRole = {
+    ...ROLE_ALPHA,
+    template_key: "self_created",
+    evaluation_status: "incubating",
+    evaluation_contract: { mode: "self_created" },
+    seed_files: { "ROLE.md": "abc" },
+  };
+  const back = model.roleFormFromRole(role);
+  assert.equal(back.template_key, "self_created");
+  assert.match(back.evaluation_contract, /"mode": "self_created"/);
+  assert.equal(model.roleFormIsDirty({ ...back, template_key: "hybrid" }, back), true);
+
+  const html = renderSsr(
+    createElement(RoleFormFields, {
+      form: back,
+      errors: {},
+      playbooks: [],
+      isEdit: true,
+      onChange() {},
+      existingRole: role,
+    }),
+    { router: false },
+  );
+  assert.match(html, /id="role-template-key"[^>]*value="self_created"/);
+  assert.match(html, /孵化中（incubating）/);
+  assert.match(html, /ROLE\.md（3 字符）/);
+});
+
 // 清理模块桩，避免同进程后续文件受影响（同 config.test.ts 约定）。
 test.after(() => {
   clearSsrModuleStubs();

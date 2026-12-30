@@ -262,6 +262,16 @@ code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/applicatio
 - 自创角色评估协议落地（未声明→孵化不评分；声明后按契约评估）；
 - 迁移现有 8 个参赛 agent：保留原 role 文本作为 seed，不删除其现有记忆与 playbook。
 
+#### Phase 2 实施记录（2026-12-30）
+
+- **启动模板**：新增 `backend/app/strategy/domain/role_templates.py`，提供 `apprentice`（学徒）、`self_created`（自创）、`hybrid`（混合）三类中文模板，含 `ROLE.md`/`SOUL.md`/`AGENTS.md`、学徒与混合的初始 playbook 草稿、`mentor_benchmark` 说明与 `evaluation_contract` 默认值；`ROLE.md` 统一记录模式、声明风格、关注域、验证方式、当前主要假设。
+- **模板 API 与实例化**：`GET /api/v1/strategy/role-templates`、`GET /api/v1/strategy/role-templates/{key}`（登录用户/agent 只读）、`POST /api/v1/strategy/role-templates/{key}/instantiate`（复用 `CreateRole` 校验、来源判定与审计 `strategy.role_template.instantiate`）；`role` 表新增可空列 `template_key`（迁移 `20261319_role_cards_templates`），`RoleCreateBody`/`RoleUpdateBody`、`CreateRole`/`UpdateRole`、仓储与 `Role.to_payload` 全链路透传。
+- **角色卡**：新增 `backend/app/strategy/domain/role_cards.py`（解析/渲染/合并五字段与 `evaluation_status`）与 `backend/app/strategy/application/role_cards.py`（`GetAgentRoleCard`）；`GET /api/v1/agents/{agent_id}/role-card`（沿用 `AgentIdentityDep` + `_require_own_agent` owner 校验）优先返回 agent 工作区 `ROLE.md`，缺失时回退 role `seed_files`，并输出 `evaluation_status`、`evaluation_contract`、`template_key` 与 seed 摘要。角色响应（`role_payload`）同样派生 `evaluation_status`。
+- **自创角色评估协议**：自创模板默认 `evaluation_contract.mode=self_created`、`style_similarity_enabled=false`；`ROLE.md` 或 `style` 未声明风格、或契约缺 `mode`/`primary_metric` 时标记 `incubating`（孵化、不评分），声明且契约完整后为 `evaluable`；空 `evaluation_contract` 保持向后兼容。
+- **旧角色迁移脚本**：新增 `backend/scripts/migrate_role_seeds.py`（默认 dry-run，`--apply` 写库，`--all-statuses` 可选）：从 `brief` 五段生成 `ROLE.md`/`SOUL.md`/`AGENTS.md` 及有 `buy_logic`/`sell_logic` 时的 `memory/playbook.md`；只补缺失/空 `seed_files` 与缺失契约键，不覆盖已有非空内容；对已绑定 agent 调用 `seed_workspace_from_role` 只补缺失工作区文件。
+- **管理页**：角色表单新增 `template_key` 与评估契约 JSON（解析校验），编辑时展示角色卡状态（`incubating`/`evaluable`）与 seed 文件摘要；`admin-api.ts` 类型补齐 Phase 1/2 字段。
+- **测试**：新增 `backend/tests/test_role_templates.py`、`test_role_cards.py`、`test_role_cards_api.py`、`test_migrate_role_seeds.py`，并更新 `test_security_auth.py` 路由清单 / 前端 `strategy.test.ts`。
+
 ### Phase 3：风格指纹、导师基准与角色反馈
 
 - 实现 `agent_style_snapshot`（规划表）与指标计算任务；

@@ -57,6 +57,11 @@ from app.strategy.application.playbooks import (
     SetPlaybookShared,
     UpdatePlaybook,
 )
+from app.strategy.application.role_templates import (
+    InstantiateRoleTemplate,
+    list_template_payloads,
+    template_payload,
+)
 from app.strategy.application.roles import (
     CreateRole,
     DeleteRole,
@@ -308,6 +313,9 @@ class RoleCreateBody(BaseModel):
             "primary_metric / style_similarity_enabled"
         ),
     )
+    template_key: str | None = Field(
+        None, max_length=64, description="启动包模板 key：apprentice / self_created / hybrid"
+    )
     source: str | None = Field(None, description="preset / user / agent（agent 调用时强制 agent）")
     agent_id: UUID | None = Field(None, description="仅管理员可指定；agent 调用时忽略")
     visibility: str | None = Field(None, description="private / public，默认 private")
@@ -345,8 +353,48 @@ class RoleUpdateBody(BaseModel):
     seed_version: int | None = Field(None, ge=1)
     mentor_benchmark: dict[str, Any] | None = Field(None, description="整包替换")
     evaluation_contract: dict[str, Any] | None = Field(None, description="整包替换")
+    template_key: str | None = Field(
+        None, max_length=64, description="启动包模板 key；传 null 清空，不传保留原值"
+    )
     visibility: str | None = Field(None, description="private / public")
     status: str | None = Field(None, description="active / draft")
+
+
+class RoleTemplateInstantiateBody(BaseModel):
+    """按启动包模板创建角色：未显式传的字段用模板默认值。"""
+
+    name: str | None = Field(
+        None, min_length=1, max_length=64, description="角色名；缺省为模板名"
+    )
+    role_card: dict[str, Any] | None = Field(
+        None,
+        description=(
+            "角色卡字段覆盖（写入 ROLE.md）：mode / declared_style / focus / "
+            "verification / main_hypothesis"
+        ),
+    )
+    mandate: dict[str, Any] | None = None
+    allowed_playbooks: list[str] | None = None
+    forbidden: list[str] | None = None
+    style: str | None = Field(None, max_length=200)
+    horizon: str | None = Field(None, max_length=32)
+    brief: dict[str, Any] | None = None
+    tags: list[str] | None = None
+    preset_subscriptions: list[str] | None = None
+    kind: str | None = None
+    capabilities: list[str] | None = None
+    trading_enabled: bool | None = None
+    budget: dict[str, Any] | None = None
+    run_profile: dict[str, Any] | None = None
+    output_contract: dict[str, Any] | None = None
+    seed_files: dict[str, str] | None = None
+    seed_version: int | None = Field(None, ge=1)
+    mentor_benchmark: dict[str, Any] | None = None
+    evaluation_contract: dict[str, Any] | None = None
+    source: str | None = Field(None, description="仅管理员可指定；否则按调用者类型推导")
+    agent_id: UUID | None = Field(None, description="仅管理员可指定")
+    visibility: str | None = Field(None, description="private / public，默认 private")
+    status: str | None = Field(None, description="active / draft，默认 active")
 
 
 class ShareBody(BaseModel):
@@ -813,6 +861,82 @@ async def list_roles(
     return api_ok(result.to_dict())
 
 
+@router.get("/role-templates")
+async def list_role_templates(_actor: _ViewerDep):
+    """列出角色启动包模板（apprentice / self_created / hybrid）。"""
+    items = list_template_payloads()
+    return api_ok({"items": items, "count": len(items)})
+
+
+@router.get("/role-templates/{key}")
+async def get_role_template(_actor: _ViewerDep, key: _NamePath):
+    """读取单个启动包模板（含 seed_files / mentor_benchmark / evaluation_contract）。"""
+    return api_ok(template_payload(key))
+
+
+@router.post("/role-templates/{key}/instantiate")
+async def instantiate_role_template(
+    session: _SessionDep,
+    actor: _ActorDep,
+    body: RoleTemplateInstantiateBody,
+    key: _NamePath,
+):
+    """用启动包模板创建角色：烘焙模板 seed_files 并记录 template_key。"""
+    _reject_agent_profile_fields(actor, body)
+    data = body.model_dump(exclude_unset=True)
+    name = data.pop("name", None)
+    role_card = data.pop("role_card", None)
+    source = data.pop("source", None)
+    role_agent_id = (
+        data.pop("agent_id", None) if actor.is_admin else actor.agent_id
+    )
+    if not actor.is_admin:
+        source = "agent" if actor.agent_id else "user"
+    elif not source:
+        source = "user"
+    if source == "agent" and role_agent_id is None:
+        raise InvalidArgument(
+            "source=agent 时无法解析到调用者的 agent_id",
+            code="strategy.role.agent_required",
+        )
+    role_visibility = data.pop("visibility", None) or "private"
+    role_status = data.pop("status", None) or "active"
+    result = await InstantiateRoleTemplate(
+        SqlRoleRepository(session), SqlMandateDefaults(session)
+    ).execute(
+        key,
+        name=name,
+        overrides={
+            **data,
+            "source": source,
+            "agent_id": role_agent_id,
+            "visibility": role_visibility,
+            "status": role_status,
+        },
+        role_card=role_card,
+        actor_is_admin=actor.is_admin,
+        actor_user_id=actor.user_id,
+        actor_agent_id=actor.agent_id,
+    )
+    created = (result.fact or {}).get("role") or {}
+    await _audit(
+        session,
+        actor,
+        action="strategy.role_template.instantiate",
+        subject_type="role_template",
+        subject_id=key,
+        detail={
+            "role": created.get("name"),
+            "template_key": created.get("template_key"),
+            "source": created.get("source"),
+            "visibility": created.get("visibility"),
+            "seed_files": sorted(created.get("seed_files") or {}),
+        },
+    )
+    await session.commit()
+    return api_ok(result.to_dict())
+
+
 @router.get("/roles/{name}")
 async def get_role(session: _SessionDep, actor: _ViewerDep, name: _NamePath):
     """单个角色详情。他人的私有角色 404（不泄露是否存在）。"""
@@ -864,6 +988,7 @@ async def create_role(
         seed_version=body.seed_version,
         mentor_benchmark=body.mentor_benchmark,
         evaluation_contract=body.evaluation_contract,
+        template_key=body.template_key,
         source=source,
         agent_id=role_agent_id,
         user_id=actor.user_id,
@@ -884,6 +1009,7 @@ async def create_role(
             "trading_enabled": body.trading_enabled,
             "seed_files": sorted(body.seed_files or {}),
             "seed_version": body.seed_version,
+            "template_key": body.template_key,
         },
     )
     await session.commit()
@@ -921,6 +1047,7 @@ async def update_role(
         seed_version=body.seed_version,
         mentor_benchmark=body.mentor_benchmark,
         evaluation_contract=body.evaluation_contract,
+        **({"template_key": body.template_key} if _provided(body, "template_key") else {}),
         visibility=body.visibility,
         status=body.status,
         new_name=body.name,

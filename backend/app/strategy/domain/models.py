@@ -544,6 +544,11 @@ def _optional_text(value: Any, *, label: str, max_length: int = 200) -> str | No
     return text or None
 
 
+def validate_template_key(value: Any) -> str | None:
+    """启动包模板 key：None/空串 → None；超长或非字符串报错。"""
+    return _optional_text(value, label="template_key", max_length=64)
+
+
 def validate_visibility(value: Any, *, code: str) -> str:
     """可见性：只能是 private / public（role 与 playbook 同一错误码口径）。"""
     if value not in VISIBILITIES:
@@ -706,6 +711,8 @@ class Role:
     mentor_benchmark: dict[str, Any] = field(default_factory=dict)
     #: 评估契约：mode / min_sample / window / primary_metric / style_similarity_enabled…
     evaluation_contract: dict[str, Any] = field(default_factory=dict)
+    #: 创建该角色时使用的启动包模板 key（apprentice/self_created/hybrid），非模板创建为 None。
+    template_key: str | None = None
     source: str = "user"
     agent_id: UUID | None = None  # source=agent 时记创建者 agent，仅作来源标记
     #: 归属用户：角色是用户私有资源，同一用户名下所有 agent 都可选用。
@@ -741,6 +748,7 @@ class Role:
             "seed_version": self.seed_version,
             "mentor_benchmark": self.mentor_benchmark,
             "evaluation_contract": self.evaluation_contract,
+            "template_key": self.template_key,
             "source": self.source,
             "agent_id": self.agent_id,
             "user_id": self.user_id,
@@ -773,6 +781,7 @@ def build_role(
     seed_version: Any = None,
     mentor_benchmark: Any = None,
     evaluation_contract: Any = None,
+    template_key: Any = None,
     source: Any = "user",
     agent_id: UUID | None = None,
     user_id: UUID | None = None,
@@ -814,6 +823,7 @@ def build_role(
             seed_version=validate_seed_version(seed_version),
             mentor_benchmark=validate_mentor_benchmark(mentor_benchmark),
             evaluation_contract=validate_evaluation_contract(evaluation_contract),
+            template_key=validate_template_key(template_key),
             source=checked_source,
             agent_id=agent_id if checked_source == "agent" else None,
             user_id=user_id,
@@ -862,5 +872,6 @@ __all__ = [
     "validate_status",
     "validate_tags",
     "validate_template",
+    "validate_template_key",
     "validate_visibility",
 ]
