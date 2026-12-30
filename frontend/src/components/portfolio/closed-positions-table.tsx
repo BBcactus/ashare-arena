@@ -20,6 +20,14 @@ import { cn } from "@/lib/utils";
  * 单独存在的理由是对账：账户顶部的「当日盈亏」= 全部持仓（含当日清仓）的日盈亏，
  * 只显示在持仓时清仓那部分的盈亏看不到，两处数字永远对不上。
  */
+function afterSellReturn(row: ClosedPositionItem): number | null {
+  if (!row.quote_as_of) return null;
+  const sellPrice = toNumber(row.closed_avg_price);
+  const lastPrice = toNumber(row.last_price);
+  if (sellPrice === null || sellPrice <= 0 || lastPrice === null) return null;
+  return (lastPrice - sellPrice) / sellPrice;
+}
+
 export function ClosedPositionsTable({
   positions,
   defaultOpen = true,
@@ -77,6 +85,23 @@ export function ClosedPositionsTable({
             —
           </span>
         ),
+    },
+    {
+      key: "afterSell",
+      label: "卖出后涨幅",
+      width: 115,
+      value: afterSellReturn,
+      render: (row) => {
+        const value = afterSellReturn(row);
+        return (
+          <span
+            className={changeClass(value)}
+            title="卖出后涨幅 =（现价 − 卖出均价）÷ 卖出均价"
+          >
+            {formatRatioPct(value)}
+          </span>
+        );
+      },
     },
     {
       key: "netAmount",
@@ -159,7 +184,7 @@ export function ClosedPositionsTable({
           <DataTable
             rows={positions}
             columns={columns.map((column) => ({ ...column, align: "right", className: "tabular-nums" }))}
-            storageKey="ashare.portfolio.positions.closed.v2"
+            storageKey="ashare.portfolio.positions.closed.v3"
             rowKey={(row) => row.code}
           />
         </div>
