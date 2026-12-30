@@ -236,3 +236,35 @@ def test_unclosed_actions_anchor_is_compact_and_counts_pending_items() -> None:
     assert "明早9:30核对集合竞价" not in anchor
     assert "wake.unclosed_promises" in anchor
     assert render_unclosed_actions_anchor([], []) == ""
+
+
+@pytest.mark.asyncio
+async def test_unclosed_promises_gate_default_off_and_opt_in(monkeypatch) -> None:
+    """收尾校验默认不拦截；只有显式开启开关时才以 wake.unclosed_promises 拦截。"""
+    from types import SimpleNamespace
+
+    from app.shared.events.api import routes as routes_module
+    from app.shared.events.domain.models import WakeOutcome
+    from app.shared.kernel.errors import Conflict
+
+    async def pending(session, *, agent_id, now=None):
+        return [{"id": 7, "kind": "promise"}]
+
+    monkeypatch.setattr(routes_module, "pending_unclosed_promises", pending)
+    args = {
+        "agent_id": uuid.uuid4(),
+        "attempt_executed": True,
+        "failed": False,
+        "outcome": WakeOutcome.ACTED,
+    }
+    monkeypatch.setattr(
+        routes_module, "settings", SimpleNamespace(autonomy_promise_gate_enabled=False)
+    )
+    await routes_module._check_unclosed_promises(None, **args)
+
+    monkeypatch.setattr(
+        routes_module, "settings", SimpleNamespace(autonomy_promise_gate_enabled=True)
+    )
+    with pytest.raises(Conflict) as exc:
+        await routes_module._check_unclosed_promises(None, **args)
+    assert exc.value.code == "wake.unclosed_promises"

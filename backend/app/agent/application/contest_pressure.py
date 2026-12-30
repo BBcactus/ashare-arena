@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
 
+from app.core.config import settings
 from app.marketdata.domain.trading_days import is_trading_day
 from app.shared.kernel.time import now_cn, trade_date_of
 
@@ -376,6 +377,8 @@ async def contest_pressure_text(
     session: Any, *, agent_id: UUID, now: datetime | None = None
 ) -> str:
     """生成当前唤醒的比赛策略处方段（无 running 赛事/DB 异常返回空串）。"""
+    if not settings.autonomy_contest_prescriptions_enabled:
+        return ""
     moment = now or now_cn()
     try:
         items = await _load_pressures(session, agent_id, moment)

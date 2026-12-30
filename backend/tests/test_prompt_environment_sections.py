@@ -195,11 +195,11 @@ def test_competition_renders_table_and_inlines_rule_text() -> None:
         "| 十一月赛（contest #3） | account #41（A3） | 2026-11-01 ~ 2026-11-30 "
         "| 进行中 | 单票 ≤ 20%、总仓 ≤ 60%、日亏 ≤ 3%、每日 ≤ 5 笔、板块 主板、禁买 无 |"
     ) in prompt
-    # 规则全文（prompt_text）内联到常驻层，并附平台动态补充（纠正旧模板偏保守表述）
+    # 规则全文（prompt_text）内联到常驻层；平台不再追加策略处方式补充
     assert "规则全文" in prompt
     assert "单票不超过 20%" in prompt
-    assert "平台补充（优先于旧模板偏保守处）" in prompt
-    assert "落后时在规则内主动调整、提高进攻性" in prompt
+    for banned in ("平台补充（优先于旧模板偏保守处）", "策略处方", "提高进攻性"):
+        assert banned not in prompt
     # 指针：下单前查该户 rules（执行口径），全文也可用 contest_get 取
     assert "`account_query(account_id)`" in prompt
     assert "`contest_get`" in prompt
@@ -318,7 +318,8 @@ def test_rebuild_fingerprint_includes_competition_signature() -> None:
     # v11（listener 2.0）：静态段加版本锚点与迁移边界，存量会话重建一次。
     # v12（listener 2.1）：已知场景先由服务端准备动态段，静态段结构不变但缓存键要换。
     # v13：m02728 比赛规则全文内联 + 比赛策略处方动态段，存量会话重建一次。
-    assert PROMPT_BUILD_VERSION == 15
+    # v14：Phase 1 平台去处方化（中性规则卡/动态段默认空），存量会话重建一次。
+    assert PROMPT_BUILD_VERSION == 16
 
 
 def test_prompt_contract_version_anchor_is_in_static_section() -> None:

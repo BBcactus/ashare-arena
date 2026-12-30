@@ -110,3 +110,20 @@ def test_pressure_tier_thresholds_and_catchup_event_registered() -> None:
         trades_today=0,
     )
     assert "空仓" in d and "watch_create" in d
+
+
+def test_contest_pressure_text_disabled_by_default(monkeypatch) -> None:
+    """默认开关关闭：不查库、不产出任何比赛处方段。"""
+    import asyncio
+    import uuid
+
+    from app.agent.application import contest_pressure as module
+
+    async def boom(*_a, **_k):
+        raise AssertionError("flag off must not query pressure")
+
+    monkeypatch.setattr(module, "_load_pressures", boom)
+    monkeypatch.setattr(
+        module, "settings", type("S", (), {"autonomy_contest_prescriptions_enabled": False})()
+    )
+    assert asyncio.run(module.contest_pressure_text(None, agent_id=uuid.uuid4())) == ""

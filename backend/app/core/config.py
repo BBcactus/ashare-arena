@@ -401,6 +401,11 @@ class Settings(BaseSettings):
     strategy_max_versions: int = Field(default=20, ge=1)
     strategy_default_max_rejects_per_day: int = Field(default=5, ge=1)
     strategy_signal_retention_days: int = Field(default=90, ge=1)
+    # 自主成长型 Agent 迁移（docs/design/autonomous-agent-growth.md）：
+    # 两项均默认关闭——平台只提供事实与规则，不再默认注入策略处方/强制收尾承诺拦截。
+    # 打开即回滚到旧行为（prompt 注入未结动作与比赛策略处方、wake_done 拦截未结承诺）。
+    autonomy_promise_gate_enabled: bool = False
+    autonomy_contest_prescriptions_enabled: bool = False
     # 资讯周期采集（同花顺 7×24 → news 表）：源站不翻页，间隔过大会永久丢消息
     news_enabled: bool = True
     news_interval_seconds: float = 180.0  # 3 分钟：单页 50 条只够 2 小时，间隔越大挤掉越多

@@ -242,8 +242,9 @@ class WakeDoneBody(BaseModel):
     context_source: str = Field("", max_length=64)
     #: listener 侧观察到快照的 Unix 秒（UTC）；转成带时区时间落库。
     context_updated_at: float | None = Field(None, ge=0)
-    #: 本轮对平台抽取的未结动作/承诺草稿的明确处置；未处置的承诺会使收尾被拒
-    #: （`wake.unclosed_promises`），除非 outcome=blocked 或 failed。
+    #: 本轮对平台抽取的未结动作/承诺草稿的明确处置。仅当平台启用未结承诺
+    #: 收尾校验（`autonomy_promise_gate_enabled`）时，未处置承诺才使收尾被拒
+    #: （`wake.unclosed_promises`，outcome=blocked/failed 除外）；默认不拦截。
     promise_resolutions: list[ActionResolution] | None = Field(None, max_length=20)
     #: 给平台/审计看的未解决说明（不代替登记，仅留痕）。
     unresolved: list[str] = Field(default_factory=list, max_length=10)
@@ -1078,6 +1079,29 @@ async def _advance_chat_queue_after_wake(agent_id: UUID) -> None:
         logger.exception("wake.done 后推进对话队列失败 agent_id=%s", agent_id)
 
 
+async def _check_unclosed_promises(
+    session: Any,
+    *,
+    agent_id: UUID,
+    attempt_executed: bool,
+    failed: bool,
+    outcome: WakeOutcome,
+) -> None:
+    """未结承诺收尾校验：仅在平台显式启用开关时拦截，默认不阻断收尾。"""
+    if not settings.autonomy_promise_gate_enabled:
+        return
+    if not attempt_executed or failed or outcome == WakeOutcome.BLOCKED:
+        return
+    pending_promises = await pending_unclosed_promises(session, agent_id=agent_id)
+    if pending_promises:
+        raise Conflict(
+            "还有未登记/未关闭的口头承诺草稿，先把它们登记为承诺或说明不做"
+            "（promise_resolutions / promise_add）后再收尾",
+            code="wake.unclosed_promises",
+            detail={"promises": pending_promises},
+        )
+
+
 @router.post("/agent/wake/done")
 async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentityDep):
     """`wake.done`：结束本轮，必须给 outcome（不回调则由心跳判活收尸：90 秒无心跳，6 小时硬上限）。
@@ -1125,28 +1149,20 @@ async def wake_done(request: Request, body: WakeDoneBody, identity: AgentIdentit
                     wake.status if wake is not None else None,
                 )
                 return api_ok(expired_receipt_fact())
-        # 收尾前先落明确处置，再检查是否仍有未结承诺草稿；平台不以空 summary 放行。
+        # 收尾前先落明确处置；仅当平台启用未结承诺收尾校验时再检查是否仍有草稿。
         if body.promise_resolutions:
             await resolve_actions(
                 session,
                 agent_id=identity.agent.id,
                 resolutions=[item.model_dump() for item in body.promise_resolutions],
             )
-        if (
-            body.attempt_executed
-            and not body.failed
-            and outcome != WakeOutcome.BLOCKED
-        ):
-            pending_promises = await pending_unclosed_promises(
-                session, agent_id=identity.agent.id
-            )
-            if pending_promises:
-                raise Conflict(
-                    "还有未登记/未关闭的口头承诺草稿，先把它们登记为承诺或说明不做"
-                    "（promise_resolutions / promise_add）后再收尾",
-                    code="wake.unclosed_promises",
-                    detail={"promises": pending_promises},
-                )
+        await _check_unclosed_promises(
+            session,
+            agent_id=identity.agent.id,
+            attempt_executed=body.attempt_executed,
+            failed=body.failed,
+            outcome=outcome,
+        )
         advance_after_wake = False
         skip_complete = False
         used_receipts = False

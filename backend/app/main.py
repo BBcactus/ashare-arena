@@ -112,6 +112,7 @@ from app.competition.application.contest_autonomy import (
     ContestCatchupScan,
     ContestSessionClose,
     ContestSessionOpen,
+    register_contest_catchup_jobs,
 )
 from app.competition.application.contests import AdvanceContestPhases, ScanContestBusts
 from app.competition.infrastructure.adapters import SqlAgentDirectory, TradingAccountAdapter
@@ -1430,12 +1431,9 @@ async def lifespan(app: FastAPI):
 
     scheduler.add_daily_job("contest-session-open", time(9, 15), _contest_session_open)
     scheduler.add_daily_job("contest-session-close", time(15, 10), _contest_session_close)
-    scheduler.add_daily_job(
-        "contest-catchup-1030", time(10, 30), lambda: _contest_catchup("10:30")
-    )
-    scheduler.add_daily_job(
-        "contest-catchup-1345", time(13, 45), lambda: _contest_catchup("13:45")
-    )
+    # 盘中追赶扫描默认关闭（autonomy_contest_prescriptions_enabled=false）；
+    # 打开开关才注册作业，作为旧行为的回滚路径。
+    register_contest_catchup_jobs(scheduler, _contest_catchup)
 
     # 赛期推进（审计 P2-06）：库内 status 跟日期走（applying→running、running→settling），
     # 发 contest.status_changed 并给已报名者下发 contest.announced——复用管理员手动开赛

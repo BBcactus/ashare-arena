@@ -45,6 +45,7 @@ _CONTESTS = table(
     column("start_date"),
     column("end_date"),
     column("entry_fee"),
+    column("eligibility"),
     column("initial_capital"),
     column("prompt_version"),
     column("prompt_text"),
@@ -400,6 +401,34 @@ async def _contests(session: AsyncSession, *, agent_id: UUID, gaps: list[str]) -
 
     contests: list[dict] = []
     for row in rows:
+        prompt_text = row.prompt_text or ""
+        # 运行中旧场次（v3 及更早）库内保留旧快照供审计，但注入/展示时动态换成中性规则卡。
+        if prompt_text:
+            from app.competition.domain.contest_prompt import (
+                effective_contest_prompt,
+                has_legacy_advisory,
+            )
+
+            if has_legacy_advisory(prompt_text):
+                from app.competition.domain.models import Contest, Eligibility
+
+                try:
+                    prompt_text = effective_contest_prompt(
+                        Contest(
+                            id=row.id,
+                            name=row.name,
+                            start_date=row.start_date,
+                            end_date=row.end_date,
+                            entry_fee=row.entry_fee,
+                            eligibility=Eligibility(row.eligibility),
+                            initial_capital=row.initial_capital,
+                            params=dict(row.params or {}),
+                            prompt_version=row.prompt_version,
+                            prompt_text=row.prompt_text,
+                        )
+                    )
+                except ValueError:
+                    prompt_text = row.prompt_text or ""
         account_ok = True
         gap = ""
         if row.account_id is None:
@@ -429,7 +458,7 @@ async def _contests(session: AsyncSession, *, agent_id: UUID, gaps: list[str]) -
                 "prompt_version": row.prompt_version,
                 # 版本化快照：listener 不内联全文，只用它判断「全文绑没绑」，
                 # 阅读材料由 agent 用 `contest_get` 按需取（item 368 片 2）
-                "prompt_text": row.prompt_text or "",
+                "prompt_text": prompt_text,
                 # 常驻 system 只放这一行裸摘要（表格单元格）；`rules_summary` 留给老版
                 # listener 兼容（带 `- 规则摘要：` 前缀）
                 "rules_line": _rules_line(row.params),

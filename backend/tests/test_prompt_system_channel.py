@@ -243,7 +243,8 @@ def test_tools_are_slim_and_competition_rules_are_inlined() -> None:
     # m02728：规则全文进 system（否则 agent 不调 contest_get 就等于没看到）
     assert "单票不超过 20%" in prompt
     assert "规则全文" in prompt
-    assert "平台补充（优先于旧模板偏保守处）" in prompt
+    assert "平台补充（优先于旧模板偏保守处）" not in prompt
+    assert "策略处方" not in prompt
 
 
 def test_split_sections_partitions_without_render() -> None:

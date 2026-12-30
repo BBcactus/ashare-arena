@@ -740,25 +740,27 @@ async def issue_prompt(
     unclosed_actions = ""
     open_actions: list[Any] = []
     active_commitments: list[Any] = []
-    try:
-        open_actions, active_commitments = await open_actions_for_prompt(
-            session, agent_id=agent.id
-        )
-        unclosed_actions = render_unclosed_actions(open_actions, active_commitments)
-    except Exception:
-        logger.warning(
-            "unclosed actions prompt failed agent=%s", agent.id, exc_info=True
-        )
-        unclosed_actions = ""
+    if app_settings.autonomy_promise_gate_enabled:
+        try:
+            open_actions, active_commitments = await open_actions_for_prompt(
+                session, agent_id=agent.id
+            )
+            unclosed_actions = render_unclosed_actions(open_actions, active_commitments)
+        except Exception:
+            logger.warning(
+                "unclosed actions prompt failed agent=%s", agent.id, exc_info=True
+            )
+            unclosed_actions = ""
     # 比赛策略处方（m02728）：只要在参加 running 赛事就每轮计算当前名次差距与追赶
     # 处方。新会话/full 必带；同一 provider session 复用且内容不变时不重复注入，
     # 变化（名次/仓位/成交/剩余天数变了）才重发并记账。
     contest_pressure = ""
-    try:
-        contest_pressure = await contest_pressure_text(session, agent_id=agent.id, now=now)
-    except Exception:
-        logger.warning("contest pressure prompt failed agent=%s", agent.id, exc_info=True)
-        contest_pressure = ""
+    if app_settings.autonomy_contest_prescriptions_enabled:
+        try:
+            contest_pressure = await contest_pressure_text(session, agent_id=agent.id, now=now)
+        except Exception:
+            logger.warning("contest pressure prompt failed agent=%s", agent.id, exc_info=True)
+            contest_pressure = ""
     # 记忆图谱自动检索：用本轮事件文本作为查询，命中 + 1 跳互引注入动态尾部，
     # 让 agent 不用先想起来调 memory_search。新会话/full 必带；同 session 同内容
     # 不重复注入（delivery ledger）。
