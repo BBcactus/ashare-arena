@@ -597,3 +597,62 @@ def test_turn_usage_comes_from_run_record_not_context_cumulative_total() -> None
     assert turn["usage"]["cache_read"] == 80
     assert turn["usage"]["measured"] is True
     assert turn_items([row])[0]["usage"] is None
+
+
+# ---------------------------------------------------------------- P2 重复工具/锚点
+
+
+def test_repeated_tool_counts_only_names_called_more_than_once() -> None:
+    from app.agent.application.context_audit import repeated_tool_counts
+
+    assert repeated_tool_counts({"agenda_list": 4, "quote_get": 1, "kline_get": 2}) == [
+        {"name": "agenda_list", "count": 4},
+        {"name": "kline_get", "count": 2},
+    ]
+    assert repeated_tool_counts({}) == []
+
+
+def test_run_context_payload_reports_repeated_tools() -> None:
+    events = [
+        _event(id=1, kind="tool_call", payload={"call_id": "c1", "name": "agenda_list"}),
+        _event(id=2, kind="tool_result", payload={"call_id": "c1", "content": "{}"}),
+        _event(id=3, kind="tool_call", payload={"call_id": "c2", "name": "agenda_list"}),
+        _event(id=4, kind="tool_result", payload={"call_id": "c2", "content": "{}"}),
+        _event(id=5, kind="tool_call", payload={"call_id": "c3", "name": "quote_get"}),
+    ]
+    fact = run_context_payload(
+        run=None,
+        prompts=[_row(id=1, variant="resume", used=True)],
+        messages=[],
+        events=events,
+        kind_counts={},
+        include_content=False,
+        tool_page=1,
+        tool_page_size=50,
+    )
+    assert fact["repeated_tools"] == [{"name": "agenda_list", "count": 2}]
+
+
+def test_turn_items_exposes_repeated_tools() -> None:
+    row = _row(run_id=1, batch_id="batch-1", variant="resume", used=True)
+    turn = turn_items(
+        [row],
+        {},
+        {"batch-1": 3},
+        {"batch-1": {"agenda_list": 2, "quote_get": 1}},
+    )[0]
+    assert turn["tool_calls"] == 3
+    assert turn["repeated_tools"] == [{"name": "agenda_list", "count": 2}]
+
+
+def test_prompt_context_marks_short_dedup_anchor_section() -> None:
+    row = _row(
+        content="配置未变（版本 abcdef123456）",
+        sections=[
+            {"key": "current_config", "start": 0, "end": 15},
+            {"key": "role", "start": 0, "end": 15},
+        ],
+    )
+    detail = prompt_context(row, include_content=False)
+    flags = {item["key"]: item["anchor"] for item in detail["sections"]}
+    assert flags == {"current_config": True, "role": False}

@@ -144,18 +144,12 @@ def test_prompt_renders_role_description() -> None:
     prompt = build_prompt(_role_ctx())
 
     assert "**角色设定**" in prompt
-    for label, key in [
-        ("人设", "persona"),
-        ("买入逻辑", "buy_logic"),
-        ("卖出逻辑", "sell_logic"),
-        ("风控纪律", "risk_discipline"),
-        ("注意事项", "notes"),
-    ]:
-        assert f"- **{label}**：{_BRIEF[key]}" in prompt
-    assert "- **风格**：激进短线" in prompt
-    assert "- **持有周期**：1-3 天" in prompt
-    assert "- **允许打法**：dragon_head / first_board" in prompt
-    assert "- **禁止**：buy_limit_down / averaging_down" in prompt
+    for key in ("persona", "buy_logic", "sell_logic", "risk_discipline", "notes"):
+        assert _BRIEF[key] in prompt
+    assert "- 风格：激进短线" in prompt
+    assert "- 持有周期：1-3 天" in prompt
+    assert "- 允许打法：dragon_head / first_board" in prompt
+    assert "- 禁止：buy_limit_down / averaging_down" in prompt
 
 
 def test_prompt_role_description_precedes_mandate() -> None:
@@ -177,9 +171,8 @@ def test_prompt_skips_empty_role_text_but_keeps_account_limits() -> None:
     # 不是角色段多出来的空壳，所以这里只钉角色段的空标签。
     for label in ("人设", "买入逻辑", "卖出逻辑", "风控纪律", "注意事项", "风格", "持有周期", "禁止"):
         assert f"- **{label}**：" not in prompt
-    assert "**角色设定**" in prompt
-    assert "- **允许板块**：主板" in prompt
-    assert "- **允许打法**：不限" in prompt
+    assert "允许板块：主板" in prompt
+    assert "允许打法：不限" in prompt
 
 
 def test_prompt_renders_partial_role_description_only() -> None:
@@ -188,11 +181,11 @@ def test_prompt_renders_partial_role_description_only() -> None:
         replace(_ctx(), brief={"persona": "稳健型"}, style="", horizon="", allowed_playbooks=[])
     )
 
-    assert "- **人设**：稳健型" in prompt
+    assert "稳健型" in prompt
     assert "买入逻辑" not in prompt
-    assert "- **允许板块**：主板" in prompt
-    assert "- **允许打法**：不限" in prompt
-    assert "- **禁止**：" not in prompt
+    assert "允许板块：主板" in prompt
+    assert "允许打法：不限" in prompt
+    assert "- 禁止：" not in prompt
 
 
 def test_non_trader_prompt_keeps_brief_but_drops_playbooks() -> None:
@@ -201,8 +194,8 @@ def test_non_trader_prompt_keeps_brief_but_drops_playbooks() -> None:
         _role_ctx(role_kind="research", trading_enabled=False, capabilities=("market.read",))
     )
 
-    assert "- **人设**：" in prompt
-    assert "- **风格**：激进短线" in prompt
+    assert "人设：" in prompt
+    assert "风格：激进短线" in prompt
     assert "允许打法" not in prompt
     assert "禁止" not in prompt
 

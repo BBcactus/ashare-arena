@@ -1,24 +1,21 @@
-"""口头承诺未登记的最小可观察信号（item 621 审计 P0-3 / item 622）。
+"""话语 → 动作 的平台侧规则抽取（无 LLM，纯函数，可审计）。
 
-纪律：对 owner 答应过的**未来动作**（明早 / 收盘后 / 到点帮你做某事）必须立即用
-`commitment_add` / `wake_schedule` / `agenda_add` 登记，不能只在回复里说。
-这里不做拦截、不做 LLM 解析、不改回复正文、不改业务结果：只在助手回复里认出
-「承诺式未来动作」且**本轮没调过任何登记工具**时给出信号，由路由层落一条审计 +
-告警日志，让 owner / Admin 能看到「答应了但系统不知道」。
-误报只会多一条审计，不影响任何业务链路。
+目标不是理解语义，而是把助手回复里**明确说出的未来动作/判断/触发条件**变成
+可追踪的结构化条目，防止「说过了但系统不知道、下一轮也不记得」。
+所有条目都可以被 agent 用 `promise_add` / `action_resolve` 或 wake_done 的
+`promise_resolutions` 明确处置；误报只多一条可关闭的待办，不影响业务结果。
 """
 
 from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
+from datetime import datetime, timedelta
 
-#: 本轮调了其中任一工具就认为已经走过登记链路，不再提示。
 VERBAL_REGISTRATION_TOOLS = frozenset(
-    {"commitment_add", "commitment_reply", "wake_schedule", "agenda_add"}
+    {"commitment_add", "commitment_reply", "wake_schedule", "agenda_add", "promise_add"}
 )
 
-#: 句子切分（含中文句末标点；问句会被单独跳过）。
 _SENTENCE = re.compile(r"[^。！？!?\n]+[。！？!?]?")
 _TIME_HINT = re.compile(
     r"(明早|明天|今晚|今天(?:晚|下午|收盘|盘后)?|等会儿?|等会|稍后|晚点|回头|"
@@ -42,6 +39,17 @@ _PAST = re.compile(
     r"发过了?|提醒过了?|告诉过你|处理过了?)"
 )
 _NEGATED = re.compile(r"(不会|不用|不必|不需要|不再|别再|不要去|不要)")
+_DIRECTIVE = re.compile(
+    r"(?:以后|今后|下次|每次|从现在起|往后|接下来)[^。！？!?\n]{4,100}"
+)
+_DECISION = re.compile(
+    r"(?:我判断|我认为|我的判断|结论是|结论：|明日?看|明天看|继续看|"
+    r"主线是|主升|退潮|分歧|预期是|大概率)[^。！？!?\n]{4,100}"
+)
+_TRIGGER = re.compile(
+    r"(?:如果|若|一旦|当)[^。！？!?\n]{2,60}"
+    r"(?:就|则|时|的话)[^。！？!?\n]{2,80}"
+)
 
 
 def canonical_tool_name(name: str) -> str:
@@ -66,6 +74,10 @@ def turn_tool_names(events: Iterable[tuple[object, object, str]]) -> list[str]:
     return names
 
 
+def _clean(text: str) -> str:
+    return " ".join(text.split()).strip()
+
+
 def _promise_sentence(sentence: str) -> bool:
     if len(sentence) < 4:
         return False
@@ -76,35 +88,59 @@ def _promise_sentence(sentence: str) -> bool:
     return bool(_TIME_HINT.search(sentence) and _PROMISE_ACTION.search(sentence))
 
 
+def _sentences(text: str) -> list[str]:
+    return [_clean(m.group(0)) for m in _SENTENCE.finditer(text or "") if _clean(m.group(0))]
+
+
+def _next_verify_at(now: datetime) -> datetime:
+    """判断的默认复核时点：下一个自然日 15:10（北京时间由调用方保证 tz）。"""
+    day = (now + timedelta(days=1)).date()
+    return datetime.combine(day, datetime.min.time(), tzinfo=now.tzinfo).replace(
+        hour=15, minute=10
+    )
+
+
+def extract_utterance_actions(text: str, *, now: datetime) -> list[dict[str, object]]:
+    """抽取 `promise` / `trigger` / `decision` / `self_directive` 四类动作。"""
+    out: list[dict[str, object]] = []
+    seen: set[tuple[str, str]] = set()
+    verify_at = _next_verify_at(now)
+    for sentence in _sentences(text):
+        candidates: list[tuple[str, str, datetime | None]] = []
+        if _promise_sentence(sentence):
+            candidates.append(("promise", sentence, None))
+        if _TRIGGER.search(sentence):
+            candidates.append(("trigger", sentence, None))
+        elif _DIRECTIVE.search(sentence):
+            candidates.append(("self_directive", sentence, None))
+        if not candidates and _DECISION.search(sentence):
+            candidates.append(("decision", sentence, verify_at))
+        for kind, body, due in candidates:
+            key = (kind, body[:160])
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({"kind": kind, "text": body[:500], "verify_at": due})
+            if len(out) >= 8:
+                return out
+    return out
+
+
 def verbal_commitment_signal(
     *, reply_text: str, tool_names: Iterable[str]
 ) -> dict[str, str] | None:
-    """助手回复里出现承诺式未来动作、但本轮没调登记工具时返回信号；否则 None。
-
-    只读字符串与工具名集合（纯函数），不抛异常、不拦消息。
-    """
-    text = (reply_text or "").strip()
-    if not text:
+    """兼容旧审计信号：只返回首个未登记的承诺句。"""
+    if any(
+        canonical_tool_name(name) in VERBAL_REGISTRATION_TOOLS for name in tool_names
+    ):
         return None
-    if any(canonical_tool_name(name) in VERBAL_REGISTRATION_TOOLS for name in tool_names):
-        return None
-    for match in _SENTENCE.finditer(text):
-        raw = match.group(0).strip()
-        if _promise_sentence(raw):
+    for sentence in _sentences((reply_text or "").strip()):
+        if _promise_sentence(sentence):
             return {
-                "sentence": raw[:120],
+                "sentence": sentence[:120],
                 "note": (
-                    "回复里有对 owner 的未来动作承诺，但本轮没有调用 "
-                    "commitment_add / wake_schedule / agenda_add 登记；"
-                    "仅提示（未拦截消息、未改业务结果）。承诺需登记后才会到点唤醒与核验。"
+                    "本轮回复含未来动作承诺，但未调用 commitment_add / promise_add / "
+                    "wake_schedule / agenda_add；平台已记为未结承诺，未拦截本轮回复。"
                 ),
             }
     return None
-
-
-__all__ = [
-    "VERBAL_REGISTRATION_TOOLS",
-    "canonical_tool_name",
-    "turn_tool_names",
-    "verbal_commitment_signal",
-]

@@ -34,6 +34,10 @@ from app.agent.api.admin_memory_routes import router as admin_memory_router
 from app.agent.api.admin_prompt_routes import router as admin_prompt_router
 from app.agent.api.calendar_routes import router as calendar_router
 from app.agent.api.commitment_routes import router as commitment_router
+from app.agent.api.experiment_routes import (
+    agent_router as agent_autonomy_experiment_router,
+)
+from app.agent.api.experiment_routes import router as admin_experiment_router
 from app.agent.api.listener_routes import router as listener_router
 from app.agent.api.mcp_http import McpPathMiddleware
 from app.agent.api.mcp_http import account_app as account_mcp_app
@@ -42,6 +46,7 @@ from app.agent.api.mcp_http import lifespan as mcp_lifespan
 from app.agent.api.rooms_routes import router as rooms_router
 from app.agent.api.routes import router as agent_router
 from app.agent.api.screen_routes import router as screen_router
+from app.agent.api.style_routes import router as style_router
 from app.agent.api.tasks_routes import router as tasks_router
 from app.agent.application.attachment_cleanup import PurgeOrphanAttachments
 from app.agent.application.attachments import AttachmentStore
@@ -51,6 +56,7 @@ from app.agent.application.context_cleanup import PurgeAgentContext
 from app.agent.application.housekeeping import DispatchMemoryHousekeeping
 from app.agent.application.screen_requests import ExpireScreenRequests
 from app.agent.application.session_digest import RunSessionDigests
+from app.agent.application.style_evaluation import ComputeStyleSnapshots
 from app.agent.application.trading_review import DispatchTradingReview
 from app.agent.application.wake import (
     AgendaDispatcher,
@@ -80,6 +86,8 @@ from app.agent.infrastructure.trading_review_repository import (
 from app.agent.infrastructure.watch_events import (
     MarketWatchPoolAdapter,
     MarketWatchSealAdapter,
+    MarketWatchSectorAdapter,
+    MarketWatchStockFactsAdapter,
     MarketWatchVolumeRatioAdapter,
 )
 from app.agent.infrastructure.watch_quotes import MarketWatchQuoteAdapter
@@ -105,13 +113,21 @@ from app.analysis.infrastructure.repository import (
     SqlLhbBackfillRepository,
 )
 from app.competition.api.admin_routes import router as admin_contest_router
+from app.competition.api.ecosystem_routes import router as ecosystem_router
 from app.competition.api.routes import router as competition_router
 from app.competition.application.contest_autonomy import (
+    ContestCatchupScan,
     ContestSessionClose,
     ContestSessionOpen,
+    register_contest_catchup_jobs,
 )
+from app.competition.application.contest_ecosystem import EvaluateContestEcosystem
 from app.competition.application.contests import AdvanceContestPhases, ScanContestBusts
+from app.competition.domain.models import ContestStatus
 from app.competition.infrastructure.adapters import SqlAgentDirectory, TradingAccountAdapter
+from app.competition.infrastructure.ecosystem_repository import (
+    SqlContestEcosystemRepository,
+)
 from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.core.auth_config import (
     cors_allow_credentials,
@@ -382,6 +398,11 @@ def register_contest_session_jobs(scheduler: DataScheduler, trading, settings) -
     换成不判 `before_reflect_window` 的包装、或绕过 `ContestSessionClose` 直调落库，
     `tests/test_contest_a2_mech_db.py` 的接线用例会红（它调用的是注册进 `scheduler._jobs`
     的同一 callable，不在测试里复制等价实现）。
+
+    盘中追赶扫描（item m02728，旧行为的开关回滚路径）也在本函数内注册：与盘前/
+    收盘两条共用同一份 `_contest_autonomy_repos` 装配；开关
+    （`autonomy_contest_prescriptions_enabled`，默认 false）门控在
+    `register_contest_catchup_jobs` 内部，关着就不挂作业。
     """
 
     def _contest_autonomy_repos(session):
@@ -401,6 +422,11 @@ def register_contest_session_jobs(scheduler: DataScheduler, trading, settings) -
             repo, directory, accounts = _contest_autonomy_repos(session)
             return await ContestSessionClose(repo, directory, accounts).execute()
 
+    async def _contest_catchup(slot: str) -> dict:
+        async with session_scope() as session:
+            repo, directory, accounts = _contest_autonomy_repos(session)
+            return await ContestCatchupScan(repo, directory, accounts).execute(slot=slot)
+
     # 同爆仓巡检（A2 三轮评审 P3-i）：两条事件源的续排也走当日重试预算。
     scheduler.add_daily_job(
         "contest-session-open",
@@ -414,6 +440,9 @@ def register_contest_session_jobs(scheduler: DataScheduler, trading, settings) -
         _contest_session_close,
         daily_retry_backoff=DAILY_RETRY_BACKOFF_SECONDS,
     )
+    # 盘中追赶扫描默认关闭（autonomy_contest_prescriptions_enabled=false）；
+    # 打开开关才注册作业，作为旧行为的回滚路径。
+    register_contest_catchup_jobs(scheduler, _contest_catchup)
 
 
 @asynccontextmanager
@@ -643,6 +672,16 @@ async def lifespan(app: FastAPI):
                         else None
                     ),
                     seals=MarketWatchSealAdapter(marketdata.get_seal_slots),
+                    stock_facts=(
+                        MarketWatchStockFactsAdapter(marketdata.get_watch_stock_facts)
+                        if marketdata.get_watch_stock_facts is not None
+                        else None
+                    ),
+                    sectors=(
+                        MarketWatchSectorAdapter(marketdata.get_watch_sector_facts)
+                        if marketdata.get_watch_sector_facts is not None
+                        else None
+                    ),
                     streams=streams,
                     stream_cooldown_seconds=stream_config.cooldown_seconds,
                 ).execute()
@@ -1445,8 +1484,44 @@ async def lifespan(app: FastAPI):
 
     # 赛事事件源（item 377）：比赛不靠背规则、靠「给输入 + 逼自驱」。
     # 盘前给参赛 agent 昨日名次 + 今日日程，收盘后给今日名次 + 名次变化 + 对手调仓。
-    # 注册细节与收盘闸门的接线守卫见 `register_contest_session_jobs`。
+    # 注册细节与收盘闸门的接线守卫见 `register_contest_session_jobs`；
+    # 盘中追赶扫描（开关门控、默认关闭的回滚路径）也在该 helper 内随事件源一并注册。
     register_contest_session_jobs(scheduler, trading, settings)
+    # 养蛊生态（Phase 4）：收盘后对 running 赛事评估相对排名 / 孵化池 / 探索配额 /
+    # 建议资源倍率，写 ；只出建议，不修改真实资金账户。
+    async def _contest_ecosystem_scan() -> dict:
+        async with session_scope() as session:
+            repo = SqlContestRepository(session)
+            ecosystem_repo = SqlContestEcosystemRepository(session)
+            contests = await repo.list_contests(status=ContestStatus.RUNNING, limit=200)
+            results = []
+            for contest in contests:
+                if contest.id is None:
+                    continue
+                result = await EvaluateContestEcosystem(repo, ecosystem_repo).execute(
+                    contest.id, now=now_cn(), commit=False
+                )
+                results.append(
+                    {
+                        "contest_id": contest.id,
+                        "count": result.get("count", 0),
+                        "skipped": bool(result.get("skipped")),
+                    }
+                )
+            return {"contests": results}
+
+    scheduler.add_daily_job("contest-ecosystem-scan", time(15, 42), _contest_ecosystem_scan)
+
+    # 风格指纹快照（Phase 3）：收盘后计算各账户最近窗口行为风格与角色评估。
+    async def _style_snapshot_scan() -> dict:
+        async with session_scope() as session:
+            result = await ComputeStyleSnapshots(session).run()
+            return {
+                "trade_date": str(result.get("trade_date", "")),
+                "computed": int(result.get("computed", 0)),
+            }
+
+    scheduler.add_daily_job("style-snapshot-scan", time(15, 48), _style_snapshot_scan)
 
     # 赛期推进（审计 P2-06）：库内 status 跟日期走（applying→running、running→settling），
     # 发 contest.status_changed 并给已报名者下发 contest.announced——复用管理员手动开赛
@@ -1682,8 +1757,11 @@ app.include_router(admin_user_router)
 # 后台管理员账号管理（仅 super_admin：增删改查 / 角色 / 启停用 / 重置密码 / 强制登出），见 docs/admin-console.md §3.9
 app.include_router(admin_admin_router)
 app.include_router(admin_agent_router)
+app.include_router(style_router)
 app.include_router(admin_prompt_router)
 app.include_router(admin_context_router)
+app.include_router(admin_experiment_router)
+app.include_router(agent_autonomy_experiment_router)
 app.include_router(agent_router)
 app.include_router(calendar_router)
 app.include_router(commitment_router)
@@ -1695,6 +1773,7 @@ app.include_router(screen_router)
 app.include_router(listener_router)
 app.include_router(competition_router)
 app.include_router(admin_contest_router)
+app.include_router(ecosystem_router)
 app.include_router(admin_account_router)
 # 后台风控闸门（kill_switch / breakers / anomaly_pause），见 docs/admin-console.md §3.7
 app.include_router(admin_risk_router)

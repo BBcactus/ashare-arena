@@ -38,6 +38,7 @@ from app.analysis.application.scoring import (
 from app.analysis.application.screen_query import fields_catalog
 from app.analysis.domain.patterns import PatternOptions
 from app.analysis.infrastructure.intraday_replay_repository import SqlIntradayReplayMarket
+from app.analysis.infrastructure.limit_up_history_repository import SqlLimitUpHistoryMarket
 from app.analysis.infrastructure.live_screen_store import SqlLiveScreenStore
 from app.analysis.infrastructure.pattern_repository import SqlPatternMarket
 from app.analysis.infrastructure.repository import SqlCandidateRepository
@@ -193,11 +194,14 @@ async def screen_backtest(
     """选股回测：条件 + 日期区间 → 逐信号日命中 → T+N 前向收益 → 情绪分层统计。
 
     只读用例：不写表、不下单；`where/include/order_by` 复用 `screen_query` 的 DSL
-    （支持物理列 + 物化指标 + 截面排名字段，lhb_agg/sector_agg/limit_up_history 与
-    amp_cap 显式报错不支持）；前向收益 = T+1 开盘入场 / T+N 收盘出场，缺数据/停牌/
+    （支持物理列 + 物化指标 + 截面排名字段 + 龙虎榜聚合 + 板块聚合 +
+    limit_up_seal_60d；box_days_* 的 amp_cap 覆写按信号日现算）；前向收益 = T+1 开盘入场 / T+N 收盘出场，缺数据/停牌/
     涨跌停无法成交按状态计入 `excluded`（不当 0）。口径见 `docs/screen-backtest.md`。
     """
-    result = await RunScreenBacktest(SqlScreenBacktestMarket(session)).execute(query)
+    result = await RunScreenBacktest(
+        SqlScreenBacktestMarket(session),
+        limit_up_history=SqlLimitUpHistoryMarket(session),
+    ).execute(query)
     return api_ok(result.to_dict())
 
 

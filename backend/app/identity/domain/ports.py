@@ -345,6 +345,13 @@ class RoleCatalogPort(Protocol):
         """角色不存在返回 `None`；存在则返回它的 mandate 原始 dict（可能缺字段）。"""
         ...
 
+    async def role_seed(self, name: str) -> dict[str, str] | None:
+        """角色首次绑定要种进工作区的 `seed_files`（路径 → 正文）。
+
+        角色不存在返回 `None`；没有种子返回 `{}`。只读投影，不负责落盘。
+        """
+        ...
+
     async def role_gate(self, name: str) -> RoleGate | None:
         """角色不存在返回 `None`（调用方按「没有闸门」处理，保持存量行为）。
 
@@ -392,6 +399,18 @@ class RoleCatalogPort(Protocol):
         `strategy.playbook_not_visible`。
         """
         ...
+
+
+class WorkspaceSeedPort(Protocol):
+    """建 agent 时把角色 `seed_files` 一次性写入工作区快照的写端口。
+
+    identity 用例只依赖这个端口，不 import agent 域的实现；真实适配器在
+    `app.agent.application.role_seed.RoleWorkspaceSeeder`，由 API 组装点注入。
+    """
+
+    async def seed_workspace(
+        self, *, agent_id: UUID, seed_files: dict[str, str]
+    ) -> Any: ...
 
 
 @dataclass(frozen=True, slots=True)

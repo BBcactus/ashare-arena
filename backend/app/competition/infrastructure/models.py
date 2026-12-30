@@ -132,3 +132,50 @@ class LeaderboardSnapshot(Base):
         JSONB(), nullable=False, server_default=text("'[]'::jsonb")
     )
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class ContestEcosystemSnapshot(Base):
+    """养蛊生态快照（Phase 4）：每场赛事每个 active entry 每个评估日一行。
+
+    只记录相对排名 / 风险指标 / pool / tier / 建议资源倍率 / 探索配额，不修改真实资金账户。
+     支持同交易日幂等 upsert。
+    """
+
+    __tablename__ = "contest_ecosystem_snapshot"
+    __table_args__ = (
+        UniqueConstraint(
+            "contest_id", "agent_id", "trade_date", name="uq_contest_ecosystem_day"
+        ),
+        Index("ix_contest_ecosystem_contest_day", "contest_id", "trade_date"),
+        Index("ix_contest_ecosystem_agent", "agent_id"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    contest_id: Mapped[int] = mapped_column(ID, nullable=False)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    trade_date: Mapped[date] = mapped_column(nullable=False)
+    rank: Mapped[int] = mapped_column(Integer, nullable=False)
+    risk_adjusted_score: Mapped[Decimal] = mapped_column(Numeric(14, 6), nullable=False)
+    return_pct: Mapped[Decimal] = mapped_column(Numeric(9, 6), nullable=False)
+    max_drawdown: Mapped[Decimal] = mapped_column(Numeric(9, 6), nullable=False)
+    volatility: Mapped[Decimal] = mapped_column(Numeric(12, 6), nullable=False)
+    trades_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    pool: Mapped[str] = mapped_column(TEXT, nullable=False)
+    tier: Mapped[str] = mapped_column(TEXT, nullable=False)
+    resource_multiplier: Mapped[Decimal] = mapped_column(Numeric(8, 3), nullable=False)
+    exploration_quota: Mapped[bool] = mapped_column(
+        nullable=False, server_default=text("false")
+    )
+    reasons: Mapped[list] = mapped_column(
+        JSONB(), nullable=False, server_default=text("'[]'::jsonb")
+    )
+    metrics: Mapped[dict] = mapped_column(
+        JSONB(), nullable=False, server_default=text("'{}'::jsonb")
+    )
+    config_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("1")
+    )
+    algorithm_version: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'ecosystem-v1'")
+    )
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())

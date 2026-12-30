@@ -1432,3 +1432,33 @@ async def test_legacy_unsupported_scope_is_not_reported_effective() -> None:
         actor="alice",
     )
     assert feedback["effective_after"] is False
+
+async def test_always_scene_returns_only_all_scene_effective_disciplines() -> None:
+    """通用场景只返回 screen/buy/review 都生效的已确认纪律，单场景规则不泄漏到闲聊。"""
+    repo = MemRepo()
+    await CreateDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        {
+            "id": "d-universal",
+            "kind": KIND_CHECK_HABIT,
+            "title": "每次对话前先跑 wake_brief",
+            "scenes": ["review", "buy", "screen"],
+        },
+        actor="alice",
+    )
+    await CreateDiscipline(repo, now=lambda: NOW).execute(
+        AGENT_A,
+        {
+            "id": "d-review-only",
+            "kind": KIND_CORE_REMINDER,
+            "title": "只在复盘看",
+            "scenes": ["review"],
+        },
+        actor="alice",
+    )
+    context = PrepareSceneContext(repo, now=lambda: NOW)
+    prepared = await context.execute(AGENT_A, scene="always", as_of=AS_OF)
+    assert prepared["item_ids"] == ["d-universal"]
+    assert prepared["scene"] == "always"
+    assert prepared["candidate_count"] == 0
+    assert prepared["suspended"] == []

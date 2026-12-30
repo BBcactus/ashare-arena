@@ -137,12 +137,13 @@ async def test_presets_are_markdown_with_nonempty_body() -> None:
         assert item["text"].startswith("# ")
         assert item["text"].strip()
         assert item["text"].endswith("\n")
-        # owner 定稿的结构：先讲「你是参赛交易员、能力都是你的」，再讲怎么打与硬约束。
-        assert "## 你的能力都是你的" in item["text"]
-        assert "## 硬约束" in item["text"]
-        assert "## 信息与排名" in item["text"]
-        assert "## 托管要求" in item["text"]
+        # v4 中性规则卡：只写赛制、排名、约束与收尾协议，不含平台策略处方。
+        assert "## 比赛信息" in item["text"]
+        assert "## 信息与工具" in item["text"]
+        assert "## 托管与收尾" in item["text"]
         assert "wake_done" in item["text"]
+        for advisory in ("不熟不做", "落后时必须", "连续空仓", "末周", "冲榜"):
+            assert advisory not in item["text"]
 
 
 # ---------------------------------------------------------------- 建赛
@@ -803,3 +804,34 @@ async def test_admin_push_route_records_audit_and_dedupes(api_client, admin_auth
             await session.execute(delete(AuditLog).where(
                 AuditLog.action == "admin.contest.announce", AuditLog.subject_id == str(contest_id),
             ))
+
+
+async def test_effective_prompt_neutralizes_legacy_running_card_and_preserves_custom() -> None:
+    """存量旧版规则卡按新中性规则卡展示；自定义文本不动，库内快照保持原样。"""
+    from app.competition.domain.contest_prompt import (
+        effective_contest_prompt,
+        effective_contest_prompt_version,
+        has_legacy_advisory,
+    )
+
+    legacy_text = (
+        "## 这一周怎么打\n\n"
+        "- 不熟不做：没有把握就空仓。\n"
+        "- 周五评估周末风险，落后必须冲刺追赶。\n"
+    )
+    legacy = _contest(prompt_version=3, prompt_text=legacy_text)
+    effective = effective_contest_prompt(legacy)
+    assert legacy.prompt_text == legacy_text  # 库内原值不被改写
+    assert has_legacy_advisory(legacy_text)
+    assert effective_contest_prompt_version(legacy) == CONTEST_PROMPT_VERSION
+    assert "wake_done" in effective
+    for banned in ("不熟不做", "必须冲刺", "连续空仓", "末周不为冲榜"):
+        assert banned not in effective
+
+    custom = _contest(prompt_version=3, prompt_text="# 自定义\n\n只做主板首板。\n")
+    assert effective_contest_prompt(custom) == "# 自定义\n\n只做主板首板。\n"
+    assert effective_contest_prompt_version(custom) == 3
+
+    unbound = _contest(prompt_version=None, prompt_text=None)
+    assert effective_contest_prompt(unbound) == ""
+    assert effective_contest_prompt_version(unbound) is None

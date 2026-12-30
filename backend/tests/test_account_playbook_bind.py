@@ -16,7 +16,7 @@ from decimal import Decimal
 import pytest
 
 from app.agent.api import mcp_server
-from app.agent.listener.prompt import WakeContext, _owner_lines
+from app.agent.listener.prompt import WakeContext, build_prompt
 from app.shared.kernel.errors import Forbidden, InvalidArgument, NotFound
 from app.shared.kernel.time import CN_TZ
 from app.trading.application.binding import BindAccountPlaybook
@@ -212,14 +212,14 @@ def _accounts_section() -> str:
             ],
         },
     )
-    return _owner_lines(ctx)
+    return build_prompt(ctx)
 
 
 def test_prompt_marks_account_playbook_and_fallback() -> None:
     section = _accounts_section()
 
-    assert "#### 主户（account_id=a-1）（默认账户）（打法 打板接力）" in section
-    assert "#### 小户（account_id=a-2）（跟随 agent 打法）" in section
+    assert "主户(id=a-1，默认) 打法 打板接力" in section
+    assert "小户(id=a-2) 打法跟随(agent)" in section
 
 
 # ---------------------------------------------------------------- MCP

@@ -26,6 +26,8 @@ from app.competition.domain.contest_params import (
 from app.competition.domain.contest_prompt import (
     CONTEST_PROMPT_VERSION,
     PROMPT_EDITABLE_STATUSES,
+    effective_contest_prompt,
+    effective_contest_prompt_version,
     prompt_editable,
     render_contest_prompt,
     rules_summary,
@@ -1471,9 +1473,10 @@ class GetContestPrompt:
         if contest is None:
             raise NotFound(f"赛事 {contest_id} 不存在", code="contest.not_found")
         today = trade_date_of(now_cn())
+        effective = effective_contest_prompt(contest)
         return {
-            "prompt_text": contest.prompt_text,
-            "prompt_version": contest.prompt_version,
+            "prompt_text": effective if effective != "" else contest.prompt_text,
+            "prompt_version": effective_contest_prompt_version(contest),
             "status": contest.phase(today).value,
             "editable": prompt_editable(contest, today),
         }
@@ -1596,8 +1599,12 @@ class AnnounceContest:
                         "entry_fee": str(contest.entry_fee),
                         "initial_capital": str(contest.initial_capital),
                         "rules": rules,
-                        "prompt_version": contest.prompt_version,
-                        "prompt": contest.prompt_text,
+                        "prompt_version": effective_contest_prompt_version(contest),
+                        "prompt": (
+                            effective_contest_prompt(contest)
+                            if effective_contest_prompt(contest) != ""
+                            else contest.prompt_text
+                        ),
                         **({"message": message, "dispatch_id": str(dispatch_id)} if dispatch_id else {}),
                     },
                     dedupe_key=(f"contest:{contest_id}:announce:{entry.agent_id}"

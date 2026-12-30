@@ -700,3 +700,91 @@ draft → published → applying → running → settling → finished → archi
   `test_bust_scan_isolates_a_failing_contest` / `test_session_close_isolates_a_failing_contest`
   （逐条把修复点退回旧写法即红）。
 - 见 `docs/proposal-bust-scan.md`。
+
+## 养蛊生态（Phase 4，已落地）
+
+> 落地时间 2026-12-30；迁移 `20261321_contest_ecosystem`；服务
+> `backend/app/competition/application/contest_ecosystem.py`；纯域算法
+> `backend/app/competition/domain/ecosystem.py`。**只评估、只给建议，绝不修改
+> `capital_account` 的真实资金 / 规则 / 已发生排名。**
+
+### 配置（`contest.params["ecosystem"]`）
+
+不新增独立配置表：生态配置放在已有 `contest.params` JSONB 的 `ecosystem` 键下，
+`contest_params.normalize_contest_params` 合并默认值并校验；未知键 / 越界值抛
+`InvalidArgument`（`contest.ecosystem_invalid`，API 422）。`apply_contest_params`
+对 `ecosystem` 做浅合并，缺省键沿用原值。
+
+| 字段 | 默认 | 范围/说明 |
+|---|---|---|
+| `enabled` | `true` | 关闭后评估返回 `skipped=true` 且不写快照 |
+| `algorithm_version` | `"ecosystem-v1"` | 算法版本，随快照落库 |
+| `evaluation_window_days` | `20` | 评估窗口的**自然日**数（含 `trade_date` 往前推） |
+| `min_sample_trades` | `3` | 窗口内成交笔数低于此值 → 归入孵化池（不淘汰、不强制交易） |
+| `incubation_days` | `30` | 报名（`contest_entry.joined_at`）距 `trade_date` 不足此天数 → 孵化池 |
+| `exploration_quota_ratio` | `0.2` | 探索配额占全部 active entry 的比例（0–1），向上取整 |
+| `promote_top_n` | `1` | 主池相对排名前 N 名 → `core` |
+| `demote_bottom_n` | `1` | 主池相对排名末尾 N 名 → `relegated`（受探索保底者转 `probation`） |
+| `resource_multipliers` | `{core:1.5, standard:1.0, probation:0.75, relegated:0.5, incubation:0.75}` | 仅**建议倍率**，0–10，不自动改账户 |
+
+### 数据表（`contest_ecosystem_snapshot`）
+
+每场赛事、每个 active entry、每个评估日一行；`UNIQUE(contest_id, agent_id,
+trade_date)` 支持同交易日幂等 upsert。列：`rank`、`risk_adjusted_score`、
+`return_pct`、`max_drawdown`、`volatility`、`trades_count`、`pool`
+（`main`/`incubation`）、`tier`（`core`/`standard`/`probation`/`relegated`/
+`incubation`）、`resource_multiplier`（>=0）、`exploration_quota`、`reasons`
+（中文原因数组）、`metrics`（口径与数据来源）、`config_version`、
+`algorithm_version`、`created_at`。
+
+### 算法定义（`ecosystem-v1`）
+
+1. **样本**：仅 `contest_entry.status == active`；按 `account_id` 读
+   `account_equity_daily`（评估窗口内 `trade_date` 升序）。无日结序列时依次回退：
+   `leaderboard_snapshot`（当日每股净值 + 最新 `return_pct`）→
+   `capital_account.initial_capital` 单点 → 空（均合法，不报错）。
+   成交笔数 = 窗口内 `oms_trade` 真实成交行数（非 dummy/模拟计数）。
+2. **指标**（全部 `Decimal`，6 位小数）：
+   - `return_pct` = 末值/初值 - 1；不足两点用快照 `return_pct` 替代，仍无则 0。
+   - `volatility` = 简单收益率序列的总体标准差（除以 N）；不足两点为 0。
+   - `max_drawdown` = 序列峰值到后续谷值的最大回撤比例（正数）；不足两点为 0。
+   - `risk_adjusted_score = return_pct / (volatility + max_drawdown + 0.01)`
+     （`RISK_ADJUST_EPSILON=0.01` 防止除零；空仓/无交易分数为 0，合法）。
+3. **相对排名**：按 `(-risk_adjusted_score, -return_pct, -equity, agent_id)`
+   排序，`rank` 自 1 递增。不设最低交易笔数淘汰，不强制交易；空仓者按风险调整分
+   与机会成本自然位于相对位次。
+4. **孵化池**：`age_days = trade_date - joined_at.date()`；`age_days <
+   incubation_days` **或** `trades_count < min_sample_trades` → `pool=incubation`、
+   `tier=incubation`、倍率 `incubation`、`exploration_quota=true`，不参与淘汰。
+5. **探索配额保底**：`quota_slots = ceil(总数 * exploration_quota_ratio)`；孵化
+   行先占用名额，剩余 `main_protected_slots = max(0, quota_slots - 孵化数)` 给
+   **最晚加入（`joined_at` 最晚）的主池 entry**。被保底者即使落在末尾
+   `demote_bottom_n` 内也不降级，转 `probation` 并标 `exploration_quota=true`。
+6. **主池分层**：非孵化按排名排序；前 `promote_top_n` → `core`；末尾
+   `demote_bottom_n` 中未受保底者 → `relegated`、受保底者 → `probation`；其余
+   `standard`。`resource_multiplier` 取对应 tier 的配置值。
+
+### 接口、调度与运维
+
+- `POST /api/v1/contests/{contest_id}/ecosystem/evaluate`
+  （`contest:contest:write`）：body `{trade_date?, apply_resources?, dry_run?}`；
+  `dry_run=true` 不落库；写审计 `contest.ecosystem.evaluate`。
+- `GET /api/v1/contests/{contest_id}/ecosystem/latest`（`contest:contest:read`）。
+- `GET /api/v1/contests/{contest_id}/ecosystem/history?agent_id=&limit=`（读权限）。
+- 调度：`contest-ecosystem-scan` 每个交易日 **15:42**（`main.py`，收盘估值/爆仓
+  巡检之后）对全部 running 赛事评估并落快照；同交易日重跑幂等。
+- 脚本：`backend/scripts/evaluate_contest_ecosystem.py --contest-id <id>
+  [--trade-date YYYY-MM-DD] [--dry-run]`（不传 `--contest-id` 评估全部 running；
+  `--dry-run` 只计算打印、不写库不提交）。
+- 后台：`/admin-v2/contests/:id` 详情页「养蛊生态」只读卡片展示 pool/tier/倍率/
+  探索配额/指标/原因。
+
+### 资源重分配的边界（重要）
+
+- 评估结果**只是建议**：`resource_multiplier` 写入快照与返回体；即使请求
+  `apply_resources=true`，也只返回 `resource_plan` 调整计划并标 `applied=false`，
+  **不会**修改 `capital_account` 金额、规则、初始本金或已有排名/结算结果。
+- 真正注资/扣减须走独立人工确认流程（owner 显式操作 + 审计），本阶段不提供自动
+  执行入口，避免破坏比赛公平与已发生权益。
+- 多赛季晋级：当前按单场赛事 `contest_entry.joined_at` 与 `incubation_days`
+  区分孵化/主池；跨场晋级/降级与奖金联动尚未实现，留待后续。

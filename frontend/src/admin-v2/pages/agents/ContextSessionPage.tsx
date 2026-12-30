@@ -60,7 +60,6 @@ import {
   summarizePromptDiff,
 } from "@/lib/prompt-audit";
 import {
-  STATIC_SECTION_KEYS,
   contextEmptyState,
   contextSessionRow,
   contextTurnRow,
@@ -71,7 +70,6 @@ import {
   nativeMemoryLabel,
   pickAdjacentTurnPair,
   resumeCapabilityLabel,
-  staticSections,
   toolResultLabel,
   transportLabel,
   truncateText,
@@ -105,21 +103,6 @@ import { EmptyState, ErrorState, ForbiddenInline } from "../../ui/states";
  * 可能几十 KB，进页面就拉会把接口拖垮。渲染结构与字段口径沿用旧页，不改会话上下文计算。
  */
 
-/** 静态 system_prompt 各段的标题；key 是后端的段键，别在这里改名。 */
-const STATIC_SECTION_TITLE: Record<string, string> = {
-  platform: "平台",
-  who: "你是谁",
-  owner: "owner 与账户",
-  competition: "比赛规则",
-  role: "角色设定",
-  playbook: "打法",
-  capabilities: "能力",
-  tools: "工具",
-  subscriptions: "订阅",
-  config: "配置",
-  closing: "收尾",
-};
-
 const VARIANT_BADGE_VARIANT: Record<
   string,
   "default" | "secondary" | "outline" | "destructive"
@@ -130,6 +113,11 @@ const VARIANT_BADGE_VARIANT: Record<
 };
 
 const DIFF_LINE_LIMIT = 400;
+
+function repeatedToolsLabel(tools?: { name: string; count: number }[]): string {
+  if (!tools?.length) return "";
+  return tools.map((tool) => `${tool.name}×${tool.count}`).join("、");
+}
 
 function timeLabel(iso: string | null | undefined): string {
   return formatBeijingTime(iso, { date: true, fallback: "—" });
@@ -211,6 +199,15 @@ function PromptSectionRow({
           >
             {open ? <ChevronUp className="shrink-0" /> : <ChevronDown className="shrink-0" />}
             <span>{title}</span>
+            {section.anchor ? (
+              <Badge
+                variant="outline"
+                className="ml-1 whitespace-nowrap px-1.5 py-0 text-[10px] font-normal text-muted-foreground"
+                title="去重后只发短锚点（同会话内容未变）"
+              >
+                锚点
+              </Badge>
+            ) : null}
           </Button>
         </TableCell>
         <TableCell>
@@ -420,16 +417,27 @@ function ToolResultBody({ runId, pair }: { runId: number; pair: AdminContextTool
 function ToolTimeline({
   runId,
   tools,
+  repeated,
 }: {
   runId: number;
   tools: AdminContextRunContext["tools"];
+  repeated?: AdminContextRunContext["repeated_tools"];
 }) {
   const [expanded, setExpanded] = useState<string[]>([]);
   if (!tools.items.length) {
     return <p className="text-xs text-muted-foreground">这一轮没有工具调用。</p>;
   }
+  const repeatedText = repeatedToolsLabel(repeated);
   return (
     <div className="space-y-2">
+      {repeatedText ? (
+        <div className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/30 px-3 py-2 text-xs">
+          <span className="break-all font-mono">{repeatedText}</span>
+          <span className="text-muted-foreground">
+            同一轮内同名工具调用多次（可能参数不同）。
+          </span>
+        </div>
+      ) : null}
       <Table className="min-w-[600px] table-fixed">
         <TableHeader>
           <TableRow>
@@ -542,10 +550,11 @@ function RawEvents({ runId }: { runId: number }) {
 
 function toolsMeta(data: AdminContextRunContext): string {
   if (!data.tools.count) return "无调用";
-  if (data.tools.truncated) {
-    return `共 ${data.tools.count} 次，显示前 ${data.tools.items.length} 次`;
-  }
-  return `共 ${data.tools.count} 次`;
+  const repeated = repeatedToolsLabel(data.repeated_tools);
+  const base = data.tools.truncated
+    ? `共 ${data.tools.count} 次，显示前 ${data.tools.items.length} 次`
+    : `共 ${data.tools.count} 次`;
+  return repeated ? `${base} · 同名多次：${repeated}` : base;
 }
 
 function TurnDetailBody({
@@ -559,8 +568,6 @@ function TurnDetailBody({
 }) {
   const view = contextTurnRow(turn, timeLabel);
   const sent = data.sent;
-  const staticFrom = sent[0] ?? null;
-  const staticList = staticFrom ? staticSections(staticFrom.sections ?? []) : [];
   const userMessages = data.messages.user;
   const assistantMessages = data.messages.assistant;
 
@@ -601,6 +608,10 @@ function TurnDetailBody({
       </div>
 
       <ContextTokenStats usage={data.run?.tokens} />
+      <p className="text-xs text-muted-foreground">
+        输入/输出为本轮累计（同一轮内多步工具调用逐次累加），不是单次 prompt 长度；单次
+        prompt 实际字数见下方「实际发送」。
+      </p>
       {data.gap ? <p className="text-xs text-muted-foreground">{data.gap}</p> : null}
 
       <SectionBlock title="① 实际发送" meta={sent.length ? `${sent.length} 条` : "无"}>
@@ -615,51 +626,12 @@ function TurnDetailBody({
         )}
       </SectionBlock>
 
-      <SectionBlock title="② 静态 system_prompt" meta={`${STATIC_SECTION_KEYS.length} 段`}>
-        {staticList.length ? (
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>段</TableHead>
-                <TableHead className="text-right tabular-nums">字符数</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {staticList.map((section: AdminContextSection) => (
-                <TableRow key={section.key}>
-                  <TableCell className="text-xs">
-                    {STATIC_SECTION_TITLE[section.key] ?? section.title ?? section.key}
-                  </TableCell>
-                  <TableCell className="text-right text-xs tabular-nums">
-                    {formatChars(section.chars)}
-                  </TableCell>
-                </TableRow>
-              ))}
-              {STATIC_SECTION_KEYS.filter(
-                (key) => !staticList.some((section) => section.key === key),
-              ).map((key) => (
-                <TableRow key={`missing-${key}`}>
-                  <TableCell className="text-xs text-muted-foreground">
-                    {STATIC_SECTION_TITLE[key] ?? key}
-                  </TableCell>
-                  <TableCell className="text-right text-xs tabular-nums text-muted-foreground">
-                    —
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        ) : (
-          <p className="text-xs text-muted-foreground">没有静态段（老 listener 不上报分段）。</p>
-        )}
-      </SectionBlock>
-
-      <SectionBlock title="③ 工具时间线" meta={toolsMeta(data)}>
-        <ToolTimeline runId={runId} tools={data.tools} />
+      <SectionBlock title="② 工具时间线" meta={toolsMeta(data)}>
+        <ToolTimeline runId={runId} tools={data.tools} repeated={data.repeated_tools} />
       </SectionBlock>
 
       <SectionBlock
-        title="④ 消息"
+        title="③ 消息"
         meta={`用户 ${userMessages.length} · 助手 ${assistantMessages.length}`}
       >
         {userMessages.length ? (
@@ -706,7 +678,7 @@ function TurnDetailBody({
 
       <Separator />
 
-      <SectionBlock title="⑥ 原始事件" meta={`${data.events.count} 条`}>
+      <SectionBlock title="④ 原始事件" meta={`${data.events.count} 条`}>
         {Object.keys(data.events.by_kind ?? {}).length ? (
           <div className="mb-2 flex flex-wrap gap-1">
             {Object.entries(data.events.by_kind).map(([kind, count]) => (
@@ -1176,6 +1148,16 @@ function ContextSessionView({ detail }: { detail: AdminContextSessionDetail }) {
                       </TableCell>
                       <TableCell className="text-right text-xs tabular-nums">
                         {row.tools}
+                        {turn.repeated_tools?.length ? (
+                          <div
+                            className="text-[10px] font-normal text-muted-foreground"
+                            title={`同轮同名工具多次调用（可能参数不同）：${repeatedToolsLabel(
+                              turn.repeated_tools,
+                            )}`}
+                          >
+                            同名多次
+                          </div>
+                        ) : null}
                       </TableCell>
                       <TableCell className="max-w-[18rem] text-xs">
                         <span

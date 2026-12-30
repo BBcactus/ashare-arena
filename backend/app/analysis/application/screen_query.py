@@ -48,6 +48,7 @@ from app.analysis.domain.screen_fields import (
     LHB_FIELD_NAMES,
     LIMIT_UP_HISTORY_FIELD_NAME,
     LIMIT_UP_HISTORY_WINDOW_DAYS,
+    P2_PLANNED_FIELD_SPECS,
     WINDOW_FIELD_NAMES,
     FieldSpec,
 )
@@ -76,6 +77,7 @@ LIVE_EVIDENCE = (
     "选股引擎 analysis/screen live=true：东财全市场实时快照（现价/开高低/累计量额/量比）"
     "+ kline_daily 截至 T-1 的箱体与均量历史 + securities 流通股本 + "
     "sector_flow_tick 板块涨幅聚合（sector_flow_daily 尚有时回退）；"
+    "lhb_* 与 limit_up_seal_60d 为 T-1/已结束交易日口径；"
     "P1 用与盘后同一份 compute_indicators 现算（历史 Bar + 今日合成 Bar），"
     "截面排名按全市场实时值查询时算；仅内存计算，不写 kline_daily / "
     "fact_indicator_daily / screen_live_hit"
@@ -90,7 +92,9 @@ LIVE_SEMANTICS = {
     "sector_main_net": "tick 聚合主力净额（成分股实时主力净额之和）；缺 tick 时 null",
     "limit_up": "按实时 change_pct 与 limit_pct 口径近似判定涨停/跌停（非交易所封板事实）",
     "persistence": "只活在本次查询内存；不写 kline_daily / fact_indicator_daily / screen_live_hit，不改盘后物化口径",
-    "unsupported": "资金流/PE/PB/总市值(除 float_cap 现算)/涨停池细节/龙虎榜/近60日涨停 实时不可用；条件用到报 screen.live.unsupported_field，展示字段 null 标 .live_unavailable",
+    "lhb": "龙虎榜窗口字段取 T-1 及之前已收盘交易日口径（含 T-1）；今日盘后榜单尚未发布，不混入今日盘中数据",
+    "limit_up_seal_60d": "扫描日之前最近 60 个已结束交易日收盘涨停（不含今日盘中）；as_of 不改变窗口口径",
+    "unsupported": "资金流/PE/PB/总市值(除 float_cap 现算)/涨停池细节 实时不可用；条件用到报 screen.live.unsupported_field，展示字段 null 标 .live_unavailable",
 }
 NEAR_MISS_LIMIT = 20
 
@@ -383,13 +387,6 @@ class ScreenQuery:
                 "当前选股读适配器不支持 load_live_base，无法提供盘中实时选股",
                 code="screen.live.unavailable",
             )
-        if self._constraints:
-            raise InvalidArgument(
-                "live=true 暂不支持账户级必要条件（近 N 日收盘涨停依赖盘后 zt_pool）；"
-                "请去掉 live 后查询或去掉账户约束",
-                code="screen.live.constraints_unsupported",
-            )
-
         moment = to_cn(self._now())
         if not is_continuous_trading(moment):
             raise InvalidArgument(
@@ -537,6 +534,10 @@ class ScreenQuery:
             live=live_meta,
             live_as_of=overlay.quote_as_of,
         )
+        # 近 N 日收盘涨停（字段或账户必要条件）用已结束交易日窗口；live 当天不算。
+        field_needed = LIMIT_UP_HISTORY_FIELD_NAME in _query_fields(parsed)
+        if field_needed or run.constraints:
+            await self._fill_limit_up_history(parsed, universe, run, field_needed=field_needed)
         _match_universe(parsed, run)
         return run
 
@@ -756,9 +757,12 @@ def fields_catalog(*, category: str | None, phase: str | None) -> ToolResult:
             detail={"expected": ["P0", "P1", "P2"]},
         )
     selected = phase or "P0"
-    specs: list[FieldSpec] = [spec for spec in FIELD_SPECS if spec.phase == selected]
+    if selected == "P2":
+        specs: list[FieldSpec] = list(P2_PLANNED_FIELD_SPECS)
+    else:
+        specs = [spec for spec in FIELD_SPECS if spec.phase == selected]
     if category is not None:
-        categories = {spec.category for spec in FIELD_SPECS}
+        categories = {spec.category for spec in (*FIELD_SPECS, *P2_PLANNED_FIELD_SPECS)}
         if category not in categories:
             raise InvalidArgument(
                 f"category 只能是 {'/'.join(sorted(categories))}，收到 {category!r}",
@@ -768,9 +772,12 @@ def fields_catalog(*, category: str | None, phase: str | None) -> ToolResult:
         specs = [spec for spec in specs if spec.category == category]
     fact = {
         "phase": selected,
+        "available": selected in ("P0", "P1"),
         "count": len(specs),
         "fields": [spec.to_dict() for spec in specs],
         "value_notes": {
+            "p2": "P2 是计划/暂不做层：目录中 available=false 的字段无可靠数据源或引擎未实现，"
+                  "不可用于 screen_query/screen_explain/screen_backtest，仅用于说明规划与原因",
             "ratio": "小数：0.05 = 5%",
             "multiple": "倍数：量比 2.34 / PE 18.5，不是百分数",
             "null": "字段为 null 时任何算子都不命中，会记进 items[].missing",

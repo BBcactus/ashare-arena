@@ -28,6 +28,8 @@ CONTEST_RANK_MOVED_EVENT = "contest.rank_moved"
 CONTEST_SESSION_OPEN_EVENT = "contest.session_open"
 CONTEST_SESSION_CLOSE_EVENT = "contest.session_close"
 CONTEST_RIVAL_ACTION_EVENT = "contest.rival_action"
+#: 盘中追赶提醒（m02728）：落后选手在 10:30 / 13:45 收到差距与行动处方。
+CONTEST_CATCHUP_EVENT = "contest.catchup"
 
 
 def canonical_stale_codes(codes: Iterable[str]) -> tuple[str, ...]:
@@ -64,6 +66,7 @@ CONTEST_AUTONOMY_EVENTS: tuple[str, ...] = (
     CONTEST_SESSION_OPEN_EVENT,
     CONTEST_SESSION_CLOSE_EVENT,
     CONTEST_RIVAL_ACTION_EVENT,
+    CONTEST_CATCHUP_EVENT,
 )
 
 
@@ -278,8 +281,14 @@ class Contest:
             "settled_at": to_beijing_iso(self.settled_at) if self.settled_at else None,
         }
         if include_prompt:
-            payload["prompt_version"] = self.prompt_version
-            payload["prompt"] = self.prompt_text
+            from app.competition.domain.contest_prompt import (
+                effective_contest_prompt,
+                effective_contest_prompt_version,
+            )
+
+            effective = effective_contest_prompt(self)
+            payload["prompt_version"] = effective_contest_prompt_version(self)
+            payload["prompt"] = effective if effective != "" else self.prompt_text
             # 提示词在创建时渲染快照（legacy 场次是首次开赛补绑），`created_at` 就是
             # 它被生成并绑定的时点——页面要说明「什么时候、按哪版模板生成」。
             payload["created_at"] = (

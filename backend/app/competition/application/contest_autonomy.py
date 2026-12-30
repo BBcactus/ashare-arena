@@ -15,13 +15,15 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from datetime import date, datetime
+from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
+from app.agent.application.contest_pressure import build_pressure_fields
 from app.competition.application.contests import mark_contest_job_failures
 from app.competition.domain.models import (
+    CONTEST_CATCHUP_EVENT,
     CONTEST_RANK_MOVED_EVENT,
     CONTEST_RIVAL_ACTION_EVENT,
     CONTEST_SESSION_CLOSE_EVENT,
@@ -39,6 +41,7 @@ from app.competition.domain.ports import (
     TradingAccountPort,
 )
 from app.competition.domain.ranking import contest_rank_key
+from app.core.config import settings
 from app.marketdata.domain.trading_days import (
     is_trading_day as offline_is_trading_day,
 )
@@ -213,6 +216,7 @@ class ContestSessionOpen:
         baseline = await self.repo.get_latest_rank_snapshots(
             contest.id, [entry.agent_id for entry in entries]
         )
+        agents = await self.directory.get_many([entry.agent_id for entry in entries])
         # 用昨日快照重建「昨天的排名」，算前后名差距；今天才报名的 agent 不在 baseline 里。
         # `_seq` = 入场 entry id：并列第三键（评审 P3-2），不依赖快照读回顺序。
         seq_by_agent = {entry.agent_id: entry.id or 0 for entry in entries}
@@ -220,6 +224,7 @@ class ContestSessionOpen:
             [
                 {
                     "agent_id": agent_id,
+                    "agent_name": getattr(agents.get(agent_id), "name", "") or "",
                     "return_pct": record.return_pct,
                     "equity": record.equity,
                     # 昨日快照里存的降级代码（审计 P2-15）：盘前事件据此提醒 owner。
@@ -234,6 +239,24 @@ class ContestSessionOpen:
         for entry in entries:
             await self._ensure_subscribed(entry.agent_id)
             row = by_agent.get(entry.agent_id)
+            open_pressure = build_pressure_fields(
+                contest_id=int(contest.id),
+                contest_name=contest.name,
+                end_date=contest.end_date,
+                today=today,
+                now=now_cn(),
+                ranked=ranked_baseline,
+                own_agent_id=entry.agent_id,
+            )
+            open_fields = _pressure_payload(open_pressure)
+            if row is None:
+                open_hint = "今日为首个交易日，暂无昨日名次基线。"
+            else:
+                gap_pct = abs(float(open_fields.get("gap_to_leader") or 0) * 100)
+                open_hint = (
+                    f"昨日名次第{row['rank']}名，收益率 {float(row['return_pct']) * 100:.2f}%，"
+                    f"与第1名收益率差 {gap_pct:.2f} 个百分点。"
+                )
             created = await self.repo.emit(
                 NewEvent(
                     type=self.EVENT_TYPE,
@@ -256,10 +279,8 @@ class ContestSessionOpen:
                         "stale": bool(row.get("stale_codes")) if row else False,
                         "stale_codes": list(row.get("stale_codes", ())) if row else [],
                         "first_day": row is None,
-                        "schedule_hint": (
-                            "今天开盘前：先看昨日名次与差距，判断今天是否调仓；"
-                            "用 agenda_add 排今天的研究议程，有假设再动手。"
-                        ),
+                        **open_fields,
+                        "schedule_hint": open_hint,
                     },
                     dedupe_key=f"contest:{contest.id}:session_open:{entry.agent_id}:{today.isoformat()}",
                     origin="scheduler",
@@ -438,6 +459,10 @@ class ContestSessionClose:
                     "account_id": entry.account_id,
                     "equity": snapshot.equity,
                     "return_pct": _return_pct(contest, snapshot.equity, base),
+                    "cash": snapshot.cash,
+                    "market_value": snapshot.market_value,
+                    "positions": snapshot.positions,
+                    "trades_today": snapshot.trades,
                     # 降级估值代码（审计 P2-15）：随快照落库、随事件下发，判定口径不变。
                     "stale_codes": snapshot.stale_codes,
                     # 并列第三键（评审 P3-2）：入场 entry id，名次不依赖输入顺序。
@@ -485,6 +510,21 @@ class ContestSessionClose:
             if row is None:
                 continue  # 账户/行情缺失，本次不发（写进 gaps）
             summary["entries"] += 1
+            close_pressure = build_pressure_fields(
+                contest_id=int(contest.id),
+                contest_name=contest.name,
+                end_date=contest.end_date,
+                today=today,
+                now=now_cn(),
+                ranked=ranked,
+                own_agent_id=entry.agent_id,
+            )
+            close_fields = _pressure_payload(close_pressure)
+            gap_pct = abs(float(close_fields.get("gap_to_leader") or 0) * 100)
+            close_hint = (
+                f"今日收盘名次第{row['rank']}名，收益率 {float(row['return_pct']) * 100:.2f}%，"
+                f"与第1名收益率差 {gap_pct:.2f} 个百分点。"
+            )
 
             # session_close：今日结果 + 今日日程（盘后复盘）
             created = await self.repo.emit(
@@ -508,10 +548,8 @@ class ContestSessionClose:
                         # 否则 agent 会拿一个降级净值去验证自己的假设（审计 P2-15）。
                         "stale": bool(row["stale_codes"]),
                         "stale_codes": list(row["stale_codes"]),
-                        "schedule_hint": (
-                            "收盘后：写一条复盘 note（今天为什么这么做、假设验没验证），"
-                            "再排明天的研究议程。"
-                        ),
+                        **close_fields,
+                        "schedule_hint": close_hint,
                     },
                     dedupe_key=f"contest:{contest.id}:session_close:{entry.agent_id}:{today.isoformat()}",
                     origin="scheduler",
@@ -549,6 +587,7 @@ class ContestSessionClose:
                                 "stale": bool(row.get("stale_codes")),
                                 "stale_codes": list(row.get("stale_codes", ())),
                                 "threshold": rank_threshold,
+                                **close_fields,
                             },
                             dedupe_key=f"contest:{contest.id}:rank_moved:{entry.agent_id}:{today.isoformat()}",
                             origin="scheduler",
@@ -609,6 +648,182 @@ class ContestSessionClose:
         from app.competition.application.contests import _ensure_lifecycle_subscriptions
 
         await _ensure_lifecycle_subscriptions(self.repo, agent_id)
+
+
+class ContestCatchupScan:
+    """盘中追赶提醒（m02728）：10:30 / 13:45 给排名 >1 的参赛 agent 发压力与处方。
+
+    与 session_open/close 同源（同一 repo/directory/trading 端口），只读快照 + 发定向事件，
+    不改名次快照、不做交易动作。落后就发（排名第一不打扰）；dedupe 按日+时段。
+    """
+
+    EVENT_TYPE = CONTEST_CATCHUP_EVENT
+
+    def __init__(
+        self,
+        repo: ContestRepositoryPort,
+        directory: AgentDirectoryPort,
+        trading: TradingAccountPort,
+    ) -> None:
+        self.repo = repo
+        self.directory = directory
+        self.trading = trading
+
+    async def execute(
+        self, *, slot: str = "10:30", now: datetime | None = None, commit: bool = True
+    ) -> dict:
+        moment = now or now_cn()
+        today = trade_date_of(moment)
+        summary: dict[str, Any] = {
+            "trade_date": today.isoformat(),
+            "slot": slot,
+            "contests": 0,
+            "entries": 0,
+            "created": 0,
+            "running_total": 0,
+            "unsettled_total": 0,
+            "gaps": [],
+        }
+        if not settings.autonomy_contest_prescriptions_enabled:
+            summary["skipped"] = "autonomy_contest_prescriptions_disabled"
+            return summary
+        candidates = await self.repo.list_unsettled_contests()
+        running = _running_contests(candidates, today)
+        summary["unsettled_total"] = len(candidates)
+        summary["running_total"] = len(running)
+        for contest in running:
+            await self._scan_one(contest, today, moment, slot, summary)
+        if commit:
+            await self.repo.commit()
+        summary["gaps"] = list(dict.fromkeys(summary["gaps"]))
+        return summary
+
+    async def _scan_one(
+        self, contest: Contest, today: date, moment: datetime, slot: str, summary: dict
+    ) -> None:
+        entries = _active_entries(await self.repo.list_entries(contest.id))
+        if not entries:
+            return
+        summary["contests"] += 1
+        agents = await self.directory.get_many([entry.agent_id for entry in entries])
+        valued: list[UUID] = [
+            entry.account_id
+            for entry in entries
+            if entry.account_id is not None and entry.agent_id in agents
+        ]
+        snapshots = await self.trading.snapshots_bulk(valued)
+        rows: list[dict] = []
+        for entry in entries:
+            if entry.account_id is None or entry.agent_id not in agents:
+                continue
+            snap = snapshots.get(entry.account_id)
+            if snap is None or snap.archived:
+                continue
+            base = snap.initial_capital or contest.initial_capital
+            rows.append(
+                {
+                    "agent_id": entry.agent_id,
+                    "agent_name": getattr(agents.get(entry.agent_id), "name", "") or "",
+                    "equity": snap.equity,
+                    "return_pct": _return_pct(contest, snap.equity, base),
+                    "cash": snap.cash,
+                    "market_value": snap.market_value,
+                    "positions": snap.positions,
+                    "trades_today": snap.trades,
+                    "_seq": entry.id or 0,
+                }
+            )
+        ranked = _rank_by_return(rows)
+        by_agent = {row["agent_id"]: row for row in ranked}
+        for entry in entries:
+            row = by_agent.get(entry.agent_id)
+            if row is None or row["rank"] <= 1:
+                continue
+            pressure = build_pressure_fields(
+                contest_id=int(contest.id),
+                contest_name=contest.name,
+                end_date=contest.end_date,
+                today=today,
+                now=moment,
+                ranked=ranked,
+                own_agent_id=entry.agent_id,
+            )
+            if pressure is None:
+                continue
+            await self._ensure_subscribed(entry.agent_id)
+            summary["entries"] += 1
+            payload = {
+                "contest_id": contest.id,
+                "agent_id": entry.agent_id,
+                "target_agent_id": entry.agent_id,
+                "name": contest.name,
+                "trade_date": today.isoformat(),
+                "slot": slot,
+                "current_rank": row["rank"],
+                "total_entries": len(ranked),
+                "return_pct": str(row["return_pct"]),
+                "equity": str(row["equity"]),
+                "gap_to_prev": row["gap_to_prev"],
+                "gap_to_next": row["gap_to_next"],
+                **_pressure_payload(pressure),
+                "schedule_hint": (
+                    f"盘中名次第{row['rank']}/{len(ranked)}，"
+                    f"与第1名收益率差 {abs(float(pressure.get('gap_to_leader') or 0) * 100):.2f} 个百分点。"
+                ),
+            }
+            created = await self.repo.emit(
+                NewEvent(
+                    type=self.EVENT_TYPE,
+                    subject_type="contest",
+                    subject_id=str(contest.id),
+                    payload=payload,
+                    dedupe_key=f"contest:{contest.id}:catchup:{entry.agent_id}:{today.isoformat()}:{slot}",
+                    origin="scheduler",
+                    as_of=moment,
+                )
+            )
+            if created:
+                summary["created"] += 1
+
+    async def _ensure_subscribed(self, agent_id: UUID) -> None:
+        from app.competition.application.contests import _ensure_lifecycle_subscriptions
+
+        await _ensure_lifecycle_subscriptions(self.repo, agent_id)
+
+
+def _pressure_payload(pressure: dict[str, Any] | None) -> dict[str, Any]:
+    """把 build_pressure_fields 结果摊平成事件 payload 追加字段（无压力返回空）。"""
+    if not pressure:
+        return {}
+    keys = (
+        "leader_name",
+        "leader_return_pct",
+        "leader_equity",
+        "gap_to_leader",
+        "days_left",
+        "cash",
+        "position_ratio",
+        "positions",
+        "trades_today",
+    )
+    return {k: pressure.get(k) for k in keys if k in pressure}
+
+
+
+def register_contest_catchup_jobs(scheduler: Any, catchup_job: Any, *, enabled: bool | None = None) -> None:
+    """注册盘中追赶扫描作业（默认关闭；仅显式开启回滚开关时挂到调度器）。
+
+    赛事事件名与事件目录保持不变，关闭的只是定时发处方/追赶提示这一动作。
+    """
+    flag = settings.autonomy_contest_prescriptions_enabled if enabled is None else enabled
+    if not flag:
+        return
+    scheduler.add_daily_job(
+        "contest-catchup-1030", time(10, 30), lambda: catchup_job("10:30")
+    )
+    scheduler.add_daily_job(
+        "contest-catchup-1345", time(13, 45), lambda: catchup_job("13:45")
+    )
 
 
 def _nearby_rivals(row: dict, ranked: list[dict], threshold: int) -> list[dict]:

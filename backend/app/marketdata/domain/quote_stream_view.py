@@ -921,12 +921,11 @@ def _summary_status_lines(
     if status == "outside_trading":
         last_frame = ring.last_frame if ring is not None else None
         if last_frame is not None:
-            age = _age_seconds(now, last_frame.as_of)
             return [
                 (
                     "- 行情流：非连续竞价时段，无实时摘要"
-                    f"（最近快照 {_fmt_clock(last_frame.as_of)}，已过期 {age:.0f}s，"
-                    f"来源 {last_frame.source}）；盘中或需要时用 stream_read"
+                    f"（最近快照 {_fmt_clock(last_frame.as_of)}，来源 {last_frame.source}）；"
+                    "盘中或需要时用 stream_read"
                 )
             ]
         return ["- 行情流：非连续竞价时段，暂无实时快照；盘中或需要时用 stream_read"]

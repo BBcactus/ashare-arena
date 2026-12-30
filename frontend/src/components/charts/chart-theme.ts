@@ -29,10 +29,64 @@ export const MEMORY_STATUS_COLORS = {
   outdated: UP_COLOR,
 } as const;
 
+/**
+ * 记忆图谱按「主要标签」着色（Obsidian 式分组色），让同一主题簇一眼可辨。
+ * 10 个色相彼此拉开、明度接近；只给现行（active）节点上色，归档 / 过时用中性色。
+ */
+export const MEMORY_TAG_COLORS = [
+  "#4e7fdb",
+  "#7c6fd6",
+  "#a568c9",
+  "#cc6f9b",
+  "#d6855f",
+  "#c4a04a",
+  "#4fa36a",
+  "#3fa39a",
+  "#3f8fc4",
+  "#6674d9",
+] as const;
+
+export const MEMORY_ARCHIVED_COLOR = "#94a3b8";
+export const MEMORY_OUTDATED_COLOR = "#f59e0b";
+export const MEMORY_ACTIVE_NEUTRAL_COLOR = "#60a5fa";
+
+/** 字符串稳定哈希（FNV-1a 32 位）：同一标签永远同一个颜色，跨 2D/3D 一致。 */
+export function stableTagHash(tag: string): number {
+  let hash = 2166136261;
+  for (let index = 0; index < tag.length; index += 1) {
+    hash ^= tag.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
+
+/** 节点主标签：frontmatter 里的第一个非空标签（去掉大小写差异）。 */
+export function primaryMemoryTag(tags: readonly string[]): string {
+  for (const raw of tags) {
+    const tag = raw.trim();
+    if (tag) return tag;
+  }
+  return "";
+}
+
+export function memoryTagColor(tag: string): string {
+  if (!tag) return MEMORY_ACTIVE_NEUTRAL_COLOR;
+  return MEMORY_TAG_COLORS[stableTagHash(tag) % MEMORY_TAG_COLORS.length];
+}
+
+/** 记忆图谱节点填色：现行按主标签，归档/过时用中性状态色。 */
+export function memoryNodeColor(node: { status: string; tags: readonly string[] }): string {
+  if (node.status === "archived") return MEMORY_ARCHIVED_COLOR;
+  if (node.status === "outdated") return MEMORY_OUTDATED_COLOR;
+  return memoryTagColor(primaryMemoryTag(node.tags));
+}
+
 interface ChartTokens {
   text: string;
   muted: string;
   grid: string;
+  /** 节点标签描边底色：在边线上保持可读。 */
+  surface: string;
 }
 
 function withAlpha(color: string, alpha: number): string {
@@ -42,18 +96,34 @@ function withAlpha(color: string, alpha: number): string {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
+function readableBodyBackground(fallback: string): string {
+  if (typeof window === "undefined") return fallback;
+  const background = getComputedStyle(document.body).backgroundColor;
+  const match = background.match(/rgba?\(([^)]+)\)/);
+  if (!match) return fallback;
+  const parts = match[1].split(",").map((part) => part.trim());
+  const alpha = parts.length > 3 ? Number(parts[3]) : 1;
+  return alpha > 0.1 ? background : fallback;
+}
+
 /**
  * 从 body 的 computed style 取前景色，派生坐标轴 / 网格色。
  * 容器背景保持透明，随 Card / 页面主题（含暗色）自动适配。
  */
 export function chartTokens(): ChartTokens {
   if (typeof window === "undefined") {
-    return { text: "#0f172a", muted: "#64748b", grid: "rgba(15, 23, 42, 0.12)" };
+    return {
+      text: "#0f172a",
+      muted: "#64748b",
+      grid: "rgba(15, 23, 42, 0.12)",
+      surface: "#ffffff",
+    };
   }
   const color = getComputedStyle(document.body).color;
   return {
     text: color,
     muted: withAlpha(color, 0.6),
     grid: withAlpha(color, 0.12),
+    surface: readableBodyBackground("#ffffff"),
   };
 }

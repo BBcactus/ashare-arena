@@ -265,6 +265,33 @@ const announcementsPayload = (contestId: number) => {
   };
 };
 
+const ecosystemPayload = (contestId: number) => ({
+  contest_id: contestId,
+  trade_date: "2026-12-30",
+  count: 1,
+  items: [
+    {
+      agent_id: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+      account_id: null,
+      trade_date: "2026-12-30",
+      rank: 1,
+      risk_adjusted_score: "1.234567",
+      return_pct: "0.050000",
+      max_drawdown: "0.010000",
+      volatility: "0.020000",
+      trades_count: 4,
+      pool: "main",
+      tier: "core",
+      resource_multiplier: "1.5",
+      exploration_quota: false,
+      reasons: ["风险调整分排名靠前"],
+      metrics: {},
+      config_version: 1,
+      algorithm_version: "ecosystem-v1",
+    },
+  ],
+});
+
 /** 预置页面所需的全部查询 key（SSR query 桩忽略 enabled，调用到的都要有）。 */
 function pageQueries(
   contests: readonly Contest[],
@@ -289,6 +316,7 @@ function pageQueries(
         qk.contests.entries(selected.id),
         query(entriesPayload(selected.id)),
       ],
+      [qk.contests.ecosystem(selected.id), query(ecosystemPayload(selected.id))],
     );
   }
   return list;
@@ -721,6 +749,7 @@ test("轮询刷新失败保留旧数据：琥珀横幅「下面仍是上次的�
     [qk.contests.prompt(contest.id), query(makePrompt(contest))],
     [qk.contests.announcements(contest.id), query(announcementsPayload(contest.id))],
     [qk.contests.entries(contest.id), query(entriesPayload(contest.id))],
+    [qk.contests.ecosystem(contest.id), query(ecosystemPayload(contest.id))],
   ]);
   assert.ok(html.includes('data-slot="async-content-stale-error"'));
   assert.ok(html.includes("服务暂时不可用，请稍后重试，下面仍是上次的结果"));
@@ -803,6 +832,7 @@ test("公告卡：无有效参赛者时推送按钮禁用并提示「暂无有�
       qk.contests.entries(contest.id),
       query({ contest_id: 1, items: [], count: 0 }),
     ],
+    [qk.contests.ecosystem(contest.id), query(ecosystemPayload(contest.id))],
     [
       qk.contests.announcements(contest.id),
       query({
