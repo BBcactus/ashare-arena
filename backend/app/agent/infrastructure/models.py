@@ -11,6 +11,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     Date,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -1054,6 +1055,109 @@ class AutonomyExperimentAssignment(Base):
     assigned_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     assigned_by: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
     notes: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class AgentStyleSnapshot(Base):
+    """Agent 风格指纹窗口快照（自主成长 Phase 3）。
+
+    每个 ``(agent_id, trade_date, window_days)`` 一行；重复计算按唯一约束 upsert。
+    ``metrics`` / ``style_vector`` / ``declared_style`` / ``notes`` 均为 JSONB，承载
+    观察事实与评估口径；只读展示，不指导下单。
+    """
+
+    __tablename__ = "agent_style_snapshot"
+    __table_args__ = (
+        UniqueConstraint(
+            "agent_id",
+            "trade_date",
+            "window_days",
+            name="uq_agent_style_snapshot_agent_date_window",
+        ),
+        Index("ix_agent_style_snapshot_agent_date", "agent_id", "trade_date"),
+        Index("ix_agent_style_snapshot_date", "trade_date"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False)
+    window_days: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("20"))
+    window_start: Mapped[date] = mapped_column(Date, nullable=False)
+    window_end: Mapped[date] = mapped_column(Date, nullable=False)
+    sample_size: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    metrics: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    style_vector: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    declared_style: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    self_consistency: Mapped[float | None] = mapped_column(Float, nullable=True)
+    stability: Mapped[float | None] = mapped_column(Float, nullable=True)
+    differentiation: Mapped[float | None] = mapped_column(Float, nullable=True)
+    confidence: Mapped[float] = mapped_column(Float, nullable=False, server_default=text("0"))
+    mode: Mapped[str] = mapped_column(
+        String(32), nullable=False, server_default=text("'incubating'")
+    )
+    evaluation_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, server_default=text("'incubating'")
+    )
+    mentor_alias: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    mentor_similarity: Mapped[float | None] = mapped_column(Float, nullable=True)
+    similarity_status: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'unmapped'")
+    )
+    notes: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    computed_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class MentorBenchmarkProfile(Base):
+    """导师基准映射数据集（龙虎榜席位 → 导师别名 + 风格特征分布）。
+
+    映射由数据团队维护并标注来源/置信度/覆盖区间；低置信或未映射时服务层不得输出
+    数值相似度。表允许为空。
+    """
+
+    __tablename__ = "mentor_benchmark_profile"
+    __table_args__ = (
+        UniqueConstraint(
+            "seat_code",
+            "mentor_alias",
+            "version",
+            name="uq_mentor_benchmark_profile_seat_alias_version",
+        ),
+        Index("ix_mentor_benchmark_profile_alias", "mentor_alias"),
+        Index("ix_mentor_benchmark_profile_seat", "seat_code"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    seat_code: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    seat_name: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    mentor_alias: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    style_tags: Mapped[list] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    feature_distribution: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    confidence: Mapped[float] = mapped_column(Float, nullable=False, server_default=text("0"))
+    coverage_start: Mapped[date | None] = mapped_column(Date, nullable=True)
+    coverage_end: Mapped[date | None] = mapped_column(Date, nullable=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
+    notes: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now(), onupdate=func.now()

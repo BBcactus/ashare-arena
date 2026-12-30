@@ -279,6 +279,27 @@ code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/applicatio
 - 实现自洽度/稳定性/演化/差异化/收益回撤报告 API + 管理页/个人页（只读、只反馈事实）；
 - 学徒模式相似度报告附样本量/窗口/置信度；自创模式不显示“像不像导师”为主指标。
 
+**Phase 3 实施记录（已完成）**
+
+- 迁移 `20261320_style_evaluation`：新增 `agent_style_snapshot`（唯一键
+  `(agent_id, trade_date, window_days)`，保留 metrics/style_vector/declared_style/自洽/稳定/差异化/置信度/导师状态）
+  与 `mentor_benchmark_profile`（来源/置信度/覆盖区间/版本/生效开关，允许空表，不伪造真实映射）。
+- 纯领域：`backend/app/agent/domain/style_fingerprint.py`（声明风格解析、行为指标、自洽度、稳定性、
+  差异化、置信度、相似度与熵，纯函数可单测）。
+- 应用服务：`backend/app/agent/application/style_evaluation.py`（`ComputeStyleSnapshots` upsert 快照、
+  `get_agent_style_report`、`get_style_evaluation_overview`）；模式取 `ROLE.md` 优先、回退
+  `role.evaluation_contract.mode`，缺失为孵化；导师相似度仅在学徒模式 + `style_similarity_enabled` +
+  映射置信度 ≥0.6 + 覆盖区间内 + 样本达标时输出数值，否则只给状态说明。
+- API：`GET /api/v1/agents/{agent_id}/style-report`、`GET /api/v1/admin/agents/{agent_id}/style-report`、
+  `GET /api/v1/admin/style/evaluation-overview`、`POST /api/v1/admin/style-evaluation/run`；
+  脚本 `backend/scripts/compute_style_snapshots.py`。未在 `main.py` 加 scheduler job（避免与其他 phase
+  冲突），部署侧用 cron 每日收盘后调用脚本。
+- 管理端只读展示：Agent 详情「资产 → 风格评估」tab（`frontend/src/admin-v2/pages/agents/tabs/Style.tsx`），
+  展示模式/状态/样本量/置信度/指标/声明 vs 实际/导师映射说明，不显示投资建议。
+- 数据质量限制：龙虎榜为不完整公开数据且有幸存者偏差，映射只做分布层统计参照；早期样本不足标
+  「样本不足/孵化中」，不拿成熟期导师要求初期 agent；无可靠映射 `similarity=None` 且
+  `similarity_status="unmapped"`。
+
 ### Phase 4：比赛与养蛊机制重构
 
 - 比赛规则卡中性化；删除/中性化 `contest_pressure` 与 `contest.catchup` 处方；运行中月度赛切换（不改规则/评分）；

@@ -242,6 +242,9 @@ export const qk = {
     /** 跨轮承诺（T2.7）。 */
     commitments: (id: string) =>
       [ADMIN_V2_QUERY_ROOT, "agents", "detail", id, "commitments"] as const,
+    /** 风格评估（Phase 3，只读）。 */
+    style: (id: string) =>
+      [ADMIN_V2_QUERY_ROOT, "agents", "detail", id, "style"] as const,
     /** 自主活动时间线（T2.7）。 */
     autonomy: (id: string, filter?: AgentAutonomyListFilter) =>
       [
