@@ -557,3 +557,134 @@ async def test_delete_without_reference_port_is_rejected() -> None:
         await DeleteRole(repo).execute("我的打法", actor_user_id=7)
     assert exc.value.code == "strategy.role.reference_port_missing"
     assert [item.name for item in repo.items] == ["我的打法"]
+
+
+async def test_create_role_seed_files_round_trip_and_defaults() -> None:
+    repo = FakeRoleRepository()
+    seeded = await CreateRole(repo).execute(
+        name="学徒角色",
+        mandate=MANDATE,
+        seed_files={
+            "ROLE.md": "# 学徒\n\n## 角色模式\napprentice",
+            "memory/plan.md": "观察主线",
+        },
+        seed_version=3,
+        mentor_benchmark={"mode": "apprentice", "mentor": "章盟主"},
+        evaluation_contract={
+            "mode": "apprentice",
+            "min_sample": 30,
+            "window": 60,
+            "primary_metric": "style_similarity",
+            "style_similarity_enabled": True,
+        },
+    )
+    role = seeded.fact["role"]
+    assert role["seed_files"] == {
+        "ROLE.md": "# 学徒\n\n## 角色模式\napprentice",
+        "memory/plan.md": "观察主线",
+    }
+    assert role["seed_version"] == 3
+    assert role["mentor_benchmark"] == {"mode": "apprentice", "mentor": "章盟主"}
+    assert role["evaluation_contract"]["mode"] == "apprentice"
+    assert role["evaluation_contract"]["style_similarity_enabled"] is True
+    plain = (await CreateRole(repo).execute(name="朴素", mandate=MANDATE)).fact["role"]
+    assert plain["seed_files"] == {}
+    assert plain["seed_version"] == 1
+    assert plain["mentor_benchmark"] == {}
+    assert plain["evaluation_contract"] == {}
+
+
+@pytest.mark.parametrize(
+    "seed_files",
+    [
+        "不是对象",
+        {"ROLE.md": 123},
+        {"README.md": "不允许的路径"},
+        {"memory/notes.txt": "只允许 md"},
+        {"memory/session/2026-01.md": "会话摘要不能做种子"},
+        {"memory/disciplines/rule.md": "保留目录不能做种子"},
+        {"ROLE.md": "x" * (256 * 1024 + 1)},
+    ],
+)
+async def test_create_role_rejects_malformed_seed_files(seed_files: Any) -> None:
+    with pytest.raises(InvalidArgument) as exc:
+        await CreateRole(FakeRoleRepository()).execute(
+            name="坏种子", mandate=MANDATE, seed_files=seed_files
+        )
+    assert exc.value.code == "strategy.role.invalid_seed_files"
+
+
+@pytest.mark.parametrize("seed_version", [0, -1, "2", True])
+async def test_create_role_rejects_malformed_seed_version(seed_version: Any) -> None:
+    with pytest.raises(InvalidArgument) as exc:
+        await CreateRole(FakeRoleRepository()).execute(
+            name="坏版本", mandate=MANDATE, seed_version=seed_version
+        )
+    assert exc.value.code == "strategy.role.invalid_seed_version"
+
+
+@pytest.mark.parametrize(
+    "contract",
+    [
+        "不是对象",
+        {"mode": "unknown"},
+        {"mode": "apprentice", "min_sample": 0},
+        {"mode": "apprentice", "window": "60"},
+        {"mode": "apprentice", "style_similarity_enabled": "yes"},
+        {"mode": "apprentice", "primary_metric": 1},
+    ],
+)
+async def test_create_role_rejects_malformed_evaluation_contract(contract: Any) -> None:
+    with pytest.raises(InvalidArgument) as exc:
+        await CreateRole(FakeRoleRepository()).execute(
+            name="坏合约", mandate=MANDATE, evaluation_contract=contract
+        )
+    assert exc.value.code == "strategy.role.invalid_evaluation_contract"
+
+
+@pytest.mark.parametrize("benchmark", ["不是对象", ["mentor"]])
+async def test_create_role_rejects_malformed_mentor_benchmark(benchmark: Any) -> None:
+    with pytest.raises(InvalidArgument) as exc:
+        await CreateRole(FakeRoleRepository()).execute(
+            name="坏参照", mandate=MANDATE, mentor_benchmark=benchmark
+        )
+    assert exc.value.code == "strategy.role.invalid_mentor_benchmark"
+
+
+async def test_update_role_seed_fields_omitted_keeps_and_provided_replaces() -> None:
+    repo = FakeRoleRepository(
+        [
+            _preset_role(
+                seed_files={"ROLE.md": "旧版"},
+                seed_version=2,
+                mentor_benchmark={"mentor": "章盟主"},
+                evaluation_contract={"mode": "apprentice"},
+            )
+        ]
+    )
+    kept = await UpdateRole(repo).execute(
+        "稳健打板手", style="新风格", actor_is_admin=True
+    )
+    role = kept.fact["role"]
+    assert role["seed_files"] == {"ROLE.md": "旧版"}
+    assert role["seed_version"] == 2
+    assert role["mentor_benchmark"] == {"mentor": "章盟主"}
+    assert role["evaluation_contract"] == {"mode": "apprentice"}
+
+    replaced = await UpdateRole(repo).execute(
+        "稳健打板手",
+        seed_files={"ROLE.md": "新版", "memory/thesis.md": "主线"},
+        seed_version=3,
+        mentor_benchmark={},
+        evaluation_contract={"mode": "self_created", "min_sample": 20, "window": 40},
+        actor_is_admin=True,
+    )
+    role = replaced.fact["role"]
+    assert role["seed_files"] == {"ROLE.md": "新版", "memory/thesis.md": "主线"}
+    assert role["seed_version"] == 3
+    assert role["mentor_benchmark"] == {}
+    assert role["evaluation_contract"] == {
+        "mode": "self_created",
+        "min_sample": 20,
+        "window": 40,
+    }

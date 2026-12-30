@@ -1,6 +1,6 @@
 """workdir 里的记忆文件 + 服务端快照同步（item 243 S4，`docs/agent-memory.md` §3）。
 
-agent 在 workdir 里直接读写 `AGENTS.md`、`SOUL.md`、`MEMORY.md` 与主题文件；这里负责三件事：
+agent 在 workdir 里直接读写 `AGENTS.md`、`SOUL.md`、`ROLE.md`、`MEMORY.md` 与主题文件；这里负责三件事：
 
 1. **唤醒时下发**：拉服务端清单，本地缺失、或本地自上次同步后没改过且服务端
    `version` 更高，才原子写（`os.replace`）。本地有新改动但还没上传时**绝不覆盖**。

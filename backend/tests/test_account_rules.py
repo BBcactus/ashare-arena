@@ -9,11 +9,13 @@ from decimal import Decimal
 import pytest
 
 from app.shared.kernel.errors import InvalidArgument
-from app.shared.kernel.trading_rules import Board
+from app.shared.kernel.trading_rules import Board, Side
 from app.trading.domain.account_rules import (
     ALL_BOARDS,
+    CODE_PLAYBOOK,
     DEFAULT_BOARDS,
     AccountRules,
+    check_account_rules,
     normalize_allowed_boards,
 )
 from app.trading.domain.mandate import MandateLimits
@@ -118,3 +120,27 @@ def test_account_payload_carries_rules() -> None:
     account = Account(id=1, principal_id=1)
     assert account.rules == AccountRules.default()
     assert account.to_payload()["rules"] == AccountRules.default().to_payload()
+
+
+def test_empty_playbook_whitelist_allows_self_built_and_unbound_orders() -> None:
+    """空 allowed_playbooks = 不限：agent 自建打法不用等白名单放开，未绑定打法也能下单。"""
+    rules = AccountRules(allowed_boards=ALL_BOARDS, allowed_playbooks=())
+    assert check_account_rules(rules, side=Side.BUY, code="600000", playbook=None) is None
+    assert (
+        check_account_rules(
+            rules, side=Side.BUY, code="600000", playbook="brand_new_self_built"
+        )
+        is None
+    )
+
+
+def test_explicit_playbook_whitelist_still_enforces() -> None:
+    """显式配置的白名单仍是硬边界：白名单外的自建打法/未绑定单一律拒。"""
+    rules = AccountRules(allowed_boards=ALL_BOARDS, allowed_playbooks=("daban",))
+    blocked = check_account_rules(
+        rules, side=Side.BUY, code="600000", playbook="brand_new_self_built"
+    )
+    assert blocked is not None and blocked.code == CODE_PLAYBOOK
+    unbound = check_account_rules(rules, side=Side.BUY, code="600000", playbook=None)
+    assert unbound is not None and unbound.code == CODE_PLAYBOOK
+    assert check_account_rules(rules, side=Side.BUY, code="600000", playbook="daban") is None

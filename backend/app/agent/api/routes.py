@@ -1687,7 +1687,7 @@ async def remove_watchlist(
 
 
 class MemoryFileBody(BaseModel):
-    #: `AGENTS.md` / `SOUL.md` / `MEMORY.md` 或 `memory/**/*.md`。
+    #: `AGENTS.md` / `SOUL.md` / `ROLE.md` / `MEMORY.md` 或 `memory/**/*.md`。
     path: str = Field(..., min_length=1, max_length=MAX_MEMORY_PATH_CHARS)
     content: str = Field(..., description="文件全文（UTF-8；单文件 ≤256KB、总量 ≤2MB）")
     #: 本地这份内容基于的服务端版本；0 = 本地新建/首次上传。
@@ -1746,7 +1746,7 @@ async def search_memory_files(
         )
     return ok(
         fact=fact,
-        evidence="agent_memory_file 服务端快照；只搜 memory/**/*.md（不含 MEMORY.md/AGENTS.md/SOUL.md/*.server.md）",
+        evidence="agent_memory_file 服务端快照；只搜 memory/**/*.md（不含 MEMORY.md/AGENTS.md/SOUL.md/ROLE.md/*.server.md）",
     )
 
 

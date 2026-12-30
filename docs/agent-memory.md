@@ -13,15 +13,15 @@ code_anchor: [backend/app/agent/listener, backend/app/agent/listener/memory_file
 
 ## 1. 一句话
 
-listener 首次连接并验证身份后，在该 UUID 的工作目录补齐 `AGENTS.md`、`SOUL.md`、`MEMORY.md` 和 `memory/`。Claude 另有引用 `AGENTS.md` 的 `CLAUDE.md`。`AGENTS.md`、`SOUL.md`、`MEMORY.md` 和 `memory/**/*.md` 均按版本同步到服务端快照，换机器可恢复；重连时保留本地未同步修改，冲突时保留两份。
+listener 首次连接并验证身份后，在该 UUID 的工作目录补齐 `AGENTS.md`、`SOUL.md`、`ROLE.md`、`MEMORY.md` 和 `memory/`。Claude 另有引用 `AGENTS.md` 的 `CLAUDE.md`。`AGENTS.md`、`SOUL.md`、`ROLE.md`、`MEMORY.md` 和 `memory/**/*.md` 均按版本同步到服务端快照，换机器可恢复；重连时保留本地未同步修改，冲突时保留两份。
 
 `AGENTS.md` 是平台模板，不归 agent 所有：`workspace_files.AGENTS_TEMPLATE_VERSION` 变高（随 listener 升级）时刷新，
-`SOUL.md` / `MEMORY.md` 只在缺失时创建、**永不覆盖**。刷新前若本地内容与上次下发的模板 sha256 不同
+`SOUL.md` / `ROLE.md` / `MEMORY.md` 只在缺失时创建、**永不覆盖**。刷新前若本地内容与上次下发的模板 sha256 不同
 （agent/owner 改过），先把原文件备份到 `memory/archive/AGENTS.md.bak-YYYYMMDD.md`（同日重复追加 `-2`、`-3`），
 再写新模板。下发记录在 `.arena-meta.json` 的 `templates.AGENTS.md`（模板版本 + 写入 sha），
 与 `files.*` 的服务端快照版本分开，不混用；本地模板版本高于当前 listener 时不回退覆盖。
 
-控制台决定当前交易角色和打法。切换角色后，下次唤醒重建会话并注入新 system prompt。`SOUL.md` 由 agent 根据 owner 在对话中明确的长期职责、工作方式和边界更新，并同步到服务端。
+控制台决定当前交易角色和打法。切换角色后，下次唤醒重建会话并注入新 system prompt。`SOUL.md` 由 agent 根据 owner 在对话中明确的长期职责、工作方式和边界更新；`ROLE.md` 记录角色模式、声明风格、验证方式与当前假设，由 agent 自己维护，并同步到服务端。角色模板的 `seed_files` 只在首次创建/绑定角色时补缺失文件，不覆盖已有内容。
 
 2026-11-27（item 243 S4）之前的口径是「记忆全在服务端，本地只留 prompt/日志」。改的原因是：
 agent 改文件（Read/Write/Grep）比调工具顺手，长文本放进文件也才装得下；但只留本地会丢机器、
@@ -88,7 +88,7 @@ related: [[risk-rules]], [[position-management]]
 
 | 层 | 存在哪 | 内容 | 谁写 | 谁读 | 什么时候失效 | 换机器 |
 |---|---|---|---|---|---|---|
-| **工作区长期文件**（为准） | agent workdir：`AGENTS.md`、`SOUL.md`、`MEMORY.md`、`memory/**/*.md` | 协作约定、工作准则、长期职责、事实与主题资料 | agent 自己读写 | agent 自己（Read/Grep）、唤醒 prompt 的记忆索引 | 没有 TTL；`.arena-meta.json` 记 base version；本地删了轮末会传播成服务端删除（§4），不会再补回 | 唤醒时自动下发，**不丢** |
+| **工作区长期文件**（为准） | agent workdir：`AGENTS.md`、`SOUL.md`、`ROLE.md`、`MEMORY.md`、`memory/**/*.md` | 协作约定、工作准则、长期职责、事实与主题资料 | agent 自己读写 | agent 自己（Read/Grep）、唤醒 prompt 的记忆索引 | 没有 TTL；`.arena-meta.json` 记 base version；本地删了轮末会传播成服务端删除（§4），不会再补回 | 唤醒时自动下发，**不丢** |
 | **快照** | 服务端 `agent_memory_file`（按 `agent_id` + `path` 唯一） | 上面每份文件的最近一次上传全文 | listener 轮末上传（带 `base_version`） | listener 唤醒时下发；管理端/排查 | agent 软删时保留；本地删了不会删服务端行（§8） | 在，能恢复 |
 | **结构化记忆** | 服务端 PG，按 `agent_id` 归属：`desk` / `note` / `plan` / `agenda_item` | 立场、判断、计划、惦记的事 | agent 自己，走 MCP（`desk_set` / `note_add` / `plan_create` / `plan_update` / `agenda_add` / `agenda_done`） | agent 自己走 `*_list`（**prompt 不再注入**，item 243 起按需拉）、前端「记忆 / 日记」tab | `desk` / `note` 永不过期；`plan` 到 `expiry` 自动 `expired`；`agenda_item` 到点转 `due`、收口转 `done`/`dropped`；agent 软删时原样保留 | 全在，一行不丢 |
 | **CLI 会话号** | 服务端 `agent_conversation.cli_sessions`（jsonb，按 CLI 名分键） | `{cli_name: session_id}`，只用于下一轮 `--resume` | listener，`PUT /api/v1/cli-session` | listener，`GET /api/v1/cli-session` | CLI 本地那份会话文本不在、或 cwd 变了就续不上；`agent.unbound` / 续用失败会清空该键 | 号还在，但**会话文本在 CLI 本地**，换机器 resume 不上 |
@@ -156,7 +156,7 @@ related: [[risk-rules]], [[position-management]]
 ### agent_memory_file（文件快照）—— “我那几份文件上次长什么样”
 
 - 一句话：workdir 里每份记忆文件的最近一次上传全文，`(agent_id, path)` 一行，`version` 是乐观锁。
-- 真实列：`id` / `agent_id` / `path`(text，`AGENTS.md`、`SOUL.md`、`MEMORY.md` 或 `memory/**/*.md`) / `content`(text) / `sha256`(char 64) / `version`(int，默认 1) / `size`(int，UTF-8 字节) / `updated_at`。
+- 真实列：`id` / `agent_id` / `path`(text，`AGENTS.md`、`SOUL.md`、`ROLE.md`、`MEMORY.md` 或 `memory/**/*.md`) / `content`(text) / `sha256`(char 64) / `version`(int，默认 1) / `size`(int，UTF-8 字节) / `updated_at`。
 - 谁写：只有 listener 轮末上传（`POST /api/v1/agents/{id}/memory/files`），带 `base_version`；内容没变 `changed=false` 且版本不动。`memory/disciplines/*.md` 是保留命名空间，普通写/删拒绝，只能走上述纪律用例。
 - 谁读：listener 唤醒时 `GET` 同一路径决定要不要下发。Owner 在“记忆”tab 通过只读清单 `GET /my/agents/{id}/memory/files` 查看元数据，打开单文件时再请求 `GET /my/agents/{id}/memory/file?path=...` 预览 Markdown/原文和复制全文。预览明确标记为服务端快照，不能代表本机未上传的改动。
 - 怎么串起来：`GET /my/agents/{id}/memory/graph`（管理后台 `/admin/agents/{id}/memory/graph` 同构）把 `memory/**/*.md` 的 frontmatter（tags/status/updated/description/related）与正文 `[[link]]` 在服务端解析成 `nodes` + `edges` + `tags` 聚合，**只带元数据不带正文**；悬空引用与自引用不建边，`backlinks` 由入边反推，标签按 casefold 聚合。前端记忆页（图谱 / 标签墙 / 列表 / 详情四个 tab）只做展示与筛选，不重复解析 markdown。
@@ -164,7 +164,7 @@ related: [[risk-rules]], [[position-management]]
 - 失效：没有 TTL。本地删文件/归档后，listener 轮末会把对应快照 **DELETE** 掉（§4）；不删的话下次唤醒会被补回。
 - 每次内容变化的写入都落一条审计：`action=memory.write`、`subject_type=agent_memory_file`。
 
-页面将 `SOUL.md`（长期职责）、`AGENTS.md`（协作约定）、`MEMORY.md`（记忆索引）归为工作区文件，`memory/**/*.md` 归为主题记忆，嵌套子目录中的正文同样可在服务端预览。清单只包含最近上传的快照；有根文件但尚无主题文件时保留主题区域，提示未上传，不把空列表解释成不支持查看。它们是内部持续工作上下文，保留在“记忆”，不迁移为用于发布报告、带可见性权限的“产出”。两类文件共享只读快照预览器、版本/时间/指纹展示和既有同步规则，不增加一套编辑或同步语义。
+页面将 `SOUL.md`（长期职责）、`ROLE.md`（角色与打法边界）、`AGENTS.md`（协作约定）、`MEMORY.md`（记忆索引）归为工作区文件，`memory/**/*.md` 归为主题记忆，嵌套子目录中的正文同样可在服务端预览。清单只包含最近上传的快照；有根文件但尚无主题文件时保留主题区域，提示未上传，不把空列表解释成不支持查看。它们是内部持续工作上下文，保留在“记忆”，不迁移为用于发布报告、带可见性权限的“产出”。两类文件共享只读快照预览器、版本/时间/指纹展示和既有同步规则，不增加一套编辑或同步语义。
 
 > 不是记忆的表：`watch_item`（自选/观察池，按 agent 隔离，desk 的 `watchlist` 只是镜像）、
 > `run_record`（每轮运行账）、`event` / `audit_log`（append-only 的全局审计与事件流，不按 agent 清理）。
@@ -274,7 +274,7 @@ sequenceDiagram
 - **`agenda_item.result_note_id` 可以为空**：收口时没挂结论就是 NULL，事后补笔记也不会回填；“这条议程想清楚了什么”不一定能从表里追到。
 - **`desk` 是覆盖写**：`desk_set` 改哪个字段盖哪个字段，没有历史版本；想留“当时怎么想”的证据要写 note。
 - **prompt 读的字段是契约**：`agent.capital` 在 2026-11-22 被砍时，`backend/app/agent/listener/prompt.py` 里的 `.get("capital", "?")` 是同一个 commit 一起删的；只要漏一处，prompt 就会把 `?` 当成真实的委托边界渲染给 agent。改实体字段时，必须同时 grep `backend/app/agent/listener/prompt.py` 和 `backend/app/agent/listener/daemon.py` 的 `_context`；反过来改 prompt 读的字段，也要回头确认实体上还在。这条教训比任何单点修复都重要。
-- **文件快照范围**：`AGENTS.md`、`SOUL.md`、`MEMORY.md` 与 `memory/**/*.md`。Claude 的 `CLAUDE.md` 引用入口由 listener 在本地生成。
+- **文件快照范围**：`AGENTS.md`、`SOUL.md`、`ROLE.md`、`MEMORY.md` 与 `memory/**/*.md`。Claude 的 `CLAUDE.md` 引用入口由 listener 在本地生成。
 ## 7. 冲突：保留两份，谁也不覆盖
 
 owner 2026-11-26 的口径：**文件为准 + 服务端快照，冲突保留两份**。落地规则：
@@ -303,7 +303,7 @@ owner 2026-11-26 的口径：**文件为准 + 服务端快照，冲突保留两�
 
 - **摘要没有模型生成**：当前只有 `generator=structural` 的确定性结构摘要（来源区间 + 双方原话要点 + 状态）；有 provider 后再加模型概要，但摘要始终不能成为唤醒索引或指令来源。
 
-- **删除的边界**：`MEMORY.md` / `AGENTS.md` / `SOUL.md` 与 `memory/**/*.md` 的删除会传播；但 `memory/`
+- **删除的边界**：`MEMORY.md` / `AGENTS.md` / `SOUL.md` / `ROLE.md` 与 `memory/**/*.md` 的删除会传播；但 `memory/`
   整个目录消失、或本地一份记忆都扫不到时，listener 会跳过删除（分不清「挪走了」还是「挂载丢了」）。
   这种场景要彻底清掉服务端，agent 需显式调 `memory_file_delete`。
 - **两个 listener 抢同一个 agent**（同一个 apikey 在两台机器上跑）：后写者会吃到 409 并留一份 `.server.md`，

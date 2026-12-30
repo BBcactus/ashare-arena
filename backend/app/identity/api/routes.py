@@ -12,6 +12,8 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
+from app.agent.application.role_seed import RoleWorkspaceSeeder
+from app.agent.infrastructure.sql_repository import SqlAgentRepository
 from app.core.config import settings
 from app.identity.api.deps import AgentIdentityDep, OwnerDep, UserDep, require_owner
 from app.identity.api.install_docs import (
@@ -115,6 +117,7 @@ async def create_agent(body: CreateAgentBody, actor: OwnerDep):
             SqlIdentityRepository(session),
             SqlEventStore(session),
             SqlRoleCatalog(session),
+            workspace_seed=RoleWorkspaceSeeder(SqlAgentRepository(session)),
         ).execute(
             name=body.name,
             role=body.role,

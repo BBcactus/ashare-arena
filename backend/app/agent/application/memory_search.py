@@ -6,7 +6,7 @@ agent 自己按命中 `path` 去 Read 本地文件（`docs/agent-memory.md` §3�
 
 范围限定在「该 agent 自己的主题记忆」：
 - 归属：`list_memory_files(agent_id)` 只查这一行 agent 的 row，不跨 agent；
-- 路径：只取 `memory/` 前缀的 `.md`；`MEMORY.md`（索引）/ `AGENTS.md` / `SOUL.md`
+- 路径：只取 `memory/` 前缀的 `.md`；`MEMORY.md`（索引）/ `AGENTS.md` / `SOUL.md` / `ROLE.md`
   是工作区约定不是主题资料，不进命中；`*.server.md` 是冲突另存的副本，不参与检索
   （否则同一个结论会命中两次，agent 分不清哪份为准）。
 - 摘要：`memory/session/**` 是切会话后的派生摘要，**默认不参与**普通主题检索与图谱

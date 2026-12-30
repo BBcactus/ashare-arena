@@ -3327,6 +3327,10 @@ trading_enabled   boolean NOT NULL DEFAULT true   -- 交易开关，与 capabili
 budget            jsonb NOT NULL DEFAULT '{}'     -- 角色级预算档案（交易角色留空，沿用 agent/room 三级硬闸）
 run_profile       jsonb NOT NULL DEFAULT '{}'     -- 运行档案：run_timeout_seconds/max_wakes_per_day/max_run_tokens/checkpoint_required/resume_limit/model（S3 执行）
 output_contract   jsonb NOT NULL DEFAULT '{}'     -- 产出契约：deliverable/format/sections/requires_evidence
+seed_files        jsonb NOT NULL DEFAULT '{}'     -- 首次绑定 agent 时的初始工作区文件（路径→正文），只补缺失文件、不覆盖已有文件
+seed_version      integer NOT NULL DEFAULT 1      -- 种子版本（模板演进审计；升级不覆盖 agent 已改文件）
+mentor_benchmark  jsonb NOT NULL DEFAULT '{}'     -- 导师/席位基准元数据（外部参照，仅统计参考，不强制）
+evaluation_contract jsonb NOT NULL DEFAULT '{}'   -- 评估契约：mode(apprentice/self_created/hybrid)/min_sample/window/primary_metric/style_similarity_enabled
 created_at / updated_at timestamptz NOT NULL DEFAULT now()
 UNIQUE uq_role_name (name)
 INDEX ix_role_status_source (status, source)
@@ -3335,6 +3339,8 @@ INDEX ix_role_user (user_id)
 ```
 
 > `mandate` 校验复用 `identity.domain.models.Mandate`（比例 (0,1]、trades≥0），错误码 `strategy.role.invalid_mandate`；不建第二套区间。预设种子在 `backend/app/strategy/infrastructure/seed.py`，迁移与启动都用 `ON CONFLICT DO NOTHING` 幂等写入。
+>
+> **seed_files 是一次性初始种子**：只在 agent 创建/首次绑定角色时把缺失的工作区文件写入 `agent_memory_file`，已有文件（包括 agent 自己改过的 `SOUL.md`/`ROLE.md`）绝不覆盖；改角色或升 `seed_version` 只影响后续首次绑定的 agent。`ROLE.md` 是工作区允许的根文件（与 `AGENTS.md`/`SOUL.md`/`MEMORY.md` 同级）。角色表新增列由迁移 `20261318_role_seed_contract` 增量添加。
 >
 > **brief 只属于角色**：5 区块长文本（人设/买入逻辑/卖出逻辑/风控纪律/注意事项）是给 agent 读的软说明，硬约束仍在 `mandate`。打法没有 brief——打法用 `template` 表达什么时候买、什么时候走，两套说明并存只会互相漂移（2026-11-22 owner 拍板，`playbook.brief` 由迁移 `20261130_brief_fix` drop）。
 >

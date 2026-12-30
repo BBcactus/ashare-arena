@@ -717,7 +717,7 @@ class RunPrompt(Base):
 class AgentMemoryFile(Base):
     """agent 记忆文件的服务端快照（`docs/agent-memory.md` §3）。
 
-    口径是「文件为准 + 服务端快照」：agent 在 workdir 里读写 `AGENTS.md` / `SOUL.md` / `MEMORY.md` /
+    口径是「文件为准 + 服务端快照」：agent 在 workdir 里读写 `AGENTS.md` / `SOUL.md` / `ROLE.md` / `MEMORY.md` /
     `memory/**/*.md`，listener 轮末把变化上传到这里、唤醒时按 `version` 下发。
     这张表**不替代** desk / note / plan——结构化记忆仍走那四张表，这里只镜像文件。
 

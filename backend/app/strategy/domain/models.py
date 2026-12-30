@@ -20,6 +20,12 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 from uuid import UUID
 
+from app.agent.domain.memory_files import (
+    MAX_MEMORY_FILE_BYTES,
+    ensure_memory_path_writable,
+    normalize_memory_path,
+)
+from app.agent.domain.session_digest import is_session_path
 from app.identity.domain.models import Mandate
 from app.shared.events.domain.catalog import EVENT_SEVERITY, is_registered
 from app.shared.kernel.errors import InvalidArgument
@@ -56,6 +62,9 @@ ROLE_SOURCES = frozenset({"preset", "user", "agent"})
 #: 公开对所有登录用户可见（只读可选）。两种资源同一套口径，不分叉。
 VISIBILITIES = frozenset({"private", "public"})
 STATUSES = frozenset({"active", "draft"})
+
+#: 角色评估契约的模式（docs/design/autonomous-agent-growth.md §4.4）。
+EVALUATION_MODES = frozenset({"apprentice", "self_created", "hybrid"})
 
 #: mandate 字段口径与 `app.identity.domain.models.Mandate` 一致，不写第二套区间。
 MANDATE_FIELDS: tuple[str, ...] = (
@@ -422,6 +431,108 @@ def validate_brief(value: Any) -> dict[str, str] | None:
     return normalized or None
 
 
+def validate_seed_files(value: Any) -> dict[str, str]:
+    """校验角色初始工作区文件：路径必须是工作区允许路径，正文必须是字符串。
+
+    只校验结构与路径，不执行任何落盘；真正写入只在 agent 首次绑定角色时进行，
+    且只补缺失文件（见 `agent.application.role_seed`）。
+    """
+    code = "strategy.role.invalid_seed_files"
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise InvalidArgument("seed_files 必须是对象（路径 → 正文）", code=code)
+    cleaned: dict[str, str] = {}
+    for raw_path, content in value.items():
+        if not isinstance(raw_path, str):
+            raise InvalidArgument("seed_files 的路径必须是字符串", code=code)
+        if not isinstance(content, str):
+            raise InvalidArgument(
+                f"seed_files[{raw_path!r}] 的正文必须是字符串",
+                code=code,
+                detail={"path": raw_path},
+            )
+        try:
+            path = normalize_memory_path(raw_path)
+            ensure_memory_path_writable(path)
+            if is_session_path(path):
+                raise InvalidArgument(
+                    "会话摘要由服务端生成，不能作为角色种子",
+                    code="memory.server_generated",
+                )
+        except InvalidArgument as exc:
+            raise InvalidArgument(
+                f"seed_files 路径不合法：{raw_path!r}（{exc.message}）",
+                code=code,
+                detail={"path": raw_path, "reason": exc.message},
+            ) from exc
+        if path in cleaned:
+            raise InvalidArgument(
+                f"seed_files 含重复路径：{path}",
+                code=code,
+                detail={"path": path},
+            )
+        if len(content.encode("utf-8")) > MAX_MEMORY_FILE_BYTES:
+            raise InvalidArgument(
+                f"seed_files[{path!r}] 超过单文件上限 {MAX_MEMORY_FILE_BYTES} 字节",
+                code=code,
+                detail={"path": path},
+            )
+        cleaned[path] = content
+    return cleaned
+
+
+def validate_seed_version(value: Any) -> int:
+    code = "strategy.role.invalid_seed_version"
+    if value is None:
+        return 1
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise InvalidArgument("seed_version 必须是 >=1 的整数", code=code)
+    return value
+
+
+def validate_mentor_benchmark(value: Any) -> dict[str, Any]:
+    """导师基准元数据：仅要求是对象（结构随数据源演进，不做过度约束）。"""
+    code = "strategy.role.invalid_mentor_benchmark"
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise InvalidArgument("mentor_benchmark 必须是对象", code=code)
+    return dict(value)
+
+
+def validate_evaluation_contract(value: Any) -> dict[str, Any]:
+    """评估契约：只校验最关键的 mode 与几个基础类型，其余字段宽松保留。"""
+    code = "strategy.role.invalid_evaluation_contract"
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise InvalidArgument("evaluation_contract 必须是对象", code=code)
+    contract = dict(value)
+    mode = contract.get("mode")
+    if mode is not None:
+        if not isinstance(mode, str) or mode.strip() not in EVALUATION_MODES:
+            raise InvalidArgument(
+                "evaluation_contract.mode 只能是 apprentice / self_created / hybrid",
+                code=code,
+                detail={"mode": mode},
+            )
+        contract["mode"] = mode.strip()
+    for key in ("min_sample", "window"):
+        number = contract.get(key)
+        if number is not None and (
+            isinstance(number, bool) or not isinstance(number, int) or number < 1
+        ):
+            raise InvalidArgument(f"evaluation_contract.{key} 必须是正整数", code=code)
+    enabled = contract.get("style_similarity_enabled")
+    if enabled is not None and not isinstance(enabled, bool):
+        raise InvalidArgument("evaluation_contract.style_similarity_enabled 必须是布尔值", code=code)
+    metric = contract.get("primary_metric")
+    if metric is not None and not isinstance(metric, str):
+        raise InvalidArgument("evaluation_contract.primary_metric 必须是字符串", code=code)
+    return contract
+
+
 def _optional_text(value: Any, *, label: str, max_length: int = 200) -> str | None:
     if value is None:
         return None
@@ -587,6 +698,14 @@ class Role:
     run_profile: dict[str, Any] = field(default_factory=dict)
     #: 交付什么：deliverable / format / sections / requires_evidence。
     output_contract: dict[str, Any] = field(default_factory=dict)
+    #: 角色首次绑定到 agent 时写入工作区的初始文件（路径 → 正文，只在文件不存在时落盘）。
+    seed_files: dict[str, str] = field(default_factory=dict)
+    #: 初始种子版本；模板升级不覆盖 agent 已改过的文件，仅用于审计追踪。
+    seed_version: int = 1
+    #: 导师/席位基准元数据（外部参照，仅统计参考不做强制约束）。
+    mentor_benchmark: dict[str, Any] = field(default_factory=dict)
+    #: 评估契约：mode / min_sample / window / primary_metric / style_similarity_enabled…
+    evaluation_contract: dict[str, Any] = field(default_factory=dict)
     source: str = "user"
     agent_id: UUID | None = None  # source=agent 时记创建者 agent，仅作来源标记
     #: 归属用户：角色是用户私有资源，同一用户名下所有 agent 都可选用。
@@ -618,6 +737,10 @@ class Role:
             "budget": self.budget,
             "run_profile": self.run_profile,
             "output_contract": self.output_contract,
+            "seed_files": self.seed_files,
+            "seed_version": self.seed_version,
+            "mentor_benchmark": self.mentor_benchmark,
+            "evaluation_contract": self.evaluation_contract,
             "source": self.source,
             "agent_id": self.agent_id,
             "user_id": self.user_id,
@@ -646,6 +769,10 @@ def build_role(
     budget: Any = None,
     run_profile: Any = None,
     output_contract: Any = None,
+    seed_files: Any = None,
+    seed_version: Any = None,
+    mentor_benchmark: Any = None,
+    evaluation_contract: Any = None,
     source: Any = "user",
     agent_id: UUID | None = None,
     user_id: UUID | None = None,
@@ -683,6 +810,10 @@ def build_role(
             budget=resolve_budget(budget, checked_kind),
             run_profile=resolve_run_profile(run_profile, checked_kind),
             output_contract=resolve_output_contract(output_contract, checked_kind),
+            seed_files=validate_seed_files(seed_files),
+            seed_version=validate_seed_version(seed_version),
+            mentor_benchmark=validate_mentor_benchmark(mentor_benchmark),
+            evaluation_contract=validate_evaluation_contract(evaluation_contract),
             source=checked_source,
             agent_id=agent_id if checked_source == "agent" else None,
             user_id=user_id,
@@ -699,6 +830,7 @@ __all__ = [
     "BRIEF_SECTIONS",
     "BRIEF_SECTION_MAX_LENGTH",
     "DEFAULT_MANDATE",
+    "EVALUATION_MODES",
     "MANDATE_CONFIG_KEYS",
     "MANDATE_FIELDS",
     "PLAYBOOK_KEY_RE",
@@ -718,10 +850,14 @@ __all__ = [
     "normalize_mandate",
     "resolve_mandate_defaults",
     "validate_brief",
+    "validate_evaluation_contract",
     "validate_forbidden",
+    "validate_mentor_benchmark",
     "validate_name",
     "validate_playbook_key",
     "validate_preset_subscriptions",
+    "validate_seed_files",
+    "validate_seed_version",
     "validate_source",
     "validate_status",
     "validate_tags",

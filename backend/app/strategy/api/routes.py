@@ -290,6 +290,24 @@ class RoleCreateBody(BaseModel):
     output_contract: dict[str, Any] | None = Field(
         None, description="交付契约：deliverable / format / sections / requires_evidence"
     )
+    seed_files: dict[str, str] | None = Field(
+        None,
+        description=(
+            "角色首次绑定 agent 时写入工作区的初始文件（路径 → 正文），只补缺失文件、"
+            "不覆盖已有文件；路径如 SOUL.md / ROLE.md / AGENTS.md / memory/notes.md"
+        ),
+    )
+    seed_version: int | None = Field(None, ge=1, description="种子版本，缺省 1")
+    mentor_benchmark: dict[str, Any] | None = Field(
+        None, description="导师/席位基准元数据（外部参照，仅统计参考）"
+    )
+    evaluation_contract: dict[str, Any] | None = Field(
+        None,
+        description=(
+            "评估契约：mode（apprentice/self_created/hybrid）/ min_sample / window / "
+            "primary_metric / style_similarity_enabled"
+        ),
+    )
     source: str | None = Field(None, description="preset / user / agent（agent 调用时强制 agent）")
     agent_id: UUID | None = Field(None, description="仅管理员可指定；agent 调用时忽略")
     visibility: str | None = Field(None, description="private / public，默认 private")
@@ -321,6 +339,12 @@ class RoleUpdateBody(BaseModel):
     budget: dict[str, Any] | None = Field(None, description="整包替换")
     run_profile: dict[str, Any] | None = Field(None, description="整包替换")
     output_contract: dict[str, Any] | None = Field(None, description="整包替换")
+    seed_files: dict[str, str] | None = Field(
+        None, description="整包替换；传 {} 清空。只影响之后首次绑定的 agent，不改已有文件"
+    )
+    seed_version: int | None = Field(None, ge=1)
+    mentor_benchmark: dict[str, Any] | None = Field(None, description="整包替换")
+    evaluation_contract: dict[str, Any] | None = Field(None, description="整包替换")
     visibility: str | None = Field(None, description="private / public")
     status: str | None = Field(None, description="active / draft")
 
@@ -493,6 +517,7 @@ async def update_playbook(
         created_by=actor.actor_id,
         actor_is_admin=actor.is_admin,
         actor_user_id=actor.user_id,
+        actor_agent_id=actor.agent_id,
     )
     playbook = (result.fact or {}).get("playbook") or {}
     await _audit(
@@ -835,6 +860,10 @@ async def create_role(
         budget=body.budget,
         run_profile=body.run_profile,
         output_contract=body.output_contract,
+        seed_files=body.seed_files,
+        seed_version=body.seed_version,
+        mentor_benchmark=body.mentor_benchmark,
+        evaluation_contract=body.evaluation_contract,
         source=source,
         agent_id=role_agent_id,
         user_id=actor.user_id,
@@ -853,6 +882,8 @@ async def create_role(
             "allowed_playbooks": body.allowed_playbooks or [],
             "kind": body.kind,
             "trading_enabled": body.trading_enabled,
+            "seed_files": sorted(body.seed_files or {}),
+            "seed_version": body.seed_version,
         },
     )
     await session.commit()
@@ -886,6 +917,10 @@ async def update_role(
         budget=body.budget,
         run_profile=body.run_profile,
         output_contract=body.output_contract,
+        seed_files=body.seed_files,
+        seed_version=body.seed_version,
+        mentor_benchmark=body.mentor_benchmark,
+        evaluation_contract=body.evaluation_contract,
         visibility=body.visibility,
         status=body.status,
         new_name=body.name,
