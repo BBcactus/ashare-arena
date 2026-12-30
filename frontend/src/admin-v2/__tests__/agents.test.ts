@@ -183,6 +183,7 @@ export const getAdminAgentSubscriptions = (...args) => log("getAdminAgentSubscri
 export const fetchAdminAgentOutputs = (...args) => log("fetchAdminAgentOutputs", args);
 export const fetchAdminAgentOutput = (...args) => log("fetchAdminAgentOutput", args);
 export const listAdminAgentCommitments = (...args) => log("listAdminAgentCommitments", args);
+export const getAdminAgentStyleReport = (...args) => log("getAdminAgentStyleReport", args);
 export const getAdminAgentAutonomy = (...args) => log("getAdminAgentAutonomy", args);
 export const setAdminAgentAutonomySwitch = (...args) => log("setAdminAgentAutonomySwitch", args);
 // T2.8 资产/上下文类 tab 依赖（详情壳静态 import 四个 tab，缺一个都会让模块解析失败）。
@@ -763,7 +764,7 @@ function runMutationError(
 // 纯模型
 // ---------------------------------------------------------------------------
 
-test("详情 15 个 tab 按 6 组归属，T2.6/T2.7/T2.8 全部已迁", () => {
+test("详情 16 个 tab 按 6 组归属，T2.6/T2.7/T2.8 全部已迁", () => {
   assert.deepEqual(
     model.AGENT_DETAIL_GROUPS.map((group) => [
       group.key,
@@ -780,7 +781,7 @@ test("详情 15 个 tab 按 6 组归属，T2.6/T2.7/T2.8 全部已迁", () => {
       [
         "assets",
         "资产",
-        ["subscriptions", "outputs", "commitments"],
+        ["subscriptions", "outputs", "commitments", "style"],
       ],
       ["messaging", "消息", ["channels"]],
       [
@@ -802,6 +803,7 @@ test("详情 15 个 tab 按 6 组归属，T2.6/T2.7/T2.8 全部已迁", () => {
       "subscriptions",
       "outputs",
       "commitments",
+      "style",
       "channels",
       "apikeys",
       "runs",
@@ -822,6 +824,7 @@ test("详情 15 个 tab 按 6 组归属，T2.6/T2.7/T2.8 全部已迁", () => {
       "subscriptions",
       "outputs",
       "commitments",
+      "style",
       "channels",
       "apikeys",
       "runs",
@@ -842,7 +845,7 @@ test("详情 15 个 tab 按 6 组归属，T2.6/T2.7/T2.8 全部已迁", () => {
   );
 });
 
-test("resolveAgentDetailTab：15 个已迁 tab 直达、prompts→context、未知回落概览", () => {
+test("resolveAgentDetailTab：16 个已迁 tab 直达、prompts→context、未知回落概览", () => {
   for (const tab of [
     "overview",
     "mandate",
@@ -852,6 +855,7 @@ test("resolveAgentDetailTab：15 个已迁 tab 直达、prompts→context、未�
     "subscriptions",
     "outputs",
     "commitments",
+    "style",
     "channels",
     "apikeys",
     "runs",

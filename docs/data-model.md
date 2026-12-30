@@ -3488,3 +3488,66 @@ stamp→续跑→check」完整复现。
 > half away from zero；若未来数据源给出 >3 位小数价格，落库截断后该 CHECK 会拒写。当前 A 股
 > 成交价 2 位小数，不受影响。保留期清理的已知边界见 `event_delivery` / `sector_member_snapshot`
 > 小节（P3-7/P3-8/P3-9/F11）。
+
+## 13. 风格评估（自主成长 Phase 3）
+
+### 13.1 `agent_style_snapshot`
+
+每个 agent 每个评估窗口一行的行为/风格指纹快照（迁移 `20261320_style_evaluation`）。
+唯一键 `(agent_id, trade_date, window_days)`，重复计算按该约束 upsert；索引
+`ix_agent_style_snapshot_agent_date (agent_id, trade_date)` 与 `ix_agent_style_snapshot_date`。
+
+| 列 | 类型 | 含义 |
+| --- | --- | --- |
+| `id` | bigint PK | 行 id |
+| `agent_id` | uuid | agent（不做 FK，便于清理/归档） |
+| `trade_date` | date | 评估截止交易日 |
+| `window_days` | int | 回看窗口（交易日，默认 20） |
+| `window_start` / `window_end` | date | 窗口起止（`window_end = trade_date`） |
+| `sample_size` | int | 窗口内成交笔数 |
+| `metrics` | jsonb | 行为特征：收益/波动/最大回撤/换手/持仓周期/集中度/交易频率/涨跌停参与/板块偏好/追涨低吸等 |
+| `style_vector` | jsonb | 归一化向量（稳定性/差异化/导师相似度的计算输入） |
+| `declared_style` | jsonb | 声明风格（标签、关键词、来源）与「声明 vs 行为」判定 |
+| `self_consistency` | float 可空 | 自洽度 0..1；孵化/未声明/样本不足为 null |
+| `stability` | float 可空 | 与上一窗口向量的归一化相似度 0..1；首个窗口为 null |
+| `differentiation` | float 可空 | 与同窗口其他 agent 的平均向量距离 0..1；无同窗口 peer 为 null |
+| `confidence` | float | 样本量/窗口决定的置信度 0..1（成交笔数不足最小样本时低） |
+| `mode` | text | `apprentice` / `self_created` / `hybrid` / `incubating`（ROLE.md 优先于角色契约） |
+| `evaluation_status` | text | `incubating`（不评分）/ `insufficient_sample` / `evaluated` |
+| `mentor_alias` | text 可空 | 导师别名 |
+| `mentor_similarity` | float 可空 | 导师相似度 0..1；仅学徒模式 + 可靠映射 + 样本达标时非空 |
+| `similarity_status` | text | `computed` / `unmapped` / `low_confidence` / `disabled` / `not_applicable` / `insufficient_sample` / `insufficient_profile` / `out_of_coverage` |
+| `notes` | jsonb | 说明项 + 导师映射明细（`items` / `mentor` / `mode_source` / `role_name` / `min_sample`） |
+| `computed_at` / `created_at` / `updated_at` | timestamptz | 计算/写入时间 |
+
+口径：只反馈事实，不指导下单；无可靠导师映射时 `mentor_similarity` 恒为 NULL，绝不用 0 或猜测值代替；
+自创/混合模式不将导师相似度作为主指标；孵化期不做统一模板打分。
+
+### 13.2 `mentor_benchmark_profile`
+
+龙虎榜席位 → 导师别名与风格特征分布的基准映射数据集（允许空表；迁移不伪造真实个人映射）。
+
+| 列 | 类型 | 含义 |
+| --- | --- | --- |
+| `id` | bigint PK | 行 id |
+| `seat_code` / `seat_name` | text 可空 | 龙虎榜席位代码/名称 |
+| `mentor_alias` | text 可空 | 导师别名（与 `role.mentor_benchmark` 匹配） |
+| `style_tags` | jsonb | 风格标签列表 |
+| `feature_distribution` | jsonb | 导师行为特征分布（换手/持仓周期/集中度等归一化维度） |
+| `source` | text | 数据来源（如龙虎榜公开数据及校准批次） |
+| `confidence` | float | 映射置信度 0..1；低于 0.6 不输出数值相似度 |
+| `coverage_start` / `coverage_end` | date 可空 | 样本覆盖区间；评估日超出区间不输出数值相似度 |
+| `version` | int | 映射版本 |
+| `notes` | text 可空 | 校准说明/数据质量限制 |
+| `is_active` | boolean | 是否生效 |
+| `created_at` / `updated_at` | timestamptz | 写入时间 |
+
+唯一键 `(seat_code, mentor_alias, version)`；索引 `mentor_alias` 与 `seat_code`。
+
+### 13.3 报告与触发入口
+
+- 只读：`GET /api/v1/agents/{agent_id}/style-report`（owner/self）、
+  `GET /api/v1/admin/agents/{agent_id}/style-report`、`GET /api/v1/admin/style/evaluation-overview`。
+- 计算触发：`POST /api/v1/admin/style-evaluation/run` 或
+  `backend/scripts/compute_style_snapshots.py [--trade-date] [--agent-id] [--window-days]`。
+- 每日调度未强制写入 `main.py`，由部署侧 cron 调用上述脚本（避免跨 phase 冲突）。

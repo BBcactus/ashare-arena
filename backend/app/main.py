@@ -42,6 +42,7 @@ from app.agent.api.mcp_http import lifespan as mcp_lifespan
 from app.agent.api.rooms_routes import router as rooms_router
 from app.agent.api.routes import router as agent_router
 from app.agent.api.screen_routes import router as screen_router
+from app.agent.api.style_routes import router as style_router
 from app.agent.api.tasks_routes import router as tasks_router
 from app.agent.application.attachment_cleanup import PurgeOrphanAttachments
 from app.agent.application.attachments import AttachmentStore
@@ -1669,6 +1670,7 @@ app.include_router(admin_user_router)
 # 后台管理员账号管理（仅 super_admin：增删改查 / 角色 / 启停用 / 重置密码 / 强制登出），见 docs/admin-console.md §3.9
 app.include_router(admin_admin_router)
 app.include_router(admin_agent_router)
+app.include_router(style_router)
 app.include_router(admin_prompt_router)
 app.include_router(admin_context_router)
 app.include_router(agent_router)
