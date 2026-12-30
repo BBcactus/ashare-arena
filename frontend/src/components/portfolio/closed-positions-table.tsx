@@ -63,6 +63,22 @@ export function ClosedPositionsTable({
       render: (row) => formatPrice(row.closed_avg_price),
     },
     {
+      key: "lastPrice",
+      label: "现价",
+      width: 95,
+      value: (row) => (row.quote_as_of ? toNumber(row.last_price) : null),
+      render: (row) =>
+        row.quote_as_of ? (
+          <span title={`行情 ${formatTradeTime(row.quote_as_of)}`}>
+            {formatPrice(row.last_price)}
+          </span>
+        ) : (
+          <span className="text-muted-foreground" title="无实时行情">
+            —
+          </span>
+        ),
+    },
+    {
       key: "netAmount",
       label: "卖出净额",
       width: 120,
@@ -143,7 +159,7 @@ export function ClosedPositionsTable({
           <DataTable
             rows={positions}
             columns={columns.map((column) => ({ ...column, align: "right", className: "tabular-nums" }))}
-            storageKey="ashare.portfolio.positions.closed.v1"
+            storageKey="ashare.portfolio.positions.closed.v2"
             rowKey={(row) => row.code}
           />
         </div>
