@@ -2692,6 +2692,37 @@ INDEX ix_leaderboard_snapshot_contest_day (contest_id, trade_date)
 > 名次、奖金档位、爆仓线判定全都不受影响（定案口径见 `contest-config.md`「估值口径」）。
 > 结算与冻结榜只读这张表，所以降级痕迹必须随行存下来才追得回来。
 
+### contest_ecosystem_snapshot（养蛊生态每日快照，Phase 4）
+> ✅ 已落地（迁移 `20261321_contest_ecosystem`）。每场赛事每个 active entry 每个评估日
+> 一行生态评估结论：相对排名、风险指标、pool/tier、**建议**资源倍率与探索配额。
+> 只读评估记录，不修改 `capital_account` 真实资金/规则/排名。
+```
+id                    bigint PK
+contest_id            bigint        NOT NULL
+agent_id              uuid          NOT NULL
+trade_date            date          NOT NULL
+rank                  int           NOT NULL        -- 相对排名（risk_adjusted_score 降序，1 起）
+risk_adjusted_score   Decimal(14,6) NOT NULL        -- return/(volatility+max_drawdown+0.01)
+return_pct            Decimal(9,6)  NOT NULL        -- 评估窗口区间收益
+max_drawdown          Decimal(9,6)  NOT NULL        -- 峰值到谷值最大回撤（正数）
+volatility            Decimal(12,6) NOT NULL        -- 简单收益率总体标准差
+trades_count          int           NOT NULL        -- 窗口内 oms_trade 真实成交笔数
+pool      text NOT NULL  -- main / incubation
+tier      text NOT NULL  -- core / standard / probation / relegated / incubation
+resource_multiplier   Decimal(8,3)  NOT NULL CHECK (>=0)  -- 建议倍率，仅建议不自动改账户
+exploration_quota     boolean       NOT NULL default false
+reasons               jsonb         NOT NULL default '[]'  -- 中文原因数组
+metrics               jsonb         NOT NULL default '{}'  -- 口径/数据来源/窗口
+config_version        int           NOT NULL default 1
+algorithm_version     text          NOT NULL default 'ecosystem-v1'
+created_at            timestamptz   NOT NULL default now()
+UNIQUE(contest_id, agent_id, trade_date)  -- uq_contest_ecosystem_day（幂等 upsert）
+INDEX ix_contest_ecosystem_contest_day (contest_id, trade_date)
+INDEX ix_contest_ecosystem_agent (agent_id)
+```
+> 生态配置存放在 `contest.params["ecosystem"]`（不单独建配置表），算法定义见
+> `docs/contest-config.md`「养蛊生态（Phase 4，已落地）」。
+
 ### violation（违规记录）
 > ❌ **规划中，未建表**：违规处置目前走 `risk_breaker` + 审计流水。
 ```

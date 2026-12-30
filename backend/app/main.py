@@ -107,6 +107,7 @@ from app.analysis.infrastructure.repository import (
     SqlLhbBackfillRepository,
 )
 from app.competition.api.admin_routes import router as admin_contest_router
+from app.competition.api.ecosystem_routes import router as ecosystem_router
 from app.competition.api.routes import router as competition_router
 from app.competition.application.contest_autonomy import (
     ContestCatchupScan,
@@ -114,8 +115,13 @@ from app.competition.application.contest_autonomy import (
     ContestSessionOpen,
     register_contest_catchup_jobs,
 )
+from app.competition.application.contest_ecosystem import EvaluateContestEcosystem
 from app.competition.application.contests import AdvanceContestPhases, ScanContestBusts
+from app.competition.domain.models import ContestStatus
 from app.competition.infrastructure.adapters import SqlAgentDirectory, TradingAccountAdapter
+from app.competition.infrastructure.ecosystem_repository import (
+    SqlContestEcosystemRepository,
+)
 from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.core.auth_config import (
     cors_allow_credentials,
@@ -1431,6 +1437,30 @@ async def lifespan(app: FastAPI):
 
     scheduler.add_daily_job("contest-session-open", time(9, 15), _contest_session_open)
     scheduler.add_daily_job("contest-session-close", time(15, 10), _contest_session_close)
+    # 养蛊生态（Phase 4）：收盘后对 running 赛事评估相对排名 / 孵化池 / 探索配额 /
+    # 建议资源倍率，写 ；只出建议，不修改真实资金账户。
+    async def _contest_ecosystem_scan() -> dict:
+        async with session_scope() as session:
+            repo = SqlContestRepository(session)
+            ecosystem_repo = SqlContestEcosystemRepository(session)
+            contests = await repo.list_contests(status=ContestStatus.RUNNING, limit=200)
+            results = []
+            for contest in contests:
+                if contest.id is None:
+                    continue
+                result = await EvaluateContestEcosystem(repo, ecosystem_repo).execute(
+                    contest.id, now=now_cn(), commit=False
+                )
+                results.append(
+                    {
+                        "contest_id": contest.id,
+                        "count": result.get("count", 0),
+                        "skipped": bool(result.get("skipped")),
+                    }
+                )
+            return {"contests": results}
+
+    scheduler.add_daily_job("contest-ecosystem-scan", time(15, 42), _contest_ecosystem_scan)
     # 盘中追赶扫描默认关闭（autonomy_contest_prescriptions_enabled=false）；
     # 打开开关才注册作业，作为旧行为的回滚路径。
     register_contest_catchup_jobs(scheduler, _contest_catchup)
@@ -1682,6 +1712,7 @@ app.include_router(screen_router)
 app.include_router(listener_router)
 app.include_router(competition_router)
 app.include_router(admin_contest_router)
+app.include_router(ecosystem_router)
 app.include_router(admin_account_router)
 # 后台风控闸门（kill_switch / breakers / anomaly_pause），见 docs/admin-console.md §3.7
 app.include_router(admin_risk_router)

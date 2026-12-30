@@ -286,6 +286,24 @@ code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/applicatio
 - 空仓/低仓合法化，不设最低交易笔数；长期评估替代单日动作评估；
 - 更新 `docs/contest-config.md`、赛事配置与后台。
 
+#### Phase 4 实施记录（2026-12-30）
+
+- 已落地：迁移 `20261321_contest_ecosystem` 新增 `contest_ecosystem_snapshot`；
+  生态配置 `contest.params["ecosystem"]`（默认值/校验/部分合并）；纯域算法
+  `domain/ecosystem.py`（`ecosystem-v1`：区间收益、波动、最大回撤、风险调整分、
+  相对排名、孵化池、探索配额保底、tier 与建议倍率）；服务
+  `EvaluateContestEcosystem` / `GetContestEcosystemLatest` /
+  `GetContestEcosystemHistory`；API（evaluate/latest/history，admin 读写权限 +
+  审计）；调度 `contest-ecosystem-scan`（交易日 15:42，running 赛事）；
+  运维脚本 `scripts/evaluate_contest_ecosystem.py`（支持 `--dry-run`）；后台
+  `/admin-v2/contests/:id` 只读「养蛊生态」卡片；文档 `contest-config.md`、
+  `data-model.md` 已更新。
+- 空仓/无交易合法（不报错、不设最低交易笔数淘汰、不强制交易）；无成交时
+  波动/回撤安全取 0；成交笔数只读 `oms_trade` 真实成交。
+- 限制：资源重分配只输出 `resource_plan` 建议（`apply_resources=true` 亦
+  `applied=false`），不修改 `capital_account`；跨赛季晋级/降级与真实注资需
+  独立人工确认流程；Phase 1 中性规则卡/去处方化在既有代码中保留。
+
 ### Phase 5：对照验证与收尾
 
 - 旧机制（对照）与新自主机制（实验）并行 A/B：两套 prompt/规则开关；观察至少一个完整评估窗口；
