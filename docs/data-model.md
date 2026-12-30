@@ -3331,6 +3331,7 @@ seed_files        jsonb NOT NULL DEFAULT '{}'     -- 首次绑定 agent 时的�
 seed_version      integer NOT NULL DEFAULT 1      -- 种子版本（模板演进审计；升级不覆盖 agent 已改文件）
 mentor_benchmark  jsonb NOT NULL DEFAULT '{}'     -- 导师/席位基准元数据（外部参照，仅统计参考，不强制）
 evaluation_contract jsonb NOT NULL DEFAULT '{}'   -- 评估契约：mode(apprentice/self_created/hybrid)/min_sample/window/primary_metric/style_similarity_enabled
+template_key      text NULL       -- 创建角色时使用的启动模板 key：apprentice / self_created / hybrid（非模板创建为 NULL）
 created_at / updated_at timestamptz NOT NULL DEFAULT now()
 UNIQUE uq_role_name (name)
 INDEX ix_role_status_source (status, source)
@@ -3341,6 +3342,8 @@ INDEX ix_role_user (user_id)
 > `mandate` 校验复用 `identity.domain.models.Mandate`（比例 (0,1]、trades≥0），错误码 `strategy.role.invalid_mandate`；不建第二套区间。预设种子在 `backend/app/strategy/infrastructure/seed.py`，迁移与启动都用 `ON CONFLICT DO NOTHING` 幂等写入。
 >
 > **seed_files 是一次性初始种子**：只在 agent 创建/首次绑定角色时把缺失的工作区文件写入 `agent_memory_file`，已有文件（包括 agent 自己改过的 `SOUL.md`/`ROLE.md`）绝不覆盖；改角色或升 `seed_version` 只影响后续首次绑定的 agent。`ROLE.md` 是工作区允许的根文件（与 `AGENTS.md`/`SOUL.md`/`MEMORY.md` 同级）。角色表新增列由迁移 `20261318_role_seed_contract` 增量添加。
+>
+> **template_key 与角色卡（Phase 2）**：`template_key` 记录角色由哪个启动模板实例化（`apprentice` 学徒 / `self_created` 自创 / `hybrid` 混合），由迁移 `20261319_role_cards_templates` 增量添加；模板定义在 `backend/app/strategy/domain/role_templates.py`，接口 `GET /api/v1/strategy/role-templates`、`GET /api/v1/strategy/role-templates/{key}`、`POST /api/v1/strategy/role-templates/{key}/instantiate`。角色响应按 `evaluation_contract` 与 `ROLE.md`/`style` 的声明风格派生 `evaluation_status`：未声明风格或缺契约 → `incubating`，否则 `evaluable`。agent 当前角色卡由 `GET /api/v1/agents/{agent_id}/role-card` 读取（优先工作区 `ROLE.md`，其次 role `seed_files`）。
 >
 > **brief 只属于角色**：5 区块长文本（人设/买入逻辑/卖出逻辑/风控纪律/注意事项）是给 agent 读的软说明，硬约束仍在 `mandate`。打法没有 brief——打法用 `template` 表达什么时候买、什么时候走，两套说明并存只会互相漂移（2026-11-22 owner 拍板，`playbook.brief` 由迁移 `20261130_brief_fix` drop）。
 >

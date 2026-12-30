@@ -29,6 +29,7 @@ from app.strategy.domain.models import (
     validate_source,
     validate_status,
 )
+from app.strategy.domain.role_cards import role_evaluation_status
 from app.strategy.domain.role_profile import validate_kind
 
 EVIDENCE = "strategy.role（docs/agent-cycle-and-arena.md §二 / docs/risk-control.md §二）"
@@ -109,6 +110,9 @@ def role_payload(
 ) -> dict[str, Any]:
     """角色响应：附带 `can_edit`，前端不用自己猜归属。"""
     payload = role.to_payload()
+    payload["evaluation_status"] = role_evaluation_status(
+        role.evaluation_contract, role.seed_files, role.style
+    )
     payload["can_edit"] = viewer_is_admin or (
         role.source != "preset"
         and role.user_id is not None
@@ -235,6 +239,7 @@ class CreateRole:
         seed_version: Any = None,
         mentor_benchmark: Any = None,
         evaluation_contract: Any = None,
+        template_key: Any = None,
         source: Any = "user",
         agent_id: UUID | None = None,
         user_id: UUID | None = None,
@@ -268,6 +273,7 @@ class CreateRole:
             seed_version=seed_version,
             mentor_benchmark=mentor_benchmark,
             evaluation_contract=evaluation_contract,
+            template_key=template_key,
             source=source,
             agent_id=agent_id,
             user_id=user_id,
@@ -321,6 +327,7 @@ class UpdateRole:
         seed_version: Any = None,
         mentor_benchmark: Any = None,
         evaluation_contract: Any = None,
+        template_key: Any = _UNSET,
         status: Any = None,
         visibility: Any = None,
         new_name: Any = None,
@@ -397,6 +404,9 @@ class UpdateRole:
                 if evaluation_contract is not None
                 else existing.evaluation_contract
             ),
+            template_key=(
+                template_key if template_key is not _UNSET else existing.template_key
+            ),
             source=existing.source,
             agent_id=existing.agent_id,
             user_id=existing.user_id,
@@ -436,6 +446,7 @@ class UpdateRole:
             seed_version=role.seed_version,
             mentor_benchmark=role.mentor_benchmark,
             evaluation_contract=role.evaluation_contract,
+            template_key=role.template_key,
             visibility=role.visibility,
             shared=role.shared,
             status=role.status,

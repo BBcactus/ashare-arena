@@ -2456,6 +2456,12 @@ export interface StrategyRole {
   source: StrategySource;
   agent_id: AgentId | null;
   status: StrategyStatus;
+  seed_files?: Record<string, string>;
+  seed_version?: number;
+  mentor_benchmark?: Record<string, unknown>;
+  evaluation_contract?: Record<string, unknown>;
+  template_key?: string | null;
+  evaluation_status?: "incubating" | "evaluable";
   created_at: string | null;
   updated_at: string | null;
 }
@@ -2489,6 +2495,8 @@ export interface StrategyRoleCreateInput {
   brief?: StrategyBrief | null;
   source?: StrategySource;
   status?: StrategyStatus;
+  template_key?: string | null;
+  evaluation_contract?: Record<string, unknown>;
 }
 
 export type StrategyRoleUpdateInput = Partial<
