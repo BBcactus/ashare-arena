@@ -242,6 +242,9 @@ export const qk = {
     /** 跨轮承诺（T2.7）。 */
     commitments: (id: string) =>
       [ADMIN_V2_QUERY_ROOT, "agents", "detail", id, "commitments"] as const,
+    /** 风格评估（Phase 3，只读）。 */
+    style: (id: string) =>
+      [ADMIN_V2_QUERY_ROOT, "agents", "detail", id, "style"] as const,
     /** 自主活动时间线（T2.7）。 */
     autonomy: (id: string, filter?: AgentAutonomyListFilter) =>
       [
@@ -313,6 +316,9 @@ export const qk = {
     /** 赛制账号规则可选项（板块/默认值/禁买预设，T2.3）。 */
     accountRuleOptions: () =>
       [ADMIN_V2_QUERY_ROOT, "contests", "account-rule-options"] as const,
+    /** 养蛊生态最近快照（Phase 4）。 */
+    ecosystem: (id: number | string) =>
+      [ADMIN_V2_QUERY_ROOT, "contests", "detail", id, "ecosystem"] as const,
   },
 
   leaderboard: {

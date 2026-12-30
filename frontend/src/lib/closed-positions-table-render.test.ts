@@ -51,12 +51,19 @@ function render(positions: ClosedPositionItem[]) {
 
 test("当日清仓单独成表：默认展开，含股数/均价/已实现/当日盈亏与合计", () => {
   const html = render([row]);
-  for (const text of ["今日清仓", "清仓股数", "卖出均价", "卖出净额", "已实现盈亏", "当日盈亏",
-    "清仓时间", "恒宝股份", "1000", "10.20", "10204.20", "184.20", "26-12-14 09:46"])
+  for (const text of ["今日清仓", "清仓股数", "卖出均价", "现价", "卖出后涨幅", "卖出净额", "已实现盈亏", "当日盈亏",
+    "清仓时间", "恒宝股份", "1000", "10.20", "10.21", "+0.06%", "10204.20", "184.20", "26-12-14 09:46"])
     assert.ok(html.includes(text), text);
   assert.ok(html.includes('href="/market/stock/002104"'));
 });
 
 test("没有当日清仓时整块不渲染", () => {
   assert.equal(render([]), "");
+});
+
+
+test("无实时行情时现价显示占位符", () => {
+  const html = render([{ ...row, quote_as_of: null, last_price: "0.00" }]);
+  assert.ok(html.includes("现价"));
+  assert.ok(html.includes(">—<"));
 });

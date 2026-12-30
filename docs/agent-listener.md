@@ -1756,7 +1756,7 @@ Set-Content .\api-key.txt -Value '<key>' -NoNewline -Encoding ascii
 
 | 资产 | 会不会自动接回 | 说明 |
 |---|---|---|
-| 已上传的 `AGENTS.md` / `SOUL.md` / `MEMORY.md` | ✅ | 服务端快照权威；空工作区**先拉服务端文件再决定写不写模板**，新模板不会抢先覆盖 owner 内容 |
+| 已上传的 `AGENTS.md` / `SOUL.md` / `ROLE.md` / `MEMORY.md` | ✅ | 服务端快照权威；空工作区**先拉服务端文件再决定写不写模板**，新模板不会抢先覆盖 owner 内容 |
 | 合规 `memory/**` 文件 | ✅ | 只补不动；本地改过未上传的走 409 保留两份（`*.server.md`） |
 | 服务端会话摘要（`memory/session/`） | ✅ | 只读下发，本地手改/删除不上传、不复活 |
 | `memory/disciplines/` 纪律/习惯 | ✅ | 保留命名空间，服务端权威；改纪律走 `discipline_propose` |
@@ -1766,7 +1766,7 @@ Set-Content .\api-key.txt -Value '<key>' -NoNewline -Encoding ascii
 
 - **模板升级保护**：`AGENTS_TEMPLATE_VERSION` 变高时，若 `AGENTS.md` 被 agent/owner 改过
   （当前 sha ≠ 上次下发 sha），先把原文备份到 `memory/archive/AGENTS.md.bak-YYYYMMDD.md`
-  （同日再改 `-2`/`-3`）再写新模板；`SOUL.md` / `MEMORY.md` 永不覆盖。首次空目录接回同一
+  （同日再改 `-2`/`-3`）再写新模板；`SOUL.md` / `ROLE.md` / `MEMORY.md` 永不覆盖。首次空目录接回同一
   agent 时先拉服务端文件，再决定是否写模板——服务端优先，新模板不抢先覆盖。
 - **归档不是现行结论**：`memory/archive/**` 是留档副本，**不进**普通记忆索引、记忆图谱、
   `memory_search(source="topic")` 与场景召回；回看用 Read 或显式

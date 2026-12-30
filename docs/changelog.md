@@ -11,6 +11,30 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：自主成长型 Agent Phase 2–5（角色模板/风格评估/养蛊生态/A-B 实验，2026-12-30）
+
+- **Phase 2**：新增三个角色启动模板（apprentice/self_created/hybrid，`strategy/domain/role_templates.py`）、ROLE.md 角色卡解析/状态（`role_cards.py`）与 `role.template_key`（迁移 `20261319_role_cards_templates`）；API `GET /strategy/role-templates`、`POST /strategy/role-templates/{key}/instantiate`、`GET /agents/{id}/role-card`；`scripts/migrate_role_seeds.py` 已对生产 26 个旧角色补 seed、11 个已绑定 agent 补工作区文件（只补缺失不覆盖）。
+- **Phase 3**：新增 `agent_style_snapshot` / `mentor_benchmark_profile`（迁移 `20261320_style_evaluation`）；风格指纹/自洽度/稳定性/差异化/置信度纯域计算与报告 API（owner/admin）、管理端风格 tab；导师相似度仅学徒模式+可靠映射（置信度≥0.6、覆盖区间、样本达标）数值，否则 null+状态；每日 15:48 `style-snapshot-scan` 调度作业 + `scripts/compute_style_snapshots.py`。
+- **Phase 4**：新增 `contest_ecosystem_snapshot`（迁移 `20261321_contest_ecosystem`）与 `ecosystem-v1` 风险调整评分/相对排名/孵化池/探索配额/资源建议；API evaluate/latest/history、15:42 调度、后台养蛊生态卡片与文档；资源重分配只出建议不改账户。
+- **Phase 5**：新增 `autonomy_experiment_assignment`（迁移 `20261322_ab_experiments`）、`resolve_autonomy_flags` 与 control/treatment 行为接线（prompt 注入、wake_done 门禁）、`autonomy_experiment_report` 指标报告、admin/agent API 与 runbook 文档；至少一个完整评估窗口的真实 A/B 观察待运行。
+- **验证**：合并后相关回归 853 passed/1 skipped；迁移/schema/purge 117 passed；前端 typecheck + 1368 tests 通过；ruff/py_compile/check_docs 0 error 0 warning；生产迁移至 20261322 并重启。
+
+### ✅ 已落地：自主成长型 Agent Phase 1（角色种子/ROLE.md/去处方化，2026-12-30）
+
+- **Role 模板扩展**：`role` 新增 `seed_files`、`seed_version`、`mentor_benchmark`、`evaluation_contract`（迁移 `20261318_role_seed_contract`）；API 创建/更新可读写，更新保留未提交字段。
+- **ROLE.md 工作区所有权**：`ROLE.md` 纳入工作区根文件同步/校验白名单；listener 仅在缺失时创建默认 `ROLE.md`、永不覆盖 agent 内容；`AGENTS_TEMPLATE_VERSION` 6。
+- **一次性角色种子**：新增 `role_seed.seed_workspace_from_role`/`RoleWorkspaceSeeder`，创建 agent 时只写入缺失的 `seed_files` 快照（不覆盖已有文件），已接入两条 agent 创建路由。
+- **Playbook 自建**：agent 可默认自建/更新自己的 playbook，无需 owner 审批；显式 `allowed_playbooks` 白名单与 Mandate 硬约束继续生效；补自建与白名单测试。
+- **默认去处方化**：新增 `autonomy_promise_gate_enabled`（默认 false）与 `autonomy_contest_prescriptions_enabled`（默认 false）；默认不注入 `contest_pressure` 与 `unclosed_actions`，`wake_done` 未结承诺 409 仅显式开启时生效。
+- **比赛中性化**：`CONTEST_PROMPT_VERSION` 4，1w/1m/1q 模板改中性规则卡；`effective_contest_prompt` 使运行中旧版竞赛在 prompt/API 展示中性规则卡（不改规则/评分/库中原文）；session 事件仅保留事实字段，catchup 默认不调度。
+- **提示词版本**：`PROMPT_BUILD_VERSION` 15→16，`prompt_golden.json` 重算。
+- **验证**：合并后定向 667 passed、扩展回归 576 passed/14 skipped；`check_docs.py` 0 error/0 warning；ruff/py_compile 通过。
+
+### 📝 方案：自主成长型 Agent 演进实施方案（2026-12-30）
+
+- 新增设计文档 `docs/design/autonomous-agent-growth.md`：明确平台从“基金经理/任务派发者”转为“世界+规则+镜子+筛选”的基础设施；拆分 Role（启动模板）与 Mandate（账户硬边界）；SOUL/ROLE/AGENTS/playbook/记忆归 agent 自主所有；角色模式（学徒/自创/混合）与自评估契约；风格指纹与导师基准（相似度仅参考）；比赛/养蛊改为中性规则卡+长期相对筛选+资源重分配+多赛季孵化+探索配额；最小行为协议只保留技术/安全/执行/审计，取消默认策略处方、追赶指令和承诺收尾阻塞；给出 Phase 0–5 实施路径、指标、验收与回滚方案。
+- 本轮仅新增方案与文档，不改代码；实施按 Phase 0–5 推进。
+
 ### ✅ 已落地：Prompt 瘦身与上下文协议单轨（m03990，2026-12-30）
 
 - **P0 去重/降噪**：`unclosed_actions` 显示承诺的下一次到期 `next_due_at`（按未完成议程实例，不再拿首次 due_at 误报），文本截断 160 字、时间统一北京时间；`current_config` 纳入同会话投递账本，配置未变时只发短锚点；盘后行情流去掉「已过期 Xs」秒数并走 `market_stream` delivery 去重；`agenda_list` 默认待办、compact、limit 20/offset 分页、空结果返回 `closed_count` + `hint`，`include_closed=true` 才查已关闭。

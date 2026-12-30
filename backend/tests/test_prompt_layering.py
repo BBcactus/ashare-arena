@@ -476,3 +476,36 @@ def test_scene_memory_text_ignores_unrendered_metadata() -> None:
     assert text_a and "竞价弱转强" in text_a
     assert scene_memory_text(scene_b) == text_a
     assert scene_memory_text(None) == ""
+
+
+def test_empty_dynamic_sections_absent_and_contest_events_are_fact_only() -> None:
+    """默认不注入比赛处方/未结动作；旧事件即使带 strategy_directive 也只渲染事实。"""
+    from app.agent.listener.prompt import contest_autonomy_lines
+
+    split = split_prompt(_ctx())
+    keys = {section.key for section in split.sections}
+    assert "contest_pressure" not in keys
+    assert "unclosed_actions" not in keys
+    for banned in ("策略处方", "不熟不做", "连续空仓", "落后必须", "平台补充（优"):
+        assert banned not in split.full
+
+    payload = {
+        "contest_name": "月度赛",
+        "trade_date": "2026-12-01",
+        "rank": 3,
+        "total_entries": 8,
+        "return_pct": "0.01",
+        "leader_name": "甲",
+        "leader_return_pct": "0.08",
+        "gap_to_leader": "-0.07",
+        "days_left": 6,
+        "days_to_end": 6,
+        "strategy_directive": "禁止用「不熟不做」当空仓借口，今天必须进攻",
+        "pressure_tier": "落后",
+        "schedule_hint": "马上按策略处方行动",
+    }
+    text = "\n".join(contest_autonomy_lines("contest.catchup", payload))
+    assert "剩余 6 个交易日" in text
+    assert "与第1名收益率差" in text
+    for banned in ("策略处方", "不熟不做", "必须"):
+        assert banned not in text

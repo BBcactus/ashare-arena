@@ -199,6 +199,8 @@ from app.shared.kernel.schemas import AwareDateTime
 from app.shared.kernel.time import now_utc
 from app.shared.kernel.trace import get_trace_id
 from app.shared.kernel.uuid_values import json_dumps
+from app.strategy.application.role_cards import GetAgentRoleCard
+from app.strategy.infrastructure.repository import SqlRoleRepository
 
 _SSE_NL = chr(10)
 logger = logging.getLogger(__name__)
@@ -1687,11 +1689,22 @@ async def remove_watchlist(
 
 
 class MemoryFileBody(BaseModel):
-    #: `AGENTS.md` / `SOUL.md` / `MEMORY.md` 或 `memory/**/*.md`。
+    #: `AGENTS.md` / `SOUL.md` / `ROLE.md` / `MEMORY.md` 或 `memory/**/*.md`。
     path: str = Field(..., min_length=1, max_length=MAX_MEMORY_PATH_CHARS)
     content: str = Field(..., description="文件全文（UTF-8；单文件 ≤256KB、总量 ≤2MB）")
     #: 本地这份内容基于的服务端版本；0 = 本地新建/首次上传。
     base_version: int = Field(0, ge=0)
+
+
+@router.get("/agents/{agent_id}/role-card")
+async def get_agent_role_card(agent_id: UUID, identity: AgentIdentityDep):
+    """读取 agent 当前角色卡（优先工作区 ROLE.md，其次角色 seed_files）与评估状态。"""
+    _require_own_agent(identity, agent_id)
+    async with session_scope() as session:
+        fact = await GetAgentRoleCard(
+            SqlAgentRepository(session), SqlRoleRepository(session)
+        ).execute(agent_id=agent_id, role_name=identity.agent.role)
+    return ok(fact=fact, evidence="agent_memory_file(ROLE.md) + strategy.role(seed_files)")
 
 
 @router.get("/agents/{agent_id}/memory/files")
@@ -1746,7 +1759,7 @@ async def search_memory_files(
         )
     return ok(
         fact=fact,
-        evidence="agent_memory_file 服务端快照；只搜 memory/**/*.md（不含 MEMORY.md/AGENTS.md/SOUL.md/*.server.md）",
+        evidence="agent_memory_file 服务端快照；只搜 memory/**/*.md（不含 MEMORY.md/AGENTS.md/SOUL.md/ROLE.md/*.server.md）",
     )
 
 

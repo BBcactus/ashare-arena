@@ -276,8 +276,14 @@ class Contest:
             "settled_at": to_beijing_iso(self.settled_at) if self.settled_at else None,
         }
         if include_prompt:
-            payload["prompt_version"] = self.prompt_version
-            payload["prompt"] = self.prompt_text
+            from app.competition.domain.contest_prompt import (
+                effective_contest_prompt,
+                effective_contest_prompt_version,
+            )
+
+            effective = effective_contest_prompt(self)
+            payload["prompt_version"] = effective_contest_prompt_version(self)
+            payload["prompt"] = effective if effective != "" else self.prompt_text
             # 提示词在创建时渲染快照（legacy 场次是首次开赛补绑），`created_at` 就是
             # 它被生成并绑定的时点——页面要说明「什么时候、按哪版模板生成」。
             payload["created_at"] = (

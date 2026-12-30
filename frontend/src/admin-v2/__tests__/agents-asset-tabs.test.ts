@@ -187,6 +187,7 @@ export const getAdminAgentSubscriptions = (...args) => log("getAdminAgentSubscri
 export const fetchAdminAgentOutputs = (...args) => log("fetchAdminAgentOutputs", args);
 export const fetchAdminAgentOutput = (...args) => log("fetchAdminAgentOutput", args);
 export const listAdminAgentCommitments = (...args) => log("listAdminAgentCommitments", args);
+export const getAdminAgentStyleReport = (...args) => log("getAdminAgentStyleReport", args);
 export const getAdminAgentAutonomy = (...args) => log("getAdminAgentAutonomy", args);
 export const setAdminAgentAutonomySwitch = (...args) => log("setAdminAgentAutonomySwitch", args);
 export const listAdminAgentRuns = (...args) => log("listAdminAgentRuns", args);

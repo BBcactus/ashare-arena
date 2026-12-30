@@ -94,6 +94,8 @@ HISTORY_TABLES: tuple[str, ...] = (
     "oms_order_trigger",  # 触发单意图（未触发不是委托，但仍是 agent 的行为记录）
     "oms_order_reject",  # 被拒下单尝试（append-only 回执）
     "leaderboard_snapshot",  # 每日排行快照
+    "contest_ecosystem_snapshot",  # 比赛生态评估快照（按 agent 记录）
+    "agent_style_snapshot",  # 风格指纹评估快照（按 agent 记录）
     "screen_request",  # 选股请求（用户 ↔ agent 交互记录）
     # 主动记忆第二片：摘要水位与条目（派生自对话，但水位丢了会重复摘要/丢区间）
     "agent_session_digest",
@@ -143,6 +145,7 @@ RUNTIME_TABLES: tuple[str, ...] = (
     "agent_capability_upgrade",
     # 上下文投递账本：同一 session 记忆/场景段是否已投递，可随 agent 删后重建
     "agent_context_delivery",
+    "autonomy_experiment_assignment",  # A/B 分组可由实验负责人重建
 )
 
 # 少数运行时表没有 `agent_id`，只能经 agent 的 principal 间接归属（item 151）。

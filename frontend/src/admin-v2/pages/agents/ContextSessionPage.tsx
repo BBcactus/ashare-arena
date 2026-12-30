@@ -60,7 +60,6 @@ import {
   summarizePromptDiff,
 } from "@/lib/prompt-audit";
 import {
-  STATIC_SECTION_KEYS,
   contextEmptyState,
   contextSessionRow,
   contextTurnRow,
@@ -71,7 +70,6 @@ import {
   nativeMemoryLabel,
   pickAdjacentTurnPair,
   resumeCapabilityLabel,
-  staticSections,
   toolResultLabel,
   transportLabel,
   truncateText,
@@ -104,21 +102,6 @@ import { EmptyState, ErrorState, ForbiddenInline } from "../../ui/states";
  * 大字段（prompt 正文、tool_result）**默认不拉**：只有用户点开时才拉，一份 prompt
  * 可能几十 KB，进页面就拉会把接口拖垮。渲染结构与字段口径沿用旧页，不改会话上下文计算。
  */
-
-/** 静态 system_prompt 各段的标题；key 是后端的段键，别在这里改名。 */
-const STATIC_SECTION_TITLE: Record<string, string> = {
-  platform: "平台",
-  who: "你是谁",
-  owner: "owner 与账户",
-  competition: "比赛规则",
-  role: "角色设定",
-  playbook: "打法",
-  capabilities: "能力",
-  tools: "工具",
-  subscriptions: "订阅",
-  config: "配置",
-  closing: "收尾",
-};
 
 const VARIANT_BADGE_VARIANT: Record<
   string,
@@ -449,12 +432,9 @@ function ToolTimeline({
     <div className="space-y-2">
       {repeatedText ? (
         <div className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/30 px-3 py-2 text-xs">
-          <Badge variant="destructive" className="font-normal">
-            同轮重复调用
-          </Badge>
           <span className="break-all font-mono">{repeatedText}</span>
           <span className="text-muted-foreground">
-            同一轮里反复调同一个工具，可能是浪费上下文或 agent 在空转。
+            同一轮内同名工具调用多次（可能参数不同）。
           </span>
         </div>
       ) : null}
@@ -588,8 +568,6 @@ function TurnDetailBody({
 }) {
   const view = contextTurnRow(turn, timeLabel);
   const sent = data.sent;
-  const staticFrom = sent[0] ?? null;
-  const staticList = staticFrom ? staticSections(staticFrom.sections ?? []) : [];
   const userMessages = data.messages.user;
   const assistantMessages = data.messages.assistant;
 
@@ -648,51 +626,12 @@ function TurnDetailBody({
         )}
       </SectionBlock>
 
-      <SectionBlock title="② 静态 system_prompt" meta={`${STATIC_SECTION_KEYS.length} 段`}>
-        {staticList.length ? (
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>段</TableHead>
-                <TableHead className="text-right tabular-nums">字符数</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {staticList.map((section: AdminContextSection) => (
-                <TableRow key={section.key}>
-                  <TableCell className="text-xs">
-                    {STATIC_SECTION_TITLE[section.key] ?? section.title ?? section.key}
-                  </TableCell>
-                  <TableCell className="text-right text-xs tabular-nums">
-                    {formatChars(section.chars)}
-                  </TableCell>
-                </TableRow>
-              ))}
-              {STATIC_SECTION_KEYS.filter(
-                (key) => !staticList.some((section) => section.key === key),
-              ).map((key) => (
-                <TableRow key={`missing-${key}`}>
-                  <TableCell className="text-xs text-muted-foreground">
-                    {STATIC_SECTION_TITLE[key] ?? key}
-                  </TableCell>
-                  <TableCell className="text-right text-xs tabular-nums text-muted-foreground">
-                    —
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        ) : (
-          <p className="text-xs text-muted-foreground">没有静态段（老 listener 不上报分段）。</p>
-        )}
-      </SectionBlock>
-
-      <SectionBlock title="③ 工具时间线" meta={toolsMeta(data)}>
+      <SectionBlock title="② 工具时间线" meta={toolsMeta(data)}>
         <ToolTimeline runId={runId} tools={data.tools} repeated={data.repeated_tools} />
       </SectionBlock>
 
       <SectionBlock
-        title="④ 消息"
+        title="③ 消息"
         meta={`用户 ${userMessages.length} · 助手 ${assistantMessages.length}`}
       >
         {userMessages.length ? (
@@ -739,7 +678,7 @@ function TurnDetailBody({
 
       <Separator />
 
-      <SectionBlock title="⑥ 原始事件" meta={`${data.events.count} 条`}>
+      <SectionBlock title="④ 原始事件" meta={`${data.events.count} 条`}>
         {Object.keys(data.events.by_kind ?? {}).length ? (
           <div className="mb-2 flex flex-wrap gap-1">
             {Object.entries(data.events.by_kind).map(([kind, count]) => (

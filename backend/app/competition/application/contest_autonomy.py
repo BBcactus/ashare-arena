@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
@@ -39,6 +39,7 @@ from app.competition.domain.ports import (
     TradingAccountPort,
 )
 from app.competition.domain.ranking import contest_rank_key
+from app.core.config import settings
 from app.shared.events.domain.models import NewEvent
 from app.shared.kernel.time import now_cn, trade_date_of
 
@@ -201,22 +202,12 @@ class ContestSessionOpen:
             )
             open_fields = _pressure_payload(open_pressure)
             if row is None:
-                open_hint = (
-                    "今天开盘前：这是你的首个交易日（暂无昨日名次）。先用 agenda_add 排研究议程，"
-                    "按账户规则建立候选并行动；不要只观察不交易。"
-                )
-            elif row["rank"] == 1:
-                open_hint = (
-                    "今天开盘前：先看昨日名次与差距。你目前第1名，继续主动找主线机会"
-                    "扩大收益，不要用空仓守领先；用 agenda_add 排今天的研究议程并设回撤保护。"
-                )
+                open_hint = "今日为首个交易日，暂无昨日名次基线。"
             else:
+                gap_pct = abs(float(open_fields.get("gap_to_leader") or 0) * 100)
                 open_hint = (
-                    f"今天开盘前：你目前第{row['rank']}名，落后第1名 "
-                    f"{float(open_fields.get('gap_to_leader') or 0) * 100:.2f} 个百分点，"
-                    "剩余交易日有限。禁止用「不熟不做」当空仓借口；今天必须按策略处方"
-                    "主动调整、给出至少一个可执行动作或用 watch_create 挂触发条件，"
-                    "空仓等待=接受失败。"
+                    f"昨日名次第{row['rank']}名，收益率 {float(row['return_pct']) * 100:.2f}%，"
+                    f"与第1名收益率差 {gap_pct:.2f} 个百分点。"
                 )
             created = await self.repo.emit(
                 NewEvent(
@@ -419,18 +410,11 @@ class ContestSessionClose:
                 own_agent_id=entry.agent_id,
             )
             close_fields = _pressure_payload(close_pressure)
-            if row["rank"] == 1:
-                close_hint = (
-                    "收盘后：写一条复盘 note（今天为什么这么做、假设验没验证）并排明天议程。"
-                    "你是第1名：保持主动扩大收益，同时设好回撤保护，别守成空仓。"
-                )
-            else:
-                close_hint = (
-                    f"收盘后：写一条复盘 note（今天为什么这么做、假设验没验证）并排明天议程。"
-                    f"你排第{row['rank']}名，落后第1名 "
-                    f"{float(close_fields.get('gap_to_leader') or 0) * 100:.2f} 个百分点；"
-                    "明天必须按策略处方主动调整，不能继续空仓等。"
-                )
+            gap_pct = abs(float(close_fields.get("gap_to_leader") or 0) * 100)
+            close_hint = (
+                f"今日收盘名次第{row['rank']}名，收益率 {float(row['return_pct']) * 100:.2f}%，"
+                f"与第1名收益率差 {gap_pct:.2f} 个百分点。"
+            )
 
             # session_close：今日结果 + 今日日程（盘后复盘）
             created = await self.repo.emit(
@@ -590,6 +574,9 @@ class ContestCatchupScan:
             "unsettled_total": 0,
             "gaps": [],
         }
+        if not settings.autonomy_contest_prescriptions_enabled:
+            summary["skipped"] = "autonomy_contest_prescriptions_disabled"
+            return summary
         candidates = await self.repo.list_unsettled_contests()
         running = _running_contests(candidates, today)
         summary["unsettled_total"] = len(candidates)
@@ -670,10 +657,8 @@ class ContestCatchupScan:
                 "gap_to_next": row["gap_to_next"],
                 **_pressure_payload(pressure),
                 "schedule_hint": (
-                    f"现在处于盘中（{slot}），你排第{row['rank']}/{len(ranked)}，落后第1名 "
-                    f"{float(pressure.get('gap_to_leader') or 0) * 100:.2f} 个百分点；"
-                    "马上按策略处方行动：能买就买，不能买就立刻挂带触发价的 watch_create/agenda_add，"
-                    "不要只观察。"
+                    f"盘中名次第{row['rank']}/{len(ranked)}，"
+                    f"与第1名收益率差 {abs(float(pressure.get('gap_to_leader') or 0) * 100):.2f} 个百分点。"
                 ),
             }
             created = await self.repo.emit(
@@ -706,16 +691,29 @@ def _pressure_payload(pressure: dict[str, Any] | None) -> dict[str, Any]:
         "leader_equity",
         "gap_to_leader",
         "days_left",
-        "required_total_return",
-        "required_daily_return",
-        "pressure_tier",
-        "strategy_directive",
         "cash",
         "position_ratio",
         "positions",
         "trades_today",
     )
     return {k: pressure.get(k) for k in keys if k in pressure}
+
+
+
+def register_contest_catchup_jobs(scheduler: Any, catchup_job: Any, *, enabled: bool | None = None) -> None:
+    """注册盘中追赶扫描作业（默认关闭；仅显式开启回滚开关时挂到调度器）。
+
+    赛事事件名与事件目录保持不变，关闭的只是定时发处方/追赶提示这一动作。
+    """
+    flag = settings.autonomy_contest_prescriptions_enabled if enabled is None else enabled
+    if not flag:
+        return
+    scheduler.add_daily_job(
+        "contest-catchup-1030", time(10, 30), lambda: catchup_job("10:30")
+    )
+    scheduler.add_daily_job(
+        "contest-catchup-1345", time(13, 45), lambda: catchup_job("13:45")
+    )
 
 
 def _nearby_rivals(row: dict, ranked: list[dict], threshold: int) -> list[dict]:

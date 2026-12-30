@@ -129,7 +129,7 @@ CLOSING_RULES = """\
 - **先闭环**：到点议程先 `note_add` 落结论再 `agenda_done(result_note_id=…)`；值得留档的复盘/报告用 `output_write` 保存。
 - **只写增量**：没有新东西就不发消息（没有新发现/新动作/状态变化），直接 `wake_done` `outcome=noop`；`noop` 轮正文不展示，不要写核对流水；真要写就说清上次没说过的东西，不要重抄已有表格/MEMORY。
 - **行情流可以静默**（market_stream）：只是价格波动、没越过判据就 `noop`；事件类唤醒（human/risk/trading/contest/system）必须给出判断。
-- **未结动作/承诺**：prompt 末段列出时，承诺草稿用 `promise_add`（或 `commitment_add`）登记，确实不做在 `wake_done(promise_resolutions=[{"id":ID,"action":"dismissed","note":"原因"}])` 关闭；未处理会被 `wake.unclosed_promises` 拒收尾。判断/触发/自我要求用 `action_resolve` 回写，不要无声过期。
+- **未结动作/承诺**：如你在 opt-in 配置下收到未结清单，承诺草稿用 `promise_add`（或 `commitment_add`）登记，确实不做在 `wake_done(promise_resolutions=[{"id":ID,"action":"dismissed","note":"原因"}])` 关闭；如平台启用未结承诺收尾校验会以 `wake.unclosed_promises` 拦截，默认不拦截。判断/触发/自我要求可用 `action_resolve` 回写。
 """
 #: 按事件类的打法模板（item 273 起属 system 段；`docs/design/system-prompt-composition.md`）。
 #:
@@ -197,20 +197,18 @@ EVENT_PLAYBOOKS: dict[str, str] = {
     ),
     "contest.session_open": (
         "比赛盘前唤醒：这是每天开盘前的处境输入，不是交易指令。\n"
-        "- 先看昨日名次、收益、与前后名的差距，判断今天要不要动手。\n"
-        "- 用 `agenda_add` 把今天的研究议题排进去（带假设与理由），没结论就不动仓。"
+        "- 先看昨日名次、收益、与前后名的差距。\n"
+        "- 是否行动、是否记录或安排议程由你自行判断；没有结论可以不操作。"
     ),
     "contest.session_close": (
-        "比赛收盘唤醒：盘后复盘，别急着追行情。\n"
-        "- 先写一条 note：今天做了什么、假设验没验证、哪里判断错了。\n"
-        "- 再用 `agenda_add` 排明天的研究议程；有对手线索就去查，没线索就收尾。"
+        "比赛收盘唤醒：这是盘后的结果输入，不是复盘或交易指令。\n"
+        "- 先看今日名次、收益、与前后名的差距。\n"
+        "- 是否复盘、记录或安排下一步由你自行判断；有对手线索可自行核查。"
     ),
     "contest.catchup": (
-        "比赛盘中追赶提醒：你现在落后，平台按实时账户算出差距与剩余交易日。\n"
-        "- 先看下方「比赛策略处方」里的差距、所需日均收益与当前仓位。\n"
-        "- 本轮必须给出可执行动作：按计划买入/加仓/调仓/换方向；若等触发条件，立刻用 "
-        "`watch_create` 或 `agenda_add` 挂上带价格的叫醒。\n"
-        "- 禁止用「不熟不做」当空仓借口：不熟就现在查清；禁止只写观察不行动。"
+        "比赛盘中提示：平台按实时账户给出当前名次、收益率与差距等事实。\n"
+        "- 先看下方「比赛态势」里的名次、差距、剩余交易日、现金与仓位。\n"
+        "- 如何应对由你自行判断；需要行动时按自己的计划执行，不需要行动可静默收尾。"
     ),
     "contest.rank_moved": (
         "你的名次跨过了阈值：先查为什么，再决定改不改计划。\n"
@@ -387,7 +385,7 @@ def static_fingerprint(static_text: str) -> str:
 #: v13（owner 2026-12-18）：身份骨架补轻量工作原则（目标优先 / 独立查证并完成可逆工作 /
 #: 证明结果 / 少阻断式提问 / 反复纠正落结构或测试 / 真实性・不确定性・记忆范围・硬闸）。
 #: 静态契约文本变了，存量会话重建一次；不增加独立段，避免 prompt 膨胀。
-PROMPT_BUILD_VERSION = 15
+PROMPT_BUILD_VERSION = 16
 
 #: 静态提示/技能契约的**语义版本**（与 listener `__version__` 的 major 对齐）。
 #: 写进平台段作版本锚点：值变化说明静态契约（角色/能力/行为边界）改了，需要换一次会话
@@ -1250,7 +1248,7 @@ def _competition(ctx: WakeContext) -> str:
     lines = [
         "## 比赛",
         "",
-        "- 下单前用 `account_query(account_id)` 看该户 rules（与 mandate 取更严）；比赛账户必须显式传 account_id，不会自动兜底。实时名次/仓位与策略处方看动态段「比赛策略处方」和 `contest_me`；本场规则可用 `contest_get` 查看。",
+        "- 下单前用 `account_query(account_id)` 看该户 rules（与 mandate 取更严）；比赛账户必须显式传 account_id，不会自动兜底。实时名次/仓位看动态段「比赛态势」和 `contest_me`；本场规则可用 `contest_get` 查看。",
     ]
     if hidden:
         lines.append(f"- 另有 {hidden} 场未展开，用 `contest_list` 查。")
@@ -1288,9 +1286,6 @@ def _competition(ctx: WakeContext) -> str:
         lines.extend(["", *gaps])
     if prompt_full:
         lines.extend(["", *prompt_full])
-        lines.append(
-            "- **平台补充（优先于旧模板偏保守处）**：目标争第1、提高收益；不熟先去研究不是默认空仓；回撤是底线不是不进攻；落后时在规则内主动调整、提高进攻性。"
-        )
     return "\n".join(lines)
 
 
@@ -1453,32 +1448,43 @@ CONTEST_AUTONOMY_EVENT_TYPES: frozenset[str] = frozenset(
 
 
 def _contest_pressure_lines(payload: Mapping[str, Any]) -> list[str]:
-    """把落后的压力字段渲染成 1-2 行；老事件没有这些字段时返回空。"""
-    directive = str(payload.get("strategy_directive") or "").strip()
-    if not directive:
-        return []
-    lines: list[str] = []
-    tier = payload.get("pressure_tier")
-    gap = _fmt_pct(payload.get("gap_to_leader"), signed=False)
-    parts = []
-    if tier:
-        parts.append(f"压力等级：{tier}")
+    """把比赛名次/差距等事实字段渲染成一行；没有这些字段时返回空。
+
+    平台只呈现事实（剩余交易日、与第1名的收益率差等），不输出策略处方或追赶指令。
+    """
+    parts: list[str] = []
     if payload.get("days_left") is not None:
         parts.append(f"剩余 {payload.get('days_left')} 个交易日")
+    gap = _fmt_pct(payload.get("gap_to_leader"))
     if gap != "—":
-        parts.append(f"落后第1名 {gap}")
-    if payload.get("required_daily_return") is not None:
-        try:
-            parts.append(
-                f"追上需总涨约 {float(payload.get('required_total_return') or 0) * 100:.1f}%"
-                f"（日均约 {float(payload.get('required_daily_return') or 0) * 100:.2f}%）"
-            )
-        except (TypeError, ValueError):
-            pass
-    if parts:
-        lines.append("  - " + "；".join(parts))
-    lines.append(f"  - 策略处方：{directive}")
-    return lines
+        parts.append(f"与第1名收益率差 {gap}")
+    leader = str(payload.get("leader_name") or "").strip()
+    if leader:
+        leader_ret = _fmt_pct(payload.get("leader_return_pct"))
+        parts.append(f"第1名 {leader}（收益率 {leader_ret}）")
+    if not parts:
+        return []
+    return ["  - " + "；".join(parts)]
+
+
+_LEGACY_HINT_MARKERS = (
+    "策略处方",
+    "必须",
+    "禁止",
+    "不熟",
+    "追赶",
+    "接受失败",
+    "不要只",
+    "进攻",
+)
+
+
+def _neutral_schedule_hint(value: Any) -> str:
+    """只保留中性事实型日程提示；旧事件里带处方/指令的 hint 直接丢弃。"""
+    text = str(value or "").strip()
+    if not text or any(marker in text for marker in _LEGACY_HINT_MARKERS):
+        return ""
+    return text
 
 
 def contest_autonomy_lines(event_type: str, payload: Mapping[str, Any]) -> list[str]:
@@ -1496,7 +1502,7 @@ def contest_autonomy_lines(event_type: str, payload: Mapping[str, Any]) -> list[
     ret = _fmt_pct(payload.get("return_pct"))
     gap_prev = _fmt_pct(payload.get("gap_to_prev"))
     gap_next = _fmt_pct(payload.get("gap_to_next"))
-    hint = payload.get("schedule_hint")
+    hint = _neutral_schedule_hint(payload.get("schedule_hint"))
 
     if event_type == "contest.session_open":
         lines = [f"- 比赛「{name}」盘前唤醒（交易日 {trade_date}）："]
@@ -1544,7 +1550,7 @@ def contest_autonomy_lines(event_type: str, payload: Mapping[str, Any]) -> list[
     if event_type == "contest.catchup":
         slot = str(payload.get("slot") or "")
         lines = [
-            f"- 比赛「{name}」盘中追赶提醒（交易日 {trade_date}{'，时段 ' + slot if slot else ''}）：",
+            f"- 比赛「{name}」盘中名次提示（交易日 {trade_date}{'，时段 ' + slot if slot else ''}）：",
             f"  - 当前名次：{placement}；收益率 {ret}。",
         ]
         if payload.get("cash") is not None and payload.get("position_ratio") is not None:

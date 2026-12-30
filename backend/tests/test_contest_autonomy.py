@@ -24,7 +24,12 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import text
 
-from app.competition.application.contest_autonomy import ContestSessionClose, ContestSessionOpen
+from app.competition.application.contest_autonomy import (
+    ContestCatchupScan,
+    ContestSessionClose,
+    ContestSessionOpen,
+    register_contest_catchup_jobs,
+)
 from app.competition.application.contests import JoinContest
 from app.competition.domain.models import (
     CONTEST_RANK_MOVED_EVENT,
@@ -560,3 +565,31 @@ async def test_join_subscribes_autonomy_events(agents: list[Seeded]) -> None:
             assert event_type in subs
     finally:
         await _drop(contest_id, [])
+
+
+class _FakeScheduler:
+    def __init__(self) -> None:
+        self.jobs: list[str] = []
+
+    def add_daily_job(self, name, *_args, **_kwargs) -> None:
+        self.jobs.append(name)
+
+
+async def test_catchup_jobs_disabled_by_default_and_skipped(monkeypatch) -> None:
+    """盘中追赶作业默认不注册；直接调用也直接跳过，不查库不发事件。"""
+    from app.competition.application import contest_autonomy as module
+
+    scheduler = _FakeScheduler()
+    register_contest_catchup_jobs(scheduler, lambda slot: slot)
+    assert scheduler.jobs == []
+    register_contest_catchup_jobs(scheduler, lambda slot: slot, enabled=True)
+    assert scheduler.jobs == ["contest-catchup-1030", "contest-catchup-1345"]
+
+    monkeypatch.setattr(
+        module,
+        "settings",
+        type("S", (), {"autonomy_contest_prescriptions_enabled": False})(),
+    )
+    scan = ContestCatchupScan(repo=None, directory=None, trading=None)  # type: ignore[arg-type]
+    summary = await scan.execute(slot="10:30", commit=False)
+    assert summary["skipped"] == "autonomy_contest_prescriptions_disabled"

@@ -2456,6 +2456,12 @@ export interface StrategyRole {
   source: StrategySource;
   agent_id: AgentId | null;
   status: StrategyStatus;
+  seed_files?: Record<string, string>;
+  seed_version?: number;
+  mentor_benchmark?: Record<string, unknown>;
+  evaluation_contract?: Record<string, unknown>;
+  template_key?: string | null;
+  evaluation_status?: "incubating" | "evaluable";
   created_at: string | null;
   updated_at: string | null;
 }
@@ -2489,6 +2495,8 @@ export interface StrategyRoleCreateInput {
   brief?: StrategyBrief | null;
   source?: StrategySource;
   status?: StrategyStatus;
+  template_key?: string | null;
+  evaluation_contract?: Record<string, unknown>;
 }
 
 export type StrategyRoleUpdateInput = Partial<
@@ -4168,4 +4176,126 @@ export function listAdminPromptSessions(
     listener: AdminPromptListener;
     pagination: PaginationMeta;
   }>("GET", `/admin/agents/${agentId}/prompt-sessions?${search.toString()}`);
+}
+
+// ---------------------------------------------------------------------------
+// 风格评估（自主成长 Phase 3，只读；不指导下单）
+// ---------------------------------------------------------------------------
+
+export interface AdminStyleDeclared {
+  declared?: boolean;
+  labels?: string[];
+  keywords?: string[];
+  raw_labels?: string[];
+  source?: string | null;
+}
+
+export interface AdminStyleMentorProfile {
+  id: number;
+  seat_code: string | null;
+  seat_name: string | null;
+  mentor_alias: string | null;
+  style_tags: string[];
+  source: string;
+  confidence: number;
+  coverage_start: string | null;
+  coverage_end: string | null;
+  version: number;
+  notes: string | null;
+}
+
+export interface AdminStyleMentor {
+  alias: string | null;
+  similarity: number | null;
+  status: string;
+  note: string | null;
+  profile: AdminStyleMentorProfile | null;
+  identifiers?: unknown;
+}
+
+export interface AdminStyleHistoryRow {
+  trade_date: string;
+  window_days: number;
+  sample_size: number;
+  confidence: number;
+  evaluation_status: string;
+  self_consistency: number | null;
+  stability: number | null;
+  differentiation: number | null;
+  mentor_similarity: number | null;
+  similarity_status: string;
+  computed_at: string | null;
+}
+
+export interface AdminAgentStyleReport {
+  id?: number;
+  agent_id: string;
+  agent_name?: string;
+  role?: string;
+  mode: string;
+  mode_source?: string | null;
+  declared_style: AdminStyleDeclared;
+  evaluation_status: string;
+  sample_size: number;
+  confidence: number;
+  window_days: number | null;
+  trade_date: string | null;
+  window_start: string | null;
+  window_end: string | null;
+  metrics: Record<string, unknown>;
+  self_consistency: number | null;
+  stability: number | null;
+  differentiation: number | null;
+  mentor: AdminStyleMentor;
+  mentor_benchmark?: Record<string, unknown>;
+  notes: string[];
+  computed_at: string | null;
+  history: AdminStyleHistoryRow[];
+}
+
+export interface AdminStyleOverview {
+  trade_date: string | null;
+  total: number;
+  items: {
+    agent_id: string;
+    agent_name: string | null;
+    mode: string;
+    evaluation_status: string;
+    sample_size: number;
+    confidence: number;
+    similarity_status: string;
+    mentor_similarity: number | null;
+    mentor_alias: string | null;
+  }[];
+  distributions: Record<string, unknown>;
+}
+
+export function getAdminAgentStyleReport(agentId: AgentId, historyLimit = 10) {
+  return adminRequest<AdminAgentStyleReport>(
+    "GET",
+    `/admin/agents/${agentId}/style-report?history_limit=${historyLimit}`
+  );
+}
+
+export function getAdminStyleEvaluationOverview(tradeDate?: string) {
+  const query = tradeDate ? `?trade_date=${encodeURIComponent(tradeDate)}` : "";
+  return adminRequest<AdminStyleOverview>(
+    "GET",
+    `/admin/style/evaluation-overview${query}`
+  );
+}
+
+export function runAdminStyleEvaluation(body: {
+  trade_date?: string | null;
+  agent_id?: string | null;
+  window_days?: number;
+}) {
+  return adminRequest<{
+    trade_date: string;
+    window_start: string;
+    window_end: string;
+    window_days: number;
+    computed: number;
+    agents: Record<string, unknown>[];
+  }>("POST", "/admin/style-evaluation/run", body);
 }

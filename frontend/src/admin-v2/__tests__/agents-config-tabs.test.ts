@@ -173,6 +173,7 @@ export const getAdminAgentSubscriptions = (...args) => log("getAdminAgentSubscri
 export const fetchAdminAgentOutputs = (...args) => log("fetchAdminAgentOutputs", args);
 export const fetchAdminAgentOutput = (...args) => log("fetchAdminAgentOutput", args);
 export const listAdminAgentCommitments = (...args) => log("listAdminAgentCommitments", args);
+export const getAdminAgentStyleReport = (...args) => log("getAdminAgentStyleReport", args);
 export const getAdminAgentAutonomy = (...args) => log("getAdminAgentAutonomy", args);
 export const setAdminAgentAutonomySwitch = (...args) => log("setAdminAgentAutonomySwitch", args);
 // T2.8 资产/上下文类 tab 依赖（详情壳静态 import 四个 tab，缺一个都会让模块解析失败）。
@@ -824,6 +825,7 @@ test("T2.7 六个配置 tab 已迁并归入详情对应一级组", () => {
     ["subscriptions", "assets", "订阅"],
     ["outputs", "assets", "产出"],
     ["commitments", "assets", "承诺"],
+    ["style", "assets", "风格评估"],
     ["channels", "messaging", "渠道"],
   ];
   for (const [tab, groupKey, label] of expected) {
@@ -847,6 +849,7 @@ test("T2.7 六个配置 tab 已迁并归入详情对应一级组", () => {
       "subscriptions",
       "outputs",
       "commitments",
+      "style",
       "channels",
       "apikeys",
       "runs",
