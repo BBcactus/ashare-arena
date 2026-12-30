@@ -1823,6 +1823,24 @@ UNIQUE(agent_id, code, source)
 > `on_trigger=once` 不新增状态列：评估器首次命中后把 `expires_at` 置为当次评估时刻（命中即自过期），
 > 与命中事件同事务提交。`conditions` 非空的 watch **只**判自定义条件，`trigger` 记 `custom`。
 
+### autonomy_experiment_assignment（自主化 A/B 实验分组，Phase 5）
+```
+id              bigint PK
+experiment_key  text default 'autonomy_v1'
+agent_id        uuid
+arm             text        -- control 旧机制 / treatment 新自主机制（CHECK）
+status          text default 'active' -- active 生效 / inactive 已停用（CHECK）
+assigned_at     timestamptz default now()
+assigned_by     text default ''
+notes           text default ''
+created_at      timestamptz default now()
+updated_at      timestamptz default now()
+UNIQUE(experiment_key, agent_id)  -- uq_autonomy_experiment_assignment_key_agent
+索引 ix_autonomy_experiment_assignment_exp_arm(experiment_key, arm)
+索引 ix_autonomy_experiment_assignment_agent(agent_id)
+```
+> 语义：`control` 强制旧机制开启（`autonomy_promise_gate_enabled=true`、`autonomy_contest_prescriptions_enabled=true`）；`treatment` 按全局默认关闭（Phase 1 默认 false）；未分配或 `status='inactive'` 也按全局 settings 默认值。`(experiment_key, agent_id)` 唯一，分配接口使用幂等 upsert；回滚只把 `status` 置为 `inactive` 并保留历史，不删除行。该表不存 prompt 正文，报告只输出聚合指标。
+
 ## 5. 交易（trading）
 
 ### chat_message（对话气泡，append-only）

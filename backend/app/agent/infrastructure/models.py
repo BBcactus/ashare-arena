@@ -1018,3 +1018,43 @@ class AgentContextDelivery(Base):
     item_key: Mapped[str] = mapped_column(TEXT, nullable=False)
     version_hash: Mapped[str] = mapped_column(TEXT, nullable=False)
     delivered_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class AutonomyExperimentAssignment(Base):
+    """自主化 A/B 实验分组（Phase 5）。
+
+    `(experiment_key, agent_id)` 唯一；`status='active'` 的 control 强制旧开关、treatment
+    强制新开关，未分配/已停用回退全局 settings。只增不改历史用 status 与 assigned_at 留痕。
+    """
+
+    __tablename__ = "autonomy_experiment_assignment"
+    __table_args__ = (
+        UniqueConstraint(
+            "experiment_key",
+            "agent_id",
+            name="uq_autonomy_experiment_assignment_key_agent",
+        ),
+        CheckConstraint("arm IN ('control', 'treatment')", name="arm"),
+        CheckConstraint("status IN ('active', 'inactive')", name="status"),
+        Index(
+            "ix_autonomy_experiment_assignment_exp_arm",
+            "experiment_key",
+            "arm",
+        ),
+        Index("ix_autonomy_experiment_assignment_agent", "agent_id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    experiment_key: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'autonomy_v1'")
+    )
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    arm: Mapped[str] = mapped_column(TEXT, nullable=False)
+    status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'active'"))
+    assigned_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    assigned_by: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    notes: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )

@@ -309,6 +309,7 @@ code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/applicatio
 - 旧机制（对照）与新自主机制（实验）并行 A/B：两套 prompt/规则开关；观察至少一个完整评估窗口；
 - 检查指标：自主发起研究/议程次数、跨周期论点更新、风格多样性、自洽度、空仓率/换手、风险调整收益与回撤、平台 prompt 指导段占比、未结承诺阻塞次数（应降为 0 或显式 opt-in）；
 - 验收通过后默认切新机制，保留回滚开关与审计。
+- 实施与操作步骤见 [`autonomy-ab-runbook.md`](./autonomy-ab-runbook.md)；本分支实现记录与验收现状见本文 §十三。
 
 ## 十、评价指标与验收
 
@@ -363,3 +364,45 @@ code_anchor: [backend/app/agent/listener/prompt.py, backend/app/agent/applicatio
 ---
 
 > 关联文档：`docs/design/strategy-role-account-alignment.md`、`docs/design/agent-closed-loop.md`、`docs/design/system-prompt-composition.md`、`docs/agent-cycle-and-arena.md`、`docs/contest-config.md`、`docs/risk-control.md`、`docs/agent-memory.md`、`docs/event-catalog.md`、`docs/mcp-tools.md`、`docs/data-model.md`。
+
+## 十三、Phase 5 实施记录：A/B 对照验证与收尾（2026-12-30）
+
+> 分支 `feat/autonomy-p5-20261230`。详细操作手册见 [`autonomy-ab-runbook.md`](./autonomy-ab-runbook.md)。
+
+### 13.1 已落地组件
+
+- **迁移**：`20261322_ab_experiments` 新增 `autonomy_experiment_assignment`，唯一约束 `(experiment_key, agent_id)`，支持幂等 upsert 与停用回滚（additive migration，不改旧表）。
+- **分组与 effective flags**：`app/agent/application/autonomy_experiment.py` 提供 `resolve_autonomy_flags(session, agent_id, settings=None)`；`arm=control` 强制旧机制开启（`autonomy_promise_gate_enabled=True`、`autonomy_contest_prescriptions_enabled=True`），`arm=treatment` 与未分配 agent 使用全局 settings 默认值（Phase 1 默认均 `False`）；`status=inactive` 视同未分配。
+- **行为接线**：
+  - `prompt_snapshot` 的 `unclosed_actions` / `contest_pressure` 注入改为按 agent 的 effective flags 判定；`contest_pressure_text` 增加可选 `enabled` 覆写，默认仍读全局开关，兼容旧测试与旧调用；delivery ledger 的去重键与投递语义保持不变，treatment 空串不注入。
+  - `wake_done` 的未结承诺门禁改为按 agent 的 effective flags 判定；`control` 仍返回 `409 wake.unclosed_promises`，`treatment`/未分配按全局默认放行。旧单测 `session=None` 路径回退全局 settings。
+- **指标报告**：`app/agent/application/autonomy_experiment_report.py` 的 `GetAutonomyExperimentReport.execute(...)` 按 arm 聚合；`scripts/autonomy_baseline_report.py` 支持 `--experiment-key/--since/--until/--json/--dry-run`。
+- **API 与审计**：`app/agent/api/experiment_routes.py` 提供后台分组/分配/回滚/报告接口与 agent/owner 只读查询；写操作写 `admin.autonomy_experiment.*` 审计记录。
+- **测试**：`tests/test_autonomy_experiment.py` 覆盖分组 upsert/幂等/回滚、effective flags 三态、prompt 注入与 `wake_done` 门禁的 control/treatment 差异、报告空库/聚合与脚本 dry-run。
+
+### 13.2 指标口径与数据限制
+
+完整定义随报告 `definitions` 字段返回，摘要如下：
+
+| 指标组 | 口径 | 主要限制 |
+|---|---|---|
+| 样本量 | 当前 `status=active` 的分组 agent 数 | 不含未分配 agent；历史运行不会回填分组 |
+| 活跃度 | `run_record.started_at` 落入窗口的 run 数；`wake_queue.created_at` 落入窗口的 wake 数；自驱 wake 以事件 `origin=agent:<id>` 或 `origin=scheduler` + `agenda_due/proactive_glance/schedule.*` 识别；自主产物统计窗口内 `agenda_item/plan/note/watch_item/utterance_action` 新建数 | 可观测口径，不等于完整内部思考或工具调用数 |
+| 平台指导性注入占比 | `run_prompt.used=true` 且正文含「比赛策略处方」或「未结动作与承诺」标题的轮次 / 非空已用 prompt 轮次；并用 `agent_context_delivery` 对应 `item_kind` 投递行数交叉核对 | `run_prompt.content` 约 30 天清理，超期会低估；标题匹配可能受模板改版影响 |
+| 未结承诺阻塞 | 查 `audit_log` 中 `result=rejected` 且 action/detail 指向 `wake.unclosed_promises` 的区间记录；另报当前 open 的 `kind='promise'` 草稿存量 | 当前冲突路径不写审计，故阻塞数通常为 0，需结合草稿存量与 409 访问日志判断 |
+| 交易与风险 | `oms_trade.traded_at` 区间成交笔数/金额；当前非归档账户的现金占比、持仓市值占比 < 20% 的比例；收益优先取区间内 `leaderboard_snapshot` 各 agent 最新 `trade_date` 的 `return_pct` 均值，无榜单时回退当前账户净值收益；回撤需至少两个榜单净值点 | 账户与持仓指标是当前快照而非区间历史均值；无榜单/无账户时返回 0 或 null 并标注 `return_basis` 与 warnings |
+| 风格多样性 | 若库中存在 `agent_style_snapshot` 表则统计其行数与覆盖 agent 数；本基线无 Phase 3 表时以 `agent.role` 分布作为代理 | 角色分布不是完整风格指纹；`to_regclass` 动态检查，不硬依赖 Phase 3 表 |
+
+### 13.3 验收清单现状（Phase 5 范围）
+
+| 验收项 | 状态 | 说明 |
+|---|---|---|
+| 双机制可并行、按 agent 分组且幂等 | 已完成 | 分配 API/服务/迁移与测试 |
+| `control` 旧行为可复现（prompt 注入 + `wake_done` 409） | 已完成 | 集成测试覆盖 |
+| `treatment`/未分配走新默认真实生效 | 已完成 | 全局默认两个 flag 均为 `False` |
+| 分组回滚恢复全局默认 | 已完成 | `POST .../rollback` / 服务层 rollback + 审计 |
+| 基线/分组指标报告与 CLI | 已完成 | 空库安全；缺失 Phase 3 表时降级并给出 warnings |
+| 管理端与 agent/owner 只读接口 | 已完成 | 权限沿用现有 admin/agent scope 依赖 |
+| 至少一个完整评估窗口的真实 A/B 观察数据 | 待运行 | 需在测试/生产按 runbook 分组后积累一个完整窗口，本分支不伪造结果 |
+| 验收通过后默认切换新机制 | 待数据验收 | 当前默认已为新机制；若数据不达标可按 runbook 回滚 control 或调整全局开关 |
+| 其他 Phase 的 DoD（中性规则卡、风格指纹、自建 playbook、角色模板等） | 由对应 Phase 分支负责 | 本分支只在 control/treatment 行为开关和报告口径上提供验证能力，不重复实现 |
