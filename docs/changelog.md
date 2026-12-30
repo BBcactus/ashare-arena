@@ -11,6 +11,11 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### 📝 方案：自主成长型 Agent 演进实施方案（2026-12-30）
+
+- 新增设计文档 `docs/design/autonomous-agent-growth.md`：明确平台从“基金经理/任务派发者”转为“世界+规则+镜子+筛选”的基础设施；拆分 Role（启动模板）与 Mandate（账户硬边界）；SOUL/ROLE/AGENTS/playbook/记忆归 agent 自主所有；角色模式（学徒/自创/混合）与自评估契约；风格指纹与导师基准（相似度仅参考）；比赛/养蛊改为中性规则卡+长期相对筛选+资源重分配+多赛季孵化+探索配额；最小行为协议只保留技术/安全/执行/审计，取消默认策略处方、追赶指令和承诺收尾阻塞；给出 Phase 0–5 实施路径、指标、验收与回滚方案。
+- 本轮仅新增方案与文档，不改代码；实施按 Phase 0–5 推进。
+
 ### ✅ 已落地：Prompt 瘦身与上下文协议单轨（m03990，2026-12-30）
 
 - **P0 去重/降噪**：`unclosed_actions` 显示承诺的下一次到期 `next_due_at`（按未完成议程实例，不再拿首次 due_at 误报），文本截断 160 字、时间统一北京时间；`current_config` 纳入同会话投递账本，配置未变时只发短锚点；盘后行情流去掉「已过期 Xs」秒数并走 `market_stream` delivery 去重；`agenda_list` 默认待办、compact、limit 20/offset 分页、空结果返回 `closed_count` + `hint`，`include_closed=true` 才查已关闭。
