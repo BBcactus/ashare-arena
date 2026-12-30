@@ -11,6 +11,17 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+### ✅ 已落地：自主成长型 Agent Phase 1（角色种子/ROLE.md/去处方化，2026-12-30）
+
+- **Role 模板扩展**：`role` 新增 `seed_files`、`seed_version`、`mentor_benchmark`、`evaluation_contract`（迁移 `20261318_role_seed_contract`）；API 创建/更新可读写，更新保留未提交字段。
+- **ROLE.md 工作区所有权**：`ROLE.md` 纳入工作区根文件同步/校验白名单；listener 仅在缺失时创建默认 `ROLE.md`、永不覆盖 agent 内容；`AGENTS_TEMPLATE_VERSION` 6。
+- **一次性角色种子**：新增 `role_seed.seed_workspace_from_role`/`RoleWorkspaceSeeder`，创建 agent 时只写入缺失的 `seed_files` 快照（不覆盖已有文件），已接入两条 agent 创建路由。
+- **Playbook 自建**：agent 可默认自建/更新自己的 playbook，无需 owner 审批；显式 `allowed_playbooks` 白名单与 Mandate 硬约束继续生效；补自建与白名单测试。
+- **默认去处方化**：新增 `autonomy_promise_gate_enabled`（默认 false）与 `autonomy_contest_prescriptions_enabled`（默认 false）；默认不注入 `contest_pressure` 与 `unclosed_actions`，`wake_done` 未结承诺 409 仅显式开启时生效。
+- **比赛中性化**：`CONTEST_PROMPT_VERSION` 4，1w/1m/1q 模板改中性规则卡；`effective_contest_prompt` 使运行中旧版竞赛在 prompt/API 展示中性规则卡（不改规则/评分/库中原文）；session 事件仅保留事实字段，catchup 默认不调度。
+- **提示词版本**：`PROMPT_BUILD_VERSION` 15→16，`prompt_golden.json` 重算。
+- **验证**：合并后定向 667 passed、扩展回归 576 passed/14 skipped；`check_docs.py` 0 error/0 warning；ruff/py_compile 通过。
+
 ### 📝 方案：自主成长型 Agent 演进实施方案（2026-12-30）
 
 - 新增设计文档 `docs/design/autonomous-agent-growth.md`：明确平台从“基金经理/任务派发者”转为“世界+规则+镜子+筛选”的基础设施；拆分 Role（启动模板）与 Mandate（账户硬边界）；SOUL/ROLE/AGENTS/playbook/记忆归 agent 自主所有；角色模式（学徒/自创/混合）与自评估契约；风格指纹与导师基准（相似度仅参考）；比赛/养蛊改为中性规则卡+长期相对筛选+资源重分配+多赛季孵化+探索配额；最小行为协议只保留技术/安全/执行/审计，取消默认策略处方、追赶指令和承诺收尾阻塞；给出 Phase 0–5 实施路径、指标、验收与回滚方案。
