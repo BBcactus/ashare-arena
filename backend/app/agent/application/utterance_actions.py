@@ -244,8 +244,8 @@ def render_unclosed_actions(
             f"下一次 {_display_dt(item.get('next_due_at') or item.get('due_at'))}）"
         )
     lines.append(
-        "注意：有未结承诺草稿时，`wake_done` 会被平台以 `wake.unclosed_promises` 拦下，"
-        "直到你登记或明确 dismissed；不要用空 `summary` 假装处理。"
+        "注意：如平台启用未结承诺收尾校验（`wake.unclosed_promises`），未处理的承诺草稿"
+        "会在收尾时被拦下，直到你登记或明确 dismissed；不要用空 `summary` 假装处理。"
     )
     return "\n".join(lines)
 
@@ -275,7 +275,7 @@ def render_unclosed_actions_anchor(
             "## ⚠️ 未结动作与承诺（平台自动注入，收尾前必须处理）",
             f"- 清单未变：{'；'.join(parts)}。完整条目与操作指引已在本会话早前给出，不重复列出。",
             "- 收尾前仍须逐条处理；记不清时用 `action_metrics_get` / `commitment_list` 查看。",
-            "- 有未结承诺草稿时，`wake_done` 仍会被平台以 `wake.unclosed_promises` 拦下。",
+            "- 如平台启用未结承诺收尾校验（`wake.unclosed_promises`），未处理草稿仍会被拦下。",
         ]
     )
 

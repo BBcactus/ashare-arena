@@ -3462,9 +3462,9 @@ async def room_noop(
     "不调则按超时分档回收（agent 会话档默认 6 小时，到时记 timeout 并重排）。"
     "token 用量不在这里报：listener 进程退出时带着 CLI 自报的 usage 回写，"
     "所以本工具先关的账是「未计量」，真实用量稍后补上（不用你操心，也别自己编数）。"
-    "收尾前先处理 prompt 末尾「未结动作与承诺」：承诺草稿用 promise_add/commitment_add 登记，"
-    "或传 promise_resolutions=[{id,action:'dismissed',note:'原因'}] 明确关闭；未处理会被 "
-    "wake.unclosed_promises 拒绝（outcome=blocked 或 failed 除外）。"
+    "如平台启用了未结承诺收尾校验（默认关闭），prompt 末尾会列出未结动作/承诺："
+    "承诺草稿用 promise_add/commitment_add 登记，或传 promise_resolutions=[{id,action:'dismissed',note:'原因'}] "
+    "明确关闭；启用时未处理会被 wake.unclosed_promises 拒绝（outcome=blocked 或 failed 除外）。"
     "返回：fact.session_id/status。失败：session 已关也返回成功（幂等）；"
     "没有会话上下文且没传 session_id 时返回 gap 说明，不要反复重试。"
 )
@@ -4269,7 +4269,7 @@ async def contest_list(
     description="比赛详情：赛制参数、奖金分配、报名费、初始资金、状态、本场提示词、可见性口径。报名前看奖金/费用/"
     "风控参数（max_position_pct、bust_threshold）；开赛后按本场提示词（prompt）执行。返回 id/name/"
     "status/params/prize_split/entry_fee/initial_capital/settled_at/prompt_version/prompt（本场"
-    "绑定的那一版，不是最新模板）/visibility（盘中 others_positions_visible=false：别人的持仓只给数量，"
+    "绑定的规则卡；旧版含平台策略处方的运行中赛事实时展示中性规则卡，库内旧快照保留审计）/visibility（盘中 others_positions_visible=false：别人的持仓只给数量，"
     "收盘后给明细）；contest.not_found 说明 id 不对，先 contest_list。"
 )
 async def contest_get(
