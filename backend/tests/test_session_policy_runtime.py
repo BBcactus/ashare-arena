@@ -267,7 +267,7 @@ async def test_two_turns_pass_the_same_provider_session_id(
 async def test_soft_config_change_takes_effect_next_resume_without_new_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """brief/style 连续修改不重建会话；下一轮 resume 只带最终有效值，不读事件。"""
+    """软配置连续修改不重建会话；下一轮 resume 带最终有效值，旧 brief 不再进 prompt。"""
     from app.agent.listener import daemon as listener_mod
     from app.agent.listener.prompt import EventDelta
     from tests.test_listener import _ctx
@@ -314,10 +314,12 @@ async def test_soft_config_change_takes_effect_next_resume_without_new_session(
     await listener._run_session(_ITEM)
 
     assert [call["resume_session_id"] for call in calls] == ["sess-old", "sess-old"]
-    assert "旧人设：只做主板" in calls[0]["resume_prompt"]
-    assert "最终人设：只做龙头" in calls[1]["resume_prompt"]
-    assert "旧人设" not in calls[1]["resume_prompt"]
-    assert "最终风格：低频" in calls[1]["resume_prompt"]
+    # 旧 role.brief/style 已降级为工作区种子，两轮 resume 都不再渲染。
+    for call in calls:
+        assert "旧人设" not in call["resume_prompt"]
+        assert "最终人设" not in call["resume_prompt"]
+        assert "最终风格" not in call["resume_prompt"]
+    assert "阿武（新显示名）" not in calls[0]["resume_prompt"]
     assert "`news.flash`" in calls[1]["resume_prompt"]
     assert "阿武（新显示名）" in calls[1]["resume_prompt"]
 

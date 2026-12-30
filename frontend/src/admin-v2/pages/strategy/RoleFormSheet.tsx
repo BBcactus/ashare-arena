@@ -298,7 +298,11 @@ export function RoleFormFields({
       ) : null}
 
       <div className="space-y-3 border-t pt-3">
-        <p className="text-sm font-medium">长文本说明</p>
+        <p className="text-sm font-medium">启动素材（旧角色设定，仅作 seed）</p>
+        <p className="text-xs text-muted-foreground">
+          这些内容只用于角色首次绑定 agent 时生成工作区 ROLE.md / SOUL.md 等种子文件，
+          不再注入运行时 prompt；角色卡由 agent 在 ROLE.md 中自行维护。
+        </p>
         {BRIEF_FIELDS.map(({ key, label, placeholder }) => (
           <Field key={key} label={label} htmlFor={`role-brief-${key}`}>
             <Textarea

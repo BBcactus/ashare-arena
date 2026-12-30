@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-30
+updated: 2026-12-31
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,13 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：旧角色设定退役与运行时缺口修复（m05234，2026-12-31）
+
+- **提示词缺口**：`config_snapshot` 不再把旧 `role.brief/style/horizon` 注入运行时 `current_config`（只保留角色名与角色卡入口指针）；`prompt._role_section` 只保留平台硬边界并提示工作区 `ROLE.md`；工作区必读文件与「你记得的事」补充 `ROLE.md`。
+- **旧角色数据**：迁移 `20261323_retire_role_brief` 按 `evaluation_contract.mode` 回填 `role.template_key`，并对已有 `ROLE.md` 种子的角色清空 `brief/style/horizon`（旧文案保留在 `seed_files` 与各 agent 工作区 ROLE.md/SOUL.md 等种子中，新建 agent 仍按种子初始化；运行时以 agent 自己的 ROLE.md 为准）。
+- **前端**：Admin 角色表单把旧「长文本说明」改为「启动素材（旧角色设定，仅作 seed）」，说明其只用于生成种子文件、不再注入 prompt。
+- **版本与验证**：`PROMPT_BUILD_VERSION` 16→17；`prompt_golden.json` 重算；目标 prompt/role/contest 回归 1358 passed/21 skipped，golden 15 passed；ruff/py_compile/前端 typecheck/lint/build 通过。
 
 ### ✅ 已落地：自主成长型 Agent Phase 2–5（角色模板/风格评估/养蛊生态/A-B 实验，2026-12-30）
 
