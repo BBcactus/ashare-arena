@@ -313,6 +313,9 @@ export const qk = {
     /** 赛制账号规则可选项（板块/默认值/禁买预设，T2.3）。 */
     accountRuleOptions: () =>
       [ADMIN_V2_QUERY_ROOT, "contests", "account-rule-options"] as const,
+    /** 养蛊生态最近快照（Phase 4）。 */
+    ecosystem: (id: number | string) =>
+      [ADMIN_V2_QUERY_ROOT, "contests", "detail", id, "ecosystem"] as const,
   },
 
   leaderboard: {
