@@ -11,7 +11,7 @@
 `alembic check` 以此判零漂移）。
 
 Revision ID: 20261317_user_session
-Revises: 20261316_strategy_execution
+Revises: 20261318_role_seed_contract
 Create Date: 2026-12-25
 """
 
@@ -22,7 +22,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "20261317_user_session"
-down_revision = "20261316_strategy_execution"
+down_revision = "20261318_role_seed_contract"
 branch_labels = None
 depends_on = None
 

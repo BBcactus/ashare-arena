@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-28
+updated: 2026-12-30
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -10,6 +10,14 @@ code_anchor: []
 # 落地日志（Changelog）
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
+
+### ✅ 已落地：迁移改挂——`user_session` 改挂 develop 链尾，消解合并后双头（PR #477，2026-12-30）
+
+- **背景**：本片新增迁移 `20261317_user_session`（原 `down_revision=20261316_strategy_execution`）。develop 同期在同一父 `20261316_strategy_execution` 上续了 `20261317_agent_actions_context → 20261318_role_seed_contract`（链尾）。两侧各把一枚 `20261317*` 挂在同一父 `20261316_strategy_execution`，合并后 alembic 分叉为双头（`20261317_user_session` 与 `20261318_role_seed_contract`），触发 `backend/tests/test_migrations.py::test_single_head` 红。
+- **改挂**：只在本片分支落一笔，把 `20261317_user_session.down_revision` 由 `20261316_strategy_execution` 改为 develop 已在册链尾 `20261318_role_seed_contract`，并同步文件头 `Revises:` 注释。不改 develop、不 rebase、不 force-push、不动已推的笔（仅追加本笔）。
+- **合并后形状**：`…20261316_strategy_execution → 20261317_agent_actions_context → 20261318_role_seed_contract → 20261317_user_session`，单头 `20261317_user_session`、零悬空（以 develop 与本头迁移目录的并集复算 `_chain`：heads=1、dangling=0）。
+- **本片分支态（如实记）**：`20261318_role_seed_contract` 只存在于 develop，本分支不含该文件，故单跑 `test_no_dangling_down_revision`（悬空）与 `test_single_head`（断言仍写 `==20261316`）会红——这是「把 down_revision 指向对端链尾」的固有结果，绿只能由 PR 合并提交产生。按工单要求未改 `test_single_head` 断言、未加 skip；`backend/tests/test_migrations.py` 与 `docs/changelog.md` 的双头/顺序冲突留待合并方在 PR merge 时按新链解决。
+- **验证**：并集迁移目录静态复算单头/零悬空；隔离真库 `alembic upgrade head` 升级演练（一次性库，跑完按名删除，不触碰任何在册库/容器/既有数据）。
 
 ### ✅ 已落地：用户会话撤销——短效 access + refresh 轮换与 jti 撤销判定（item 224，2026-12-25）
 
