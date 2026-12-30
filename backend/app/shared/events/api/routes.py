@@ -21,6 +21,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from app.agent.application.autonomy_experiment import resolve_autonomy_flags
 from app.agent.application.prompt_claim import freeze_prompt_claim
 from app.agent.application.utterance_actions import (
     pending_unclosed_promises,
@@ -1087,8 +1088,9 @@ async def _check_unclosed_promises(
     failed: bool,
     outcome: WakeOutcome,
 ) -> None:
-    """未结承诺收尾校验：仅在平台显式启用开关时拦截，默认不阻断收尾。"""
-    if not settings.autonomy_promise_gate_enabled:
+    """未结承诺收尾校验：按 agent 的 A/B effective flag 决定，默认不阻断收尾。"""
+    flags = await resolve_autonomy_flags(session, agent_id, settings=settings)
+    if not flags.promise_gate_enabled:
         return
     if not attempt_executed or failed or outcome == WakeOutcome.BLOCKED:
         return

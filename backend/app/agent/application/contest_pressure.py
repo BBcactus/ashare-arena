@@ -374,10 +374,20 @@ def render_pressure(fields: dict[str, Any]) -> str:
 
 
 async def contest_pressure_text(
-    session: Any, *, agent_id: UUID, now: datetime | None = None
+    session: Any,
+    *,
+    agent_id: UUID,
+    now: datetime | None = None,
+    enabled: bool | None = None,
 ) -> str:
-    """生成当前唤醒的比赛策略处方段（无 running 赛事/DB 异常返回空串）。"""
-    if not settings.autonomy_contest_prescriptions_enabled:
+    """生成当前唤醒的比赛策略处方段（无 running 赛事/DB 异常返回空串）。
+
+    `enabled=None` 时沿用全局开关（保持既有调用/测试语义）；A/B 实验 control 组
+    需要按 agent effective flag 强制开启，因此允许显式传入。
+    """
+    if enabled is None:
+        enabled = settings.autonomy_contest_prescriptions_enabled
+    if not enabled:
         return ""
     moment = now or now_cn()
     try:

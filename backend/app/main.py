@@ -34,6 +34,10 @@ from app.agent.api.admin_memory_routes import router as admin_memory_router
 from app.agent.api.admin_prompt_routes import router as admin_prompt_router
 from app.agent.api.calendar_routes import router as calendar_router
 from app.agent.api.commitment_routes import router as commitment_router
+from app.agent.api.experiment_routes import (
+    agent_router as agent_autonomy_experiment_router,
+)
+from app.agent.api.experiment_routes import router as admin_experiment_router
 from app.agent.api.listener_routes import router as listener_router
 from app.agent.api.mcp_http import McpPathMiddleware
 from app.agent.api.mcp_http import account_app as account_mcp_app
@@ -1671,6 +1675,8 @@ app.include_router(admin_admin_router)
 app.include_router(admin_agent_router)
 app.include_router(admin_prompt_router)
 app.include_router(admin_context_router)
+app.include_router(admin_experiment_router)
+app.include_router(agent_autonomy_experiment_router)
 app.include_router(agent_router)
 app.include_router(calendar_router)
 app.include_router(commitment_router)

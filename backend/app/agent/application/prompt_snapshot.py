@@ -18,6 +18,7 @@ from app.agent.application.acp_sessions import (
     resolve_rotate_intent,
     rotate_intent_key,
 )
+from app.agent.application.autonomy_experiment import resolve_autonomy_flags
 from app.agent.application.chat import ListMessages
 from app.agent.application.contest_pressure import contest_pressure_text
 from app.agent.application.context_delivery import (
@@ -737,10 +738,14 @@ async def issue_prompt(
                 )
     # 未结动作/承诺：平台从历史回复抽取的未闭环事项，固定置于动态尾部；不依赖
     # 模型自己想起调 note/commitment_list，也不进静态段（不破 session 前缀）。
+    # A/B 实验：control 强制开启旧机制，treatment/未分配按全局默认（Phase 1 默认关）。
+    autonomy_flags = await resolve_autonomy_flags(
+        session, agent.id, settings=app_settings
+    )
     unclosed_actions = ""
     open_actions: list[Any] = []
     active_commitments: list[Any] = []
-    if app_settings.autonomy_promise_gate_enabled:
+    if autonomy_flags.promise_gate_enabled:
         try:
             open_actions, active_commitments = await open_actions_for_prompt(
                 session, agent_id=agent.id
@@ -755,9 +760,14 @@ async def issue_prompt(
     # 处方。新会话/full 必带；同一 provider session 复用且内容不变时不重复注入，
     # 变化（名次/仓位/成交/剩余天数变了）才重发并记账。
     contest_pressure = ""
-    if app_settings.autonomy_contest_prescriptions_enabled:
+    if autonomy_flags.contest_prescriptions_enabled:
         try:
-            contest_pressure = await contest_pressure_text(session, agent_id=agent.id, now=now)
+            contest_pressure = await contest_pressure_text(
+                session,
+                agent_id=agent.id,
+                now=now,
+                enabled=autonomy_flags.contest_prescriptions_enabled,
+            )
         except Exception:
             logger.warning("contest pressure prompt failed agent=%s", agent.id, exc_info=True)
             contest_pressure = ""
