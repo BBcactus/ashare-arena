@@ -11,6 +11,15 @@ code_anchor: []
 
 > 记录每片已落地的实现与验证，append-only。路线图与缺口见 `docs/roadmap.md`。
 
+
+### ✅ 已落地：C 片合体笔——sync.py `stopped` 字段协议合一（对外取本片枚举形、保留 develop 连续失败计数），调度器判据与用例同笔改到枚举形（PR #472 合体笔，2026-12-30）
+
+被检态（本笔改动基线）`acfc053d2149509174fede0f650961b1acb91a1d`（C 片第 78 轮批补笔后的分支头）。合体对象 develop 侧取 `3591be52e975c2aeb8abfa939bd8fd516f5cce7f`：工单在册钉的是 `c7462f64d9c6bd6938a74b88c7546931a19dae96`（17:45），本笔现跑时远端 develop 已前移到 `3591be52`（18:46，自主成长 Phase 2-5 收尾一笔，只动 `docs/changelog.md`、不动 `sync.py`）；`git merge-tree --write-tree --name-only` 对本片头×两尖各现跑一遍，冲突清单同为 `backend/app/marketdata/application/sync.py` 与 `docs/changelog.md` 两件，与工单在册一致；develop 侧动 `sync.py` 的仍为工单所列 `efe77f932bea0ab034ca8572c3f1a1e4a8b01c75`（13:40）与 `402690bf4d893a96f49cd83029b99fc7fa49cb94`（17:39）两笔。形状复核（本笔现坐实）：`SyncSectorFlowHistory.execute` 返回 dict 的 `stopped`，develop 侧为 bool 形（全跳过早退 `"stopped": False`、正常轮 `"stopped": stopped or bool(gaps)`），本片侧为枚举形（早退与全失败轮 `None`、正常轮 `"budget" if gaps else None`）；`consecutive_errors` 块为 develop 侧独有（本片侧 `sync.py` 全文件 0 命中），两侧互不相干。
+
+- **协议取舍**：对外协议取本片枚举形（`stopped ∈ {None, "budget"}`）；develop 侧 `consecutive_errors` 连续失败行为逐行保留（初始化为 0、失败 +1、连续达 `max_errors` 熔断置内部 `stopped=True`、成功清零——零星失败不拖垮整轮，缺口语义转枚举形续跑态）；本片全失败轮 `skipped="fetch_failed"` 的 fact+gap 并存形态保留。
+- **bool 形调用点清查与改写**：对 develop 尖全仓 `git grep -n "stopped"` 现取读点（listener/turn 流终态、strategy `auto_stopped` 状态机、trial_budget_guard 内部 flag、日线 `collect_daily_kline` 既有 budget 形各自独立、与 sector-flow 返回 dict 无关），真正读该字段者为 `backend/app/system/application/scheduler.py` 两处——`:84` budget 枚举读（保留；本片 fact 带 `inserted`，续跑覆盖面与 develop bool 分支等价）与 `:86-89` bool 读（`stopped is True and "boards" in fact and rows>0`）：枚举形下不再产生 `True`，该分支成死枝，本笔移除并把其续跑语义并入 budget 分支注释（不许留半改状态）；`backend/tests/test_sync_usecases.py` develop 侧三枚用例的 bool 断言（`is True` 两枚与全失败轮 `fact is None` 一枚）同笔改到枚举形／`fetch_failed` 形，断言强度不降（中止判据另加 `repo.flows == {}` 钉死熔断生效）。
+- **验证**：一次性库（库名前缀 `arena_cmergefix`，建前建后库名清单原文、逐条命令与退出码登本笔报告 `/Volumes/GLOWAY/code/ashare-arena/coord-128/c-mergefix-report.md`）逐文件跑与本笔相关测试件；`python scripts/check_docs.py` 与 `python -m scripts.check_changelog_monotonic` 门禁照跑登记。
+
 ### ✅ 已落地：C 路线第 44 轮修复——正文第 40 轮小节两行的行位台账按 C44-1 钉回它所取的 454 件态并列 480 件现取态行位、仓内与正文的全史尺裸 HEAD 端点按 C44-2 改钉 40 位提交号并两侧登记读数、第 42 轮段格式自查 ③ 的短号读数按 C44-3 由剔前 2 枚订正为 4 枚并点名两枚括注自引、正文 N42-3 末句按 C44-4 把悬空的「N42-4 条 ④」改登 ⑤、第 42 轮段坐标约定里 416 件的倒回落点按 C44-5 由无尺条目改指正文带尺那条并现跑闭合（PR #472 第 44 轮，2026-12-28）
 
 被评头 `e9416aa6994946945dcb17bf90aeab18a4c67bdb`（第 42 轮段的交付头、本轮改动基线；`docs/changelog.md` 该头 blob `fce34c662777e9fa1c512a52a2508ea47c1d8b67`，12548 行 / 3925978 字节）；比较基线 `97588cbc034e1d3d355ba7abbe35f6e1c3ce3486`；片基线 `4d4783eec41fc2238b835759469118c9265068ea`；其余在册冻结头 `c9e195e596fd80c81409b5aa8bcd33eb6bbb39d2`、`178dde1ac08416444cd12da7a52054e4c154782b` 与 PR #472 的 base `4d350dd8b09cd6a67ea7557f1236bdab478d62a2`；本轮交付头即本段所在提交，其 40 位号见 PR #472 的 headRefOid（写段时不可自引，按第 24 轮段 C24-4 条口径）；正文侧本轮未新增小节，该号在正文无落点（第 46 轮按 C46-2 条订正，实际处置见下一句与本条末的正文两把尺配对）。第 43 轮两路 delta 复评并批五条 P3（cdx 路 NO-GO P3×2、cla 路 NO-GO P3×4，其中一枚两路同指已并为 C44-2；两路均判第 41 轮并批的三条订正成立、无谎报），五条逐条由本路自己现跑再改，判据不照抄任一路，本路不使用任何别路的报告或副本。本轮只改文档与本正文：`docs/changelog.md` 新增第 44 轮段（块首纯插入，即本段）+ 三处点名行改字（被评头侧 `:18`、`:24`、`:30`，逐处改前串、改后串与行级 sha256 见 C44-6 条）；PR #472 正文实际只做四处就地改字（在第 42 轮小节改两行、在第 40 轮小节改两行），未插入「第 44 轮修复」小节——正文有字节上限，本轮逐项登记落本段与本路报告（第 46 轮按 C46-2 条把原句『正文首部插入「第 44 轮修复」小节』订正为实际处置）（正文行位一律按第 42 轮写回后的可回退态计——第 48 轮按 C48-6 条订正称谓并补可得性：该态自第 44 轮正文写回后已不是任何命令的回读件，在线现势件是 `gh pr view 472` 那把直取尺的 `5bbbad4ca2ef9765e2c9b29eeb9ac3c2f65eda2a1d904f087b9ad65484c7d229`；仓内可得路线是把在线件按本段 C44-6 条正文侧登记的七枚配对串逐枚做『改后串 → 改前串』反向替换，本路第 48 轮现跑该替换逐字符回到该件；该件本身 = 同一命令于第 44 轮取数时刻 `2026-12-28T17:13:38+0800` 的输出：直取形 `wc -l` 480 行 / `wc -c` 256936 字节 / sha256 `73d331bce7213ad9a656e12d617e9a19ea7dddb4c106ee9306565604c15a1b50`；同件的存储形（去一枚尾换行）`wc -l` 479 行 / `wc -c` 256935 字节 / sha256 `216769a1d588875121bfc22f6c79888da9eff463bd50fd6f07139377e1710c0e`（两条件形由第 49 轮按 R49-8 条并列补登，与 `docs/changelog.md:18@1615e980d295f630fb5cc1529894dba5fa9f36d3`、`docs/changelog.md:46@1615e980d295f630fb5cc1529894dba5fa9f36d3` 同口径，行数一律带尺名）；四处落点 `body:13@73d331bce7213ad9a656e12d617e9a19ea7dddb4c106ee9306565604c15a1b50`、`body:19@73d331bce7213ad9a656e12d617e9a19ea7dddb4c106ee9306565604c15a1b50`、`body:63@73d331bce7213ad9a656e12d617e9a19ea7dddb4c106ee9306565604c15a1b50`、`body:67@73d331bce7213ad9a656e12d617e9a19ea7dddb4c106ee9306565604c15a1b50`，逐处改前串、改后串与行级 sha256 见 C44-6 条）。零代码改动——`backend/**`、`docs/roadmap.md`、其它 `docs/*.md`、`alembic/**`、`scripts/**`、`.github/**` 与前端一律未动；不新增任何文档门禁或守卫脚本。`docs/changelog.md:5@e9416aa6994946945dcb17bf90aeab18a4c67bdb` 的 `updated: 2026-12-28` 与本轮段题日期同日，按第 40 轮段 C40-6 条口径同日不再 bump，故该行未动；`docs/roadmap.md:5` 同因未动。alembic 单头仍为 `20261316_strategy_execution`，本片零迁移。正文两把尺配对（第 46 轮按 C46-2 条登）：存储尺 = `gh api repos/本仓公开名/pulls/472` 取 `body` 字段的原始 UTF-8 字节 → 换行切分 480 段 / 260054 字节 / sha256 `be4d4ff07bbe42003c54b581ae6894ca82fbb9f49a3d1bb5407c553e41b39ddd`；直取尺 = 同一命令加 `--jq .body` 打印件（等价于旧口径 `gh pr view 472 --json body -q .body`）→ `wc -l` 480 行 / 260055 字节 / sha256 `5bbbad4ca2ef9765e2c9b29eeb9ac3c2f65eda2a1d904f087b9ad65484c7d229`；两把尺的差枚恰为 jq 打印补的 1 枚尾换行（第 48 轮按 C48-1 条把比较对象写清，本路现跑三对、每对先把件落盘再单取 `cmp` 退出码：存储尺件 260054 字节与直取尺件 260055 字节比 → rc=**1**、stderr 原文是『cmp: EOF on 存储件』（件在仓外、按六类串口径不复述件名）；`gh pr view 472 --repo 本仓公开名 --json body -q .body` 件与 `gh api repos/本仓公开名/pulls/472 --jq .body` 件比 → rc=**0**，两件同为直取尺 480 行 / 260055 字节；Python 端『直取尺件 == 存储尺件 加一枚 U+000A』判定 True。原句只写『本路现跑 cmp 对两份输出 rc=0』而不指明是哪两份，在存储尺—直取尺这一对上为假），本路第 48 轮取数时刻 `2026-12-28T23:50:52+0800` 与 `2026-12-28T23:50:54+0800` 两次同值，三值与第 46 轮登记的 260054 字节 / 260055 字节及两枚 sha256 逐字符同。
@@ -774,6 +783,75 @@ code_anchor: []
 - **文档同步**：`collection-schedule.md` 续跑例外段重写（G-0 解包 + 补单#2 全失败续跑态 + sector-flow 时窗收敛 + 缺口行共存说明）、调度表 `sector-flow` 行标窗口；`roadmap.md` 三·六 第 11 条②改写为「已修复 + 残余仅为全天失败末态 task_run 不标 error」。
 - **验证**：隔离库 `arena_histc7f3c2`（容器 `/tmp/arena-docker.sh`）`test_lhb_key_unify_db.py` + `test_lhb_pagination.py` + `test_sync_usecases.py` + `test_scheduler.py` 107 passed；三条新用例各自做过注入回旧形态的红/绿往返（`/tmp/bd1_red.log`、`/tmp/bd3_red.log`、`/tmp/bd4_red.log`）。
 
+### ✅ 已落地：自主成长型 Agent Phase 2–5（角色模板/风格评估/养蛊生态/A-B 实验，2026-12-30）
+
+- **Phase 2**：新增三个角色启动模板（apprentice/self_created/hybrid，`strategy/domain/role_templates.py`）、ROLE.md 角色卡解析/状态（`role_cards.py`）与 `role.template_key`（迁移 `20261319_role_cards_templates`）；API `GET /strategy/role-templates`、`POST /strategy/role-templates/{key}/instantiate`、`GET /agents/{id}/role-card`；`scripts/migrate_role_seeds.py` 已对生产 26 个旧角色补 seed、11 个已绑定 agent 补工作区文件（只补缺失不覆盖）。
+- **Phase 3**：新增 `agent_style_snapshot` / `mentor_benchmark_profile`（迁移 `20261320_style_evaluation`）；风格指纹/自洽度/稳定性/差异化/置信度纯域计算与报告 API（owner/admin）、管理端风格 tab；导师相似度仅学徒模式+可靠映射（置信度≥0.6、覆盖区间、样本达标）数值，否则 null+状态；每日 15:48 `style-snapshot-scan` 调度作业 + `scripts/compute_style_snapshots.py`。
+- **Phase 4**：新增 `contest_ecosystem_snapshot`（迁移 `20261321_contest_ecosystem`）与 `ecosystem-v1` 风险调整评分/相对排名/孵化池/探索配额/资源建议；API evaluate/latest/history、15:42 调度、后台养蛊生态卡片与文档；资源重分配只出建议不改账户。
+- **Phase 5**：新增 `autonomy_experiment_assignment`（迁移 `20261322_ab_experiments`）、`resolve_autonomy_flags` 与 control/treatment 行为接线（prompt 注入、wake_done 门禁）、`autonomy_experiment_report` 指标报告、admin/agent API 与 runbook 文档；至少一个完整评估窗口的真实 A/B 观察待运行。
+- **验证**：合并后相关回归 853 passed/1 skipped；迁移/schema/purge 117 passed；前端 typecheck + 1368 tests 通过；ruff/py_compile/check_docs 0 error 0 warning；生产迁移至 20261322 并重启。
+
+### ✅ 已落地：自主成长型 Agent Phase 1（角色种子/ROLE.md/去处方化，2026-12-30）
+
+- **Role 模板扩展**：`role` 新增 `seed_files`、`seed_version`、`mentor_benchmark`、`evaluation_contract`（迁移 `20261318_role_seed_contract`）；API 创建/更新可读写，更新保留未提交字段。
+- **ROLE.md 工作区所有权**：`ROLE.md` 纳入工作区根文件同步/校验白名单；listener 仅在缺失时创建默认 `ROLE.md`、永不覆盖 agent 内容；`AGENTS_TEMPLATE_VERSION` 6。
+- **一次性角色种子**：新增 `role_seed.seed_workspace_from_role`/`RoleWorkspaceSeeder`，创建 agent 时只写入缺失的 `seed_files` 快照（不覆盖已有文件），已接入两条 agent 创建路由。
+- **Playbook 自建**：agent 可默认自建/更新自己的 playbook，无需 owner 审批；显式 `allowed_playbooks` 白名单与 Mandate 硬约束继续生效；补自建与白名单测试。
+- **默认去处方化**：新增 `autonomy_promise_gate_enabled`（默认 false）与 `autonomy_contest_prescriptions_enabled`（默认 false）；默认不注入 `contest_pressure` 与 `unclosed_actions`，`wake_done` 未结承诺 409 仅显式开启时生效。
+- **比赛中性化**：`CONTEST_PROMPT_VERSION` 4，1w/1m/1q 模板改中性规则卡；`effective_contest_prompt` 使运行中旧版竞赛在 prompt/API 展示中性规则卡（不改规则/评分/库中原文）；session 事件仅保留事实字段，catchup 默认不调度。
+- **提示词版本**：`PROMPT_BUILD_VERSION` 15→16，`prompt_golden.json` 重算。
+- **验证**：合并后定向 667 passed、扩展回归 576 passed/14 skipped；`check_docs.py` 0 error/0 warning；ruff/py_compile 通过。
+
+### 📝 方案：自主成长型 Agent 演进实施方案（2026-12-30）
+
+- 新增设计文档 `docs/design/autonomous-agent-growth.md`：明确平台从“基金经理/任务派发者”转为“世界+规则+镜子+筛选”的基础设施；拆分 Role（启动模板）与 Mandate（账户硬边界）；SOUL/ROLE/AGENTS/playbook/记忆归 agent 自主所有；角色模式（学徒/自创/混合）与自评估契约；风格指纹与导师基准（相似度仅参考）；比赛/养蛊改为中性规则卡+长期相对筛选+资源重分配+多赛季孵化+探索配额；最小行为协议只保留技术/安全/执行/审计，取消默认策略处方、追赶指令和承诺收尾阻塞；给出 Phase 0–5 实施路径、指标、验收与回滚方案。
+- 本轮仅新增方案与文档，不改代码；实施按 Phase 0–5 推进。
+
+### ✅ 已落地：Prompt 瘦身与上下文协议单轨（m03990，2026-12-30）
+
+- **P0 去重/降噪**：`unclosed_actions` 显示承诺的下一次到期 `next_due_at`（按未完成议程实例，不再拿首次 due_at 误报），文本截断 160 字、时间统一北京时间；`current_config` 纳入同会话投递账本，配置未变时只发短锚点；盘后行情流去掉「已过期 Xs」秒数并走 `market_stream` delivery 去重；`agenda_list` 默认待办、compact、limit 20/offset 分页、空结果返回 `closed_count` + `hint`，`include_closed=true` 才查已关闭。
+- **P1 System prompt 瘦身**：`PROMPT_BUILD_VERSION` 14→15；`CLOSING_RULES`、角色段（只留交易边界，详细角色/风格/打法/账户/订阅统一到每轮 `current_config`）、owner 段、比赛段、能力段、工作区段全部压缩；`tools` 从 150 个工具名平铺改为分组摘要 + 常用入口（完整定义见客户端 MCP 工具 schema / skill tools-index）；`current_config` 压 brief 总预算（900 字）、补 mandate 行与允许板块/打法/禁止行。
+- **P1.5 协议单轨**：`PROMPT_CONTRACT_VERSION` 2.0→2.3，listener `__version__` 2.2.33→2.3.0；删除 `config_delta` 动态段/渲染函数和双轨提示（`agent.config_changed` 以本轮生效配置为权威）；不再为旧协议维护增量配置块。
+- **P2 上下文可观测性**：Admin 上下文页对同轮重复工具调用告警（轮次表标「重复」、单轮详情列出 `name×count`），去重后的短段标「锚点」；单轮 token 指标注明为本轮多步累计值（非单次 prompt 长度）。`append_turn_events` 对同轮同名工具调用 >1 次写 `turn.repeated_tools` 审计与 warning 日志。
+- **验证**：`py_compile`/ruff 通过；prompt/listener/utterance/MCP inventory/snapshot 相关 141+571 passed；`prompt_golden.json` 按新版本重算；文档同步更新。
+
+### ✅ 已落地：同会话动态上下文去重（m03787，2026-12-29）
+
+- **未结动作与承诺**：`utterance_actions.render_unclosed_actions_anchor` 提供约 200 字的压缩锚点（保留计数与工具入口），同 provider session 下完整清单 hash 未变时 `resume` 只发锚点，不再每轮重发 1–1.9KB 条文明细；新增/结清后 hash 变化自动恢复全量。
+- **本轮配置**：`config_snapshot.current_config_unchanged_text` 生成版本号锚点；`current_config` 纳入 `agent_context_delivery`（`item_kind="current_config"`），同会话配置指纹不变时只发约百字锚点，软配置变化才重发完整 2KB+ 段。
+- **场景记忆**：投递哈希改为按渲染后文本 `scene_memory_text` 计算（不再序列化带 `candidate_count/item_ids/source` 的整个 dict），未渲染元数据变化不再误触发重发。
+- **测试**：`tests/test_utterance_actions.py` 增加锚点单测，`tests/test_prompt_layering.py` 增加配置锚点与场景渲染哈希单测；prompt/记忆/prompt_snapshot 等 215 passed, 13 skipped。
+
+### ✅ 已落地：记忆图谱检索增强与 2D/3D 图谱视觉升级（m03283，2026-12-29）
+
+- **服务端记忆图谱检索**：新增 `app/agent/domain/memory_graph_search.py`（关键词/中文 2–4 字窗口确定性打分 + `[[slug]]`/related 无向 BFS 0–2 跳邻域带出）与 `app/agent/application/memory_graph_search.py`（`SearchMemoryGraph`、`render_memory_graph_prompt`）；REST `GET /api/v1/agents/{agent_id}/memory/graph/search` 与 MCP 工具 `memory_graph_search` 上线，只读不返回全文（按 path 用 Read）。
+- **Prompt 自动注入**：`issue_prompt` 用本轮事件文本作为查询，每轮动态尾部注入「记忆图谱命中」（最多 5 条、≤1400 字）；同 provider session 经 `agent_context_delivery` 按内容 hash 去重（`item_kind="memory_graph"`）。MCP 工具总数 151→152，`docs/mcp-tools.md` 同步。
+- **图谱视觉**：`chart-theme.ts` 改为 10 色低饱和分组色板（`memoryNodeColor`/`stableTagHash` 跨 2D/3D 一致），节点尺寸改为按度数开方克制放大、标签最多显示 top 8 并截断 12 字；2D ECharts 同步配色与 `hideOverlap`。
+- **3D 视图**：新增 `MemoryGraph3DChart.tsx`（Canvas 透视投影，无新增依赖：轻量 3D 力导向 + 自动旋转；拖动旋转、滚轮缩放、单击选中、双击打开、悬停 tooltip、标签避让；支持全屏/搜索/标签/聚焦/隐藏孤立/全部标签）；`GraphWorkspace` 工具栏加 `2D / 3D` 切换开关，状态保留。
+- **验证**：后端新增 `tests/test_memory_graph_search.py`（5 passed，含无空格中文窗口）、MCP/prompt/inventory 等 300+ 相关测试与 `check_docs.py` 通过；前端 typecheck、lint（新增 0）、1363 tests、build 通过；真实 DB 检索与 `/ego-browser` 2D/3D/全屏截图验证。
+
+### ✅ 已落地：比赛 agent 落后追赶机制（m02728，2026-12-29）
+
+- **比赛策略处方自动注入**：新增 `backend/app/agent/application/contest_pressure.py`，按实时账户快照与排名计算 `gap_to_leader`、剩余交易日、追平所需总/日均收益、`pressure_tier`（领先/落后/大幅落后/末段追赶）、`strategy_directive`；prompt 每轮新增动态段 `contest_pressure`（`PROMPT_BUILD_VERSION` 13→14），同会话经 `agent_context_delivery` 按内容 hash 去重。
+- **规则不再只藏在工具里**：`_competition` 将本场 `prompt_text` 全文内联进 system（上限 4000 字符，超长截断并指向 `contest_get`），附平台动态补充，纠正旧模板偏保守表述；`CONTEST_PROMPT_VERSION` 2→3，1w/1m/1q 模板加入落后主动调整、不熟先去研究、末段落后必须冲刺等条款。
+- **盘中追赶事件与调度**：新增 `contest.catchup`（catalog P1/scheduler、`CONTEST_AUTONOMY_EVENTS`、EVENT_PLAYBOOKS），`ContestCatchupScan` 在 10:30 / 13:45 两个 daily job 给排名 >1 的参赛 agent 发差距/剩余交易日/账户状态/策略处方；`session_open`/`session_close`/`rank_moved` payload 也带处方与账户状态。
+- **验证**：新增 `tests/test_contest_pressure.py`；prompt/contest/mcp/event 相关测试通过；文档 `docs/agent-wake-flow.md`、`docs/event-catalog.md` 同步。
+
+### ✅ 已落地：agent 话语→动作闭环全量实施（2026-12-29）
+
+- **平台抽取台账**：新增 `agent_utterance_action`（迁移 `20261317_agent_actions_context`）；`verbal_commitment.extract_utterance_actions` 规则抽取 promise/trigger/decision/self_directive；`append_turn_events` 自动幂等落账，本轮已调用登记工具（含 `promise_add`）的承诺标 converted。
+- **收尾阻塞**：`wake_done` 新增 `promise_resolutions` 与 `unresolved`；存在超 3 秒仍未关闭的承诺草稿且未登记/未 dismissed 时返回 409 `wake.unclosed_promises`（blocked/failed 除外），CLOSING_RULES 同步要求收尾前处理。
+- **轻入口**：新增 MCP `promise_add`（`POST /api/v1/promises`，生成可核验承诺并关联关闭草稿）、`action_resolve`（`POST /api/v1/actions/resolve`）、`action_metrics_get`（`GET /api/v1/actions` 查未结动作与闭环指标）；MCP 工具总数 148→151。
+- **主动注入与增量投递**：prompt 动态尾部固定注入「未结动作与承诺」段（未结承诺草稿优先 + 活跃承诺 + 收尾指引）；新增 `agent_context_delivery` 账本，同一会话复用且版本未变时不再重发记忆索引/场景记忆（新 session/版本变化重发）。
+- **验证**：测试库迁移成功；新增 `tests/test_utterance_actions.py`；prompt/wake/commitment/memory/MCP 相关测试 300+ 通过；ruff、schema/purge 测试通过；文档与工具清单同步。
+
+### ✅ 已落地：选股 P2 目录、回测/实时字段边界与节假日修正（2026-12-28）
+
+- **日历**：`backend/app/marketdata/infrastructure/holidays.json` 2026 补入 `2026-09-25` 中秋节（列表与 `_names`），`calendar_get` 该日返回 `is_trading_day=false, holiday=中秋节`，`limit_up_seal_60d` 60 日窗口不再多算该日；`scripts/check_holidays.py` 通过。
+- **P2 目录**：`screen_fields.py` FieldSpec 增 `available/unavailable_reason`；登记 29 个 P2 计划字段（phase=P2、available=false、不可查询/排序），`screen_fields(phase="P2")` 返回目录与原因（fact.available=false），`resolve_field` 对计划字段报 `screen.field_unavailable`；P0/P1 仍为 107 个可查询字段。
+- **回测**：`screen_backtest` 的 `SUPPORTED_SOURCE_KINDS` 扩为 column/materialized/cross_section/lhb_agg/sector_agg/limit_up_history（107 字段）；按信号日批量装载 `lhb_*`（≤T 的 20 个交易日聚合）、`sector_*`（支持 `sector_kind`/`sector_name` 锁定，历史成分快照）、`limit_up_seal_60d`（EvaluateLimitUpHistory，窗口 60 已结束交易日），并支持 `box_days_*` 的 `amp_cap` 覆写按信号日现算；`analysis/api/routes.py` 注入 `SqlLimitUpHistoryMarket`。
+- **实时选股**：`screen_query(live=true)` 解除对 `lhb_*` 与 `limit_up_seal_60d` 的限制（T-1/已结束交易日口径），并允许 `account_id` 账户约束（在排序分页前过滤）；`live_screen_overlay`/`screen_query` 的描述与 `LIVE_SEMANTICS` 同步。
+- **验证**：相关 pytest 444 passed；真实 REST 验证 P2 目录、backtest 的 lhb/sector/limit_up 字段返回正常（如 002199 hit、600519 complete_no_hit）；137 已重启（2026-12-28）。文档 `docs/mcp-tools.md`、`docs/screen-backtest.md`、`docs/api-reference.md` 同步。
 
 ### ✅ 已落地：全量测试静态契约回归修复（item 643，2026-12-25）
 

@@ -297,11 +297,49 @@ class ListAgenda:
     repo: AgentRepositoryPort
 
     async def execute(
-        self, *, agent_id: UUID, status: AgendaStatus | str | None = None, limit: int = 50
+        self,
+        *,
+        agent_id: UUID,
+        status: AgendaStatus | str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        include_closed: bool = True,
+        compact: bool = False,
     ) -> list[dict]:
-        items = await self.repo.list_agenda(agent_id=agent_id, status=status, limit=limit)
-        return [
-            {
+        # 未指定 status 且不需要已关闭项时，过滤掉 done/dropped 后再分页。
+        # 仓储的 list_agenda 仍只按单一 status 查询，这里取上限 200 再本地过滤，避免
+        # 让 agent 为看「还有没有待办」被迫把几十条已关闭记录全量拉回来。
+        fetch = 200 if (status is None and not include_closed) else min(200, offset + limit)
+        items = await self.repo.list_agenda(agent_id=agent_id, status=status, limit=fetch)
+        if status is None and not include_closed:
+            items = [i for i in items if i.status.value in ("pending", "due")]
+        else:
+            items = items[offset:]
+        items = items[:limit]
+        out: list[dict] = []
+        for i in items:
+            if compact:
+                if i.status.value in ("done", "dropped"):
+                    out.append({
+                        "agenda_id": i.id,
+                        "kind": i.kind.value,
+                        "question": i.question[:120] + ("…" if len(i.question) > 120 else ""),
+                        "due_at": to_beijing_iso(i.due_at),
+                        "status": i.status.value,
+                        "result_note_id": i.result_note_id,
+                    })
+                else:
+                    out.append({
+                        "agenda_id": i.id,
+                        "kind": i.kind.value,
+                        "question": i.question[:120] + ("…" if len(i.question) > 120 else ""),
+                        "due_at": to_beijing_iso(i.due_at),
+                        "priority": i.priority,
+                        "status": i.status.value,
+                        "overdue": bool(i.overdue_reminder_count),
+                    })
+                continue
+            out.append({
                 "agenda_id": i.id,
                 "kind": i.kind.value,
                 "question": i.question,
@@ -315,9 +353,8 @@ class ListAgenda:
                     if i.last_overdue_reminded_at is not None
                     else None
                 ),
-            }
-            for i in items
-        ]
+            })
+        return out
 
 
 @dataclass(slots=True)

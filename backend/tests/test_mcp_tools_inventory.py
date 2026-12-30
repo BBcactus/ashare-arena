@@ -65,7 +65,9 @@ SKILL_PATH = BACKEND / "app/identity/api/SKILL.md"
 #: 2026-12-25 策略规则 S2（item 640）：strategy_rule_run_gate/shadow/activate：135 → 138。
 #: 2026-12-25 策略规则 S3（item 641）：strategy_rule_pause/resume/retire/health：138 → 142。
 #: 2026-12-25 策略规则 S4（item 642）：strategy_rule_signals/stats：142 → 144。
-EXPECTED_TOOL_COUNT = 144
+#: 2026-12-28 动态分析补全：sector_trend_matrix_get/sector_rotation_get/theme_validation_get/forward_return_get：144 → 148。
+#: 2026-12-29 全量闭环：promise_add/action_resolve/action_metrics_get：148 → 151。
+EXPECTED_TOOL_COUNT = 152
 
 #: 本片新增的工具 → 它们封装的 REST 端点（method, path）。
 NEW_TOOLS: dict[str, tuple[str, str]] = {
@@ -104,6 +106,15 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "market_temperature_get": ("GET", "/api/v1/market/market-temperature"),
     "stock_temperature_get": ("GET", "/api/v1/market/market-temperature/stock/{code}"),
     "sector_temperature_get": ("GET", "/api/v1/market/market-temperature/sector/{sector_code}"),
+    # 2026-12-28 动态分析补全：板块趋势矩阵 / 盘中轮动 / 题材次日验证 / 前向收益导出
+    "sector_trend_matrix_get": ("GET", "/api/v1/market/sector-trend-matrix"),
+    "sector_rotation_get": ("GET", "/api/v1/market/sector-rotation"),
+    "theme_validation_get": ("GET", "/api/v1/market/theme-validation"),
+    # 2026-12-29 全量闭环：简化承诺登记 + 平台动作台账
+    "promise_add": ("POST", "/api/v1/promises"),
+    "action_resolve": ("POST", "/api/v1/actions/resolve"),
+    "action_metrics_get": ("GET", "/api/v1/actions"),
+    "forward_return_get": ("GET", "/api/v1/market/forward-returns"),
     "limit_up_ladder_get": ("GET", "/api/v1/market/limit-up-ladder"),
     "auction_get": ("GET", "/api/v1/market/auction"),
     "auction_process_get": ("GET", "/api/v1/market/auction/process"),
@@ -147,6 +158,7 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
     "agent_config_request": ("POST", "/api/v1/agent/config-requests"),
     # 自主进化 Phase 3 片 C：检索自己的主题记忆（只读）
     "memory_search": ("GET", "/api/v1/agents/{agent_id}/memory/search"),
+    "memory_graph_search": ("GET", "/api/v1/agents/{agent_id}/memory/graph/search"),
     # 记忆删除传播：删自己的一份服务端快照（幂等；本地文件不动）
     "memory_file_delete": ("DELETE", "/api/v1/agents/{agent_id}/memory/files"),
     # 审计缺口 #14：板块概况 + 板块资金历史（#11 指数 K 线/分时复用 kline_get/minute_get）
@@ -213,6 +225,8 @@ NEW_TOOLS: dict[str, tuple[str, str]] = {
 
 #: 必填参数（调用时补上，其它工具全用默认值）。
 REQUIRED_ARGS: dict[str, dict[str, Any]] = {
+    "promise_add": {"title": "明早提醒我看盘", "due_at": "2026-12-30T09:30:00+08:00"},
+    "action_resolve": {"action_id": 1, "status": "dismissed"},
     "pool_get": {"kind": "zt"},
     "candidate_get": {"code": "600519"},
     "minute_get": {"code": "600519"},
@@ -227,6 +241,7 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
     "sector_flow_history_get": {"code": "BK0475"},
     "stock_temperature_get": {"code": "600519"},
     "sector_temperature_get": {"code": "BK0475"},
+    "forward_return_get": {"codes": "600519"},
     "screen_result_submit": {"request_id": "test-request", "status": "parsed"},
     "order_replace": {"order_id": 1, "price": 10.0, "qty": 100},
     "seal_snapshot_get": {"code": "002199"},
@@ -254,6 +269,7 @@ REQUIRED_ARGS: dict[str, dict[str, Any]] = {
         "reason": "研究角色需要开仓权限",
     },
     "memory_search": {"q": "风控"},
+    "memory_graph_search": {"q": "风控"},
     "memory_file_delete": {"path": "memory/2026-11-30-结论.md"},
     # 片 B：agent 自设交易规则
     "rule_add": {"rule_type": "max_position_pct", "params": {"max_pct": 20}, "note": "单票别押太重"},
@@ -377,7 +393,7 @@ async def test_catalog_read_tools_still_registered() -> None:
     """角色/打法目录读 4 个仍在注册表里（工具全放开后可见性分层下线，注册面不变）。"""
     names = set(await _tool_names())
     assert {"role_list", "role_get", "playbook_list", "playbook_get"} <= names
-    assert EXPECTED_TOOL_COUNT == 144
+    assert EXPECTED_TOOL_COUNT == 152
 
 
 async def test_all_new_tools_registered() -> None:
@@ -969,20 +985,34 @@ async def test_agenda_list_hides_closed_by_default(calls: _Recorder) -> None:
         "evidence": "stub",
         "as_of": None,
     }
-    # 默认只看还要做的：done/dropped 被过滤掉
     result = await mcp_server.agenda_list()
-    assert [item["agenda_id"] for item in result["fact"]["items"]] == [1]
-    assert result["fact"]["count"] == 1
-    assert calls.calls[-1]["params"] == {"limit": 200}
-    # include_closed=True 时全给
-    result = await mcp_server.agenda_list(include_closed=True)
     assert result["fact"]["count"] == 3
+    assert calls.calls[-1]["params"] == {
+        "limit": 20,
+        "offset": 0,
+        "compact": True,
+        "include_closed": False,
+    }
+    # include_closed=True 透传给 REST，由服务端决定包含已关闭项
+    await mcp_server.agenda_list(include_closed=True, limit=50)
+    assert calls.calls[-1]["params"] == {
+        "limit": 50,
+        "offset": 0,
+        "compact": True,
+        "include_closed": True,
+    }
 
 
 async def test_agenda_list_status_passthrough(calls: _Recorder) -> None:
     calls.response = {"fact": {"items": [], "count": 0}, "gap": None, "evidence": "stub", "as_of": None}
     await mcp_server.agenda_list(status="due")
-    assert calls.calls[-1]["params"] == {"status": "due", "limit": 50}
+    assert calls.calls[-1]["params"] == {
+        "status": "due",
+        "limit": 20,
+        "offset": 0,
+        "compact": True,
+        "include_closed": False,
+    }
 
 
 # --------------------------------------------------- 技能包里的工具清单

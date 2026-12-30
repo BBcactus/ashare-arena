@@ -32,6 +32,7 @@ from app.identity.domain.ports import (
     AgentAccountRulesPort,
     IdentityRepositoryPort,
     RoleCatalogPort,
+    WorkspaceSeedPort,
 )
 from app.shared.agent_purge.domain import AgentPurgePort
 
@@ -152,6 +153,9 @@ class CreateAgent:
     repo: IdentityRepositoryPort
     events: EventStorePort
     catalog: RoleCatalogPort
+    # 可选：角色 seed_files 的一次性工作区播种（见 `app.agent.application.role_seed`）。
+    # 不传则保持旧行为（只建 agent、不写快照）；测试里的假仓储/catalog 可以省略。
+    workspace_seed: WorkspaceSeedPort | None = None
 
     async def execute(
         self,
@@ -236,6 +240,14 @@ class CreateAgent:
             # 并发同名：预检时还没有，INSERT 撞了唯一索引。对外与串行重名同一个 409；
             # repository 已回滚（同事务的 principal 不留孤儿）。
             raise agent_name_taken(name) from None
+        if self.workspace_seed is not None:
+            # 只在创建/首次绑定角色时播种；角色后续更新与模板升级不回灌、不覆盖。
+            role_seed = getattr(self.catalog, "role_seed", None)
+            seed_files = await role_seed(role) if callable(role_seed) else None
+            if seed_files:
+                await self.workspace_seed.seed_workspace(
+                    agent_id=agent.id, seed_files=dict(seed_files)
+                )
         await self.events.upsert_policy(
             WakePolicyRecord(
                 agent_id=agent.id,

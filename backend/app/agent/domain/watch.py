@@ -58,9 +58,10 @@
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, time
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from typing import Any
@@ -68,6 +69,7 @@ from uuid import UUID
 
 from app.agent.domain.models import WatchItem
 from app.shared.kernel.errors import InvalidArgument
+from app.shared.kernel.time import to_cn
 from app.shared.kernel.trading_rules import normalize_code
 
 #: 指数目标：规范键与中文名（与 marketdata `INDEX_LABELS` 同一口径，不另造别名）
@@ -115,6 +117,9 @@ BREADTH_METRICS: tuple[str, ...] = (
     "limit_down_count",
     "broken_board_count",
 )
+#: 板块条件可用指标：main_net（主力净流入，元）/ main_pct（主力净占比，比例）/
+#: change_pct（板块成分股平均涨跌幅，比例）/ speed_pct（相邻两拍均涨幅差，比例）
+SECTOR_METRICS: tuple[str, ...] = ("main_net", "main_pct", "change_pct", "speed_pct")
 #: 全部指标（文档 / 错误提示用；具体目标只允许自己那一组）
 CONDITION_METRICS: tuple[str, ...] = (
     "price",
@@ -128,17 +133,19 @@ CONDITION_METRICS: tuple[str, ...] = (
     "limit_up_count",
     "limit_down_count",
     "broken_board_count",
+    *SECTOR_METRICS,
 )
 #: 条件可用的比较运算符
 CONDITION_OPS: tuple[str, ...] = (">=", "<=", ">", "<")
 
 
 class WatchTargetKind(StrEnum):
-    """watch 盯的目标类型：个股 / 指数 / 全市场涨跌家数。"""
+    """watch 盯的目标类型：个股 / 指数 / 全市场涨跌家数 / 板块。"""
 
     STOCK = "stock"
     INDEX = "index"
     BREADTH = "breadth"
+    SECTOR = "sector"
 
 
 #: 每种目标允许的条件指标
@@ -146,32 +153,58 @@ TARGET_METRICS: dict[WatchTargetKind, tuple[str, ...]] = {
     WatchTargetKind.STOCK: STOCK_METRICS,
     WatchTargetKind.INDEX: INDEX_METRICS,
     WatchTargetKind.BREADTH: BREADTH_METRICS,
+    WatchTargetKind.SECTOR: SECTOR_METRICS,
 }
 
 
 class WatchEvent(StrEnum):
-    """个股事件型条件（状态由盘面事实派生，见模块 docstring）。"""
+    """事件型条件（状态由盘面事实派生，见模块 docstring）。"""
 
     FIRST_SEAL = "first_seal"
     RE_SEAL = "re_seal"
     BROKEN_BOARD = "broken_board"
     SEAL_RATIO_DROP = "seal_ratio_drop"
+    RECLAIM_MA5 = "reclaim_ma5"
+    LADDER_BREAK = "ladder_break"
+    FUND_TURN_POSITIVE = "fund_turn_positive"
 
 
 #: 全部事件（文档 / 错误提示用）
 WATCH_EVENTS: tuple[str, ...] = tuple(event.value for event in WatchEvent)
-#: 由涨停池 / 炸板池成员派生的事件
+#: 个股事件（板块事件另列）
+STOCK_EVENTS: tuple[str, ...] = (
+    "first_seal",
+    "re_seal",
+    "broken_board",
+    "seal_ratio_drop",
+    "reclaim_ma5",
+    "ladder_break",
+)
+#: 板块事件
+SECTOR_EVENTS: tuple[str, ...] = ("fund_turn_positive",)
+#: 由涨停池 / 炸板池成员派生的事件（LADDER_BREAK 也需取当日池子状态）
 POOL_EVENTS: frozenset[WatchEvent] = frozenset(
-    {WatchEvent.FIRST_SEAL, WatchEvent.RE_SEAL, WatchEvent.BROKEN_BOARD}
+    {
+        WatchEvent.FIRST_SEAL,
+        WatchEvent.RE_SEAL,
+        WatchEvent.BROKEN_BOARD,
+        WatchEvent.LADDER_BREAK,
+    }
 )
 #: 由封单快照相邻两拍派生的事件
 SEAL_EVENTS: frozenset[WatchEvent] = frozenset({WatchEvent.SEAL_RATIO_DROP})
+#: 需要日线 MA5 / 昨日连板数等本地事实的事件
+STOCK_FACT_EVENTS: frozenset[WatchEvent] = frozenset(
+    {WatchEvent.RECLAIM_MA5, WatchEvent.LADDER_BREAK}
+)
+#: 龙头断板事件的观察时点（09:45 前不判，避免开盘涨停池未稳定时误报）
+LADDER_BREAK_AFTER = time(9, 45)
 #: 封单比「骤降」阈值：最近一拍相对前拍下降 ≥ 50%
 SEAL_RATIO_DROP_THRESHOLD = Decimal("0.5")
 
 
 class WatchTrigger(StrEnum):
-    """命中来源：客观涨停 / 客观跌停 / 自定义阈值 / 四类个股事件。"""
+    """命中来源：客观涨停 / 客观跌停 / 自定义阈值 / 事件。"""
 
     LIMIT_UP = "limit_up"
     LIMIT_DOWN = "limit_down"
@@ -180,6 +213,9 @@ class WatchTrigger(StrEnum):
     RE_SEAL = "re_seal"
     BROKEN_BOARD = "broken_board"
     SEAL_RATIO_DROP = "seal_ratio_drop"
+    RECLAIM_MA5 = "reclaim_ma5"
+    LADDER_BREAK = "ladder_break"
+    FUND_TURN_POSITIVE = "fund_turn_positive"
 
 
 class InvalidWatchCondition(ValueError):
@@ -298,6 +334,20 @@ class WatchStreamSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class WatchSectorSnapshot:
+    """板块盘中聚合快照（由 `sector_flow_tick` 逐只快照经成员关系聚合）。"""
+
+    code: str
+    name: str
+    as_of: datetime
+    main_net: Decimal | None = None
+    main_net_prev: Decimal | None = None
+    change_pct: Decimal | None = None
+    main_pct: Decimal | None = None
+    speed_pct: Decimal | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class WatchPoolState:
     """个股当日在涨停池 / 炸板池里的状态（由 marketdata 池快照派生）。"""
 
@@ -360,6 +410,8 @@ def normalize_watch_target(code: str) -> tuple[WatchTargetKind, str]:
         return WatchTargetKind.INDEX, lowered
     if lowered in BREADTH_TARGET_ALIASES:
         return WatchTargetKind.BREADTH, BREADTH_TARGET
+    if re.fullmatch(r"BK\d{4}", text, flags=re.IGNORECASE):
+        return WatchTargetKind.SECTOR, text.upper()
     try:
         return WatchTargetKind.STOCK, normalize_code(text)
     except InvalidArgument as exc:
@@ -373,6 +425,8 @@ def watch_target_kind(code: str) -> WatchTargetKind:
         return WatchTargetKind.INDEX
     if lowered in BREADTH_TARGET_ALIASES:
         return WatchTargetKind.BREADTH
+    if re.fullmatch(r"bk\d{4}", lowered):
+        return WatchTargetKind.SECTOR
     return WatchTargetKind.STOCK
 
 
@@ -383,6 +437,8 @@ def watch_target_name(code: str, fallback: str = "") -> str:
         return INDEX_TARGETS[lowered]
     if lowered in BREADTH_TARGET_ALIASES:
         return BREADTH_LABEL
+    if re.fullmatch(r"bk\d{4}", lowered):
+        return fallback or lowered.upper()
     return fallback
 
 
@@ -442,14 +498,18 @@ def normalize_conditions(
 def _normalize_event_condition(
     condition: Mapping[str, Any], index: int, kind: WatchTargetKind
 ) -> dict[str, str]:
-    if kind is not WatchTargetKind.STOCK:
+    if kind is WatchTargetKind.STOCK:
+        allowed = STOCK_EVENTS
+    elif kind is WatchTargetKind.SECTOR:
+        allowed = SECTOR_EVENTS
+    else:
         raise InvalidWatchCondition("事件条件只支持个股（指数/涨跌家数没有事件源）")
     if set(condition.keys()) != {"event"}:
         raise InvalidWatchCondition(f"第 {index} 条事件条件只能包含 event 字段")
     event = str(condition.get("event", "")).strip()
-    if event not in WATCH_EVENTS:
+    if event not in allowed:
         raise InvalidWatchCondition(
-            f"第 {index} 条条件的事件只能是 {'/'.join(WATCH_EVENTS)}，"
+            f"第 {index} 条条件的事件只能是 {'/'.join(allowed)}，"
             f"收到 {event or '(空)'}"
         )
     return {"event": event}
@@ -573,6 +633,49 @@ def seal_ratio_drop(
     return latest.seal_ratio <= previous.seal_ratio * (Decimal(1) - threshold)
 
 
+def reclaim_ma5(closes: Sequence[Decimal | None], price: Decimal | None) -> bool:
+    """站回 MA5：昨日收盘低于昨日 MA5，当前价站上今日（含现价估算）MA5。
+
+    `closes` 为截至昨日的最近 5 个收盘价（旧→新）；缺任一根、价格无效或不足 5 根
+    一律 False（缺数据不猜）。今日 MA5 = (前 4 根收盘 + 现价) / 5。
+    """
+    if price is None or price <= 0 or len(closes) < 5:
+        return False
+    recent = list(closes[-5:])
+    if any(close is None or close <= 0 for close in recent):
+        return False
+    prev_ma5 = sum(recent) / Decimal(5)  # type: ignore[arg-type]
+    prev_close = recent[-1]
+    today_ma5 = (sum(recent[-4:]) + price) / Decimal(5)  # type: ignore[arg-type]
+    return prev_close < prev_ma5 and price > today_ma5
+
+
+def ladder_break(
+    prev_limit_days: int | None,
+    in_limit_up_pool: bool | None,
+    *,
+    at: datetime,
+) -> bool:
+    """连板龙头断板：昨日连板高度 ≥2，今日 09:45 后仍不在涨停池。
+
+    `in_limit_up_pool` 为 None 表示今日池子不可用（不判，缺数据不报假信号）。
+    """
+    if prev_limit_days is None or prev_limit_days < 2 or in_limit_up_pool is None:
+        return False
+    if to_cn(at).time() < LADDER_BREAK_AFTER:
+        return False
+    return not in_limit_up_pool
+
+
+def fund_turn_positive(
+    main_net: Decimal | None, main_net_prev: Decimal | None
+) -> bool:
+    """板块主力净流入由非正转正：上一拍 ≤0 且最新一拍 >0（需两拍都有值）。"""
+    if main_net is None or main_net_prev is None:
+        return False
+    return main_net_prev <= 0 < main_net
+
+
 def is_expired(item: WatchItem, at: datetime) -> bool:
     """`expires_at <= at` 即过期（`once` 命中后的自过期也走这条判定）。"""
     return item.expires_at is not None and item.expires_at <= at
@@ -664,8 +767,10 @@ def evaluate_subjects(
 
 
 def _subject_usable(subject: WatchSubject) -> bool:
-    if subject.kind is WatchTargetKind.BREADTH:
-        return any(value is not None for value in subject.counts.values())
+    if subject.kind in (WatchTargetKind.BREADTH, WatchTargetKind.SECTOR):
+        return any(value is not None for value in subject.counts.values()) or (
+            subject.kind is WatchTargetKind.SECTOR and subject.change_pct is not None
+        )
     return subject.price is not None and subject.price > 0
 
 

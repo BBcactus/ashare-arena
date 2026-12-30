@@ -81,6 +81,11 @@ def _needs_another_round(fact: Any) -> bool:
     """
     if not isinstance(fact, dict):
         return False
+    # 板块资金流历史回补与日线回补同走 budget 枚举形：本轮有落库进展但仍有缺口
+    # （stopped="budget" 且 inserted>0）→ 续跑，下一 tick 只补未落库板块（已到
+    # 目标日的会被 skipped）；零写轮走 RETRYABLE_SKIPS（fetch_failed），同样受
+    # 作业时窗收敛。develop 侧的 bool 形（stopped=True + rows>0）分支已随协议
+    # 合一移除——枚举形下不再产生 True，见 SyncSectorFlowHistory.execute。
     if fact.get("stopped") == "budget" and (fact.get("inserted") or 0) > 0:
         return True
     skipped = fact.get("skipped")

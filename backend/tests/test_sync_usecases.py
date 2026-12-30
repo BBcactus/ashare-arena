@@ -198,6 +198,65 @@ async def test_sector_flow_history_reports_gap_when_all_fail():
 
 
 @pytest.mark.asyncio
+async def test_sector_flow_history_partial_failure_keeps_written_rows_and_marks_retry():
+    repo = _Repo(["BK0001", "BK0002"])
+    port = _SnapPort(
+        flow=[_point(date(2026, 11, 20))], fail_boards={"BK0002"}
+    )
+    result = await SyncSectorFlowHistory(port, repo).execute(
+        trade_date=date(2026, 11, 20), concurrency=1, pause_seconds=0
+    )
+    assert result.ok
+    assert result.fact["rows"] == 1
+    assert "BK0002" in result.fact["gaps"][0]
+    assert result.fact["stopped"] == "budget"  # 枚举形续跑态（develop bool 形已合一）
+    assert repo.commits == 1
+
+
+@pytest.mark.asyncio
+async def test_sector_flow_history_transient_errors_do_not_abort_whole_run():
+    """零星失败夹在成功之间时不算连续失败，整轮应跑完（连续失败才中止）。"""
+    repo = _Repo(["BK0001", "BK0002", "BK0003", "BK0004"])
+    port = _SnapPort(
+        flow=[_point(date(2026, 11, 20))],
+        fail_boards={"BK0001", "BK0003"},
+    )
+    result = await SyncSectorFlowHistory(port, repo).execute(
+        trade_date=date(2026, 11, 20),
+        concurrency=1,
+        pause_seconds=0,
+        max_errors=2,
+    )
+    assert result.ok
+    assert result.fact["rows"] == 2
+    assert result.fact["gap_count"] == 2
+    assert set(repo.flows) == {"BK0002", "BK0004"}
+    assert result.fact["stopped"] == "budget"  # 有缺口，调度器下一 tick 续跑
+
+
+@pytest.mark.asyncio
+async def test_sector_flow_history_consecutive_failures_abort_early():
+    repo = _Repo(["BK0001", "BK0002", "BK0003", "BK0004"])
+    port = _SnapPort(
+        flow=[_point(date(2026, 11, 20))],
+        fail_boards={"BK0001", "BK0002"},
+    )
+    result = await SyncSectorFlowHistory(port, repo).execute(
+        trade_date=date(2026, 11, 20),
+        concurrency=1,
+        pause_seconds=0,
+        max_errors=2,
+    )
+    assert not result.ok  # 全失败轮：gap 非空，fact 带 fetch_failed 形态（不再是 missing）
+    assert result.fact is not None
+    assert result.fact["skipped"] == "fetch_failed"
+    assert result.fact["rows"] == 0
+    assert repo.flows == {}  # 连续失败达阈值即中止：BK0003/BK0004 没被再取
+    assert "BK0001" in result.gap and "BK0002" in result.gap
+    assert repo.commits == 0
+
+
+@pytest.mark.asyncio
 async def test_sector_members_replaces_codes():
     repo = _Repo(["BK0475"])
     port = _SnapPort(

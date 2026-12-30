@@ -218,6 +218,22 @@ class RoleRow(Base):
     output_contract: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
+    #: 角色首次绑定 agent 时的初始工作区文件（路径 → 正文）；只在文件不存在时写入。
+    seed_files: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    #: 种子版本（模板演进审计用，升级不覆盖 agent 已改文件）。
+    seed_version: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
+    #: 导师/席位基准元数据（外部参照，仅统计参考）。
+    mentor_benchmark: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    #: 评估契约：mode / min_sample / window / primary_metric / style_similarity_enabled。
+    evaluation_contract: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    #: 启动包模板 key（apprentice / self_created / hybrid）；非模板创建为 NULL。
+    template_key: Mapped[str | None] = mapped_column(TEXT)
     source: Mapped[str] = mapped_column(TEXT, nullable=False)  # preset / user / agent
     agent_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid

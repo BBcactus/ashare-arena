@@ -49,6 +49,7 @@ import { OutputsTab } from "./tabs/Outputs";
 import { OverviewTab } from "./tabs/Overview";
 import { RulesTab } from "./tabs/Rules";
 import { RunsTab } from "./tabs/Runs";
+import { StyleTab } from "./tabs/Style";
 import { SubscriptionsTab } from "./tabs/Subscriptions";
 import { ToolsTab } from "./tabs/Tools";
 
@@ -94,6 +95,8 @@ function renderMigratedTab(
       return <OutputsTab agentId={detail.id} />;
     case "commitments":
       return <CommitmentsTab agentId={detail.id} />;
+    case "style":
+      return <StyleTab agentId={detail.id} />;
     case "channels":
       return (
         <ChannelsTab agentId={detail.id} canWrite={permissions.canWriteChannels} />

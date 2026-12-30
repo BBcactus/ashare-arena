@@ -42,6 +42,9 @@ _ROLES = table(
     column("budget", JSONB),
     column("run_profile", JSONB),
     column("output_contract", JSONB),
+    # 角色模板的一次性工作区种子（设计 §4.3）：建 agent 时只补缺失文件。
+    column("seed_files", JSONB),
+    column("seed_version"),
 )
 _PLAYBOOKS = table(
     "playbook",
@@ -73,6 +76,28 @@ class SqlRoleCatalog:
             return None
         mandate = row.mandate
         return dict(mandate) if isinstance(mandate, dict) else {}
+
+    async def role_seed(self, name: str) -> dict[str, str] | None:
+        """角色首次绑定要写进工作区的 `seed_files`；角色不存在返回 None。
+
+        只读投影，脏数据（非 dict/非字符串项）过滤掉，不在这里替角色补内容；
+        真正的路径校验与「不覆盖已有文件」在 `agent.application.role_seed`。
+        """
+        row = (
+            await self.session.execute(
+                select(_ROLES.c.seed_files).where(_ROLES.c.name == name)
+            )
+        ).first()
+        if row is None:
+            return None
+        raw = row.seed_files
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            str(key): str(value)
+            for key, value in raw.items()
+            if isinstance(key, str) and isinstance(value, str)
+        }
 
     async def role_gate(self, name: str) -> RoleGate | None:
         row = (

@@ -29,6 +29,7 @@ from app.strategy.domain.models import (
     validate_source,
     validate_status,
 )
+from app.strategy.domain.role_cards import role_evaluation_status
 from app.strategy.domain.role_profile import validate_kind
 
 EVIDENCE = "strategy.role（docs/agent-cycle-and-arena.md §二 / docs/risk-control.md §二）"
@@ -109,6 +110,9 @@ def role_payload(
 ) -> dict[str, Any]:
     """角色响应：附带 `can_edit`，前端不用自己猜归属。"""
     payload = role.to_payload()
+    payload["evaluation_status"] = role_evaluation_status(
+        role.evaluation_contract, role.seed_files, role.style
+    )
     payload["can_edit"] = viewer_is_admin or (
         role.source != "preset"
         and role.user_id is not None
@@ -231,6 +235,11 @@ class CreateRole:
         budget: Any = None,
         run_profile: Any = None,
         output_contract: Any = None,
+        seed_files: Any = None,
+        seed_version: Any = None,
+        mentor_benchmark: Any = None,
+        evaluation_contract: Any = None,
+        template_key: Any = None,
         source: Any = "user",
         agent_id: UUID | None = None,
         user_id: UUID | None = None,
@@ -260,6 +269,11 @@ class CreateRole:
             budget=budget,
             run_profile=run_profile,
             output_contract=output_contract,
+            seed_files=seed_files,
+            seed_version=seed_version,
+            mentor_benchmark=mentor_benchmark,
+            evaluation_contract=evaluation_contract,
+            template_key=template_key,
             source=source,
             agent_id=agent_id,
             user_id=user_id,
@@ -309,6 +323,11 @@ class UpdateRole:
         budget: Any = None,
         run_profile: Any = None,
         output_contract: Any = None,
+        seed_files: Any = None,
+        seed_version: Any = None,
+        mentor_benchmark: Any = None,
+        evaluation_contract: Any = None,
+        template_key: Any = _UNSET,
         status: Any = None,
         visibility: Any = None,
         new_name: Any = None,
@@ -373,6 +392,21 @@ class UpdateRole:
             budget=_carry(budget, existing.budget),
             run_profile=_carry(run_profile, existing.run_profile),
             output_contract=_carry(output_contract, existing.output_contract),
+            seed_files=seed_files if seed_files is not None else existing.seed_files,
+            seed_version=seed_version if seed_version is not None else existing.seed_version,
+            mentor_benchmark=(
+                mentor_benchmark
+                if mentor_benchmark is not None
+                else existing.mentor_benchmark
+            ),
+            evaluation_contract=(
+                evaluation_contract
+                if evaluation_contract is not None
+                else existing.evaluation_contract
+            ),
+            template_key=(
+                template_key if template_key is not _UNSET else existing.template_key
+            ),
             source=existing.source,
             agent_id=existing.agent_id,
             user_id=existing.user_id,
@@ -408,6 +442,11 @@ class UpdateRole:
             budget=role.budget,
             run_profile=role.run_profile,
             output_contract=role.output_contract,
+            seed_files=role.seed_files,
+            seed_version=role.seed_version,
+            mentor_benchmark=role.mentor_benchmark,
+            evaluation_contract=role.evaluation_contract,
+            template_key=role.template_key,
             visibility=role.visibility,
             shared=role.shared,
             status=role.status,

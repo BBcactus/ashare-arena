@@ -29,7 +29,17 @@ from app.marketdata.application.board_history import (
 )
 from app.marketdata.application.breadth import GetMarketBreadth
 from app.marketdata.application.collect_daily_kline import CollectDailyKline
+from app.marketdata.application.dynamic_analysis import (
+    GetForwardReturns,
+    GetSectorRotation,
+    GetSectorTrendMatrix,
+    GetThemeValidation,
+)
 from app.marketdata.application.emotion import GetEmotion
+from app.marketdata.application.watch_facts import (
+    GetWatchSectorFacts,
+    GetWatchStockFacts,
+)
 from app.marketdata.application.get_auction_process import GetAuctionProcess
 from app.marketdata.application.get_index_minute import GetIndexMinuteBars
 from app.marketdata.application.get_indexes import ListIndexes
@@ -149,6 +159,7 @@ from app.marketdata.infrastructure.source_catalog_repo import (
     SessionSourceCatalog,
 )
 from app.marketdata.infrastructure.source_health import SqlSourceHealthRepository
+from app.marketdata.infrastructure.dynamic_analysis_repo import DynamicAnalysisRepository
 from app.marketdata.infrastructure.sync_repository import ACTIVE_SEAT_GRADES, SqlSyncRepository
 from app.marketdata.infrastructure.transport import build_client
 from app.shared.infra.cache import TTLCache
@@ -164,6 +175,13 @@ async def market_repo_scope():
     """只读用的短事务：一次请求一个 session，读完即释放。"""
     async with session_scope() as session:
         yield SqlSyncRepository(session)
+
+
+@asynccontextmanager
+async def dynamic_repo_scope():
+    """动态分析只读短事务：板块矩阵 / 盘中轮动 / 题材验证 / 前向收益。"""
+    async with session_scope() as session:
+        yield DynamicAnalysisRepository(session)
 
 
 async def _load_emotion(trade_date):
@@ -281,6 +299,13 @@ class MarketDataContainer:
         self.get_relative_strength: GetRelativeStrength | None = None
         self.get_relative_strength_ranking: GetRelativeStrengthRanking | None = None
         self.get_sector_flow_history: GetSectorFlowHistory | None = None
+        # 动态分析：板块趋势矩阵 / 盘中轮动 / 题材次日验证 / 前向收益导出
+        self.get_sector_trend_matrix: GetSectorTrendMatrix | None = None
+        self.get_sector_rotation: GetSectorRotation | None = None
+        self.get_theme_validation: GetThemeValidation | None = None
+        self.get_forward_returns: GetForwardReturns | None = None
+        self.get_watch_stock_facts: GetWatchStockFacts | None = None
+        self.get_watch_sector_facts: GetWatchSectorFacts | None = None
         self.get_lhb_detail: GetLhbDetail | None = None
         self.get_ranking: GetRanking | None = None
         self.get_minute: GetMinuteBars | None = None
@@ -821,6 +846,12 @@ class MarketDataContainer:
             calendar=self.calendar,
         )
         self.get_board_history = GetBoardHistory(market_repo_scope)
+        self.get_sector_trend_matrix = GetSectorTrendMatrix(dynamic_repo_scope)
+        self.get_sector_rotation = GetSectorRotation(dynamic_repo_scope)
+        self.get_theme_validation = GetThemeValidation(dynamic_repo_scope)
+        self.get_forward_returns = GetForwardReturns(dynamic_repo_scope)
+        self.get_watch_stock_facts = GetWatchStockFacts(dynamic_repo_scope)
+        self.get_watch_sector_facts = GetWatchSectorFacts(dynamic_repo_scope)
         self.get_limit_up_dates = GetLimitUpDates(market_repo_scope)
         self.get_seal_day = GetSealDay(market_repo_scope)
         self.get_seal_series = GetSealSeries(market_repo_scope)

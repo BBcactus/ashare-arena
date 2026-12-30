@@ -180,6 +180,9 @@ class FieldSpec:
     source_kind: str = "column"
     #: 指标注册表里的参数（如 box_days 的 amp_cap）；目录里原样暴露，供前端/agent 改写。
     params: dict[str, object] = field(default_factory=dict)
+    #: False = 已登记但当前不可查询（P2 计划/不做字段）；目录照常返回，DSL 明确拒绝。
+    available: bool = True
+    unavailable_reason: str = ""
 
     def __post_init__(self) -> None:
         if self.type not in _TYPES:
@@ -238,7 +241,9 @@ class FieldSpec:
             "queryable": self.queryable,
             "sortable": self.sortable,
             "groupable": self.groupable,
+            "available": self.available,
             "description": self.description,
+            **({"unavailable_reason": self.unavailable_reason} if not self.available else {}),
         }
 
 
@@ -582,6 +587,74 @@ LIMIT_UP_HISTORY_FIELD_SPECS: Final[tuple[FieldSpec, ...]] = (
 )
 
 #: 全量目录 = P0（物理列） + P1（注册表指标） + P1（龙虎榜窗口聚合） + P1（近60日涨停）。
+def _planned_field(
+    name: str,
+    label: str,
+    category: str,
+    type_: str,
+    unit: str,
+    description: str,
+    *,
+    groupable: bool = False,
+) -> FieldSpec:
+    """P2 计划/不做字段：只做目录登记（available=false），不进入 FIELD_BY_NAME。"""
+    return FieldSpec(
+        name=name,
+        label=label,
+        category=category,
+        type=type_,
+        unit=unit,
+        source_table="planned",
+        source_column=None,
+        phase="P2",
+        queryable=False,
+        sortable=False,
+        groupable=groupable,
+        description=description,
+        source_kind="planned",
+        available=False,
+        unavailable_reason="P2 计划/暂不做字段：当前无可靠数据源或引擎未实现，不可查询",
+    )
+
+
+#: P2 字段目录（设计文档 §3.9）：仅用于 `screen_fields(phase="P2")` 告知「有什么、为什么不可用」，
+#: 不进入 `FIELD_BY_NAME` / `FIELD_SPECS`，避免看似可查实则无数据。
+P2_PLANNED_FIELD_SPECS: Final[tuple[FieldSpec, ...]] = (
+    _planned_field("macd_dif", "MACD DIF", CATEGORY_QUOTE, "number", "元", "P2 计划：MACD DIF（读侧现算）"),
+    _planned_field("macd_dea", "MACD DEA", CATEGORY_QUOTE, "number", "元", "P2 计划：MACD DEA（读侧现算）"),
+    _planned_field("macd_hist", "MACD 柱", CATEGORY_QUOTE, "number", "元", "P2 计划：MACD 柱（读侧现算）"),
+    _planned_field("kdj_k", "KDJ K", CATEGORY_QUOTE, "number", "index", "P2 计划：KDJ K（读侧现算）"),
+    _planned_field("kdj_d", "KDJ D", CATEGORY_QUOTE, "number", "index", "P2 计划：KDJ D（读侧现算）"),
+    _planned_field("kdj_j", "KDJ J", CATEGORY_QUOTE, "number", "index", "P2 计划：KDJ J（读侧现算）"),
+    _planned_field("rsi6", "RSI6", CATEGORY_QUOTE, "number", "index", "P2 计划：RSI6（读侧现算）"),
+    _planned_field("rsi12", "RSI12", CATEGORY_QUOTE, "number", "index", "P2 计划：RSI12（读侧现算）"),
+    _planned_field("rsi24", "RSI24", CATEGORY_QUOTE, "number", "index", "P2 计划：RSI24（读侧现算）"),
+    _planned_field("boll_upper", "BOLL 上轨", CATEGORY_QUOTE, "number", "元", "P2 计划：BOLL 上轨（读侧现算）"),
+    _planned_field("boll_mid", "BOLL 中轨", CATEGORY_QUOTE, "number", "元", "P2 计划：BOLL 中轨（读侧现算）"),
+    _planned_field("boll_lower", "BOLL 下轨", CATEGORY_QUOTE, "number", "元", "P2 计划：BOLL 下轨（读侧现算）"),
+    _planned_field("chip_profit_ratio", "筹码获利比例", CATEGORY_QUOTE, "ratio", "ratio", "P2（不做）：无可靠筹码数据源"),
+    _planned_field("chip_concentration", "筹码集中度", CATEGORY_QUOTE, "ratio", "ratio", "P2（不做）：无可靠筹码数据源"),
+    _planned_field("bid_ask_ratio", "委比", CATEGORY_QUOTE, "ratio", "ratio", "P2（不做）：全市场五档盘口不可得"),
+    _planned_field("mid_net", "中单净额", CATEGORY_FLOW, "money", "yuan", "P2：上游 ulist 无中单字段，未实测"),
+    _planned_field("mid_pct", "中单净占比", CATEGORY_FLOW, "ratio", "ratio", "P2：上游 ulist 无中单字段，未实测"),
+    _planned_field("north_net", "北向净额", CATEGORY_FLOW, "money", "yuan", "P2（不做）：北向资金净额 2024-08 起停发"),
+    _planned_field("margin_balance", "个股融资余额", CATEGORY_FLOW, "money", "yuan", "P2：现有 margin_trade_daily 只有市场级"),
+    _planned_field("pe_static", "静态市盈率", CATEGORY_VALUATION, "number", "multiple", "P2：数据源未覆盖"),
+    _planned_field("pe_forward", "动态市盈率", CATEGORY_VALUATION, "number", "multiple", "P2：数据源未覆盖"),
+    _planned_field("dividend_yield", "股息率", CATEGORY_VALUATION, "ratio", "ratio", "P2：需分红数据，随除权日历补"),
+    _planned_field("holder_count", "股东户数", CATEGORY_ATTRIBUTE, "int", "count", "P2：无数据源"),
+    _planned_field("forecast_type", "业绩预告类型", CATEGORY_ATTRIBUTE, "string", "text", "P2：无公告数据源"),
+    _planned_field("lhb_seat_alias", "龙虎榜席位别名", CATEGORY_ATTRIBUTE, "string", "text", "P2：已有 lhb_seat_alias 表，待接入字段目录"),
+    _planned_field("sector_change_rank_pct", "所属板块涨幅全市场分位", CATEGORY_SECTOR, "ratio", "ratio", "P2：读侧现算"),
+    _planned_field("region", "地域", CATEGORY_ATTRIBUTE, "string", "text", "P2：已有 stock_theme.region，待接入", groupable=True),
+    _planned_field("st_reason", "ST 原因", CATEGORY_ATTRIBUTE, "string", "text", "P2：无结构化来源"),
+    _planned_field("delist_date", "退市日", CATEGORY_ATTRIBUTE, "string", "date", "P2：无列，未建"),
+)
+PLANNED_FIELD_BY_NAME: Final[dict[str, FieldSpec]] = {
+    spec.name: spec for spec in P2_PLANNED_FIELD_SPECS
+}
+
+
 FIELD_SPECS: Final[tuple[FieldSpec, ...]] = (
     P0_FIELD_SPECS
     + INDICATOR_FIELD_SPECS
@@ -637,6 +710,19 @@ def resolve_field(name: str) -> FieldSpec | None:
     spec = FIELD_BY_NAME.get(name)
     if spec is not None:
         return spec
+    planned = PLANNED_FIELD_BY_NAME.get(name)
+    if planned is not None:
+        raise InvalidArgument(
+            f"字段 {name} 属于 P2 计划/暂不做字段（available=false），当前不可查询；"
+            "请用 screen_fields(phase=\"P1\") 或 P0 目录里可用的字段",
+            code="screen.field_unavailable",
+            detail={
+                "field": name,
+                "phase": "P2",
+                "available": False,
+                "reason": planned.unavailable_reason,
+            },
+        )
     matched = _WINDOW_FIELD.match(name)
     if matched is not None:
         window = int(matched.group("n"))

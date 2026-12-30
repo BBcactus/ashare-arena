@@ -23,10 +23,15 @@ from app.agent.domain.watch import (
     WatchPoolBatch,
     WatchPoolState,
     WatchSealPoint,
+    WatchSectorSnapshot,
 )
 from app.marketdata.application.board_history import GetSealSlots
 from app.marketdata.application.get_snapshot import GetZbPool, GetZtPool
 from app.marketdata.application.get_volume_ratios import GetVolumeRatios
+from app.marketdata.application.watch_facts import (
+    GetWatchSectorFacts,
+    GetWatchStockFacts,
+)
 from app.shared.kernel.errors import DomainError
 from app.shared.kernel.time import trade_date_of
 
@@ -163,3 +168,48 @@ def _decimal(value: object) -> Decimal | None:
     except (InvalidOperation, ValueError):
         return None
     return amount if amount.is_finite() else None
+
+
+class MarketWatchStockFactsAdapter:
+    """watch 个股本地事实（MA5 所需昨收序列 / 昨日连板高度）。"""
+
+    def __init__(self, facts: GetWatchStockFacts) -> None:
+        self._facts = facts
+
+    async def get_ma_closes(
+        self, codes: Sequence[str], *, as_of: datetime
+    ) -> dict[str, tuple[Decimal, ...]]:
+        return await self._facts.get_ma_closes(codes, as_of=as_of)
+
+    async def get_prev_limit_days(
+        self, codes: Sequence[str], *, as_of: datetime
+    ) -> dict[str, int]:
+        return await self._facts.get_prev_limit_days(codes, as_of=as_of)
+
+
+class MarketWatchSectorAdapter:
+    """watch 板块快照（最新/上一拍 tick 聚合 + 名称）。"""
+
+    def __init__(self, facts: GetWatchSectorFacts) -> None:
+        self._facts = facts
+
+    async def get_sector_snapshots(
+        self, codes: Sequence[str], *, as_of: datetime
+    ) -> dict[str, WatchSectorSnapshot]:
+        raw = await self._facts.get_sector_snapshots(codes, as_of=as_of)
+        out: dict[str, WatchSectorSnapshot] = {}
+        for code, row in raw.items():
+            stamp = row.get("as_of")
+            if not isinstance(stamp, datetime):
+                continue
+            out[code] = WatchSectorSnapshot(
+                code=code,
+                name=_text(row.get("name")),
+                as_of=stamp,
+                main_net=_decimal(row.get("main_net")),
+                main_net_prev=_decimal(row.get("main_net_prev")),
+                change_pct=_decimal(row.get("change_pct")),
+                main_pct=_decimal(row.get("main_pct")),
+                speed_pct=_decimal(row.get("speed_pct")),
+            )
+        return out

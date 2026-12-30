@@ -34,6 +34,7 @@ from app.agent.application.feed import (
 from app.agent.application.history import GetAgentHistorySummary, ListAgentHistory
 from app.agent.application.memory_files import ListMemoryFiles, ReadMemoryFile
 from app.agent.application.memory_graph import GetMemoryGraph
+from app.agent.application.role_seed import RoleWorkspaceSeeder
 from app.agent.application.session_digest import ListSessionDigests, ReadSessionDigest
 from app.agent.application.workspace import (
     AddOwnerAgenda,
@@ -453,6 +454,7 @@ async def create_my_agent(user: UserDep, body: MyAgentBody):
             SqlIdentityRepository(session),
             SqlEventStore(session),
             SqlRoleCatalog(session),
+            workspace_seed=RoleWorkspaceSeeder(SqlAgentRepository(session)),
         ).execute(
             name=body.name,
             role=body.role,

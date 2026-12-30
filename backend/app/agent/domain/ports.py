@@ -44,6 +44,7 @@ from app.agent.domain.watch import (
     WatchPoolBatch,
     WatchQuote,
     WatchSealPoint,
+    WatchSectorSnapshot,
     WatchStreamSnapshot,
     WatchSubject,
 )
@@ -896,6 +897,26 @@ class WatchSealPort(Protocol):
     async def get_seal_slots(
         self, codes: Sequence[str], *, trade_date: date
     ) -> dict[str, list[WatchSealPoint]]: ...
+
+
+class WatchStockFactsPort(Protocol):
+    """watch 个股本地事实（reclaim_ma5 / ladder_break 用，只读本地 kline / zt_pool）。"""
+
+    async def get_ma_closes(
+        self, codes: Sequence[str], *, as_of: datetime
+    ) -> dict[str, tuple[Decimal, ...]]: ...
+
+    async def get_prev_limit_days(
+        self, codes: Sequence[str], *, as_of: datetime
+    ) -> dict[str, int]: ...
+
+
+class WatchSectorPort(Protocol):
+    """watch 板块快照（sector_flow_tick 最新与上一拍聚合）。"""
+
+    async def get_sector_snapshots(
+        self, codes: Sequence[str], *, as_of: datetime
+    ) -> dict[str, WatchSectorSnapshot]: ...
 
 
 class WatchStreamPort(Protocol):

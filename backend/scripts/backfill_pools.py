@@ -124,6 +124,16 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="as_json",
         help="以 JSON 输出完整结果（含逐日摘要与对账 digest）",
     )
+    parser.add_argument(
+        "--drop-unverified",
+        action="store_true",
+        help="自证失败的行丢弃并记录，不整体中止（THS 偶发脏行；默认关闭）",
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="覆盖区间内已有行（先删该日该池旧行再写；用于替换不可信 legacy 数据）",
+    )
     return parser
 
 
@@ -136,6 +146,8 @@ async def _run(
     apply: bool,
     confirmation: str | None,
     page_delay: float,
+    drop_unverified: bool = False,
+    overwrite: bool = False,
 ) -> ToolResult:
     try:
         async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
@@ -151,6 +163,8 @@ async def _run(
                         source=source,
                         apply=True,
                         confirmation=confirmation,
+                        drop_unverified=drop_unverified,
+                        overwrite=overwrite,
                     )
             # dry-run：只读查询，结束显式 rollback，绝不 commit
             session = get_session_factory()()
@@ -163,6 +177,8 @@ async def _run(
                     source=source,
                     apply=False,
                     confirmation=None,
+                    drop_unverified=drop_unverified,
+                    overwrite=overwrite,
                 )
             finally:
                 await session.rollback()
@@ -261,6 +277,8 @@ def main(argv: list[str] | None = None) -> int:
                 apply=bool(args.apply),
                 confirmation=args.confirm,
                 page_delay=args.page_delay,
+                drop_unverified=args.drop_unverified,
+                overwrite=args.overwrite,
             )
         )
     except DomainError as exc:

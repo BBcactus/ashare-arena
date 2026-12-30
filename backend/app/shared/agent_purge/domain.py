@@ -88,11 +88,14 @@ HISTORY_TABLES: tuple[str, ...] = (
     "agent_memory_file",  # 记忆文件服务端快照
     "agent_output",  # 产出（日记 / 复盘 / 研究）索引与正文
     "agent_commitment",  # 跨轮承诺：承诺与履约证据是 agent 的行为记录
+    "agent_utterance_action",  # 话语→动作台账：承诺/判断/触发/自我要求的历史记录
     "agent_task",  # 任务板（from_agent_id / to_agent_id 双向引用）
     "agent_config_request",  # 配置变更申请：模型注明硬删时也要留档 → 走软删保留
     "oms_order_trigger",  # 触发单意图（未触发不是委托，但仍是 agent 的行为记录）
     "oms_order_reject",  # 被拒下单尝试（append-only 回执）
     "leaderboard_snapshot",  # 每日排行快照
+    "contest_ecosystem_snapshot",  # 比赛生态评估快照（按 agent 记录）
+    "agent_style_snapshot",  # 风格指纹评估快照（按 agent 记录）
     "screen_request",  # 选股请求（用户 ↔ agent 交互记录）
     # 主动记忆第二片：摘要水位与条目（派生自对话，但水位丢了会重复摘要/丢区间）
     "agent_session_digest",
@@ -140,6 +143,9 @@ RUNTIME_TABLES: tuple[str, ...] = (
     # 平台能力（skill/listener）版本观测与告知投递台账：心跳首次观测即写基线行，
     # 属可重建的运行态观测（不是 agent 决策/产出）；软删/硬删都清，避免悬空 agent_id。
     "agent_capability_upgrade",
+    # 上下文投递账本：同一 session 记忆/场景段是否已投递，可随 agent 删后重建
+    "agent_context_delivery",
+    "autonomy_experiment_assignment",  # A/B 分组可由实验负责人重建
 )
 
 # 少数运行时表没有 `agent_id`，只能经 agent 的 principal 间接归属（item 151）。

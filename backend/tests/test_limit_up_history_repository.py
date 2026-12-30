@@ -48,7 +48,8 @@ D9, D10, D11, D12, D13, D14 = (
     date(2099, 1, 22),
     date(2099, 1, 23),
 )
-CLEAN_DATES = (*DATES, D8, D9, D10, D11, D12, D13, D14)
+D15, D16 = date(2099, 1, 26), date(2099, 1, 27)
+CLEAN_DATES = (*DATES, D8, D9, D10, D11, D12, D13, D14, D15, D16)
 A = "600981"  # 封板 / 触板 / 停牌 / 个股缺口
 B = "600982"  # 正常有 bar 的对照票
 N = "600983"  # 窗口中途上市
@@ -402,6 +403,39 @@ async def test_partial_failure_and_incomplete_proof_stay_unknown(
 
     assert a[D14].missing is True
     assert "早于 15:05" in (a[D14].gap or "")
+
+
+async def test_ths_backfill_provenance_is_trusted_only_when_whole_day_is_ths(
+    seeded: None,
+) -> None:
+    """owner 批准的 THS 整日回填（无 task_run）算完整凭据；混入 legacy 行不算。"""
+    async with session_scope() as session:
+        session.add_all(
+            [
+                _bar(A, D15),
+                _bar(B, D15),
+                _bar(A, D16),
+                _bar(B, D16),
+                # D15：整日 zt_pool 只有 source='ths' 行（A 封板 + L 填充），无 task_run。
+                ZtPool(code=A, trade_date=D15, limit_days=1, source="ths"),
+                ZtPool(code=L, trade_date=D15, limit_days=1, source="ths"),
+                # D16：混入 legacy 空 source 行 → 整日不可信，B 仍 unknown。
+                ZtPool(code=L, trade_date=D16, limit_days=1, source="ths"),
+                ZtPool(code=A, trade_date=D16, limit_days=1, source=None),
+            ]
+        )
+    async with session_scope() as session:
+        loaded = await SqlLimitUpHistoryMarket(session).load(
+            (A, B), (*DATES, D15, D16)
+        )
+    a, b = loaded.facts[A], loaded.facts[B]
+    assert a[D15].sealed is True
+    assert a[D16].sealed is True
+    assert b[D15].missing is False
+    assert b[D15].has_bar is True
+    assert b[D15].sealed is False
+    assert b[D16].missing is True
+    assert "缺少可信" in (b[D16].gap or "")
 
 
 async def test_empty_request_does_not_touch_db() -> None:
