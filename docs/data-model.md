@@ -3409,6 +3409,8 @@ INDEX ix_role_user (user_id)
 >
 > **brief 只属于角色**：5 区块长文本（人设/买入逻辑/卖出逻辑/风控纪律/注意事项）是给 agent 读的软说明，硬约束仍在 `mandate`。打法没有 brief——打法用 `template` 表达什么时候买、什么时候走，两套说明并存只会互相漂移（2026-11-22 owner 拍板，`playbook.brief` 由迁移 `20261130_brief_fix` drop）。
 >
+> **2026-12-31 退役（`20261323_retire_role_brief`）**：已有 ROLE.md 种子的旧角色，`brief/style/horizon` 只保留在 `seed_files`/工作区种子中，不再作为运行时指令注入 prompt（迁移清空 role 表旧字段）；`template_key` 按 `evaluation_contract.mode` 回填。
+>
 > **删号不清理（F7 已知边界）**：`role` / `playbook` 是用户域资源，`SqlUserPurge` 不随删号删除；`agent_id` 只是来源标记（无 FK、不决定归属），删号后该列仍指向已删 agent。两者有全局 `UNIQUE(name)` / `UNIQUE(key)`，删号后同名/同 key 仍被占用、无法重建（新建报 `RoleNameConflict` 等）；需要复用由管理员先改名/处理。
 
 ## 10. 关系总览（关键外键方向）

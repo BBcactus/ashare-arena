@@ -139,63 +139,59 @@ def _role_ctx(**overrides: object) -> WakeContext:
     )
 
 
-def test_prompt_renders_role_description() -> None:
-    """brief 五区块 + 风格/周期/打法约束都进「你是谁」段，值与标签逐条对齐。"""
+def test_prompt_no_longer_injects_legacy_role_brief() -> None:
+    """旧 role.brief/style/horizon 仅作工作区种子，不再作为运行时指令进入 prompt。"""
     prompt = build_prompt(_role_ctx())
 
-    assert "**角色设定**" in prompt
+    # 段标题仍叫「角色设定」，但内容已改为工作区 ROLE.md 指针，旧 brief 文案不再下发。
     for key in ("persona", "buy_logic", "sell_logic", "risk_discipline", "notes"):
-        assert _BRIEF[key] in prompt
-    assert "- 风格：激进短线" in prompt
-    assert "- 持有周期：1-3 天" in prompt
+        assert _BRIEF[key] not in prompt
+    assert "风格：激进短线" not in prompt
+    assert "持有周期：1-3 天" not in prompt
+    # 硬边界仍然保留
     assert "- 允许打法：dragon_head / first_board" in prompt
     assert "- 禁止：buy_limit_down / averaging_down" in prompt
+    assert "ROLE.md" in prompt
 
 
-def test_prompt_role_description_precedes_mandate() -> None:
-    """软指导身份（brief）在 mandate 硬边界之前，两件事不混。"""
+def test_prompt_role_card_pointer_precedes_mandate() -> None:
+    """角色卡入口在 mandate 硬边界之前，二者不混。"""
     prompt = build_prompt(_role_ctx())
 
-    assert prompt.index("**角色设定**") < prompt.index("委托边界")
+    assert prompt.index("角色卡与打法由你维护") < prompt.index("委托边界")
 
 
 def test_prompt_skips_empty_role_text_but_keeps_account_limits() -> None:
-    """空 brief/style/horizon/playbooks：不打印空标题；账户边界（板块/打法）始终在。
-
-    账户规则是下单风控实际执行的那一份，即使角色描述为空也必须让 agent 看见；
-    这里锁的是「空字段不多出空壳」，不是「角色设定整块消失」（item 275-S4）。
-    """
+    """空 brief/style/horizon/playbooks：账户边界（板块/打法）始终在。"""
     prompt = build_prompt(_ctx())
 
-    # 角色段用加粗标签；动态「本轮生效配置」里的「禁止：无」是每轮对账的权威行，
-    # 不是角色段多出来的空壳，所以这里只钉角色段的空标签。
     for label in ("人设", "买入逻辑", "卖出逻辑", "风控纪律", "注意事项", "风格", "持有周期", "禁止"):
         assert f"- **{label}**：" not in prompt
     assert "允许板块：主板" in prompt
     assert "允许打法：不限" in prompt
 
 
-def test_prompt_renders_partial_role_description_only() -> None:
-    """只有部分字段时只渲染有值的那几行；账户边界行不受 brief 影响。"""
+def test_prompt_ignores_partial_legacy_role_text() -> None:
+    """旧字段即使有值也不进 prompt；账户边界行照常保留。"""
     prompt = build_prompt(
         replace(_ctx(), brief={"persona": "稳健型"}, style="", horizon="", allowed_playbooks=[])
     )
 
-    assert "稳健型" in prompt
+    assert "稳健型" not in prompt
     assert "买入逻辑" not in prompt
     assert "允许板块：主板" in prompt
     assert "允许打法：不限" in prompt
     assert "- 禁止：" not in prompt
 
 
-def test_non_trader_prompt_keeps_brief_but_drops_playbooks() -> None:
-    """非交易角色：brief/style/horizon 照渲染，允许打法/禁止不渲染（不能下单，没意义）。"""
+def test_non_trader_prompt_drops_playbooks() -> None:
+    """非交易角色：角色卡入口仍在，允许打法/禁止不渲染（不能下单，没意义）。"""
     prompt = build_prompt(
         _role_ctx(role_kind="research", trading_enabled=False, capabilities=("market.read",))
     )
 
-    assert "人设：" in prompt
-    assert "风格：激进短线" in prompt
+    assert "ROLE.md" in prompt
+    assert "风格：激进短线" not in prompt
     assert "允许打法" not in prompt
     assert "禁止" not in prompt
 

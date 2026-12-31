@@ -385,7 +385,9 @@ def static_fingerprint(static_text: str) -> str:
 #: v13（owner 2026-12-18）：身份骨架补轻量工作原则（目标优先 / 独立查证并完成可逆工作 /
 #: 证明结果 / 少阻断式提问 / 反复纠正落结构或测试 / 真实性・不确定性・记忆范围・硬闸）。
 #: 静态契约文本变了，存量会话重建一次；不增加独立段，避免 prompt 膨胀。
-PROMPT_BUILD_VERSION = 16
+#: v17（owner 2026-12-31）：旧角色设定（role.brief/style/horizon）不再作为运行时指令
+#: 下发，角色卡改为工作区 ROLE.md（agent 自维护）指针；工作区必读文件补 ROLE.md。
+PROMPT_BUILD_VERSION = 17
 
 #: 静态提示/技能契约的**语义版本**（与 listener `__version__` 的 major 对齐）。
 #: 写进平台段作版本锚点：值变化说明静态契约（角色/能力/行为边界）改了，需要换一次会话
@@ -976,23 +978,21 @@ def _who_non_trader(ctx: WakeContext) -> str:
 
 
 def _role_section(ctx: WakeContext) -> str:
-    """角色设定段（system，紧凑版）：只放交易边界；详细文案每轮在 current_config 下发。
+    """角色设定段（system，紧凑版）：只放交易边界与角色卡入口。
 
-    角色 brief/风格/持有周期在「本轮生效配置」里（最新权威值），这里只保留
-    允许板块/打法/禁止这类下单边界，避免 1KB+ 文本在 system 与动态段重复。
-    空配置（无任何 brief/style/horizon 且无边界）返回空串。
+    旧的 role.brief / style / horizon 已降级为角色种子（角色首次绑定 agent 时写入
+    工作区文件），不再作为运行时指令注入；角色自我设定由 agent 自己维护的
+    `ROLE.md` 承载。这里只保留允许板块 / 打法 / 禁止这类平台硬边界。
+    空配置（无角色名且无边界）返回空串。
     """
-    has_soft = bool(
-        (ctx.brief or {})
-        or (ctx.style or "").strip()
-        or (ctx.horizon or "").strip()
-        or (ctx.role or "").strip()
-    )
-    if not has_soft and not is_trader(ctx):
+    has_role = bool((ctx.role or "").strip())
+    if not has_role and not is_trader(ctx):
         return ""
     lines = [ROLE_SECTION_TITLE, ""]
-    if has_soft:
-        lines.append("- 角色与打法细节见本轮动态段「本轮生效配置」（每轮按服务端最新值下发）。")
+    lines.append(
+        "- 角色卡与打法由你维护：风格、关注域、验证方式、当前假设见工作区 `ROLE.md`"
+        "（新会话先读，可按自己的判断改写）。平台旧角色设定仅作初始种子，不再作为运行时指令。"
+    )
     if is_trader(ctx):
         boards = _board_labels(ctx.allowed_boards) or ["主板"]
         playbooks = [p.strip() for p in ctx.allowed_playbooks if p.strip()]
@@ -1098,7 +1098,7 @@ def _workspace_section(ctx: WakeContext) -> str:
     if ctx.local_tools_allowed:
         lines.extend(
             [
-                "- `AGENTS.md`、`SOUL.md`（必读）：与 owner 的长期约定、职责与边界；变了主动更新。",
+                "- `AGENTS.md`、`SOUL.md`、`ROLE.md`（必读）：工作约定、长期职责与边界；`ROLE.md` 是你的角色卡（身份/风格/关注域/验证方式/当前假设），由你维护、可自行改写。",
                 "- `MEMORY.md`（按需，索引）：一行一条跨会话事实+日期；失效就改/删，不堆同义条目。",
                 (
                     "- `memory/<topic>.md`（按需）：主题详情（研究/策略假设/复盘教训），写完回索引；"
@@ -1111,7 +1111,7 @@ def _workspace_section(ctx: WakeContext) -> str:
                 ),
                 "- `runs/`、`.arena-meta.json`、`.greeted`、`outbox.db`、`api-key`、`CLAUDE.md`（按需查阅，不修改、不引用）：运行记录/凭据/转发入口（`api-key` 绝不写进记忆/笔记/产出）。",
                 (
-                    "- 读法：新会话或长期上下文丢失时读 AGENTS.md+SOUL.md+MEMORY.md 索引，按本轮话题打开相关主题；"
+                    "- 读法：新会话或长期上下文丢失时读 AGENTS.md+SOUL.md+ROLE.md+MEMORY.md 索引，按本轮话题打开相关主题；"
                     "之后先看「你记得的事」索引，不重读全文。做判断前先查已有立场/笔记/计划/议程，别重复创建。"
                     "场景记忆由平台按动作自动准备；搜到不等于会自动执行，候选/反例不会自动变成习惯。"
                 ),
@@ -2172,7 +2172,7 @@ def _memory_housekeeping(ctx: WakeContext) -> str:
         "并把指向旧 slug 的 `[[link]]` 重定向到保留的那条。删主题时清掉其它文件里指向它的 `[[link]]`。\n"
         "4. **维护 frontmatter / 索引**：动过正文的主题把 `updated` 改成当天，`related` 与正文互引"
         "保持一致；`MEMORY.md` 一行一条 `- [[topic-slug|主题名]] YYYY-MM-DD — 一句话描述`，"
-        "新建/删除主题文件时同步增删索引。不要顺手改 SOUL.md 的职责与边界，"
+        "新建/删除主题文件时同步增删索引。不要顺手改 SOUL.md / ROLE.md 的职责与边界，"
         "不要写密钥、下单/成交流水或盘口快照。\n"
         "5. **验收**：每个索引都能打开对应文件，每个主题文件都能在索引里找到一行；frontmatter "
         "五个字段齐全（`related` 可空）；正文与 `related` 里的 `[[link]]` 都能对上现存主题或"
@@ -2713,7 +2713,7 @@ def _session_memory(ctx: WakeContext, memory_index: str) -> PromptSection:
         lines.append(memory_index.strip())
     if ctx.local_tools_allowed:
         lines.append(
-            "工作区里有 `AGENTS.md` / `SOUL.md` / `MEMORY.md` / `memory/`："
+            "工作区里有 `AGENTS.md` / `SOUL.md` / `ROLE.md` / `MEMORY.md` / `memory/`："
             "记忆索引用上面的；要细节或要恢复长期约定时，按「工作区与长期记忆」段按需 Read，"
             "不要每轮全读。"
         )

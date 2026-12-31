@@ -149,12 +149,14 @@ def test_brief_and_playbook_text_change_does_not_force_rebuild() -> None:
         horizon="3-5 天",
         allowed_playbooks=[],
         forbidden=[],
-        prompt_profile={"playbooks": {"market.limit_up_pool": "## 这一轮怎么打\n\n新文案"}},
+        prompt_profile={"playbooks": {"default": "## 这一轮怎么打\n\n新文案"}},
     )
 
     assert _key(before) == _key(after)
-    # 新文案真的进了（下次新建会话会用到），不是被悄悄丢掉。
-    assert "低吸反转" in split_prompt(after).full
+    # 旧 brief 文案不再进 prompt；可编辑的打法模板新文案仍然生效。
+    rendered = split_prompt(after).full
+    assert "低吸反转" not in rendered
+    assert "新文案" in rendered
 
 
 def test_mandate_and_capabilities_change_forces_rebuild() -> None:
@@ -251,11 +253,13 @@ def test_static_text_has_no_access_text() -> None:
     static = _static(_ctx())
     for leak in ("risk.autoexec_disabled", "本次 held", "当次授权来源"):
         assert leak not in static, leak
-    # 软设定与 mandate 现在只在每轮 current_config 动态段下发（system 里只留边界指针）。
+    # 旧角色设定不再进入 prompt（仅作 ROLE.md 种子）；mandate 边界仍由动态段下发。
     split = split_prompt(_ctx())
-    for text in ("龙虎榜猎手", "激进短线", "1-3 天", "单票 ≤ 20%"):
-        assert text in split.full, text
-        assert text not in static, text
+    for text in ("龙虎榜猎手", "激进短线", "1-3 天"):
+        assert text not in split.full, text
+    assert "单票 ≤ 20%" in split.full
+    assert "单票 ≤ 20%" not in static
+    assert "角色卡与打法由你维护" in static
     assert "允许打法" in static and "允许板块" in static
 
 

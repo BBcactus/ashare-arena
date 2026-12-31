@@ -23,20 +23,10 @@ from typing import Any
 #: 动态段标题（prompt 与 Admin 读侧共用同一字面量）。
 CURRENT_CONFIG_TITLE = "## 本轮生效配置（覆盖会话里可能过期的同类文本）"
 
-#: 单个长文本字段的上限（brief 区块 / 风格 / 持有周期）。
+#: 单个长文本字段的上限（名称 / 打法名等短字段）。
 FIELD_MAX_CHARS = 360
-#: 角色设定五个区块合计上限（完整值仍可用 agent_whoami 查）
-BRIEF_TOTAL_MAX_CHARS = 900
 #: 整段上限；配置再长也不能把 prompt 撑爆。
 SECTION_MAX_CHARS = 6000
-
-_BRIEF_LABELS: tuple[tuple[str, str], ...] = (
-    ("persona", "人设"),
-    ("buy_logic", "买入逻辑"),
-    ("sell_logic", "卖出逻辑"),
-    ("risk_discipline", "风控纪律"),
-    ("notes", "注意事项"),
-)
 
 
 def _clip(value: Any, limit: int = FIELD_MAX_CHARS) -> str:
@@ -91,19 +81,12 @@ def soft_config(ctx: Any) -> dict[str, Any]:
     )
     where_raw = subs.get("where")
     where: Mapping[Any, Any] = where_raw if isinstance(where_raw, Mapping) else {}
-    brief = getattr(ctx, "brief", None)
-    brief_map: Mapping[Any, Any] = brief if isinstance(brief, Mapping) else {}
     budget = getattr(ctx, "wake_budget", None)
     return {
         "name": _clip(getattr(ctx, "agent_name", ""), 120),
         "role": _clip(getattr(ctx, "role", ""), 120),
-        "brief": {
-            key: _clip(brief_map.get(key))
-            for key, _label in _BRIEF_LABELS
-            if _clip(brief_map.get(key))
-        },
-        "style": _clip(getattr(ctx, "style", "")),
-        "horizon": _clip(getattr(ctx, "horizon", "")),
+        # 旧的 role.brief / style / horizon 已归位为工作区种子（ROLE.md 等），
+        # 不再属于运行时权威配置，不进入软配置指纹，也不再渲染到 prompt。
         "allowed_playbooks": _pair_list(getattr(ctx, "allowed_playbooks", [])),
         "forbidden": _pair_list(getattr(ctx, "forbidden", [])),
         "playbook": _clip(getattr(ctx, "playbook_name", ""), 120),
@@ -172,27 +155,10 @@ def current_config_text(ctx: Any) -> str:
         f"- 配置版本：`{config_fingerprint(ctx)}`（每轮按服务端当前值重新计算）",
         f"- 名称：{config['name'] or '（未设置）'}；角色：{config['role'] or '（跟随角色类型）'}",
     ]
-    brief = config["brief"]
-    if brief:
-        parts: list[str] = []
-        remaining = BRIEF_TOTAL_MAX_CHARS
-        for key, label in _BRIEF_LABELS:
-            value = brief.get(key)
-            if not value or remaining <= 0:
-                continue
-            text = str(value)
-            room = max(0, min(len(text), remaining - len(label) - 2))
-            if room <= 0:
-                continue
-            clipped = text if len(text) <= room else text[: max(1, room - 1)] + "…"
-            parts.append(f"{label}：{clipped}")
-            remaining -= len(clipped)
-        if parts:
-            lines.append("- 角色设定：" + "；".join(parts))
-    if config["style"]:
-        lines.append(f"- 风格：{config['style']}")
-    if config["horizon"]:
-        lines.append(f"- 持有周期：{config['horizon']}")
+    lines.append(
+        "- 角色卡：风格、关注域、验证方式与当前假设见工作区 `ROLE.md`（由你维护，可自行改写）；"
+        "平台旧角色设定仅作初始种子，不再作为运行时指令下发。"
+    )
     mandate = getattr(ctx, "mandate", None)
     if isinstance(mandate, Mapping) and mandate:
         def _pct(key: str) -> str:
