@@ -1,6 +1,6 @@
 """workdir 里的记忆文件 + 服务端快照同步（item 243 S4，`docs/agent-memory.md` §3）。
 
-agent 在 workdir 里直接读写 `AGENTS.md`、`SOUL.md`、`MEMORY.md` 与主题文件；这里负责三件事：
+agent 在 workdir 里直接读写 `AGENTS.md`、`SOUL.md`、`ROLE.md`、`MEMORY.md` 与主题文件；这里负责三件事：
 
 1. **唤醒时下发**：拉服务端清单，本地缺失、或本地自上次同步后没改过且服务端
    `version` 更高，才原子写（`os.replace`）。本地有新改动但还没上传时**绝不覆盖**。
@@ -45,13 +45,13 @@ logger = logging.getLogger(__name__)
 #: 本地同步状态文件（workdir 根目录；不进 `memory/**`，也不上传）。
 MEMORY_META_FILE = ".arena-meta.json"
 #: 索引硬上限（字符，按 Python len 算）。超过就截断并提示用 Read 看全文。
-MEMORY_INDEX_MAX_CHARS = 2048
+MEMORY_INDEX_MAX_CHARS = 4096
 #: 索引里最多列多少个 MEMORY.md 小节（再多也放不下，截断提示兜底）。
-MEMORY_INDEX_MAX_SECTIONS = 24
+MEMORY_INDEX_MAX_SECTIONS = 48
 #: 索引里最多列多少个 memory/ 下的文件。
 MEMORY_INDEX_MAX_FILES = 12
 #: 每节首行截断长度。
-MEMORY_INDEX_FIRST_LINE_CHARS = 80
+MEMORY_INDEX_FIRST_LINE_CHARS = 140
 #: `MEMORY.md` 里可选的「常驻」小节标题（`## 常驻`）。约定最多写几条短锚点、每条一个 `###`
 #: 标题；索引把它们排到普通小节之前，这样文件再长、小节再多也先看到常驻锚点。不写这个
 #: 小节的记忆文件按原样渲染，不要求迁移。这里不强制条数上限（「少而短」是写法约定）。
@@ -290,11 +290,13 @@ def pending_conflicts(agent_dir: Path) -> list[str]:
 
 
 def _outline(content: str) -> list[str]:
-    """标题 + 每节第一行；没有标题的正文给一行摘要，避免整份文件「看不见」。
+    """标题 + 每个条目一行；`## 常驻` 的锚点优先进入索引。
 
-    `MEMORY.md` 里可选的 `## 常驻` 小节先渲染：其下 `###` 锚点（标题 + 首行）排在最前，
-    它们仍计入小节上限；该小节本身与这些锚点不会在普通小节里重复出现。只有确实截掉/跳过了
-    小节或字符超预算时才加截断提示（恰好 24 节不提示）；仍照旧用 Read 看全文。
+    两种写法都支持：
+    - `### 小标题` + 首行说明（模板约定）；
+    - `- 一行一条` 的列表（agent 实际更常用）。
+    常驻条目排最前且仍计入小节/字符上限；只有确实截掉/跳过了小节或字符
+    超预算时才加截断提示（恰好上限不提示）；完整内容仍用 Read 打开。
     """
     lines = content.splitlines()
     headings: list[tuple[int, int, str]] = []
@@ -307,39 +309,62 @@ def _outline(content: str) -> list[str]:
         if heading:
             headings.append((index, level, heading))
 
+    def section_end(pos: int) -> int:
+        _, level, _ = headings[pos]
+        for next_index, next_level, _ in headings[pos + 1 :]:
+            if next_level <= level:
+                return next_index
+        return len(lines)
+
     resident_items: list[str] = []
     resident_lines: set[int] = set()
     for pos, (index, level, heading) in enumerate(headings):
-        if heading != MEMORY_INDEX_RESIDENT_HEADING:
+        if not heading.startswith(MEMORY_INDEX_RESIDENT_HEADING):
             continue
-        section_end = len(lines)
-        for next_index, next_level, _ in headings[pos + 1 :]:
-            if next_level <= level:
-                section_end = next_index
-                break
-        anchors = [entry for entry in headings[pos + 1 :] if entry[0] < section_end]
+        end_index = section_end(pos)
+        anchors = [entry for entry in headings[pos + 1 :] if entry[0] < end_index]
         resident_lines.add(index)
-        if not anchors:
-            first = _first_body_line(lines[index + 1 : section_end])
-            resident_items.append(f"- {heading}：{first}" if first else f"- {heading}")
+        if anchors:
+            for anchor_index, _, anchor_heading in anchors:
+                resident_lines.add(anchor_index)
+                first = _first_body_line(lines[anchor_index + 1 : end_index])
+                resident_items.append(
+                    f"- {anchor_heading}：{first}" if first else f"- {anchor_heading}"
+                )
             continue
-        for anchor_index, _, anchor_heading in anchors:
-            resident_lines.add(anchor_index)
-            first = _first_body_line(lines[anchor_index + 1 : section_end])
+        bullets = _list_items(lines[index + 1 : end_index])
+        if bullets:
+            resident_items.extend(
+                f"- {MEMORY_INDEX_RESIDENT_HEADING}：{item}" for item in bullets
+            )
+        else:
+            first = _first_body_line(lines[index + 1 : end_index])
             resident_items.append(
-                f"- {anchor_heading}：{first}" if first else f"- {anchor_heading}"
+                f"- {MEMORY_INDEX_RESIDENT_HEADING}：{first}"
+                if first
+                else f"- {MEMORY_INDEX_RESIDENT_HEADING}"
             )
 
     truncated = len(resident_items) > MEMORY_INDEX_MAX_SECTIONS
     items: list[str] = resident_items[:MEMORY_INDEX_MAX_SECTIONS]
-    for index, _level, heading in headings:
+    for pos, (index, _level, heading) in enumerate(headings):
         if index in resident_lines:
             continue
         if len(items) >= MEMORY_INDEX_MAX_SECTIONS:
             truncated = True
             break
-        first = _first_body_line(lines[index + 1 :])
-        items.append(f"- {heading}：{first}" if first else f"- {heading}")
+        # 普通标题的正文只看到下一个任意级别标题为止，避免一级标题把子节列表当成自己的首行。
+        end_index = headings[pos + 1][0] if pos + 1 < len(headings) else len(lines)
+        bullets = _list_items(lines[index + 1 : end_index])
+        if bullets:
+            for item in bullets:
+                if len(items) >= MEMORY_INDEX_MAX_SECTIONS:
+                    truncated = True
+                    break
+                items.append(f"- {heading}：{item}")
+        else:
+            first = _first_body_line(lines[index + 1 : end_index])
+            items.append(f"- {heading}：{first}" if first else f"- {heading}")
     if truncated:
         items.append("- …（小节太多，用 Read 看全文）")
     if items:
@@ -347,6 +372,22 @@ def _outline(content: str) -> list[str]:
     # 没有 markdown 标题：取前两行非空文本当预览（很多 agent 会写成纯文本日记）。
     preview = [line.strip() for line in lines if line.strip()][:2]
     return [f"- 正文：{line[:MEMORY_INDEX_FIRST_LINE_CHARS]}" for line in preview]
+
+
+def _list_items(lines: Sequence[str]) -> list[str]:
+    """小节内的顶层列表项（`- ` / `* ` / `+ `），每项压成一条短句。"""
+    out: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped.startswith(("- ", "* ", "+ ")):
+            continue
+        text = stripped[2:].strip()
+        if not text:
+            continue
+        if len(text) > MEMORY_INDEX_FIRST_LINE_CHARS:
+            text = text[:MEMORY_INDEX_FIRST_LINE_CHARS] + "…"
+        out.append(text)
+    return out
 
 
 def _first_body_line(lines: Sequence[str]) -> str:

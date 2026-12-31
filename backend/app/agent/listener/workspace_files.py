@@ -1,6 +1,6 @@
 """listener 启动时补齐工作区文件；`AGENTS.md` 是平台模板，模板版本变化时刷新。
 
-`SOUL.md` / `MEMORY.md` 归 agent 自己维护，只在缺失时创建、**永不覆盖**。
+`SOUL.md` / `ROLE.md` / `MEMORY.md` 归 agent 自己维护，只在缺失时创建、**永不覆盖**。
 `AGENTS.md` 例外：它由平台随 listener 下发，模板内容变化（`AGENTS_TEMPLATE_VERSION`
 变高）时刷新——刷新前若发现文件被 agent/owner 改过，先把原内容备份到
 `memory/archive/AGENTS.md.bak-YYYYMMDD.md`，保证不丢内容。
@@ -25,7 +25,8 @@ from app.agent.listener.memory_files import load_meta, save_meta
 #: v4：把「先问」改为「先判断」，明确可逆本地工作直接完成并验证，外部副作用/不可逆才先确认。
 #: v5：`MEMORY.md` 可选 `## 常驻` 锚点约定（索引优先呈现）；整理时「冷门不等于失效」，
 #: 只有不成立/被证伪/条件消失/被替代才归档。
-AGENTS_TEMPLATE_VERSION = 5
+#: v6：工作区新增 `ROLE.md`（角色模式/宣言风格/验证方式/当前假设，归 agent 自己维护）。
+AGENTS_TEMPLATE_VERSION = 6
 #: 模板被改过时的备份目录（在 `memory/` 下，会按普通记忆文件同步到服务端，备份不会只留在本机）。
 AGENTS_BACKUP_DIR = "memory/archive"
 #: 记忆主索引的初始模板（结构化格式见 AGENTS.md「长期记忆」一节）。
@@ -77,7 +78,7 @@ def _agents_template(name: str) -> str:
         f"# {name}\n\n你是 {name}，这里是你在 Arena 的长期工作区。\n\n"
         "> 本文件是平台模板，由 listener 随版本自动更新；若你手动改过，更新前平台会先备份原内容"
         "到 `memory/archive/AGENTS.md.bak-YYYYMMDD.md`（归档副本只作留档，不当现行结论）。"
-        "长期职责写 `SOUL.md`，事实与主题资料写 `MEMORY.md` / `memory/`，不要写在这里。\n\n"
+        "长期职责写 `SOUL.md`，角色定位/风格与验证方式写 `ROLE.md`，事实与主题资料写 `MEMORY.md` / `memory/`，不要写在这里。\n\n"
         "## 工作准则\n\n"
         "- **不敷衍、不偷懒**：每次唤醒都尽量一次做到位。复盘、研究、下单前把该看的"
         "数据看完，不留半成品结论。\n"
@@ -97,9 +98,9 @@ def _agents_template(name: str) -> str:
         "按已有信息自行决策推进；拿不准的写成 gap 或待验证项，等 owner 主动对话时再问。"
         "只有 owner 主动发起的对话里才提问。\n\n"
         "## 与 owner 的协作\n\n"
-        "阅读 `SOUL.md` 了解你与 owner 的长期协作约定。对话中明确了新的长期职责、"
+        "阅读 `SOUL.md` 与 `ROLE.md` 了解你与 owner 的长期协作约定和角色定位。对话中明确了新的长期职责、"
         "工作方式或边界时，主动更新该文件。交易角色、打法和权限由平台配置，"
-        "以本轮 system prompt 为准，请勿抄入 SOUL.md。\n\n"
+        "以本轮 system prompt 为准，请勿抄入 SOUL.md / ROLE.md。\n\n"
         "## 长期记忆\n\n"
         "长期记忆是结构化的主题文件，不是一锅纯文本：\n\n"
         "- `MEMORY.md` 只放索引，一行一条：`- [[topic-slug|主题名]] YYYY-MM-DD — 一句话描述`。\n"
@@ -148,7 +149,7 @@ def _agents_template(name: str) -> str:
         "- 拿不到就说拿不到：缺数据看 `gap`、当 0 是大忌；未验证的判断写「未验证」，不伪装成结论。\n"
         "- 失败要可见：脚本报错、工具被拒、同步失败都如实写清地址/状态码/原因，不要静默返回空。\n\n"
         "## 换机边界\n\n"
-        "换机器 / 重装 listener 时，平台只接回**已上传**的 `AGENTS.md` / `SOUL.md` / `MEMORY.md` / "
+        "换机器 / 重装 listener 时，平台只接回**已上传**的 `AGENTS.md` / `SOUL.md` / `ROLE.md` / `MEMORY.md` / "
         "合规 `memory/**` 文件与服务端会话摘要；`tools/`、自建 Skill、`runs/`、`outputs/`、程序依赖"
         "和 CLI 原生会话**不会**自动迁移，需要你自己带走。别把「换机能恢复」当成对所有本地资产成立。\n\n"
         "## 记忆整理\n\n"
@@ -169,7 +170,7 @@ def _agents_template(name: str) -> str:
         "  - **清链接**：删掉主题时，清掉其它文件里指向它的 `[[link]]`。\n"
         "- **维护 frontmatter / 索引**：动过正文的主题把 `updated` 改成当天；`related` 与正文"
         "互引保持一致；`MEMORY.md` 一行一条、删主题同步删索引、加主题同步加索引。\n"
-        "- **边界**：不改 SOUL.md 里的职责与权限边界；密钥、交易流水、盘口快照仍不写进记忆。\n\n"
+        "- **边界**：不改 SOUL.md / ROLE.md 里的职责与权限边界；密钥、交易流水、盘口快照仍不写进记忆。\n\n"
         "验收：每个索引都能打开对应文件；每个主题文件都在索引里有一行；frontmatter 五个字段"
         "齐全（`related` 可空）；正文与 `related` 里的 `[[link]]` 都能对上现存主题，或明确标注"
         "已归档 / 已过期；没有 `status: active` 却明显过时的结论。\n\n"
@@ -184,7 +185,7 @@ def _agents_template(name: str) -> str:
         "别为等确认停住；有外部副作用或不可逆的动作才先确认。\n"
         "- **边界**：脚本要能重复跑（幂等）；失败把错误、请求地址和状态码写清楚，不要静默"
         "返回空；不把 apikey、cookie 等凭据写进脚本、日志或输出；`tools/` 只放你自己的东西，"
-        "不改 `AGENTS.md` / `SOUL.md` / `MEMORY.md` / `runs/` / `api-key` 这些平台文件。"
+        "不改 `AGENTS.md` / `SOUL.md` / `ROLE.md` / `MEMORY.md` / `runs/` / `api-key` 这些平台文件。"
         "`tools/` 只在本机，不会同步到服务端，换机器要自己带走。\n"
         "- **建议方向**（平台没有、需要你本地抓的）：雪球、淘股吧等散户情绪与讨论；金十等"
         "专业资讯；美股 / 港股 / 期货等外围行情。服务端可能漏采，你本地抓取补足——这是你"
@@ -260,6 +261,11 @@ def initialize_workspace_files(agent_dir: Path, cli: str, name: str) -> None:
 
     seeds = {
         "SOUL.md": f"# {name}\n\n## 长期职责\n\n## 工作方式\n\n## 与 owner 约定的边界\n",
+        # ROLE.md 与 SOUL.md 同口径：只在缺失时创建，agent 改过后任何初始化/模板刷新都不覆盖。
+        "ROLE.md": (
+            f"# {name}\n\n## 角色模式\n\n"
+            "## 声明风格与专注\n\n## 验证方式\n\n## 当前主要假设\n"
+        ),
         MEMORY_ROOT_PATH: MEMORY_TEMPLATE,
     }
     # 仅本次新建的文件可作为干净模板，记录初版；已存在的一律不覆盖。

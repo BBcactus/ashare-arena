@@ -235,22 +235,17 @@ export function ContestDetailPage({
                 <div>
                   <CardTitle className="text-base">榜单</CardTitle>
                   <CardDescription>
-                    {fact.contest.entries ?? rows.length} 位参赛 · 更新于{" "}
-                    {formatBeijingTime(boardFact.updated_at, { seconds: true })}
+                    {fact.contest.entries ?? rows.length} 位参赛 ·{" "}
+                    <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
+                      <span className="size-1.5 animate-pulse rounded-full bg-emerald-500" aria-hidden="true" />
+                      实时更新
+                    </span>{" "}
+                    · {formatBeijingTime(boardFact.updated_at, { seconds: true })}
                   </CardDescription>
                 </div>
               </CardHeaderRow>
               <CardContent>
-                <ContestLeaderboard
-                  rows={rows}
-                  myAgentIds={myAgentIds}
-                  detailsVisible={boardFact.visibility.others_positions_visible}
-                />
-                {boardFact.visibility.reason ? (
-                  <p className="mt-2 text-xs text-muted-foreground">
-                    {boardFact.visibility.reason}
-                  </p>
-                ) : null}
+                <ContestLeaderboard rows={rows} myAgentIds={myAgentIds} />
               </CardContent>
             </Card>
           ) : null}

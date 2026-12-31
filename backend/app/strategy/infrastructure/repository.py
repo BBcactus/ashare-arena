@@ -96,6 +96,11 @@ def _to_role(row: RoleRow) -> Role:
         budget=dict(row.budget or {}),
         run_profile=dict(row.run_profile or {}),
         output_contract=dict(row.output_contract or {}),
+        seed_files=dict(row.seed_files or {}),
+        seed_version=int(row.seed_version or 1),
+        mentor_benchmark=dict(row.mentor_benchmark or {}),
+        evaluation_contract=dict(row.evaluation_contract or {}),
+        template_key=row.template_key,
         source=row.source,
         agent_id=row.agent_id,
         user_id=row.user_id,
@@ -343,6 +348,11 @@ class SqlRoleRepository:
             budget=role.budget,
             run_profile=role.run_profile,
             output_contract=role.output_contract,
+            seed_files=role.seed_files,
+            seed_version=role.seed_version,
+            mentor_benchmark=role.mentor_benchmark,
+            evaluation_contract=role.evaluation_contract,
+            template_key=role.template_key,
             source=role.source,
             agent_id=role.agent_id,
             user_id=role.user_id,
@@ -369,6 +379,8 @@ class SqlRoleRepository:
         for key, value in fields.items():
             if key == "brief":
                 row.brief = value  # 允许显式 None 清空
+            elif key == "template_key":
+                row.template_key = value  # 允许显式 None 清空
             elif value is not None and hasattr(row, key):
                 setattr(row, key, value)
         try:

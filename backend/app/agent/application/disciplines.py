@@ -25,6 +25,7 @@ from app.agent.domain.discipline import (
     KIND_LABELS,
     KIND_REVIEW_SUGGESTION,
     MAX_DISCIPLINES,
+    SCENE_ALWAYS,
     STATUS_ACTIVE,
     STATUS_REJECTED,
     STATUS_WITHDRAWN,
@@ -32,6 +33,7 @@ from app.agent.domain.discipline import (
     build_discipline,
     candidate_disciplines,
     discipline_path,
+    effective_always_disciplines,
     effective_disciplines,
     is_expired,
     load_discipline_items,
@@ -869,9 +871,14 @@ class PrepareSceneContext:
         scope = {"agent": str(agent_id)}
         if account_id is not None:
             scope["account"] = str(account_id)
-        effective = effective_disciplines(items, scene=scene, today=today, scope=scope)
-        candidates = candidate_disciplines(items, scene=scene, today=today, scope=scope)
-        suspended = suspended_disciplines(items, scene=scene, today=today, scope=scope)
+        if scene == SCENE_ALWAYS:
+            effective = effective_always_disciplines(items, today=today, scope=scope)
+            candidates = []
+            suspended = []
+        else:
+            effective = effective_disciplines(items, scene=scene, today=today, scope=scope)
+            candidates = candidate_disciplines(items, scene=scene, today=today, scope=scope)
+            suspended = suspended_disciplines(items, scene=scene, today=today, scope=scope)
         return {
             "scene": scene,
             "as_of": today.isoformat(),

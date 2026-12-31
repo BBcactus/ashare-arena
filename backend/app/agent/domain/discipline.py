@@ -94,6 +94,8 @@ SCENE_BUY = "buy"
 SCENE_REVIEW = "review"
 DISCIPLINE_SCENES = (SCENE_SCREEN, SCENE_BUY, SCENE_REVIEW)
 SCENE_LABELS = {SCENE_SCREEN: "选股", SCENE_BUY: "买入", SCENE_REVIEW: "复盘"}
+SCENE_ALWAYS = "always"
+SCENE_LABELS = {SCENE_SCREEN: "选股", SCENE_BUY: "买入", SCENE_REVIEW: "复盘", SCENE_ALWAYS: "通用"}
 
 CHECK_LIMIT_UP_SEAL_WITHIN = "limit_up_seal_within"
 SUPPORTED_CHECKS = (CHECK_LIMIT_UP_SEAL_WITHIN,)
@@ -681,6 +683,34 @@ def effective_disciplines(
         if it.is_confirmed and not it.counterexamples
     ]
     return sorted(out, key=lambda x: (x.kind, x.id))
+
+
+def effective_always_disciplines(
+    items: Sequence[DisciplineItem],
+    *,
+    today: date,
+    scope: Mapping[str, str] | None = None,
+) -> list[DisciplineItem]:
+    """三个业务场景全部命中且已确认有效的纪律，作为「通用」项注入普通对话/议程唤醒。
+
+    只有在 screen / buy / review 三个场景都生效的条目才会进入：作者显式覆盖全部场景，
+    不必依赖自然语言关键词轮询，也不会把单场景规则泄漏到无关闲聊。
+    """
+    by_scene: list[dict[str, DisciplineItem]] = []
+    for scene in DISCIPLINE_SCENES:
+        try:
+            active = effective_disciplines(
+                items, scene=scene, today=today, scope=scope
+            )
+        except InvalidArgument:
+            return []
+        by_scene.append({it.id: it for it in active})
+    if not by_scene:
+        return []
+    common = set(by_scene[0])
+    for mapping in by_scene[1:]:
+        common &= set(mapping)
+    return sorted((by_scene[0][i] for i in common), key=lambda x: (x.kind, x.id))
 
 
 def candidate_disciplines(

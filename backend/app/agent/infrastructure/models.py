@@ -4,12 +4,14 @@ from __future__ import annotations
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
+from typing import Any
 
 from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
     Date,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -21,6 +23,7 @@ from sqlalchemy import (
     func,
     text,
 )
+from sqlalchemy import text as sa_text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -715,7 +718,7 @@ class RunPrompt(Base):
 class AgentMemoryFile(Base):
     """agent 记忆文件的服务端快照（`docs/agent-memory.md` §3）。
 
-    口径是「文件为准 + 服务端快照」：agent 在 workdir 里读写 `AGENTS.md` / `SOUL.md` / `MEMORY.md` /
+    口径是「文件为准 + 服务端快照」：agent 在 workdir 里读写 `AGENTS.md` / `SOUL.md` / `ROLE.md` / `MEMORY.md` /
     `memory/**/*.md`，listener 轮末把变化上传到这里、唤醒时按 `version` 下发。
     这张表**不替代** desk / note / plan——结构化记忆仍走那四张表，这里只镜像文件。
 
@@ -932,6 +935,229 @@ class AgentSessionDigestItem(Base):
         TEXT, nullable=False, server_default=text("'structural'")
     )
     dedupe_key: Mapped[str] = mapped_column(TEXT, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class AgentUtteranceAction(Base):
+    """平台从 agent 回复/产出中规则抽取的「话语动作」台账（未结承诺/判断/触发/自我要求）。
+
+    不是业务事实源：承诺经 `promise_add` 登记后仍落 `agent_commitment`；这里只保证
+    「说过但未闭环」在下一轮固定出现在 prompt 里，且 wake_done 收尾可核验。
+    """
+
+    __tablename__ = "agent_utterance_action"
+    __table_args__ = (
+        UniqueConstraint(
+            "agent_id", "dedup_key", name="uq_agent_utterance_action_dedup"
+        ),
+        Index(
+            "ix_agent_utterance_action_open",
+            "agent_id",
+            "status",
+            "kind",
+            "created_at",
+        ),
+        Index(
+            "ix_agent_utterance_action_message",
+            "agent_id",
+            "source_message_id",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    source_message_id: Mapped[int | None] = mapped_column(ID, nullable=True)
+    source_kind: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=sa_text("'reply'"))
+    kind: Mapped[str] = mapped_column(TEXT, nullable=False)
+    text: Mapped[str] = mapped_column(TEXT, nullable=False)
+    status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=sa_text("'open'"))
+    dedup_key: Mapped[str] = mapped_column(TEXT, nullable=False)
+    due_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    verify_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+    converted_kind: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    converted_id: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    resolution_note: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    meta: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, server_default=sa_text("'{}'::jsonb"))
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
+
+
+class AgentContextDelivery(Base):
+    """上下文投递账本：同一 provider session 内，同一块材料（记忆索引/场景记忆等）只发一次快照。
+
+    键 = (agent_id, context_session_id, item_kind, item_key, version_hash)。换会话或
+    版本变化→ 新行；同会话同版本再出现→ 平台可只发 delta（不再整块重发）。
+    """
+
+    __tablename__ = "agent_context_delivery"
+    __table_args__ = (
+        UniqueConstraint(
+            "agent_id",
+            "context_session_id",
+            "item_kind",
+            "item_key",
+            "version_hash",
+            name="uq_agent_context_delivery",
+        ),
+        Index(
+            "ix_agent_context_delivery_agent",
+            "agent_id",
+            "context_session_id",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    context_session_id: Mapped[str] = mapped_column(TEXT, nullable=False)
+    item_kind: Mapped[str] = mapped_column(TEXT, nullable=False)
+    item_key: Mapped[str] = mapped_column(TEXT, nullable=False)
+    version_hash: Mapped[str] = mapped_column(TEXT, nullable=False)
+    delivered_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+
+
+class AutonomyExperimentAssignment(Base):
+    """自主化 A/B 实验分组（Phase 5）。
+
+    `(experiment_key, agent_id)` 唯一；`status='active'` 的 control 强制旧开关、treatment
+    强制新开关，未分配/已停用回退全局 settings。只增不改历史用 status 与 assigned_at 留痕。
+    """
+
+    __tablename__ = "autonomy_experiment_assignment"
+    __table_args__ = (
+        UniqueConstraint(
+            "experiment_key",
+            "agent_id",
+            name="uq_autonomy_experiment_assignment_key_agent",
+        ),
+        CheckConstraint("arm IN ('control', 'treatment')", name="arm"),
+        CheckConstraint("status IN ('active', 'inactive')", name="status"),
+        Index(
+            "ix_autonomy_experiment_assignment_exp_arm",
+            "experiment_key",
+            "arm",
+        ),
+        Index("ix_autonomy_experiment_assignment_agent", "agent_id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    experiment_key: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'autonomy_v1'")
+    )
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    arm: Mapped[str] = mapped_column(TEXT, nullable=False)
+    status: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("'active'"))
+    assigned_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    assigned_by: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    notes: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class AgentStyleSnapshot(Base):
+    """Agent 风格指纹窗口快照（自主成长 Phase 3）。
+
+    每个 ``(agent_id, trade_date, window_days)`` 一行；重复计算按唯一约束 upsert。
+    ``metrics`` / ``style_vector`` / ``declared_style`` / ``notes`` 均为 JSONB，承载
+    观察事实与评估口径；只读展示，不指导下单。
+    """
+
+    __tablename__ = "agent_style_snapshot"
+    __table_args__ = (
+        UniqueConstraint(
+            "agent_id",
+            "trade_date",
+            "window_days",
+            name="uq_agent_style_snapshot_agent_date_window",
+        ),
+        Index("ix_agent_style_snapshot_agent_date", "agent_id", "trade_date"),
+        Index("ix_agent_style_snapshot_date", "trade_date"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    agent_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False)
+    window_days: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("20"))
+    window_start: Mapped[date] = mapped_column(Date, nullable=False)
+    window_end: Mapped[date] = mapped_column(Date, nullable=False)
+    sample_size: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    metrics: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    style_vector: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    declared_style: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    self_consistency: Mapped[float | None] = mapped_column(Float, nullable=True)
+    stability: Mapped[float | None] = mapped_column(Float, nullable=True)
+    differentiation: Mapped[float | None] = mapped_column(Float, nullable=True)
+    confidence: Mapped[float] = mapped_column(Float, nullable=False, server_default=text("0"))
+    mode: Mapped[str] = mapped_column(
+        String(32), nullable=False, server_default=text("'incubating'")
+    )
+    evaluation_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, server_default=text("'incubating'")
+    )
+    mentor_alias: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    mentor_similarity: Mapped[float | None] = mapped_column(Float, nullable=True)
+    similarity_status: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("'unmapped'")
+    )
+    notes: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    computed_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class MentorBenchmarkProfile(Base):
+    """导师基准映射数据集（龙虎榜席位 → 导师别名 + 风格特征分布）。
+
+    映射由数据团队维护并标注来源/置信度/覆盖区间；低置信或未映射时服务层不得输出
+    数值相似度。表允许为空。
+    """
+
+    __tablename__ = "mentor_benchmark_profile"
+    __table_args__ = (
+        UniqueConstraint(
+            "seat_code",
+            "mentor_alias",
+            "version",
+            name="uq_mentor_benchmark_profile_seat_alias_version",
+        ),
+        Index("ix_mentor_benchmark_profile_alias", "mentor_alias"),
+        Index("ix_mentor_benchmark_profile_seat", "seat_code"),
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    seat_code: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    seat_name: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    mentor_alias: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    style_tags: Mapped[list] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    feature_distribution: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    source: Mapped[str] = mapped_column(TEXT, nullable=False, server_default=text("''"))
+    confidence: Mapped[float] = mapped_column(Float, nullable=False, server_default=text("0"))
+    coverage_start: Mapped[date | None] = mapped_column(Date, nullable=True)
+    coverage_end: Mapped[date | None] = mapped_column(Date, nullable=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
+    notes: Mapped[str | None] = mapped_column(TEXT, nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         TZ, nullable=False, server_default=func.now(), onupdate=func.now()

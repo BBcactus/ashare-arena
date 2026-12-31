@@ -500,7 +500,7 @@ class SectorFlowTick(Base):
 
     粒度选个股而不是板块：板块级可以从个股级聚合，反过来不行；动态板块的成分每天重算，
     只有逐只原始值才能保持口径可追溯。一天约 48 拍 × 5570 只 ≈ 27 万行，
-    保留期 `settings.sector_flow_tick_retention_days`（默认 5 天）由 16:36 清理任务删。
+    保留期 `settings.sector_flow_tick_retention_days`（默认 20 天）由 16:36 清理任务删。
     """
 
     __tablename__ = "sector_flow_tick"

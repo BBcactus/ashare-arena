@@ -78,6 +78,7 @@ def playbook_payload(
     *,
     viewer_user_id: UUID | None = None,
     viewer_is_admin: bool = False,
+    viewer_agent_id: UUID | None = None,
     summary: bool = False,
 ) -> dict[str, Any]:
     """打法响应：附带 `can_edit`，前端不用自己猜归属。
@@ -85,11 +86,8 @@ def playbook_payload(
     `summary=True` 走列表摘要（不带 template / 时间戳），详情才带完整模板。
     """
     payload = playbook.to_summary() if summary else playbook.to_payload()
-    payload["can_edit"] = viewer_is_admin or (
-        playbook.source != "preset"
-        and playbook.user_id is not None
-        and playbook.user_id == viewer_user_id
-    )
+    owns = _owns(playbook, actor_user_id=viewer_user_id, actor_is_admin=viewer_is_admin, actor_agent_id=viewer_agent_id)
+    payload["can_edit"] = viewer_is_admin or owns
     return payload
 
 
@@ -133,7 +131,19 @@ class ListPlaybooks:
         return ok(fact, evidence=EVIDENCE, as_of=datetime.now(UTC))
 
 
-def _visible(playbook: Playbook, *, viewer_user_id: UUID | None, viewer_is_admin: bool) -> bool:
+def _visible(
+    playbook: Playbook,
+    *,
+    viewer_user_id: UUID | None,
+    viewer_is_admin: bool,
+    viewer_agent_id: UUID | None = None,
+) -> bool:
+    if (
+        viewer_agent_id is not None
+        and playbook.source == "agent"
+        and playbook.agent_id == viewer_agent_id
+    ):
+        return True
     return is_visible_to_user(
         source=playbook.source,
         owner_user_id=playbook.user_id,
@@ -143,12 +153,24 @@ def _visible(playbook: Playbook, *, viewer_user_id: UUID | None, viewer_is_admin
     )
 
 
-def _owns(playbook: Playbook, *, actor_user_id: UUID | None, actor_is_admin: bool) -> bool:
-    return actor_is_admin or (
-        playbook.source != "preset"
-        and playbook.user_id is not None
-        and playbook.user_id == actor_user_id
-    )
+def _owns(
+    playbook: Playbook,
+    *,
+    actor_user_id: UUID | None,
+    actor_is_admin: bool,
+    actor_agent_id: UUID | None = None,
+) -> bool:
+    if actor_is_admin:
+        return True
+    if playbook.source == "preset":
+        return False
+    if (
+        playbook.source == "agent"
+        and actor_agent_id is not None
+        and playbook.agent_id == actor_agent_id
+    ):
+        return True
+    return playbook.user_id is not None and playbook.user_id == actor_user_id
 
 
 class GetPlaybook:
@@ -231,7 +253,14 @@ class CreatePlaybook:
             )
         )
         return ok(
-            {"playbook": playbook_payload(playbook, viewer_user_id=user_id, viewer_is_admin=False)},
+            {
+                "playbook": playbook_payload(
+                    playbook,
+                    viewer_user_id=user_id,
+                    viewer_is_admin=False,
+                    viewer_agent_id=agent_id if checked_source == "agent" else None,
+                )
+            },
             evidence=EVIDENCE,
             as_of=datetime.now(UTC),
         )
@@ -254,16 +283,25 @@ class UpdatePlaybook:
         created_by: str | None = None,
         actor_is_admin: bool = False,
         actor_user_id: UUID | None = None,
+        actor_agent_id: UUID | None = None,
     ) -> ToolResult:
         checked_key = validate_playbook_key(key)
         existing = await self._repository.get(checked_key)
         if existing is None or not _visible(
-            existing, viewer_user_id=actor_user_id, viewer_is_admin=actor_is_admin
+            existing,
+            viewer_user_id=actor_user_id,
+            viewer_is_admin=actor_is_admin,
+            viewer_agent_id=actor_agent_id,
         ):
             raise PlaybookNotFound(f"打法 {key} 不存在", detail={"key": checked_key})
-        # 预设打法是公共基线，只有管理员能改；其余只有归属用户（同一用户名下任意 agent）能改。
-        # 注意这里比「可见」更严：能看见公开打法不等于能改它。
-        if not _owns(existing, actor_user_id=actor_user_id, actor_is_admin=actor_is_admin):
+        # 预设打法是公共基线，只有管理员能改；其余只有归属用户（同一用户名下任意 agent）或
+        # 创建它的 agent 自己能改。能看见公开打法不等于能改它。
+        if not _owns(
+            existing,
+            actor_user_id=actor_user_id,
+            actor_is_admin=actor_is_admin,
+            actor_agent_id=actor_agent_id,
+        ):
             raise Forbidden(
                 "只能修改自己的打法（预设/他人的打法只读）",
                 detail={"key": existing.key, "source": existing.source},
@@ -304,6 +342,7 @@ class UpdatePlaybook:
                     playbook,
                     viewer_user_id=actor_user_id,
                     viewer_is_admin=actor_is_admin,
+                    viewer_agent_id=actor_agent_id,
                 )
             },
             evidence=EVIDENCE,

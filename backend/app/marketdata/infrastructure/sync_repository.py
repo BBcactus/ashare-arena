@@ -399,6 +399,14 @@ class SqlSyncRepository:
         self._assert_transaction_unchanged(token, label=label)
         return token
 
+    async def delete_pools(self, kind: str, trade_date) -> int:
+        """删除某日某个池的全部行（历史池覆盖补数用；调用方负责 commit）。"""
+        table = _POOL_TABLES[kind]
+        result = await self._session.execute(
+            delete(table).where(table.trade_date == trade_date)
+        )
+        return int(result.rowcount or 0)
+
     async def upsert_pools(
         self,
         kind: str,

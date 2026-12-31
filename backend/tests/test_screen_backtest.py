@@ -345,34 +345,41 @@ def test_parse_defaults_and_normalization() -> None:
 
 
 def test_field_scope_lists_are_consistent() -> None:
-    assert len(SUPPORTED_FIELD_NAMES) == 88
+    assert len(SUPPORTED_FIELD_NAMES) == 107
     assert "code" in SUPPORTED_FIELD_NAMES
-    assert len(UNSUPPORTED_FIELD_NAMES) == 19
+    assert len(UNSUPPORTED_FIELD_NAMES) == 0
     assert set(SUPPORTED_FIELD_NAMES).isdisjoint(UNSUPPORTED_FIELD_NAMES)
-    assert "sector_zt_count" in UNSUPPORTED_FIELD_NAMES
-    assert "lhb_net_amt_5d" in UNSUPPORTED_FIELD_NAMES
-    assert "limit_up_seal_60d" in UNSUPPORTED_FIELD_NAMES
+    assert "sector_zt_count" in SUPPORTED_FIELD_NAMES
+    assert "lhb_net_amt_5d" in SUPPORTED_FIELD_NAMES
+    assert "limit_up_seal_60d" in SUPPORTED_FIELD_NAMES
 
 
-@pytest.mark.parametrize(
-    ("where", "code"),
-    [
-        ({"field": "lhb_net_amt_5d", "op": ">", "value": 1}, "screen.backtest.field_unsupported"),
-        ({"field": "sector_zt_count", "op": ">", "value": 1}, "screen.backtest.field_unsupported"),
-        (
-            {"field": "limit_up_seal_60d", "op": "=", "value": "hit"},
-            "screen.backtest.field_unsupported",
-        ),
-        (
-            {"field": "box_days_20", "op": ">=", "value": 5, "amp_cap": 0.02},
-            "screen.backtest.amp_cap_unsupported",
-        ),
-    ],
-)
-def test_parse_rejects_unsupported_fields_and_amp_cap(where: Any, code: str) -> None:
+def test_parse_accepts_lhb_sector_limit_up_and_amp_cap() -> None:
+    parsed = parse_backtest_request(
+        _payload(
+            where={
+                "and": [
+                    {"field": "lhb_net_amt_5d", "op": ">", "value": 1},
+                    {"field": "sector_zt_count", "op": ">", "value": 1},
+                    {"field": "limit_up_seal_60d", "op": "=", "value": "hit"},
+                    {"field": "box_days_20", "op": ">=", "value": 5, "amp_cap": 0.02},
+                ]
+            },
+            sector_kind="industry",
+            sector_name="银行",
+        )
+    )
+    assert parsed.box_days_caps == {"box_days_20": 0.02}
+    assert parsed.sector_kind == "industry"
+    assert parsed.sector_name == "银行"
+    assert parsed.query.sector_kind == "industry"
+    assert parsed.query.sector_name == "银行"
+
+
+def test_parse_rejects_planned_p2_field() -> None:
     with pytest.raises(InvalidArgument) as exc_info:
-        parse_backtest_request(_payload(where=where))
-    assert exc_info.value.code == code
+        parse_backtest_request(_payload(where={"field": "macd_dif", "op": ">", "value": 0}))
+    assert exc_info.value.code == "screen.field_unavailable"
 
 
 @pytest.mark.parametrize(
@@ -863,8 +870,8 @@ async def test_backtest_days_forward_returns_sentiment_and_read_only() -> None:
     assert fact["sentiment"]["days_with_hits"]["修复"] == 1
     assert fact["query"]["used_fields"] == ["change_pct_1d", "is_st"]
     assert fact["query"]["conditions"][0]["field"] == "change_pct_1d"
-    assert fact["fields_scope"]["supported_count"] == 88
-    assert fact["fields_scope"]["unsupported_count"] == 19
+    assert fact["fields_scope"]["supported_count"] == 107
+    assert fact["fields_scope"]["unsupported_count"] == 0
 
 
 async def test_backtest_pagination_and_sample_limit() -> None:

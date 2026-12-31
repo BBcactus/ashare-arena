@@ -454,6 +454,24 @@ def test_fields_catalog_filters_by_category() -> None:
     assert all(field["category"] == "valuation" for field in fact["fields"])
 
 
+def test_fields_catalog_exposes_planned_p2_unavailable() -> None:
+    fact = fields_catalog(category=None, phase="P2").to_dict()["fact"]
+    assert fact["phase"] == "P2"
+    assert fact["available"] is False
+    assert fact["count"] == 29
+    names = {field["name"] for field in fact["fields"]}
+    assert {"macd_dif", "chip_profit_ratio", "north_net", "lhb_seat_alias", "delist_date"} <= names
+    assert all(field["available"] is False for field in fact["fields"])
+    assert all(field["queryable"] is False and field["sortable"] is False for field in fact["fields"])
+    assert all(field["unavailable_reason"] for field in fact["fields"])
+
+
+def test_fields_catalog_p0_reports_available() -> None:
+    fact = fields_catalog(category=None, phase="P0").to_dict()["fact"]
+    assert fact["available"] is True
+    assert all(field["available"] is True for field in fact["fields"])
+
+
 def test_fields_catalog_rejects_unknown_category() -> None:
     with pytest.raises(InvalidArgument) as excinfo:
         fields_catalog(category="industry", phase=None)

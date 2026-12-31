@@ -18,8 +18,19 @@ from app.agent.application.acp_sessions import (
     resolve_rotate_intent,
     rotate_intent_key,
 )
+from app.agent.application.autonomy_experiment import resolve_autonomy_flags
 from app.agent.application.chat import ListMessages
+from app.agent.application.contest_pressure import contest_pressure_text
+from app.agent.application.context_delivery import (
+    already_delivered,
+    content_hash,
+    mark_delivered,
+)
 from app.agent.application.disciplines import PrepareSceneContext
+from app.agent.application.memory_graph_search import (
+    SearchMemoryGraph,
+    render_memory_graph_prompt,
+)
 from app.agent.application.memory_search import SearchMemoryFiles
 from app.agent.application.prompt_report import ReportPrompt
 from app.agent.application.session_digest import (
@@ -27,6 +38,12 @@ from app.agent.application.session_digest import (
     EnqueueSessionDigest,
 )
 from app.agent.application.session_settings import NEW_SESSION_REASON
+from app.agent.application.utterance_actions import (
+    open_actions_for_prompt,
+    render_unclosed_actions,
+    render_unclosed_actions_anchor,
+)
+from app.agent.domain.discipline import SCENE_ALWAYS
 from app.agent.domain.models import AgendaStatus
 from app.agent.domain.session_recall import (
     RecallMessage,
@@ -55,15 +72,21 @@ from app.agent.listener.acp.session_reuse import (
     owner_scope_key,
     session_reuse_decision,
 )
-from app.agent.listener.config_snapshot import config_fingerprint
+from app.agent.listener.config_snapshot import (
+    config_fingerprint,
+    current_config_unchanged_text,
+)
 from app.agent.listener.memory_files import memory_index_from_files
 from app.agent.listener.prompt import (
+    SCENE_TEXT_EVENT_TYPES,
     EventDelta,
     build_resume_sections,
+    market_stream_text,
     rebuild_fingerprint,
     room_context_from_payload,
     room_prompt_signature,
     scene_memory_injected_ids,
+    scene_memory_text,
     scenes_for_wake,
     section_spans,
     split_prompt,
@@ -574,6 +597,10 @@ async def issue_prompt(
     scene_memory: dict[str, Any] | None = None
     wake_event_type = str(payload.get("event_type") or "")
     scenes = scenes_for_wake(wake_event_type, event_payload)
+    if memory_enabled and not scenes and wake_event_type in SCENE_TEXT_EVENT_TYPES:
+        # 普通对话/议程到点未命中明确意图词：仍把「三个场景全部生效」的通用纪律
+        # 注入首轮，避免常驻习惯只在带「买入/复盘」关键词时才出现。
+        scenes = (SCENE_ALWAYS,)
     prepared_scenes: list[dict[str, Any]] = []
     prepared_audits: list[tuple[str, UUID | None, dict[str, Any]]] = []
     if memory_enabled and scenes:
@@ -709,6 +736,191 @@ async def issue_prompt(
                 logger.warning(
                     "scene memory audit failed agent=%s scene=%s", agent.id, scene, exc_info=True
                 )
+    # 未结动作/承诺：平台从历史回复抽取的未闭环事项，固定置于动态尾部；不依赖
+    # 模型自己想起调 note/commitment_list，也不进静态段（不破 session 前缀）。
+    # A/B 实验：control 强制开启旧机制，treatment/未分配按全局默认（Phase 1 默认关）。
+    autonomy_flags = await resolve_autonomy_flags(
+        session, agent.id, settings=app_settings
+    )
+    unclosed_actions = ""
+    open_actions: list[Any] = []
+    active_commitments: list[Any] = []
+    if autonomy_flags.promise_gate_enabled:
+        try:
+            open_actions, active_commitments = await open_actions_for_prompt(
+                session, agent_id=agent.id
+            )
+            unclosed_actions = render_unclosed_actions(open_actions, active_commitments)
+        except Exception:
+            logger.warning(
+                "unclosed actions prompt failed agent=%s", agent.id, exc_info=True
+            )
+            unclosed_actions = ""
+    # 比赛策略处方（m02728）：只要在参加 running 赛事就每轮计算当前名次差距与追赶
+    # 处方。新会话/full 必带；同一 provider session 复用且内容不变时不重复注入，
+    # 变化（名次/仓位/成交/剩余天数变了）才重发并记账。
+    contest_pressure = ""
+    if autonomy_flags.contest_prescriptions_enabled:
+        try:
+            contest_pressure = await contest_pressure_text(
+                session,
+                agent_id=agent.id,
+                now=now,
+                enabled=autonomy_flags.contest_prescriptions_enabled,
+            )
+        except Exception:
+            logger.warning("contest pressure prompt failed agent=%s", agent.id, exc_info=True)
+            contest_pressure = ""
+    # 记忆图谱自动检索：用本轮事件文本作为查询，命中 + 1 跳互引注入动态尾部，
+    # 让 agent 不用先想起来调 memory_search。新会话/full 必带；同 session 同内容
+    # 不重复注入（delivery ledger）。
+    memory_graph = ""
+    try:
+        graph_query = " ".join(
+            part
+            for part in (
+                str((payload or {}).get("event_type") or ""),
+                _trigger_text(event_payload),
+            )
+            if part.strip()
+        ).strip()
+        if memory_enabled and graph_query:
+            graph_result = await SearchMemoryGraph(SqlAgentRepository(session)).execute(
+                agent.id, q=graph_query, max_hops=1, limit=5, status="active"
+            )
+            memory_graph = render_memory_graph_prompt(graph_result)
+    except Exception:
+        logger.warning("memory graph prompt failed agent=%s", agent.id, exc_info=True)
+        memory_graph = ""
+    # 上下文增量投递（Phase 2）：同一 provider session 复用时，记忆索引/场景记忆/
+    # 比赛处方只在版本变化时重发；新会话/重建轮走 full（pid 未知），下一轮首次复用会
+    # 补发一次并记账，此后同版本不再重复占用上下文。
+    memory_for_resume = memory
+    scene_for_resume = scene_memory
+    pressure_for_resume = contest_pressure
+    memory_graph_for_resume = memory_graph
+    unclosed_for_resume = unclosed_actions
+    config_for_resume: str | None = None
+    try:
+        stream_text = market_stream_text(ctx)
+    except Exception:
+        logger.warning("market stream prompt failed agent=%s", agent.id, exc_info=True)
+        stream_text = ""
+    stream_for_resume: str | None = stream_text
+    delivered_items: list[tuple[str, str, str]] = []
+    delivery_session = str(record.session_id) if reuse_possible and record is not None else ""
+    if delivery_session:
+        if memory_enabled and memory.strip():
+            mh = content_hash(memory)
+            if await already_delivered(
+                session,
+                agent_id=agent.id,
+                context_session_id=delivery_session,
+                item_kind="memory_index",
+                item_key="MEMORY.md",
+                version_hash=mh,
+            ):
+                memory_for_resume = ""
+            else:
+                delivered_items.append(("memory_index", "MEMORY.md", mh))
+        if memory_enabled and scene_memory is not None:
+            # 按渲染后文本哈希，而不是整个 scene_memory dict（item_ids/计数等未渲染
+            # 字段每轮变化会让去重永远失效）。
+            scene_text = scene_memory_text(scene_memory)
+            if scene_text.strip():
+                sh = content_hash(scene_text)
+                if await already_delivered(
+                    session,
+                    agent_id=agent.id,
+                    context_session_id=delivery_session,
+                    item_kind="scene_memory",
+                    item_key="scene",
+                    version_hash=sh,
+                ):
+                    scene_for_resume = None
+                else:
+                    delivered_items.append(("scene_memory", "scene", sh))
+            else:
+                scene_for_resume = None
+        if stream_text.strip():
+            mh_stream = content_hash(stream_text)
+            if await already_delivered(
+                session,
+                agent_id=agent.id,
+                context_session_id=delivery_session,
+                item_kind="market_stream",
+                item_key="current",
+                version_hash=mh_stream,
+            ):
+                stream_for_resume = ""
+            else:
+                delivered_items.append(("market_stream", "current", mh_stream))
+        if contest_pressure.strip():
+            ch = content_hash(contest_pressure)
+            if await already_delivered(
+                session,
+                agent_id=agent.id,
+                context_session_id=delivery_session,
+                item_kind="contest_pressure",
+                item_key="current",
+                version_hash=ch,
+            ):
+                pressure_for_resume = ""
+            else:
+                delivered_items.append(("contest_pressure", "current", ch))
+        if memory_graph.strip():
+            gh = content_hash(memory_graph)
+            if await already_delivered(
+                session,
+                agent_id=agent.id,
+                context_session_id=delivery_session,
+                item_kind="memory_graph",
+                item_key="current",
+                version_hash=gh,
+            ):
+                memory_graph_for_resume = ""
+            else:
+                delivered_items.append(("memory_graph", "current", gh))
+        if unclosed_actions.strip():
+            uh = content_hash(unclosed_actions)
+            if await already_delivered(
+                session,
+                agent_id=agent.id,
+                context_session_id=delivery_session,
+                item_kind="unclosed_actions",
+                item_key="current",
+                version_hash=uh,
+            ):
+                unclosed_for_resume = render_unclosed_actions_anchor(
+                    open_actions, active_commitments
+                )
+            else:
+                delivered_items.append(("unclosed_actions", "current", uh))
+        # 配置：同会话配置未变时只发约百字锚点，变化才整段重发（2KB+）。
+        cfp = config_fingerprint(ctx)
+        if await already_delivered(
+            session,
+            agent_id=agent.id,
+            context_session_id=delivery_session,
+            item_kind="current_config",
+            item_key="current",
+            version_hash=cfp,
+        ):
+            config_for_resume = current_config_unchanged_text(ctx)
+        else:
+            delivered_items.append(("current_config", "current", cfp))
+        if delivered_items:
+            try:
+                await mark_delivered(
+                    session,
+                    agent_id=agent.id,
+                    context_session_id=delivery_session,
+                    items=delivered_items,
+                )
+            except Exception:
+                logger.warning(
+                    "context delivery ledger failed agent=%s", agent.id, exc_info=True
+                )
     full = split_prompt(
         ctx,
         owner_notes=owner_notes,
@@ -716,6 +928,9 @@ async def issue_prompt(
         memory_index=memory,
         recall=recall,
         scene_memory=scene_memory,
+        unclosed_actions=unclosed_actions,
+        contest_pressure=contest_pressure,
+        memory_graph=memory_graph,
         handoff=handoff,
     )
     resume = split_sections(
@@ -723,10 +938,15 @@ async def issue_prompt(
             ctx,
             owner_notes=owner_notes,
             event_delta=delta,
-            memory_index=memory,
+            memory_index=memory_for_resume,
             recall=recall,
-            scene_memory=scene_memory,
+            scene_memory=scene_for_resume,
             last_notes_hash=last_notes_hash if candidate_key == key else "",
+            unclosed_actions=unclosed_for_resume,
+            contest_pressure=pressure_for_resume,
+            memory_graph=memory_graph_for_resume,
+            current_config=config_for_resume,
+            market_stream=stream_for_resume,
         )
     )
     decision_payload: dict[str, Any] = {

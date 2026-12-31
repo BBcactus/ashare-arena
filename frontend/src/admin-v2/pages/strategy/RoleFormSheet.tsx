@@ -69,6 +69,8 @@ export interface RoleFormFieldsProps {
   readonly isEdit: boolean;
   readonly onChange: (patch: Partial<RoleForm>) => void;
   readonly onBlurField?: (field: RoleFormFieldKey) => void;
+  /** 编辑已有角色时用于只读展示角色卡状态与 seed 摘要。 */
+  readonly existingRole?: StrategyRole | null;
 }
 
 /** 角色表单主体（受控展示组件，便于 SSR 断言字段错误与 aria）。 */
@@ -79,6 +81,7 @@ export function RoleFormFields({
   isEdit,
   onChange,
   onBlurField,
+  existingRole,
 }: RoleFormFieldsProps) {
   const togglePlaybook = (key: string) => {
     const selected = form.allowed_playbooks.includes(key);
@@ -238,8 +241,68 @@ export function RoleFormFields({
         />
       </Field>
 
+      <Field
+        label="启动模板 key"
+        htmlFor="role-template-key"
+        error={errors.template_key}
+      >
+        <Input
+          id="role-template-key"
+          value={form.template_key}
+          maxLength={64}
+          autoComplete="off"
+          placeholder="apprentice / self_created / hybrid"
+          onChange={(event) => onChange({ template_key: event.target.value })}
+        />
+      </Field>
+
+      <Field
+        label="评估契约（JSON）"
+        htmlFor="role-evaluation-contract"
+        error={errors.evaluation_contract}
+      >
+        <Textarea
+          id="role-evaluation-contract"
+          className="min-h-24 font-mono text-xs"
+          value={form.evaluation_contract}
+          placeholder='{"mode":"self_created","min_sample":20,"window":20,"primary_metric":"risk_adjusted_return","style_similarity_enabled":false}'
+          onChange={(event) =>
+            onChange({ evaluation_contract: event.target.value })
+          }
+        />
+      </Field>
+
+      {existingRole ? (
+        <div
+          className="space-y-1 rounded-md border p-3 text-xs text-muted-foreground"
+          data-testid="role-seed-summary"
+        >
+          <p>
+            角色卡状态：
+            {existingRole.evaluation_status === "evaluable"
+              ? "可评估（evaluable）"
+              : "孵化中（incubating）"}
+            {existingRole.template_key
+              ? ` · 模板 ${existingRole.template_key}`
+              : ""}
+          </p>
+          <p>
+            seed 文件：
+            {Object.keys(existingRole.seed_files ?? {}).length
+              ? Object.entries(existingRole.seed_files ?? {})
+                  .map(([path, content]) => `${path}（${content.length} 字符）`)
+                  .join("、")
+              : "无"}
+          </p>
+        </div>
+      ) : null}
+
       <div className="space-y-3 border-t pt-3">
-        <p className="text-sm font-medium">长文本说明</p>
+        <p className="text-sm font-medium">启动素材（旧角色设定，仅作 seed）</p>
+        <p className="text-xs text-muted-foreground">
+          这些内容只用于角色首次绑定 agent 时生成工作区 ROLE.md / SOUL.md 等种子文件，
+          不再注入运行时 prompt；角色卡由 agent 在 ROLE.md 中自行维护。
+        </p>
         {BRIEF_FIELDS.map(({ key, label, placeholder }) => (
           <Field key={key} label={label} htmlFor={`role-brief-${key}`}>
             <Textarea
@@ -386,6 +449,7 @@ export function RoleFormSheet({
       submitted || touched.max_trades_per_day
         ? validation.max_trades_per_day
         : undefined,
+    evaluation_contract: validation.evaluation_contract,
   };
   const formError =
     serverError ?? (submitted ? (validation.form ?? null) : null);
@@ -446,6 +510,7 @@ export function RoleFormSheet({
         isEdit={isEdit}
         onChange={patchForm}
         onBlurField={markTouched}
+        existingRole={role}
       />
     </FormSheet>
   );
