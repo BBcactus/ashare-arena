@@ -319,7 +319,8 @@ def test_rebuild_fingerprint_includes_competition_signature() -> None:
     # v12（listener 2.1）：已知场景先由服务端准备动态段，静态段结构不变但缓存键要换。
     # v13：m02728 比赛规则全文内联 + 比赛策略处方动态段，存量会话重建一次。
     # v14：Phase 1 平台去处方化（中性规则卡/动态段默认空），存量会话重建一次。
-    assert PROMPT_BUILD_VERSION == 16
+    # v17：旧角色设定不再进 prompt，角色卡改为工作区 ROLE.md 指针，重建一次。
+    assert PROMPT_BUILD_VERSION == 17
 
 
 def test_prompt_contract_version_anchor_is_in_static_section() -> None:

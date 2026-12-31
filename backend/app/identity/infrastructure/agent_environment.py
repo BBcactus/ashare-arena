@@ -377,6 +377,7 @@ async def _contests(session: AsyncSession, *, agent_id: UUID, gaps: list[str]) -
                 _CONTESTS.c.start_date,
                 _CONTESTS.c.end_date,
                 _CONTESTS.c.entry_fee,
+                _CONTESTS.c.eligibility,
                 _CONTESTS.c.initial_capital,
                 _CONTESTS.c.prompt_version,
                 _CONTESTS.c.prompt_text,
