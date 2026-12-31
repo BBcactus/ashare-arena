@@ -49,6 +49,7 @@ export type AgentDetailTabValue =
   | "subscriptions"
   | "outputs"
   | "commitments"
+  | "style"
   | "channels"
   | "apikeys"
   | "runs"
@@ -106,6 +107,7 @@ export const AGENT_DETAIL_GROUPS: readonly AgentDetailGroup[] = [
       { value: "subscriptions", label: "订阅", migrated: true },
       { value: "outputs", label: "产出", migrated: true },
       { value: "commitments", label: "承诺", migrated: true },
+      { value: "style", label: "风格评估", migrated: true },
     ],
   },
   {

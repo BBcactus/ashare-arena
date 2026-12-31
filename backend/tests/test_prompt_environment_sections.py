@@ -151,12 +151,11 @@ def test_owner_section_renders_each_account_rules_and_playbook_details() -> None
             },
         )
     )
-    assert "#### 账户 A（account_id=acct-a）（默认账户）" in prompt
-    assert "#### 账户 B（account_id=acct-b）" in prompt
-    assert "Breakout" in prompt and "breakout" in prompt
-    assert "volume breakout" in prompt
-    assert "below moving average" in prompt
-    assert "总仓 ≤ 30%" in prompt
+    assert "账户 A（account_id=acct-a，默认）" in prompt
+    assert "账户 B（account_id=acct-b）" in prompt
+    # 每个账户的完整规则与打法模板不再进常驻 prompt；软配置/账户细节以每轮 current_config 为准。
+    assert "总仓 ≤ 30%" not in prompt
+    assert "volume breakout" not in prompt
 
 
 def test_platform_agent_owner_wording() -> None:
@@ -179,8 +178,8 @@ def test_owner_without_pool_says_so() -> None:
 # -- 比赛段的渲染（item 368 片 2：清单 + 账户映射 + 规则指针）-------------------
 
 
-def test_competition_renders_slim_table_without_rule_text() -> None:
-    """只留一行清单：账户映射 + 裸规则摘要 + 两个指针；规则全文不进常驻层。"""
+def test_competition_renders_table_and_inlines_rule_text() -> None:
+    """清单表格 + 本场规则全文内联 + 动态补充（m02728：提醒词不能只藏在 contest_get）。"""
     prompt = build_prompt(
         _ctx(
             contests=[
@@ -196,11 +195,12 @@ def test_competition_renders_slim_table_without_rule_text() -> None:
         "| 十一月赛（contest #3） | account #41（A3） | 2026-11-01 ~ 2026-11-30 "
         "| 进行中 | 单票 ≤ 20%、总仓 ≤ 60%、日亏 ≤ 3%、每日 ≤ 5 笔、板块 主板、禁买 无 |"
     ) in prompt
-    # 规则全文（prompt_text）不内联：正文和旧版小标题都不出现
-    assert "单票不超过 20%" not in prompt
-    assert "#### 本场规则" not in prompt
-    assert "### 十一月赛" not in prompt
-    # 指针：下单前查该户 rules（执行口径），全文用 contest_get 取
+    # 规则全文（prompt_text）内联到常驻层；平台不再追加策略处方式补充
+    assert "规则全文" in prompt
+    assert "单票不超过 20%" in prompt
+    for banned in ("平台补充（优先于旧模板偏保守处）", "策略处方", "提高进攻性"):
+        assert banned not in prompt
+    # 指针：下单前查该户 rules（执行口径），全文也可用 contest_get 取
     assert "`account_query(account_id)`" in prompt
     assert "`contest_get`" in prompt
 
@@ -226,7 +226,7 @@ def test_competition_truncates_beyond_sixteen_with_pointer() -> None:
         for i in range(1, 19)
     ]
     prompt = build_prompt(_ctx(contests=contests))
-    assert "另有 2 场比赛未在这里展开" in prompt
+    assert "另有 2 场未展开" in prompt
     assert "`contest_list`" in prompt
     # 只展开最近 16 场（按日期）：16 起清单每场一行，阈值从 8 放宽到 16
     assert "第17场（contest #17）" in prompt
@@ -267,13 +267,15 @@ def test_missing_rules_text_marks_gap() -> None:
     assert "| 十一月赛（contest #3） |" in prompt
 
 
-def test_long_rules_text_never_reaches_system_prompt() -> None:
-    """几千字的 prompt_text 以前会截断后内联，现在一行都不进 system。"""
+def test_long_rules_text_is_capped_in_system_prompt() -> None:
+    """长规则全文内联但设上限：超过 CONTEST_PROMPT_TEXT_MAX 截断并指向 contest_get。"""
     prompt = build_prompt(
         _ctx(contests=[_contest(prompt_text="## 规则\n" + "很长的规则。" * 2000)])
     )
-    assert "很长的规则" not in prompt
-    assert "规则全文未绑定（gap）" not in prompt  # 全文是绑定的，只是不内联
+    assert "很长的规则" in prompt
+    assert "全文过长已截断" in prompt
+    assert prompt.count("很长的规则。") <= 700  # 4000 字符上限，不随全文线性膨胀
+    assert "规则全文未绑定（gap）" not in prompt
 
 
 # -- 签名 / 重建键 ------------------------------------------------------------
@@ -315,7 +317,10 @@ def test_rebuild_fingerprint_includes_competition_signature() -> None:
     # v10（主动记忆第一片）：每轮追加「本轮生效配置」动态段，软配置不再靠重建感知。
     # v11（listener 2.0）：静态段加版本锚点与迁移边界，存量会话重建一次。
     # v12（listener 2.1）：已知场景先由服务端准备动态段，静态段结构不变但缓存键要换。
-    assert PROMPT_BUILD_VERSION == 13
+    # v13：m02728 比赛规则全文内联 + 比赛策略处方动态段，存量会话重建一次。
+    # v14：Phase 1 平台去处方化（中性规则卡/动态段默认空），存量会话重建一次。
+    # v17：旧角色设定不再进 prompt，角色卡改为工作区 ROLE.md 指针，重建一次。
+    assert PROMPT_BUILD_VERSION == 17
 
 
 def test_prompt_contract_version_anchor_is_in_static_section() -> None:

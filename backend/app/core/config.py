@@ -277,7 +277,7 @@ class Settings(BaseSettings):
     sector_live_interval_seconds: float = 120.0
     # 盘中逐只资金流快照（sector_flow_tick）保留期：2 分钟一拍、一天约 120 拍 ≈ 67 万行，
     # 只服务「当天 + 最近几个交易日」的实时水位与对拍，16:36 清掉更早的
-    sector_flow_tick_retention_days: int = 5
+    sector_flow_tick_retention_days: int = 20
     # 盘中全市场箱体突破扫描（S2，docs/design/live-market-screen.md §6）：
     # 默认 3 分钟一拍，只在连续竞价 09:35–11:30 / 13:00–14:57 跑。**开关与间隔在后台**
     # 「数据接口」页（`collection.screen_live.enabled` 默认开 / `interval_seconds` 60–600），
@@ -401,6 +401,11 @@ class Settings(BaseSettings):
     strategy_max_versions: int = Field(default=20, ge=1)
     strategy_default_max_rejects_per_day: int = Field(default=5, ge=1)
     strategy_signal_retention_days: int = Field(default=90, ge=1)
+    # 自主成长型 Agent 迁移（docs/design/autonomous-agent-growth.md）：
+    # 两项均默认关闭——平台只提供事实与规则，不再默认注入策略处方/强制收尾承诺拦截。
+    # 打开即回滚到旧行为（prompt 注入未结动作与比赛策略处方、wake_done 拦截未结承诺）。
+    autonomy_promise_gate_enabled: bool = False
+    autonomy_contest_prescriptions_enabled: bool = False
     # 资讯周期采集（同花顺 7×24 → news 表）：源站不翻页，间隔过大会永久丢消息
     news_enabled: bool = True
     news_interval_seconds: float = 180.0  # 3 分钟：单页 50 条只够 2 小时，间隔越大挤掉越多

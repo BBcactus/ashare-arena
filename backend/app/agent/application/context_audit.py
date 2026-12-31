@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+from collections import Counter
 from datetime import datetime
 from typing import Any
 
@@ -160,6 +161,28 @@ def session_item(aggregate: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def repeated_tool_counts(counts: dict[str, int] | None) -> list[dict[str, Any]]:
+    """同轮同名工具调用次数 > 1 的项，按次数降序、名字升序。"""
+    return [
+        {"name": name, "count": int(count)}
+        for name, count in sorted(
+            (counts or {}).items(), key=lambda item: (-int(item[1]), str(item[0]))
+        )
+        if int(count) > 1
+    ]
+
+
+def repeated_tools_from_pairs(pairs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    counts = Counter(str(pair.get("name") or "") for pair in pairs)
+    counts.pop("", None)
+    return repeated_tool_counts(counts)
+
+
+def _is_anchor_section(key: str, chars: int) -> bool:
+    """去重后压缩段（配置未变/清单未变锚点）没有单独结构字段，按段键+字数判定。"""
+    return key in {"current_config", "unclosed_actions"} and 0 < chars <= 320
+
+
 def _turn_key(row: Any) -> str:
     run_id = getattr(row, "run_id", None)
     if run_id is not None:
@@ -184,6 +207,7 @@ def _variant_brief(row: Any) -> dict[str, Any]:
         "truncated": bool(getattr(row, "truncated", False)),
         "system_channel": getattr(row, "system_channel", None),
         "system_chars": getattr(row, "system_chars", None),
+        "section_count": len(getattr(row, "sections", None) or []),
     }
 
 
@@ -191,6 +215,7 @@ def turn_items(
     rows: list[Any],
     runs: dict[int, Any] | None = None,
     tool_counts: dict[str, int] | None = None,
+    tool_name_counts: dict[str, dict[str, int]] | None = None,
 ) -> list[dict[str, Any]]:
     """把一个会话的 prompt 行按「轮」分组（倒序，最近一轮在前）。
 
@@ -201,6 +226,7 @@ def turn_items(
     """
     runs = runs or {}
     tool_counts = tool_counts or {}
+    tool_name_counts = tool_name_counts or {}
     grouped: dict[str, list[Any]] = {}
     for row in rows:
         grouped.setdefault(_turn_key(row), []).append(row)
@@ -246,6 +272,7 @@ def turn_items(
                 "config_version": info.get("config_version") or "",
                 "session_decision": info.get("session_decision") or {},
                 "tool_calls": tool_counts.get(batch_id),
+                "repeated_tools": repeated_tool_counts(tool_name_counts.get(batch_id)),
             }
         )
     turns.sort(
@@ -286,6 +313,7 @@ def _sections(row: Any, *, include_content: bool) -> list[dict[str, Any]]:
             "chars": max(0, chars),
             "truncated": bool(raw.get("truncated")),
             "segment": "static" if key in STATIC_SECTION_KEYS else "dynamic",
+            "anchor": _is_anchor_section(key, max(0, chars)),
         }
         if include_content:
             text = _section_text(row, raw)
@@ -595,6 +623,7 @@ def run_context_payload(
     user_messages = [row for row in messages if getattr(row, "role", "") == "user"]
     assistant_messages = [row for row in messages if getattr(row, "role", "") == "agent"]
 
+    pairs = pair_tool_events(events, include_content=False)
     gaps: list[str] = []
     if not sent:
         gaps.append("这一轮没有任何 `used=true` 的 prompt 快照，无法判断实际发送的是哪个变体")
@@ -614,6 +643,7 @@ def run_context_payload(
                 message_item(row, include_content=include_content) for row in assistant_messages
             ],
         },
+        "repeated_tools": repeated_tools_from_pairs(pairs),
         "tools": tool_payload(
             events,
             include_content=include_content,

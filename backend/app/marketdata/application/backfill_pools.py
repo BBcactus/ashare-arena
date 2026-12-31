@@ -1,7 +1,9 @@
 """历史涨停/炸板池补数用例（默认只读演练；只补库内空档，不冒充原生采集证据）。
 
 口径：
-- 已有行（该日该池行数 > 0）**不覆盖**，只对库内为 0 的 (交易日, 池) 抓取；
+- 默认已有行（该日该池行数 > 0）**不覆盖**，只对库内为 0 的 (交易日, 池) 抓取；
+  `overwrite=True` 时对区间内全部 (交易日, 池) 先删该日该池旧行再写入（用于替换
+  不可信的 legacy 数据）；
 - 抓取必须全部成功且通过严格校验（非空、无重复、代码合法）才谈写入；任一失败
   整体不写（all-or-nothing）；
 - 同花顺 `limit_days` 是区间板数不是连续连板数：`zt` 写入前用 `kline_daily` +
@@ -59,6 +61,8 @@ class BackfillPools:
         apply: bool = False,
         confirmation: str | None = None,
         today: date | None = None,
+        drop_unverified: bool = False,
+        overwrite: bool = False,
     ) -> ToolResult:
         normalized_kinds = normalize_kinds(kinds)
         preview = build_backfill_plan(
@@ -85,8 +89,9 @@ class BackfillPools:
         executed_at = now_utc()
         evidence = (
             f"历史池补数 source={spec.name}（{spec.label}；非原生东财采集）；"
-            "交易日取 kline_daily 实际日线日期；只补空档、已有行不覆盖；"
-            "不写 task_run；zt.limit_days 由 kline_daily 自证"
+            "交易日取 kline_daily 实际日线日期；"
+            + ("覆盖已有行（先删该日该池再写）；" if overwrite else "只补空档、已有行不覆盖；")
+            + "不写 task_run；zt.limit_days 由 kline_daily 自证"
         )
 
         coverage = await self._repo.pool_counts_by_date(plan.kinds, plan.trading_days)
@@ -103,10 +108,14 @@ class BackfillPools:
                     "missing": missing,
                 }
             )
-            targets.extend((day, kind) for kind in plan.kinds if counts[kind] == 0)
+            if overwrite:
+                targets.extend((day, kind) for kind in plan.kinds)
+            else:
+                targets.extend((day, kind) for kind in plan.kinds if counts[kind] == 0)
 
         base_fact: dict[str, Any] = {
             "mode": "apply" if apply else "dry_run",
+            "overwrite": overwrite,
             "source": spec.to_dict(),
             "plan": plan.to_dict(),
             "existing": existing,
@@ -116,12 +125,14 @@ class BackfillPools:
             "fetched": [],
             "failures": [],
             "verify_failures": [],
+            "dropped_unverified": [],
             "limit_days_check": {
                 "compared": 0,
                 "mismatched": 0,
                 "samples": [],
             },
             "written": [],
+            "deleted": [],
             "would_write": [],
             "applied": False,
         }
@@ -218,14 +229,16 @@ class BackfillPools:
                             listing=listing_maps.get(stock.code),
                         )
                     except DataUnavailable as exc:
-                        verify_failures.append(
-                            {
-                                "trade_date": day.isoformat(),
-                                "kind": "zt",
-                                "code": stock.code,
-                                "error": str(exc),
-                            }
-                        )
+                        record = {
+                            "trade_date": day.isoformat(),
+                            "kind": "zt",
+                            "code": stock.code,
+                            "name": stock.name,
+                            "error": str(exc),
+                        }
+                        verify_failures.append(record)
+                        if drop_unverified:
+                            base_fact["dropped_unverified"].append(record)
                         continue
                     limit_check["compared"] += 1
                     if count != stock.limit_days:
@@ -252,7 +265,7 @@ class BackfillPools:
                 # 已记入 verify_failures 的池：不放回，后续整体中止
                 continue
 
-        if verify_failures:
+        if verify_failures and not drop_unverified:
             reason = "；".join(
                 f"{item['trade_date']} {item['code']}：{item['error']}"
                 for item in verify_failures
@@ -264,6 +277,7 @@ class BackfillPools:
                     for day, kind in targets
                 ],
                 "verify_failures": verify_failures,
+                "dropped_unverified": base_fact["dropped_unverified"],
                 "limit_days_check": limit_check,
                 "aborted": "verify_failed",
                 "note": "zt 连板数自证未全部通过，未写库",
@@ -311,6 +325,11 @@ class BackfillPools:
         written: list[dict[str, Any]] = []
         try:
             for day, kind in targets:
+                if overwrite:
+                    removed = await self._repo.delete_pools(kind, day)
+                    fact["deleted"].append(
+                        {"trade_date": day.isoformat(), "kind": kind, "rows": int(removed)}
+                    )
                 count = await self._repo.upsert_pools(
                     kind,
                     day,
@@ -332,8 +351,9 @@ class BackfillPools:
             "written": written,
             "ingested_at": ingested_at,
             "note": (
-                "已写入 source 列并 commit；未写 task_run（不冒充原生采集证据，"
-                "评估器 _pool_coverage 仍需 owner 单独批准白名单）"
+                "已写入 source 列并 commit；未写 task_run（不冒充原生采集证据；"
+                "评估器 _pool_coverage 仅对整日全部行都来自 owner 批准的回填来源"
+                "（当前 ths）的日期按 provenance 白名单认可）"
             ),
         }
         return ok(

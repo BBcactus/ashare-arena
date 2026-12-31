@@ -73,3 +73,40 @@ export function getAdminContestAnnouncements(contestId: number) {
 export function pushAdminContestAnnouncement(contestId: number, request_id: string, message: string) {
   return request<{ created: number; announced: { agent_id: string; created: boolean }[] }>("POST", `/admin/contests/${contestId}/announcements`, { request_id, message });
 }
+
+
+export interface ContestEcosystemItem {
+  agent_id: string;
+  account_id: string | null;
+  trade_date: string;
+  rank: number;
+  risk_adjusted_score: string | number;
+  return_pct: string | number;
+  max_drawdown: string | number;
+  volatility: string | number;
+  trades_count: number;
+  pool: string;
+  tier: string;
+  resource_multiplier: string | number;
+  exploration_quota: boolean;
+  reasons: string[];
+  metrics: Record<string, unknown>;
+  config_version: number;
+  algorithm_version: string;
+}
+
+export interface ContestEcosystemLatest {
+  contest_id: number;
+  trade_date: string | null;
+  count: number;
+  items: ContestEcosystemItem[];
+  algorithm_version?: string;
+  metrics_definition?: Record<string, string>;
+}
+
+export function getContestEcosystemLatest(contestId: number) {
+  return request<ContestEcosystemLatest>(
+    "GET",
+    `/contests/${contestId}/ecosystem/latest`,
+  );
+}

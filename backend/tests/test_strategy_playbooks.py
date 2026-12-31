@@ -86,7 +86,10 @@ class FakePlaybookRepository:
         name: str | None = None,
         status: str | None = None,
         visibility: str | None = None,
+        change_reason: str | None = None,
+        created_by: str | None = None,
     ) -> Playbook:
+        self.last_change = (change_reason, created_by)
         index = next(i for i, item in enumerate(self.items) if item.key == key)
         current = self.items[index]
         updated = replace(
@@ -486,3 +489,46 @@ async def test_delete_missing_playbook_not_found() -> None:
     with pytest.raises(NotFound) as exc:
         await DeletePlaybook(FakePlaybookRepository()).execute("daban")
     assert exc.value.code == "strategy.playbook.not_found"
+
+
+# ------------------------------------------------------------------ 自主打法默认放行
+
+
+async def test_agent_created_playbook_allowed_and_updatable_by_default() -> None:
+    """agent 自建打法默认直接生效、可自行迭代（版本号递增 + 变更原因留存），无需 owner 审批。"""
+    from uuid import UUID
+
+    agent_id = UUID(int=42)
+    repo = FakePlaybookRepository()
+    created = await CreatePlaybook(repo).execute(
+        key="custom_self_built",
+        name="自建低吸",
+        template=dict(TEMPLATE),
+        source="agent",
+        agent_id=agent_id,
+        user_id=None,
+    )
+    playbook = created.fact["playbook"]
+    assert playbook["version"] == 1
+    assert playbook["status"] == "active"
+    assert playbook["source"] == "agent"
+    assert playbook["can_edit"] is True
+
+    updated = await UpdatePlaybook(repo).execute(
+        "custom_self_built",
+        template={**TEMPLATE, "sizing_pct": 15},
+        change_reason="连续回撤，先降单票仓位",
+        created_by="agent:self_built",
+        actor_agent_id=agent_id,
+    )
+    revised = updated.fact["playbook"]
+    assert revised["version"] == 2
+    assert revised["template"]["sizing_pct"] == 15
+    assert repo.last_change == ("连续回撤，先降单票仓位", "agent:self_built")
+    assert revised["can_edit"] is True
+
+    # 另一个 agent 改不了它（私有打法不可见，按不存在处理）。
+    with pytest.raises(NotFound):
+        await UpdatePlaybook(repo).execute(
+            "custom_self_built", status="draft", actor_agent_id=UUID(int=43)
+        )

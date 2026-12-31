@@ -154,6 +154,151 @@ export function graphSummary(graph: AgentMemoryGraph | undefined): {
   };
 }
 
+/** 图谱筛选条件：搜索 / 标签 / 隐藏孤立；搜索可带一跳邻居做上下文。 */
+export interface MemoryGraphFilter {
+  query?: string;
+  tag?: string | null;
+  hideIsolated?: boolean;
+  /** 搜索命中时是否保留命中节点的一跳邻居（淡化高亮）。 */
+  includeNeighbors?: boolean;
+}
+
+export interface FilteredMemoryGraph {
+  graph: AgentMemoryGraph;
+  /** 搜索命中的 slug（不含仅因 includeNeighbors 带入的邻居）。 */
+  matchedSlugs: string[];
+}
+
+function queryTerms(query: string): string[] {
+  return query
+    .trim()
+    .toLocaleLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+/** 搜索匹配：标题 / slug / 描述 / 标签，逗号分隔的多个词按 AND 命中。 */
+export function nodeMatchesQuery(node: MemoryGraphNode, query: string): boolean {
+  const terms = queryTerms(query);
+  if (terms.length === 0) return true;
+  const haystack = [node.title, node.slug, node.description, node.tags.join(" ")]
+    .join(" ")
+    .toLocaleLowerCase();
+  return terms.every((term) => haystack.includes(term));
+}
+
+/** 按当前节点集合重建标签计数（大小写不敏感，保留先出现的写法）。 */
+function deriveTags(nodes: MemoryGraphNode[]): MemoryGraphTag[] {
+  const byKey = new Map<string, MemoryGraphTag>();
+  for (const node of nodes) {
+    for (const raw of node.tags) {
+      const tag = raw.trim();
+      if (!tag) continue;
+      const key = tag.toLocaleLowerCase();
+      const existing = byKey.get(key);
+      if (existing) existing.slugs.push(node.slug);
+      else byKey.set(key, { tag, slugs: [node.slug] });
+    }
+  }
+  return [...byKey.values()].sort((a, b) => b.slugs.length - a.slugs.length || a.tag.localeCompare(b.tag));
+}
+
+/** 以节点子集裁出子图：只留两端都在子集里的边，标签计数重算。 */
+function subgraphWith(graph: AgentMemoryGraph, keep: Set<string>): AgentMemoryGraph {
+  const nodes = graph.nodes.filter((node) => keep.has(node.slug));
+  const edges = graph.edges.filter(
+    (edge) => keep.has(edge.source) && keep.has(edge.target),
+  );
+  return { ...graph, nodes, edges, tags: deriveTags(nodes), count: nodes.length };
+}
+
+/**
+ * 记忆图谱筛选（纯函数）：
+ * - tag：大小写不敏感；
+ * - hideIsolated：隐藏全图 degree=0 的孤立主题；
+ * - query：按标题/slug/描述/标签匹配；`includeNeighbors` 时把命中节点的一跳邻居
+ *   一并留在图里（由调用方淡化邻居、突出 matchedSlugs）。
+ */
+export function filterMemoryGraph(
+  graph: AgentMemoryGraph,
+  filter: MemoryGraphFilter,
+): FilteredMemoryGraph {
+  const wantedTag = filter.tag?.trim().toLocaleLowerCase() ?? "";
+  const allowed = new Set(
+    graph.nodes
+      .filter((node) => !filter.hideIsolated || node.degree > 0)
+      .filter(
+        (node) =>
+          !wantedTag ||
+          node.tags.some((tag) => tag.trim().toLocaleLowerCase() === wantedTag),
+      )
+      .map((node) => node.slug),
+  );
+  const terms = queryTerms(filter.query ?? "");
+  const matched = graph.nodes
+    .filter((node) => allowed.has(node.slug) && nodeMatchesQuery(node, filter.query ?? ""))
+    .map((node) => node.slug);
+  if (terms.length === 0) {
+    return { graph: subgraphWith(graph, allowed), matchedSlugs: matched };
+  }
+  const visible = new Set(matched);
+  if (filter.includeNeighbors && matched.length > 0) {
+    const matchedSet = new Set(matched);
+    for (const edge of graph.edges) {
+      if (matchedSet.has(edge.source) && allowed.has(edge.target)) visible.add(edge.target);
+      if (matchedSet.has(edge.target) && allowed.has(edge.source)) visible.add(edge.source);
+    }
+  }
+  return { graph: subgraphWith(graph, visible), matchedSlugs: matched };
+}
+
+/**
+ * 局部图谱（成熟图谱工具的「聚焦 / 局部网络」）：以 focusSlug 为圆心做无向 BFS，
+ * depth 限制跳数（1=直接互引，2=互引的互引）。focus 不在图中时返回空图。
+ */
+export function neighborhoodGraph(
+  graph: AgentMemoryGraph,
+  focusSlug: string | null | undefined,
+  depth = 1,
+): AgentMemoryGraph {
+  if (!focusSlug) return graph;
+  const exists = graph.nodes.some((node) => node.slug === focusSlug);
+  if (!exists) return subgraphWith(graph, new Set());
+  const adjacency = new Map<string, Set<string>>();
+  for (const edge of graph.edges) {
+    if (!adjacency.has(edge.source)) adjacency.set(edge.source, new Set());
+    if (!adjacency.has(edge.target)) adjacency.set(edge.target, new Set());
+    adjacency.get(edge.source)!.add(edge.target);
+    adjacency.get(edge.target)!.add(edge.source);
+  }
+  const keep = new Set<string>([focusSlug]);
+  let frontier = [focusSlug];
+  const hops = Math.max(0, Math.floor(depth));
+  for (let step = 0; step < hops; step += 1) {
+    const next: string[] = [];
+    for (const slug of frontier) {
+      for (const neighbor of adjacency.get(slug) ?? []) {
+        if (keep.has(neighbor)) continue;
+        keep.add(neighbor);
+        next.push(neighbor);
+      }
+    }
+    frontier = next;
+    if (frontier.length === 0) break;
+  }
+  return subgraphWith(graph, keep);
+}
+
+/** 细粒度互引数：用于图内节点大小（局部子图里只按当前显示的边算，避免撑散）。 */
+export function graphDegrees(nodes: MemoryGraphNode[], edges: MemoryGraphEdge[]): Map<string, number> {
+  const degrees = new Map<string, number>(nodes.map((node) => [node.slug, 0]));
+  for (const edge of edges) {
+    if (degrees.has(edge.source)) degrees.set(edge.source, degrees.get(edge.source)! + 1);
+    if (degrees.has(edge.target)) degrees.set(edge.target, degrees.get(edge.target)! + 1);
+  }
+  return degrees;
+}
+
 /**
  * ECharts HTML tooltip 的正文：只有节点（`dataType="node"`）出气泡。
  *

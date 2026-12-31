@@ -2,7 +2,7 @@
 title: 数据字典
 aliases: [Data Model, 数据字典]
 status: stable
-updated: 2026-12-25
+updated: 2026-12-29
 tags: [doc/spec, domain/shared, domain/database]
 code_anchor: [backend/app, backend/alembic/versions]
 ---
@@ -730,7 +730,7 @@ ingested_at   timestamptz
 > **读路径**：`sector_water_get` / `GET /api/v1/market/sector-water` 盘中只查这张表（`source=local`，`as_of` = `captured_at`），
 > 不打上游——agent 再多也不放大东财压力。`sector_daily` 当天 15:25 落库后立刻切回收盘定格值（`source=sector_daily`）。
 >
-> **保留期**：`sector_flow_tick_retention_days`（默认 5 天），每天 16:36 `sector-flow-tick-purge` 清理。
+> **保留期**：`sector_flow_tick_retention_days`（默认 20 天），每天 16:36 `sector-flow-tick-purge` 清理。
 
 ### sector_flow_recon（板块资金本地口径 vs 上游的影子对拍留档）
 ```
@@ -1823,6 +1823,24 @@ UNIQUE(agent_id, code, source)
 > `on_trigger=once` 不新增状态列：评估器首次命中后把 `expires_at` 置为当次评估时刻（命中即自过期），
 > 与命中事件同事务提交。`conditions` 非空的 watch **只**判自定义条件，`trigger` 记 `custom`。
 
+### autonomy_experiment_assignment（自主化 A/B 实验分组，Phase 5）
+```
+id              bigint PK
+experiment_key  text default 'autonomy_v1'
+agent_id        uuid
+arm             text        -- control 旧机制 / treatment 新自主机制（CHECK）
+status          text default 'active' -- active 生效 / inactive 已停用（CHECK）
+assigned_at     timestamptz default now()
+assigned_by     text default ''
+notes           text default ''
+created_at      timestamptz default now()
+updated_at      timestamptz default now()
+UNIQUE(experiment_key, agent_id)  -- uq_autonomy_experiment_assignment_key_agent
+索引 ix_autonomy_experiment_assignment_exp_arm(experiment_key, arm)
+索引 ix_autonomy_experiment_assignment_agent(agent_id)
+```
+> 语义：`control` 强制旧机制开启（`autonomy_promise_gate_enabled=true`、`autonomy_contest_prescriptions_enabled=true`）；`treatment` 按全局默认关闭（Phase 1 默认 false）；未分配或 `status='inactive'` 也按全局 settings 默认值。`(experiment_key, agent_id)` 唯一，分配接口使用幂等 upsert；回滚只把 `status` 置为 `inactive` 并保留历史，不删除行。该表不存 prompt 正文，报告只输出聚合指标。
+
 ## 5. 交易（trading）
 
 ### chat_message（对话气泡，append-only）
@@ -2070,6 +2088,42 @@ updated_at      timestamptz default now()
 检查 version >= 1；size >= 0
 ```
 > **为什么要有这张表，而不用现有的四张表**：agent 用 Read/Write/Grep 直接改文件最顺手，也天然带上下文；服务端只做跨机器、跨 workdir 的快照与审计。`desk` / `note` / `plan` / `agenda_item` 仍是**结构化**记忆，职责不变，这张表**不替代也不镜像**它们。冲突口径是 owner 定的「保留两份」：上传带 `base_version`，对不上 409，listener 把服务端正文另存成本地 `MEMORY.server.md`，本地版本原样保留，谁也不自动覆盖（见 `docs/agent-memory.md` §7）。口径细节：`docs/agent-memory.md` §3。
+
+### agent_utterance_action（平台话语→动作台账，闭环 Phase 1）
+```
+agent_utterance_action   -- 从 agent 回复/产出抽取的承诺/触发/判断/自我要求
+id                bigint PK
+agent_id          uuid      -- 归属 agent
+source_message_id bigint NULL   -- 来源对话消息 id
+source_kind       text default 'reply'  -- reply / output / ...
+kind              text      -- promise / trigger / decision / self_directive
+text              text      -- 抽取出的原句（≤500）
+status            text default 'open'  -- open / converted / dismissed / verified / refuted
+dedup_key         text      -- agent_id+message+kind+句 的幂等键
+due_at            timestamptz NULL
+verify_at         timestamptz NULL     -- 判断类默认次日 15:10 复核
+converted_kind    text NULL            -- registration_tool / promise / commitment
+converted_id      text NULL
+resolution_note   text NULL
+meta              jsonb default '{}'
+created_at / updated_at / resolved_at timestamptz
+唯一 (agent_id, dedup_key)；索引 (agent_id, status, kind)
+```
+> 由 `append_turn_events` 在回复落库后自动抽取写入；prompt 动态尾部固定注入未结动作；承诺草稿未登记时 `wake_done` 返回 409 `wake.unclosed_promises`。已登记（本轮调用 commitment_add/promise_add/wake_schedule/agenda_add）的承诺直接标 converted；判断/触发可用 `action_resolve` 回写。属历史表（删号软删保留）。
+
+### agent_context_delivery（上下文增量投递账本，闭环 Phase 2）
+```
+agent_context_delivery   -- 同一 session 已投递过的动态段版本（避免每轮重发）
+id                   bigint PK
+agent_id             uuid
+context_session_id   text      -- provider/ACP session id
+item_kind            text      -- memory_index / scene_memory / ...
+item_key             text
+version_hash         text      -- 内容 sha256[:16]
+delivered_at         timestamptz default now()
+唯一 (agent_id, context_session_id, item_kind, item_key, version_hash)
+```
+> `prompt_snapshot.issue_prompt` 在会话复用且账本已有同 hash 时不再重发 `memory_index`/`scene_memory`；内容版本变化或新 session 重新注入。属运行时账本，随 agent 删除清理。
 
 ### agent_session_digest（每条会话线的摘要水位，主动记忆第二片）
 ```
@@ -2655,6 +2709,37 @@ INDEX ix_leaderboard_snapshot_contest_day (contest_id, trade_date)
 > `stale_codes` 只作**标记**：净值 `equity` 与收益率 `return_pct` 照旧按 `last_price` 计算，
 > 名次、奖金档位、爆仓线判定全都不受影响（定案口径见 `contest-config.md`「估值口径」）。
 > 结算与冻结榜只读这张表，所以降级痕迹必须随行存下来才追得回来。
+
+### contest_ecosystem_snapshot（养蛊生态每日快照，Phase 4）
+> ✅ 已落地（迁移 `20261321_contest_ecosystem`）。每场赛事每个 active entry 每个评估日
+> 一行生态评估结论：相对排名、风险指标、pool/tier、**建议**资源倍率与探索配额。
+> 只读评估记录，不修改 `capital_account` 真实资金/规则/排名。
+```
+id                    bigint PK
+contest_id            bigint        NOT NULL
+agent_id              uuid          NOT NULL
+trade_date            date          NOT NULL
+rank                  int           NOT NULL        -- 相对排名（risk_adjusted_score 降序，1 起）
+risk_adjusted_score   Decimal(14,6) NOT NULL        -- return/(volatility+max_drawdown+0.01)
+return_pct            Decimal(9,6)  NOT NULL        -- 评估窗口区间收益
+max_drawdown          Decimal(9,6)  NOT NULL        -- 峰值到谷值最大回撤（正数）
+volatility            Decimal(12,6) NOT NULL        -- 简单收益率总体标准差
+trades_count          int           NOT NULL        -- 窗口内 oms_trade 真实成交笔数
+pool      text NOT NULL  -- main / incubation
+tier      text NOT NULL  -- core / standard / probation / relegated / incubation
+resource_multiplier   Decimal(8,3)  NOT NULL CHECK (>=0)  -- 建议倍率，仅建议不自动改账户
+exploration_quota     boolean       NOT NULL default false
+reasons               jsonb         NOT NULL default '[]'  -- 中文原因数组
+metrics               jsonb         NOT NULL default '{}'  -- 口径/数据来源/窗口
+config_version        int           NOT NULL default 1
+algorithm_version     text          NOT NULL default 'ecosystem-v1'
+created_at            timestamptz   NOT NULL default now()
+UNIQUE(contest_id, agent_id, trade_date)  -- uq_contest_ecosystem_day（幂等 upsert）
+INDEX ix_contest_ecosystem_contest_day (contest_id, trade_date)
+INDEX ix_contest_ecosystem_agent (agent_id)
+```
+> 生态配置存放在 `contest.params["ecosystem"]`（不单独建配置表），算法定义见
+> `docs/contest-config.md`「养蛊生态（Phase 4，已落地）」。
 
 ### violation（违规记录）
 > ❌ **规划中，未建表**：违规处置目前走 `risk_breaker` + 审计流水。
@@ -3291,6 +3376,11 @@ trading_enabled   boolean NOT NULL DEFAULT true   -- 交易开关，与 capabili
 budget            jsonb NOT NULL DEFAULT '{}'     -- 角色级预算档案（交易角色留空，沿用 agent/room 三级硬闸）
 run_profile       jsonb NOT NULL DEFAULT '{}'     -- 运行档案：run_timeout_seconds/max_wakes_per_day/max_run_tokens/checkpoint_required/resume_limit/model（S3 执行）
 output_contract   jsonb NOT NULL DEFAULT '{}'     -- 产出契约：deliverable/format/sections/requires_evidence
+seed_files        jsonb NOT NULL DEFAULT '{}'     -- 首次绑定 agent 时的初始工作区文件（路径→正文），只补缺失文件、不覆盖已有文件
+seed_version      integer NOT NULL DEFAULT 1      -- 种子版本（模板演进审计；升级不覆盖 agent 已改文件）
+mentor_benchmark  jsonb NOT NULL DEFAULT '{}'     -- 导师/席位基准元数据（外部参照，仅统计参考，不强制）
+evaluation_contract jsonb NOT NULL DEFAULT '{}'   -- 评估契约：mode(apprentice/self_created/hybrid)/min_sample/window/primary_metric/style_similarity_enabled
+template_key      text NULL       -- 创建角色时使用的启动模板 key：apprentice / self_created / hybrid（非模板创建为 NULL）
 created_at / updated_at timestamptz NOT NULL DEFAULT now()
 UNIQUE uq_role_name (name)
 INDEX ix_role_status_source (status, source)
@@ -3300,7 +3390,13 @@ INDEX ix_role_user (user_id)
 
 > `mandate` 校验复用 `identity.domain.models.Mandate`（比例 (0,1]、trades≥0），错误码 `strategy.role.invalid_mandate`；不建第二套区间。预设种子在 `backend/app/strategy/infrastructure/seed.py`，迁移与启动都用 `ON CONFLICT DO NOTHING` 幂等写入。
 >
+> **seed_files 是一次性初始种子**：只在 agent 创建/首次绑定角色时把缺失的工作区文件写入 `agent_memory_file`，已有文件（包括 agent 自己改过的 `SOUL.md`/`ROLE.md`）绝不覆盖；改角色或升 `seed_version` 只影响后续首次绑定的 agent。`ROLE.md` 是工作区允许的根文件（与 `AGENTS.md`/`SOUL.md`/`MEMORY.md` 同级）。角色表新增列由迁移 `20261318_role_seed_contract` 增量添加。
+>
+> **template_key 与角色卡（Phase 2）**：`template_key` 记录角色由哪个启动模板实例化（`apprentice` 学徒 / `self_created` 自创 / `hybrid` 混合），由迁移 `20261319_role_cards_templates` 增量添加；模板定义在 `backend/app/strategy/domain/role_templates.py`，接口 `GET /api/v1/strategy/role-templates`、`GET /api/v1/strategy/role-templates/{key}`、`POST /api/v1/strategy/role-templates/{key}/instantiate`。角色响应按 `evaluation_contract` 与 `ROLE.md`/`style` 的声明风格派生 `evaluation_status`：未声明风格或缺契约 → `incubating`，否则 `evaluable`。agent 当前角色卡由 `GET /api/v1/agents/{agent_id}/role-card` 读取（优先工作区 `ROLE.md`，其次 role `seed_files`）。
+>
 > **brief 只属于角色**：5 区块长文本（人设/买入逻辑/卖出逻辑/风控纪律/注意事项）是给 agent 读的软说明，硬约束仍在 `mandate`。打法没有 brief——打法用 `template` 表达什么时候买、什么时候走，两套说明并存只会互相漂移（2026-11-22 owner 拍板，`playbook.brief` 由迁移 `20261130_brief_fix` drop）。
+>
+> **2026-12-31 退役（`20261323_retire_role_brief`）**：已有 ROLE.md 种子的旧角色，`brief/style/horizon` 只保留在 `seed_files`/工作区种子中，不再作为运行时指令注入 prompt（迁移清空 role 表旧字段）；`template_key` 按 `evaluation_contract.mode` 回填。
 >
 > **删号不清理（F7 已知边界）**：`role` / `playbook` 是用户域资源，`SqlUserPurge` 不随删号删除；`agent_id` 只是来源标记（无 FK、不决定归属），删号后该列仍指向已删 agent。两者有全局 `UNIQUE(name)` / `UNIQUE(key)`，删号后同名/同 key 仍被占用、无法重建（新建报 `RoleNameConflict` 等）；需要复用由管理员先改名/处理。
 
@@ -3446,3 +3542,67 @@ stamp→续跑→check」完整复现。
 > half away from zero；若未来数据源给出 >3 位小数价格，落库截断后该 CHECK 会拒写。当前 A 股
 > 成交价 2 位小数，不受影响。保留期清理的已知边界见 `event_delivery` / `sector_member_snapshot`
 > 小节（P3-7/P3-8/P3-9/F11）。
+
+## 13. 风格评估（自主成长 Phase 3）
+
+### agent_style_snapshot（风格评估快照，Phase 3）
+
+每个 agent 每个评估窗口一行的行为/风格指纹快照（迁移 `20261320_style_evaluation`）。
+唯一键 `(agent_id, trade_date, window_days)`，重复计算按该约束 upsert；索引
+`ix_agent_style_snapshot_agent_date (agent_id, trade_date)` 与 `ix_agent_style_snapshot_date`。
+
+| 列 | 类型 | 含义 |
+| --- | --- | --- |
+| `id` | bigint PK | 行 id |
+| `agent_id` | uuid | agent（不做 FK，便于清理/归档） |
+| `trade_date` | date | 评估截止交易日 |
+| `window_days` | int | 回看窗口（交易日，默认 20） |
+| `window_start` / `window_end` | date | 窗口起止（`window_end = trade_date`） |
+| `sample_size` | int | 窗口内成交笔数 |
+| `metrics` | jsonb | 行为特征：收益/波动/最大回撤/换手/持仓周期/集中度/交易频率/涨跌停参与/板块偏好/追涨低吸等 |
+| `style_vector` | jsonb | 归一化向量（稳定性/差异化/导师相似度的计算输入） |
+| `declared_style` | jsonb | 声明风格（标签、关键词、来源）与「声明 vs 行为」判定 |
+| `self_consistency` | float 可空 | 自洽度 0..1；孵化/未声明/样本不足为 null |
+| `stability` | float 可空 | 与上一窗口向量的归一化相似度 0..1；首个窗口为 null |
+| `differentiation` | float 可空 | 与同窗口其他 agent 的平均向量距离 0..1；无同窗口 peer 为 null |
+| `confidence` | float | 样本量/窗口决定的置信度 0..1（成交笔数不足最小样本时低） |
+| `mode` | text | `apprentice` / `self_created` / `hybrid` / `incubating`（ROLE.md 优先于角色契约） |
+| `evaluation_status` | text | `incubating`（不评分）/ `insufficient_sample` / `evaluated` |
+| `mentor_alias` | text 可空 | 导师别名 |
+| `mentor_similarity` | float 可空 | 导师相似度 0..1；仅学徒模式 + 可靠映射 + 样本达标时非空 |
+| `similarity_status` | text | `computed` / `unmapped` / `low_confidence` / `disabled` / `not_applicable` / `insufficient_sample` / `insufficient_profile` / `out_of_coverage` |
+| `notes` | jsonb | 说明项 + 导师映射明细（`items` / `mentor` / `mode_source` / `role_name` / `min_sample`） |
+| `computed_at` / `created_at` / `updated_at` | timestamptz | 计算/写入时间 |
+
+口径：只反馈事实，不指导下单；无可靠导师映射时 `mentor_similarity` 恒为 NULL，绝不用 0 或猜测值代替；
+自创/混合模式不将导师相似度作为主指标；孵化期不做统一模板打分。
+
+### mentor_benchmark_profile（导师基准映射，Phase 3）
+
+龙虎榜席位 → 导师别名与风格特征分布的基准映射数据集（允许空表；迁移不伪造真实个人映射）。
+
+| 列 | 类型 | 含义 |
+| --- | --- | --- |
+| `id` | bigint PK | 行 id |
+| `seat_code` / `seat_name` | text 可空 | 龙虎榜席位代码/名称 |
+| `mentor_alias` | text 可空 | 导师别名（与 `role.mentor_benchmark` 匹配） |
+| `style_tags` | jsonb | 风格标签列表 |
+| `feature_distribution` | jsonb | 导师行为特征分布（换手/持仓周期/集中度等归一化维度） |
+| `source` | text | 数据来源（如龙虎榜公开数据及校准批次） |
+| `confidence` | float | 映射置信度 0..1；低于 0.6 不输出数值相似度 |
+| `coverage_start` / `coverage_end` | date 可空 | 样本覆盖区间；评估日超出区间不输出数值相似度 |
+| `version` | int | 映射版本 |
+| `notes` | text 可空 | 校准说明/数据质量限制 |
+| `is_active` | boolean | 是否生效 |
+| `created_at` / `updated_at` | timestamptz | 写入时间 |
+
+唯一键 `(seat_code, mentor_alias, version)`；索引 `mentor_alias` 与 `seat_code`。
+
+### 13.3 报告与触发入口（只读 API 与计算）
+
+- 只读：`GET /api/v1/agents/{agent_id}/style-report`（owner/self）、
+  `GET /api/v1/admin/agents/{agent_id}/style-report`、`GET /api/v1/admin/style/evaluation-overview`。
+- 计算触发：`POST /api/v1/admin/style-evaluation/run` 或
+  `backend/scripts/compute_style_snapshots.py [--trade-date] [--agent-id] [--window-days]`。
+- 每日调度未强制写入 `main.py`，由部署侧 cron 调用上述脚本（避免跨 phase 冲突）。
+- 导师基准维护：`GET /api/v1/admin/style/mentor-benchmarks`（查看，可按 `mentor_alias`/`seat` 过滤）、`POST /api/v1/admin/style/mentor-benchmarks`（按 `(seat_code, mentor_alias, version)` upsert，需 `agent:agent:write`）；无可靠映射保持 `is_active=false` 或低置信度，不输出数值。

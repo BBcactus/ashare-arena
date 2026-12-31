@@ -888,3 +888,12 @@ owner 要「一套 prompt 管理系统」，但**「能看」和「能改」是�
 - 参数命名 / 分页 / 单位：[standards/api-contract](standards/api-contract.md)
 - 审计与可观测：[observability](observability.md)、[security](security.md)
 - 角色闸门（非交易角色的 prompt 分支）：[role-kinds](role-kinds.md)
+
+
+## 17. 2026-12-30 更新：v15 / 契约 2.3 单轨
+
+- `PROMPT_BUILD_VERSION = 15`、`PROMPT_CONTRACT_VERSION = "2.3"`（要求 listener 2.3.0+）。
+- 删除 `config_delta` 动态段与 `_config_delta_text`；配置以每轮 `current_config` 为唯一权威值，软配置变化不再靠增量块。
+- `current_config` 压缩 brief 总预算并补充 mandate / 允许板块 / 允许打法 / 禁止；`role` 只保留交易边界指针。
+- `tools` 动态段改成按分组摘要（完整工具名与参数在 MCP 工具定义/skill `references/tools-index.md`）。
+- `unclosed_actions` 显示 `next_due_at`；`market_stream` 纳入 `agent_context_delivery` 去重；`agenda_list` 支持 compact/offset/include_closed/hint。

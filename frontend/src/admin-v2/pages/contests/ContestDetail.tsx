@@ -18,6 +18,7 @@ import { buildContestAdvanceRequest } from "@/lib/admin-contest-actions";
 import type { Contest } from "@/lib/competition-types";
 import { formatAmount } from "@/lib/format";
 import { ContestAnnouncementCard } from "./ContestAnnouncementCard";
+import { ContestEcosystemCard } from "./ContestEcosystemCard";
 import { ContestEntriesCard } from "./ContestEntriesCard";
 import { EditContestButton } from "./ContestForms";
 import { ContestPromptCard } from "./ContestPromptCard";
@@ -156,6 +157,10 @@ export function ContestDetailPanel({
         key={`${key}-entries`}
         contestId={contest.id}
         canWrite={canWrite}
+      />
+      <ContestEcosystemCard
+        key={`${key}-ecosystem`}
+        contestId={contest.id}
       />
     </div>
   );

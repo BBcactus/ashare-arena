@@ -118,6 +118,7 @@ class FakeRepo:
         self.listed = dict(listed or {})
         self.earliest = dict(earliest or {})
         self.upsert_calls: list[dict[str, Any]] = []
+        self.delete_calls: list[tuple[str, date]] = []
         self.commit_calls = 0
         self.fail_on_upsert_call: int | None = None
         self.upsert_error: Exception = RuntimeError("db write failed")
@@ -147,6 +148,12 @@ class FakeRepo:
 
     async def earliest_kline_dates(self, codes: list[str]) -> dict[str, date]:
         return {code: self.earliest[code] for code in codes if code in self.earliest}
+
+    async def delete_pools(self, kind: str, trade_date: date) -> int:
+        removed = int(self.counts.get(trade_date, {}).get(kind, 0))
+        self.delete_calls.append((kind, trade_date))
+        self.counts.setdefault(trade_date, {})[kind] = 0
+        return removed
 
     async def upsert_pools(
         self,
@@ -202,6 +209,7 @@ async def _execute(
     start: date = DAY,
     end: date = DAY,
     kinds: tuple[str, ...] = ("zt", "zb"),
+    overwrite: bool = False,
 ):
     return await BackfillPools(source, repo).execute(
         start=start,
@@ -211,6 +219,7 @@ async def _execute(
         apply=apply,
         confirmation=confirmation,
         today=TODAY,
+        overwrite=overwrite,
     )
 
 
@@ -476,6 +485,27 @@ async def test_existing_rows_skipped_and_repeat_apply_is_idempotent() -> None:
     assert len(repo.upsert_calls) == 1
     assert repo.commit_calls == 1
     assert "没有库内空档" in second.fact["note"]
+
+
+@pytest.mark.asyncio
+async def test_overwrite_deletes_old_rows_before_upsert() -> None:
+    repo = _repo()
+    repo.counts[DAY] = {"zt": 5, "zb": 3}
+    source = FakeSource({("zt", DAY): [_zt()], ("zb", DAY): [_zb()]})
+
+    result = await _execute(
+        repo, source, apply=True, confirmation=TOKEN, overwrite=True
+    )
+
+    assert result.ok
+    assert result.fact["overwrite"] is True
+    assert repo.delete_calls == [("zt", DAY), ("zb", DAY)]
+    assert [c["kind"] for c in repo.upsert_calls] == ["zt", "zb"]
+    assert repo.commit_calls == 1
+    assert result.fact["deleted"] == [
+        {"trade_date": "2026-09-17", "kind": "zt", "rows": 5},
+        {"trade_date": "2026-09-17", "kind": "zb", "rows": 3},
+    ]
 
 
 @pytest.mark.asyncio

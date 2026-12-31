@@ -33,17 +33,21 @@ from app.agent.domain.ports import (
     WatchPoolPort,
     WatchQuotePort,
     WatchSealPort,
+    WatchSectorPort,
+    WatchStockFactsPort,
     WatchStreamPort,
     WatchVolumeRatioPort,
 )
 from app.agent.domain.watch import (
     POOL_EVENTS,
     SEAL_EVENTS,
+    STOCK_FACT_EVENTS,
     WatchEvent,
     WatchHit,
     WatchPoolState,
     WatchQuote,
     WatchSealPoint,
+    WatchSectorSnapshot,
     WatchStreamSnapshot,
     WatchSubject,
     WatchTargetKind,
@@ -52,8 +56,11 @@ from app.agent.domain.watch import (
     condition_metrics,
     evaluate_subject,
     evaluate_subjects,
+    fund_turn_positive,
     is_expired,
+    ladder_break,
     pool_events,
+    reclaim_ma5,
     seal_ratio_drop,
     stream_condition_metrics,
     watch_target_kind,
@@ -124,6 +131,9 @@ class EvaluateWatches:
     volume_ratios: WatchVolumeRatioPort | None = None
     pools: WatchPoolPort | None = None
     seals: WatchSealPort | None = None
+    #: 本地事实（MA5 / 昨日连板）与板块快照（板块资金转正）端口可选
+    stock_facts: WatchStockFactsPort | None = None
+    sectors: WatchSectorPort | None = None
     #: M3 行情流信号端口可选：只有条件用了流指标的 watch 才会调用；未装配记 gap
     streams: WatchStreamPort | None = None
     #: 流条件命中的冷却桶宽度（与 marketdata `quote_stream_signal_cooldown_seconds` 同值）
@@ -158,12 +168,15 @@ class EvaluateWatches:
         stock_items: list[WatchItem] = []
         index_items: list[WatchItem] = []
         breadth_items: list[WatchItem] = []
+        sector_items: list[WatchItem] = []
         for item in active:
             kind = watch_target_kind(item.code)
             if kind is WatchTargetKind.INDEX:
                 index_items.append(item)
             elif kind is WatchTargetKind.BREADTH:
                 breadth_items.append(item)
+            elif kind is WatchTargetKind.SECTOR:
+                sector_items.append(item)
             else:
                 stock_items.append(item)
 
@@ -197,11 +210,44 @@ class EvaluateWatches:
             }
         )
         ratios = await self._volume_ratios(ratio_codes, result.gaps)
-        pool_states = await self._pools(pool_codes, as_of, result.gaps)
-        seal_points = await self._seals(seal_codes, as_of, result.gaps)
-        stock_subjects = self._stock_subjects(
-            stock_items, quote_map, ratios, pool_states, seal_points, as_of
+        pool_states, zt_pool_available = await self._pools(
+            pool_codes, as_of, result.gaps
         )
+        seal_points = await self._seals(seal_codes, as_of, result.gaps)
+        ma_codes = sorted(
+            {
+                item.code
+                for item in stock_items
+                if item.code in quoted
+                and WatchEvent.RECLAIM_MA5 in condition_events(item)
+            }
+        )
+        ladder_codes = sorted(
+            {
+                item.code
+                for item in stock_items
+                if item.code in quoted
+                and WatchEvent.LADDER_BREAK in condition_events(item)
+            }
+        )
+        ma_closes = await self._ma_closes(ma_codes, as_of, result.gaps)
+        prev_limit_days = await self._prev_limit_days(
+            ladder_codes, as_of, result.gaps
+        )
+        stock_subjects = self._stock_subjects(
+            stock_items,
+            quote_map,
+            ratios,
+            pool_states,
+            seal_points,
+            as_of,
+            ma_closes=ma_closes,
+            prev_limit_days=prev_limit_days,
+            zt_pool_available=zt_pool_available,
+        )
+        sector_codes = sorted({item.code for item in sector_items})
+        sector_map = await self._sector_snapshots(sector_codes, as_of, result.gaps)
+        sector_subjects = self._sector_subjects(sector_map, as_of)
         # M3：只有条件里用到流指标的 watch 才查行情流；按 item 组装，租约按 agent 隔离
         stream_items = {
             item.id: item for item in stock_items if stream_condition_metrics(item)
@@ -218,9 +264,13 @@ class EvaluateWatches:
                 seal_points,
                 stream_snapshots,
                 as_of,
+                ma_closes=ma_closes,
+                prev_limit_days=prev_limit_days,
+                zt_pool_available=zt_pool_available,
             )
             + evaluate_subjects(index_items, index_map, at=as_of)
             + evaluate_subjects(breadth_items, breadth_map, at=as_of)
+            + evaluate_subjects(sector_items, sector_subjects, at=as_of)
         )
         result.hits = len(hits)
         if not hits:
@@ -338,6 +388,10 @@ class EvaluateWatches:
         seal_points: dict[str, list[WatchSealPoint]],
         snapshots: dict[int, WatchStreamSnapshot],
         as_of: datetime,
+        *,
+        ma_closes: dict[str, tuple[Decimal, ...]] | None = None,
+        prev_limit_days: dict[str, int] | None = None,
+        zt_pool_available: bool = True,
     ) -> list[WatchHit]:
         """流条件条目逐条组装快照（不同 agent 的租约 / 状态不串用）。"""
         hits: list[WatchHit] = []
@@ -353,6 +407,17 @@ class EvaluateWatches:
                     events.update(pool_events(state))
                 if seal_ratio_drop(seal_points.get(code, ()), at=as_of):
                     events.add(WatchEvent.SEAL_RATIO_DROP)
+                events.update(
+                    _local_events(
+                        code,
+                        quote,
+                        state,
+                        as_of,
+                        ma_closes or {},
+                        prev_limit_days or {},
+                        zt_pool_available,
+                    )
+                )
             else:
                 events = set(base.events)
             subject = apply_stream_snapshot(
@@ -378,6 +443,10 @@ class EvaluateWatches:
         pool_states: dict[str, WatchPoolState],
         seal_points: dict[str, list[WatchSealPoint]],
         as_of: datetime,
+        *,
+        ma_closes: dict[str, tuple[Decimal, ...]] | None = None,
+        prev_limit_days: dict[str, int] | None = None,
+        zt_pool_available: bool = True,
     ) -> dict[str, WatchSubject]:
         """把行情 + 量比 + 事件状态合成个股评估快照（每 code 一份）。"""
         subjects: dict[str, WatchSubject] = {}
@@ -394,6 +463,17 @@ class EvaluateWatches:
                 events.update(pool_events(state))
             if seal_ratio_drop(seal_points.get(code, ()), at=as_of):
                 events.add(WatchEvent.SEAL_RATIO_DROP)
+            events.update(
+                _local_events(
+                    code,
+                    quote,
+                    state,
+                    as_of,
+                    ma_closes or {},
+                    prev_limit_days or {},
+                    zt_pool_available,
+                )
+            )
             subjects[code] = WatchSubject.from_quote(
                 quote,
                 volume_ratio=ratios.get(code),
@@ -426,23 +506,23 @@ class EvaluateWatches:
 
     async def _pools(
         self, codes: list[str], as_of: datetime, gaps: list[str]
-    ) -> dict[str, WatchPoolState]:
+    ) -> tuple[dict[str, WatchPoolState], bool]:
         """按需取涨停池 / 炸板池成员状态；拿不到记 gap 且本轮不判池事件。"""
         if not codes:
-            return {}
+            return {}, True
         if self.pools is None:
             gaps.append("watch.pool:unavailable")
-            return {}
+            return {}, False
         try:
             batch = await self.pools.get_pool_states(codes, as_of=as_of)
         except DomainError as exc:
             gaps.append(f"watch.pool:{exc.code}")
-            return {}
+            return {}, False
         if batch.zt_unavailable:
             gaps.append("watch.pool:zt:unavailable")
         if batch.zb_unavailable:
             gaps.append("watch.pool:zb:unavailable")
-        return dict(batch.states)
+        return dict(batch.states), not batch.zt_unavailable
 
     async def _seals(
         self, codes: list[str], as_of: datetime, gaps: list[str]
@@ -460,6 +540,76 @@ class EvaluateWatches:
         except DomainError as exc:
             gaps.append(f"watch.seal:{exc.code}")
             return {}
+
+    async def _ma_closes(
+        self, codes: list[str], as_of: datetime, gaps: list[str]
+    ) -> dict[str, tuple[Decimal, ...]]:
+        if not codes:
+            return {}
+        if self.stock_facts is None:
+            gaps.append("watch.ma5:unavailable")
+            return {}
+        try:
+            return await self.stock_facts.get_ma_closes(codes, as_of=as_of)
+        except DomainError as exc:
+            gaps.append(f"watch.ma5:{exc.code}")
+            return {}
+
+    async def _prev_limit_days(
+        self, codes: list[str], as_of: datetime, gaps: list[str]
+    ) -> dict[str, int]:
+        if not codes:
+            return {}
+        if self.stock_facts is None:
+            gaps.append("watch.ladder:unavailable")
+            return {}
+        try:
+            return await self.stock_facts.get_prev_limit_days(codes, as_of=as_of)
+        except DomainError as exc:
+            gaps.append(f"watch.ladder:{exc.code}")
+            return {}
+
+    async def _sector_snapshots(
+        self, codes: list[str], as_of: datetime, gaps: list[str]
+    ) -> dict[str, WatchSectorSnapshot]:
+        if not codes:
+            return {}
+        if self.sectors is None:
+            gaps.append("watch.sector:unavailable")
+            return {}
+        try:
+            return await self.sectors.get_sector_snapshots(codes, as_of=as_of)
+        except DomainError as exc:
+            gaps.append(f"watch.sector:{exc.code}")
+            return {}
+
+    def _sector_subjects(
+        self,
+        snapshots: dict[str, WatchSectorSnapshot],
+        as_of: datetime,
+    ) -> dict[str, WatchSubject]:
+        subjects: dict[str, WatchSubject] = {}
+        for code, snap in snapshots.items():
+            events = (
+                frozenset({WatchEvent.FUND_TURN_POSITIVE})
+                if fund_turn_positive(snap.main_net, snap.main_net_prev)
+                else frozenset()
+            )
+            subjects[code] = WatchSubject(
+                code=code,
+                name=snap.name or code,
+                kind=WatchTargetKind.SECTOR,
+                as_of=snap.as_of,
+                price=None,
+                change_pct=snap.change_pct,
+                counts={
+                    "main_net": snap.main_net,
+                    "main_pct": snap.main_pct,
+                    "speed_pct": snap.speed_pct,
+                },
+                events=events,
+            )
+        return subjects
 
     # -- 指数 / 广度 -----------------------------------------------------
 
@@ -540,3 +690,23 @@ class EvaluateWatches:
                 out[code] = quote
         gaps.extend(f"watch.quote:{code}:missing" for code in codes if code not in out and code not in unusable)
         return out
+
+
+def _local_events(
+    code: str,
+    quote: WatchQuote,
+    state: WatchPoolState | None,
+    as_of: datetime,
+    ma_closes: dict[str, tuple[Decimal, ...]],
+    prev_limit_days: dict[str, int],
+    zt_pool_available: bool,
+) -> set[WatchEvent]:
+    """由本地日线 / 昨日连板数派生的事件（缺数据返回空集，不猜）。"""
+    out: set[WatchEvent] = set()
+    if reclaim_ma5(ma_closes.get(code, ()), quote.price):
+        out.add(WatchEvent.RECLAIM_MA5)
+    if zt_pool_available and code in prev_limit_days:
+        in_pool = state.in_limit_up_pool if state is not None else False
+        if ladder_break(prev_limit_days[code], in_pool, at=as_of):
+            out.add(WatchEvent.LADDER_BREAK)
+    return out

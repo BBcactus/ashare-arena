@@ -517,9 +517,10 @@ class SyncSectorFlowHistory:
         gaps: list[str] = []
 
         stopped = False
+        consecutive_errors = 0
 
         async def one(code: str) -> int:
-            nonlocal stopped
+            nonlocal stopped, consecutive_errors
             async with sem:
                 if stopped:
                     return 0
@@ -527,12 +528,16 @@ class SyncSectorFlowHistory:
                     points = await self._port.get_sector_flow_history(code, days)
                 except (DataUnavailable, InvalidArgument) as exc:
                     gaps.append(f"{code}: {exc}")
-                    if len(gaps) >= max_errors:
+                    # 只有**连续**失败才中止（上游整体断连/限流）；零星失败不拖垮整轮，
+                    # 已成功板块照常落库，缺口留给下一轮（skipped 会跳过已到目标日的板块）。
+                    consecutive_errors += 1
+                    if consecutive_errors >= max_errors:
                         stopped = True
                     return 0
                 finally:
                     # 东财 fflow 并发稍高就整段断连（Server disconnected），必须限速
                     await asyncio.sleep(pause_seconds)
+                consecutive_errors = 0
                 async with write_lock:
                     return await self._repo.upsert_sector_flow(
                         code, points, ingested_at=ingested_at
@@ -543,6 +548,8 @@ class SyncSectorFlowHistory:
         if total == 0:
             return missing("；".join(gaps) or "无资金流数据", as_of=ingested_at)
         await self._repo.commit()
+        # 只要有缺口就标记 stopped=True，调度器在 rows>0 时会自动续跑到补齐；
+        # 若下一轮只剩永久失败板块（rows=0）则不再续跑，避免 20s 死循环。
         return ok(
             {
                 "boards": len(codes),
@@ -551,7 +558,7 @@ class SyncSectorFlowHistory:
                 "trade_date": target.isoformat(),
                 "gaps": gaps[:5],
                 "gap_count": len(gaps),
-                "stopped": stopped,
+                "stopped": stopped or bool(gaps),
             },
             evidence="东财 push2his fflow/daykline",
             as_of=ingested_at,
