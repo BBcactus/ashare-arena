@@ -38,7 +38,6 @@ from app.trading.application.matching import OrderMatcher, roll_t1
 from app.trading.application.orders import PlaceOrderCommand, place_order
 from app.trading.application.portfolio import get_account, list_positions
 from app.trading.domain.models import Account, BookLevel, BookView, QuoteView
-from app.trading.infrastructure.container import trading_repo_scope
 from app.trading.infrastructure.models import (
     CapitalAccount,
     OmsLedger,
@@ -47,6 +46,7 @@ from app.trading.infrastructure.models import (
     OmsRoll,
     OmsTrade,
 )
+from app.trading.infrastructure.sql_repository import trading_repo_scope
 
 PRINCIPAL = UUID("4de1e836-1aae-4da1-be52-a07295a1b1ab")
 CODE = "600000"
