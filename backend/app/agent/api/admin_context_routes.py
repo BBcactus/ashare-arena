@@ -228,6 +228,7 @@ async def get_context_session(
         runs = await reader.runs_by_ids(run_ids)
         batch_ids = sorted({row.batch_id for row in prompts if row.batch_id})
         tool_counts = await reader.tool_counts(agent_id, batch_ids)
+        tool_name_counts = await reader.tool_name_counts(agent_id, batch_ids)
         await _audit_view(
             session,
             admin,
@@ -238,7 +239,7 @@ async def get_context_session(
                 "prompt_rows": len(prompts),
             },
         )
-    turns = turn_items(prompts, runs, tool_counts)
+    turns = turn_items(prompts, runs, tool_counts, tool_name_counts)
     return api_ok(
         {
             "session": session_item(aggregate),

@@ -59,12 +59,12 @@ try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
 function Say([string]$Text, [string]$Color = "Gray") { Write-Host $Text -ForegroundColor $Color }
 function Section([string]$Text) { Write-Host ""; Write-Host "== $Text ==" -ForegroundColor Cyan }
 # listener 2.0：安装/重装成功后打印迁移边界。工作区同步只接回「已上传」的
-# AGENTS.md / SOUL.md / MEMORY.md / 合规 memory 文件与服务端会话摘要；本地自建资产
+# AGENTS.md / SOUL.md / ROLE.md / MEMORY.md / 合规 memory 文件与服务端会话摘要；本地自建资产
 # 不自动迁移，必须让用户看见，否则换机时会在不知情的情况下丢东西。
 function Show-MigrationNotice {
     Say ""
     Say "换机 / 重装提示（listener 2.0）：" "Yellow"
-    Say "  会接回：已上传的 AGENTS.md / SOUL.md / MEMORY.md / 合规 memory 文件 + 服务端会话摘要（服务端优先，新模板不覆盖）"
+    Say "  会接回：已上传的 AGENTS.md / SOUL.md / ROLE.md / MEMORY.md / 合规 memory 文件 + 服务端会话摘要（服务端优先，新模板不覆盖）"
     Say "  不会迁移：tools/ 下的自建脚本、自建 Skill、runs/、outputs/、程序依赖、CLI 原生会话"
     Say "  要保留的本地资产请自己带走；备份留档在 memory/archive/，不进普通记忆索引与场景召回"
 }
@@ -854,12 +854,12 @@ fi
 say()  { printf '%s\n' "$*"; }
 section() { printf '\n== %s ==\n' "$*"; }
 # listener 2.0：安装/重装成功后打印迁移边界。工作区同步只接回「已上传」的
-# AGENTS.md / SOUL.md / MEMORY.md / 合规 memory 文件与服务端会话摘要；本地自建资产
+# AGENTS.md / SOUL.md / ROLE.md / MEMORY.md / 合规 memory 文件与服务端会话摘要；本地自建资产
 # 不自动迁移，必须让用户看见，否则换机时会在不知情的情况下丢东西。
 print_migration_notice() {
   say ""
   say "换机 / 重装提示（listener 2.0）："
-  say "  会接回：已上传的 AGENTS.md / SOUL.md / MEMORY.md / 合规 memory 文件 + 服务端会话摘要（服务端优先，新模板不覆盖）"
+  say "  会接回：已上传的 AGENTS.md / SOUL.md / ROLE.md / MEMORY.md / 合规 memory 文件 + 服务端会话摘要（服务端优先，新模板不覆盖）"
   say "  不会迁移：tools/ 下的自建脚本、自建 Skill、runs/、outputs/、程序依赖、CLI 原生会话"
   say "  要保留的本地资产请自己带走；备份留档在 memory/archive/，不进普通记忆索引与场景召回"
 }

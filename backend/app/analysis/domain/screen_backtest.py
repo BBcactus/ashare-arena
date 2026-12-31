@@ -69,10 +69,21 @@ _ALLOWED_KEYS: Final = frozenset(
         "limit",
         "offset",
         "sample_limit",
+        "sector_kind",
+        "sector_name",
     }
 )
-#: 回测只支持可直接按日装载的字段：物理列 / 物化指标 / 截面排名。
-SUPPORTED_SOURCE_KINDS: Final[tuple[str, ...]] = ("column", "materialized", "cross_section")
+#: 回测支持的字段来源：物理列 / 物化指标 / 截面排名 / 龙虎榜窗口聚合 / 板块聚合 / 历史涨停事实。
+#: 全部按信号日批量装载，不使用信号日之后的未来数据；lhb_* 与 limit_up_seal_60d 为
+#: 已结束交易日口径，与单日选股一致。
+SUPPORTED_SOURCE_KINDS: Final[tuple[str, ...]] = (
+    "column",
+    "materialized",
+    "cross_section",
+    "lhb_agg",
+    "sector_agg",
+    "limit_up_history",
+)
 SUPPORTED_FIELD_NAMES: Final[tuple[str, ...]] = tuple(
     sorted(
         spec.name for spec in FIELD_BY_NAME.values() if spec.source_kind in SUPPORTED_SOURCE_KINDS
@@ -211,6 +222,8 @@ class BacktestRequest:
     limit: int
     offset: int
     sample_limit: int
+    sector_kind: str = "concept"
+    sector_name: str | None = None
 
     @property
     def used_fields(self) -> set[str]:
@@ -238,7 +251,18 @@ class BacktestRequest:
             offset=self.offset,
             include=self.include,
             conditions=self.conditions,
+            sector_kind=self.sector_kind,
+            sector_name=self.sector_name,
         )
+
+    @property
+    def box_days_caps(self) -> dict[str, float]:
+        """条件里写了 amp_cap 的字段 → 自定义振幅上限；回测按信号日现算。"""
+        return {
+            condition.field: condition.amp_cap
+            for condition in self.conditions
+            if condition.amp_cap is not None
+        }
 
 
 def parse_backtest_request(payload: Any) -> BacktestRequest:
@@ -276,23 +300,15 @@ def parse_backtest_request(payload: Any) -> BacktestRequest:
             max_calendar_days=MAX_CALENDAR_SPAN_DAYS,
         )
 
-    parsed = parse_dsl(
-        {
-            "where": body.get("where"),
-            "include": body.get("include"),
-            "order_by": body.get("order_by"),
-        }
-    )
-
-    amp_capped = sorted(
-        condition.field for condition in parsed.conditions if condition.amp_cap is not None
-    )
-    if amp_capped:
-        _fail(
-            "screen.backtest.amp_cap_unsupported",
-            "回测不支持 amp_cap 参数覆写（只使用物化指标默认口径）：" + ", ".join(amp_capped),
-            fields=amp_capped,
-        )
+    dsl_payload: dict[str, Any] = {
+        "where": body.get("where"),
+        "include": body.get("include"),
+        "order_by": body.get("order_by"),
+    }
+    for key in ("sector_kind", "sector_name"):
+        if key in body:
+            dsl_payload[key] = body.get(key)
+    parsed = parse_dsl(dsl_payload)
 
     query_fields = parsed.used_fields | set(parsed.include) | {name for name, _ in parsed.order_by}
     unsupported = sorted(
@@ -304,7 +320,8 @@ def parse_backtest_request(payload: Any) -> BacktestRequest:
     if unsupported:
         _fail(
             "screen.backtest.field_unsupported",
-            "回测不支持这些字段（仅支持物理列 + 物化指标 + 截面排名，共 "
+            "回测不支持这些字段（仅支持物理列 + 物化指标 + 截面排名 + 龙虎榜聚合 + "
+            "板块聚合 + 近60日涨停，共 "
             f"{len(SUPPORTED_FIELD_NAMES)} 个）：" + ", ".join(unsupported),
             fields=unsupported,
             supported_source_kinds=list(SUPPORTED_SOURCE_KINDS),
@@ -357,6 +374,17 @@ def parse_backtest_request(payload: Any) -> BacktestRequest:
         limit=limit,
         offset=offset,
         sample_limit=sample_limit,
+        sector_kind=parsed.sector_kind,
+        sector_name=parsed.sector_name,
+    )
+
+
+def needed_source_kinds(fields: set[str]) -> frozenset[str]:
+    """给定字段集合需要的字段来源类型（供装载器按需加载 lhb/sector 等）。"""
+    return frozenset(
+        spec.source_kind
+        for name in fields
+        if (spec := FIELD_BY_NAME.get(name)) is not None
     )
 
 

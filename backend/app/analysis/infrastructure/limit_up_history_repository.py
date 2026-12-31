@@ -45,7 +45,14 @@ _ZT_POOL = table(
     "zt_pool",
     column("code", TEXT),
     column("trade_date", Date),
+    column("source", TEXT),
 )
+# 2026-12-28 owner（m00943）批准的「历史涨停池回填」来源白名单：G8 的 60 日窗口
+# 需要覆盖 09-28~11-27，而原生 task_run 凭据最早从 2026-11-30 才开始。
+# 只有整日所有 zt_pool 行都来自这些经自证（逐行对照 kline 涨停价并由
+# backfill_pools 重新核对连续板数）的整日回填来源时，才把它当作完整写入凭据；
+# 混入 legacy 空 source / 部分失败都不会通过（source 集合必须全部在该白名单内）。
+TRUSTED_POOL_BACKFILL_SOURCES = frozenset({"ths"})
 _ZB_POOL = table(
     "zb_pool",
     column("code", TEXT),
@@ -254,6 +261,30 @@ class SqlLimitUpHistoryMarket:
 
         complete_written: dict[date, int] = {}
         partial_failure: dict[date, str] = {}
+        # 历史窗口（原生 pools 采集 2026-11-30 才开始）没有 task_run 凭据的交易日，
+        # 允许用 owner 批准的整日回填 provenance 作为完整凭据（见模块常量注释）。
+        # 必须整日所有行都来自可信回填来源（不存在 legacy/mixed 行），才认可。
+        source_rows = (
+            await self._session.execute(
+                select(_ZT_POOL.c.trade_date, _ZT_POOL.c.source)
+                .distinct()
+                .where(_ZT_POOL.c.trade_date.in_(dates))
+            )
+        ).all()
+        sources_by_day: dict[date, set[str | None]] = {}
+        for trade_date, source in source_rows:
+            sources_by_day.setdefault(trade_date, set()).add(source)
+        for day, sources in sources_by_day.items():
+            if (
+                sources
+                and all(source in TRUSTED_POOL_BACKFILL_SOURCES for source in sources)
+                and zt_counts.get(day, 0) > 0
+            ):
+                complete_written[day] = max(
+                    complete_written.get(day, 0), zt_counts[day]
+                )
+                partial_failure.pop(day, None)
+
         for started_at, finished_at, result in rows:
             payload = result.get("pools") if isinstance(result, dict) else None
             fact = payload.get("fact") if isinstance(payload, dict) else None

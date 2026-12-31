@@ -2304,6 +2304,8 @@ async def auction_get(
     "frames[]（t 为北京时间 HH:MM:SS，含虚拟匹配价/量/额、未匹配量/方向、买卖一档、昨收、涨跌幅）/"
     "summary（first_price/last_price/high/low/jump_at_0920{before,after,delta_pct}/"
     "peak_volume/touched_limit_up）。"
+    "说明：unmatched_volume/unmatched_side/match_amount 源端不提供，恒为 null（不估算）；"
+    "采集自 2026-12-23 起，保留期 AUCTION_FRAME_RETENTION_DAYS（当前 90 自然日），更早日无帧。"
     "失败/缺口：gap 说明该日该票无帧（auction_process.empty:<code>）、缺 X 帧、"
     "limit 截断，或未匹配量源端不可得（字段为 null，不估算）。"
 )
@@ -2684,6 +2686,178 @@ async def sector_flow_history_get(
 
 
 @server.tool(
+    description="全板块多日趋势矩阵：一次拿到某 kind 全部板块近 N 日的收盘、涨跌、MA5/10/20、"
+    "多日收益、主力资金（当日及 5/10/20 日累计）、涨停家数与最新领涨股。"
+    "何时用：判断板块处在首波/主升/分歧/退潮，找 MA 上方且资金连续流入的板块；"
+    "单板块详情仍用 sector_profile_get / sector_flow_history_get。"
+    "参数：kind=concept（默认，选股找主线优先概念）或 industry；days 默认 20、范围 5–60；"
+    "board_codes 可选逗号分隔 BKxxxx（最多 60 个，只返回这些板块）；include_series=true 附带逐日序列"
+    "（dates 对齐的 close/change_pct/ma5/ma10/ma20/main_net/zt_count）；"
+    "limit 默认 50（1–600），sort 默认 change_pct，可选 main_net/main_net_5d/main_net_20d/ret_5d/ret_20d/"
+    "zt_count/zt_sum_5d/board_code，order=desc（默认）/asc；rank 始终按 sort 对全板块排名后再截取。"
+    "返回：fact.kind/dates[]/provisional/sort/order/limit/total_count/returned/truncated/count/boards[]"
+    "（board_code/board_name/rank/latest_trade_date/provisional/close/change_pct/ma5/ma10/ma20/"
+    "above_ma5/above_ma10/above_ma20/ret_5d/ret_10d/ret_20d/main_net/main_net_5d/10d/20d/zt_count/"
+    "zt_sum_5d/10d/20d/leader{code,name,change_pct}）；截断时 truncated=true 且 notes 提示。"
+    "口径：官方日频 `sector_flow_daily`（15:40 入库）+ `zt_pool` 涨停家数；"
+    "若当日官方行覆盖不足（<90%），最后一天为 `sector_flow_tick` 最后一拍的 provisional 聚合"
+    "（fact.provisional 非 null，close 按昨收×平均涨跌估算，ma 使用估算收盘），notes 会说明，"
+    "不是官方终值；15:40 后重查即回到官方值。"
+    "失败：gap 表示本地没有该 kind 的板块日线；缺数据的个股/板块字段为 null，不是 0。"
+)
+async def sector_trend_matrix_get(
+    kind: Annotated[str, Field(description="industry 或 concept，默认 concept")] = "concept",
+    days: Annotated[int, Field(description="回看交易日数，默认 20，范围 5–60", ge=5, le=60)] = 20,
+    board_codes: Annotated[
+        str | None, Field(description="可选逗号分隔板块代码 BKxxxx（最多 60 个）")
+    ] = None,
+    include_series: Annotated[
+        bool, Field(description="是否附带逐日序列，默认 false")
+    ] = False,
+    limit: Annotated[
+        int, Field(description="排序后返回前 N 个板块，默认 50，范围 1–600", ge=1, le=600)
+    ] = 50,
+    sort: Annotated[
+        str,
+        Field(
+            description="排序字段：change_pct（默认）/main_net/main_net_5d/main_net_20d/"
+            "ret_5d/ret_20d/zt_count/zt_sum_5d/board_code"
+        ),
+    ] = "change_pct",
+    order: Annotated[str, Field(description="asc 或 desc，默认 desc")] = "desc",
+) -> dict[str, Any]:
+    params: dict[str, Any] = {
+        "kind": kind,
+        "days": days,
+        "include_series": include_series,
+        "limit": limit,
+        "sort": sort,
+        "order": order,
+    }
+    if board_codes:
+        params["board_codes"] = board_codes
+    try:
+        return await _request("GET", "/api/v1/market/sector-trend-matrix", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="盘中板块轮动序列：全板块横截面涨速、排名变化、资金流变化（本地 sector_flow_tick 聚合）。"
+    "何时用：看板块之间的资金切换/排名跃升，配合 sector_speed_get（单板块单次）与 sector_trend_matrix_get。"
+    "参数：kind=concept（默认）或 industry；trade_date 省略=最新有快照的交易日；"
+    "snapshots 回看最近几拍（默认 60，最多 121，约 2 小时）；window_minutes 涨速窗口（默认 5 分钟，1–60）；"
+    "board_codes 可选过滤；limit 默认 50（最多 600）按最新 change_pct 排名返回前 N；"
+    "include_series=true 附带每拍序列（times/change_pct/speed_pct/rank/main_net）。"
+    "返回：fact.trade_date/captured_at/base_captured_at/snapshots/window_minutes/actual_window_minutes/"
+    "count/returned/boards[]（board_code/board_name/change_pct/speed_pct/speed_per_min_pct/rank/"
+    "rank_prev/rank_change/rank_base/rank_change_window/main_net/main_net_change/member_count）。"
+    "口径：每 2 分钟一拍逐只快照 × 当前 sector_member 聚合；change_pct=成分平均涨跌幅，"
+    "speed_pct=窗口内百分点差（0.005=+0.5pct，与 sector_speed_get 同口径），rank 为同 kind 名次"
+    "（rank_change = 上一拍名次 − 最新名次，正=上升；rank_change_window 对窗口基准拍）。"
+    "sector_flow_tick 仅保留 5 天，更早不可回查；非交易时段取到的是最后一拍，不是实时。"
+    "失败：gap 表示该日无 tick 快照（采集未启动/超出保留期），不是 0。"
+)
+async def sector_rotation_get(
+    kind: Annotated[str, Field(description="industry 或 concept，默认 concept")] = "concept",
+    trade_date: TradeDate = None,
+    snapshots: Annotated[int, Field(description="回看最近几拍，默认 60，最多 121", ge=1, le=121)] = 60,
+    window_minutes: Annotated[
+        int, Field(description="涨速窗口分钟数，默认 5，范围 1–60", ge=1, le=60)
+    ] = 5,
+    board_codes: Annotated[
+        str | None, Field(description="可选逗号分隔板块代码过滤")
+    ] = None,
+    include_series: Annotated[bool, Field(description="是否附带逐拍序列，默认 false")] = False,
+    limit: Annotated[int, Field(description="返回最新排名前 N，默认 50，上限 600", ge=1, le=600)] = 50,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {
+        "kind": kind,
+        "snapshots": snapshots,
+        "window_minutes": window_minutes,
+        "include_series": include_series,
+        "limit": limit,
+    }
+    if trade_date:
+        params["trade_date"] = trade_date.isoformat()
+    if board_codes:
+        params["board_codes"] = board_codes
+    try:
+        return await _request("GET", "/api/v1/market/sector-rotation", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="题材级次日验证：每日题材聚类历史 + 按题材分组的昨日涨停今日溢价、晋级率、炸板率"
+    "（附全市场基线，不再只有全市场均值）。"
+    "何时用：验证题材持续性/接力价值、判断某题材是否一日游，或做题材轮动规则的前向验证。"
+    "参数：days 回看最近几个有 theme_daily 的交易日（默认 5，最多 30）；"
+    "limit 每日返回前几个题材（按涨停家数降序，默认 20，最多 100）；theme 可选题材名子串过滤。"
+    "返回：fact.latest_theme_date/dates[]/days_detail[]：每天 {trade_date, themes_count, "
+    "themes[]（theme/zt_count/max_board/board_sum/stocks[]/sample_n/premium_open_avg/"
+    "premium_close_avg/premium_high_avg/premium_win_rate/promoted_count/promotion_rate/"
+    "broken_count/broken_rate/next_trade_date）, market{zt_count,zb_count,...同口径}}。"
+    "口径：溢价=次日开盘/收盘/最高相对当日收盘（比例，0.05=+5%）；晋级率=当日题材涨停成员"
+    "次日仍在 zt_pool 的比例；炸板率=次日进入 zb_pool 的比例；样本以有次日 K 线的成员计。"
+    "最新交易日尚无次日 K 线时验证字段为 null（不是 0），notes 会说明。"
+    "失败：gap 表示 theme_daily 为空；theme_daily 仅自 2026-11-30 起有历史。"
+)
+async def theme_validation_get(
+    days: Annotated[int, Field(description="回看交易日数，默认 5，范围 1–30", ge=1, le=30)] = 5,
+    limit: Annotated[int, Field(description="每日题材数上限，默认 20，范围 1–100", ge=1, le=100)] = 20,
+    theme: Annotated[str | None, Field(description="可选题材名子串过滤")] = None,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"days": days, "limit": limit}
+    if theme:
+        params["theme"] = theme
+    try:
+        return await _request("GET", "/api/v1/market/theme-validation", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="前向收益导出：给定代码/板块与信号日期区间，导出每个信号日 T+N 交易日收益及汇总统计，"
+    "用于验证轮动/题材/接力规则。"
+    "何时用：要回测一个板块轮动或选股信号的前瞻表现，但不想自己拼 K 线；"
+    "只需要单票 K 线用 kline_get，选股引擎回测用 screen_backtest。"
+    "参数：codes 必填（逗号分隔，最多 50 个）；asset=stock（默认，kline_daily 原始收盘）或 sector"
+    "（sector_flow_daily.close）；start_date/end_date 信号日期范围（YYYY-MM-DD，含；都不传默认最近 days 个"
+    "交易日、截至今天；只传 end_date 则从 end_date 往前 days 个交易日）；"
+    "horizons 逗号分隔前向交易日数，默认 1,3,5（每项 1–20）；days 默认 10（范围 1–60，仅未给 start_date 用）。"
+    "返回：fact.asset/codes/horizons/start_date/end_date/data_end/signal_dates[]/samples/"
+    "summary{1d:{n,mean,median,win_rate,max,min}...}/by_code{code:{samples,1d:{n,mean,win_rate}...}}/"
+    "rows[]（code/trade_date/close/forward{1d,3d,5d}）。forward 为比例（0.05=+5%），"
+    "未来交易日未到或停牌为 null（不是 0）；汇总统计跳过 null。"
+    "口径：stock 用原始不复权收盘（adj_* 为空），sector 用板块收盘；信号日按全市场交易日对齐。"
+    "失败：gap 表示区间内无交易日/无样本；先确认代码和日期。"
+)
+async def forward_return_get(
+    codes: Annotated[str, Field(description="逗号分隔代码，最多 50 个")],
+    asset: Annotated[str, Field(description="stock（默认）或 sector")] = "stock",
+    start_date: Annotated[str | None, Field(description="信号起始日 YYYY-MM-DD")] = None,
+    end_date: Annotated[str | None, Field(description="信号截止日 YYYY-MM-DD")] = None,
+    horizons: Annotated[str, Field(description="前向交易日数，逗号分隔，如 1,3,5")] = "1,3,5",
+    days: Annotated[int, Field(description="未给 start_date 时取最近 N 个交易日，默认 10", ge=1, le=60)] = 10,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {
+        "codes": codes,
+        "asset": asset,
+        "horizons": horizons,
+        "days": days,
+    }
+    if start_date:
+        params["start_date"] = start_date
+    if end_date:
+        params["end_date"] = end_date
+    try:
+        return await _request("GET", "/api/v1/market/forward-returns", params=params)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
     description="单票封单时序：某只票最近 N 个交易日、每个采集时点的封单额/封单比/炸板次数/连板数。"
     "何时用：判断封板质量（封单是不是越来越薄、有没有炸板），尤其接力打板前；"
     "当日涨停/连板梯队用 pool_get(kind=zt)、limit_up_ladder_get，实时盘口（含五档）用 quote_get。"
@@ -2922,6 +3096,70 @@ async def commitment_tools() -> dict[str, Any]:
 
 
 @server.tool(
+    description="登记一条你答应过的事（promise_add，承诺的轻量入口）：调用 POST /api/v1/promises 生成"
+    "可核验承诺（同 commitment_add），并可用 promise_id 关闭平台从你回复里抽取的承诺草稿。"
+    "何时用：prompt 末尾「未结动作与承诺」出现承诺草稿，或你刚在回复里答应了未来动作时立刻调；"
+    "expected_tools 可填到点必须调用的只读工具名，expected_artifacts 可填 note/report 等产物。"
+    "返回 fact.commitment.commitment_id 与 fact.promise_linked；失败按 gap 处理，不要假称已登记。"
+)
+async def promise_add(
+    title: Annotated[str, Field(description="答应要做什么（一句话）", min_length=1, max_length=200)],
+    due_at: Annotated[str, Field(description="到点/到期时间 ISO 8601（带时区或按 +08:00）")],
+    promise_id: Annotated[int | None, Field(description="要关闭的平台承诺草稿 id（prompt 里有）", ge=1)] = None,
+    expected_tools: Annotated[list[str] | None, Field(description="到点必须调用的只读工具名（可选）")] = None,
+    expected_artifacts: Annotated[list[str] | None, Field(description="到点必须产出的产物种类（可选）")] = None,
+    cadence: Annotated[str, Field(description="once|every_trading_day|weekly，默认 once")] = "once",
+    cadence_weekday: Annotated[int | None, Field(description="weekly 时必填：1=周一…7=周日", ge=1, le=7)] = None,
+    source_message_id: Annotated[int | None, Field(description="用户原话消息 id（可选）")] = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "title": title,
+        "due_at": due_at,
+        "cadence": cadence,
+        "required_tools": expected_tools or [],
+        "required_artifacts": expected_artifacts or [],
+    }
+    if promise_id is not None:
+        body["promise_id"] = promise_id
+    if cadence_weekday is not None:
+        body["cadence_weekday"] = cadence_weekday
+    if source_message_id is not None:
+        body["source_message_id"] = source_message_id
+    try:
+        return await _request("POST", "/api/v1/promises", json=body)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="回写平台抽取的未结动作/判断/触发/自我要求（POST /api/v1/actions/{id} 或 /actions/resolve）："
+    "action 取 verified（判断兑现）/refuted（证伪）/dismissed（不做/不适用）/registered/converted（已转承诺）。"
+    "何时用：prompt 末尾列出未结动作时；或你之前说过的判断到期后拿到证据时。"
+)
+async def action_resolve(
+    action_id: Annotated[int, Field(description="未结动作 id（prompt 里的 #id）", ge=1)],
+    status: Annotated[str, Field(description="verified|refuted|dismissed|registered|converted")],
+    note: Annotated[str, Field(description="证据/原因", max_length=500)] = "",
+) -> dict[str, Any]:
+    body = {"resolutions": [{"id": action_id, "action": status, "note": note}]}
+    try:
+        return await _request("POST", "/api/v1/actions/resolve", json=body)
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="查看未结动作/承诺草稿与闭环指标（GET /api/v1/actions）：action 总数/未结/解决率、"
+    "承诺 active/overdue。何时用：新会话开头、收尾前核对，或 owner 问「你还有什么事没闭环」。"
+)
+async def action_metrics_get() -> dict[str, Any]:
+    try:
+        return await _request("GET", "/api/v1/actions")
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
     description="收尾一件惦记的事：pending/due → done。执行完一件议程就立刻调这个，"
     "否则它会一直挂在未结议程里，还会一直占据记忆快照。首轮 agent.agenda_due 只派发一次；"
     "过了宽限期仍未收尾会被逾期扫描再次投递 agent.agenda_due（payload.overdue=true、"
@@ -3039,7 +3277,7 @@ async def plan_update(
 @server.tool(
     description="盯盘：把代码放进自选，条件满足时被唤醒。"
     "与 wake_schedule 分工：盯盘按行情条件触发，wake_schedule 按固定时间触发；别同时排。"
-    "参数：code 个股 6 位代码 / 指数 sh|sz|cyb|kc50|bj50|hs300 / 全市场涨跌家数 market；"
+    "参数：code 个股 6 位代码 / 指数 sh|sz|cyb|kc50|bj50|hs300 / 全市场涨跌家数 market / 板块 BKxxxx（如 BK0475）；"
     "note 为什么盯；source 固定 agent；"
     "conditions 支持两类条件："
     "(1) 阈值 [{metric,op,value}]，op=>=|<=|>|<，多条之间 AND；"
@@ -3051,11 +3289,15 @@ async def plan_update(
     "如 [{'metric':'ret_30s','op':'>=','value':0.01}]；流指标命中按冷却桶去重（不按每日一次）；"
     "指数 metric=price|change_pct（如 [{'metric':'change_pct','op':'>=','value':0.02}]）；"
     "market metric=advancing_count|declining_count|limit_up_count|limit_down_count|broken_board_count（value 是家数）；"
-    "change_pct 用比例（0.05=5%）；指数/广度的 conditions 必填；"
-    "(2) 事件 [{event}]（仅个股，多个事件之间 OR，连续竞价每 30 秒按当时涨停池/炸板池与当日封单快照判定）："
-    "first_seal 封涨停（涨停池内且当日破板次数=0；破板次数未知不判）、re_seal 回封（涨停池内且当日破板次数≥1）、"
+    "板块（BKxxxx）metric=main_net（主力净流入元）|main_pct（主力净占比，比例）|change_pct（成分平均涨跌幅，比例）|speed_pct（相邻两拍涨跌幅差，比例）；"
+    "change_pct 用比例（0.05=5%）；指数/广度/板块的 conditions 必填；"
+    "(2) 事件 [{event}]（多个事件之间 OR，连续竞价每 30 秒按当时行情事实判定）："
+    "个股：first_seal 封涨停（涨停池内且当日破板次数=0；破板次数未知不判）、re_seal 回封（涨停池内且当日破板次数≥1）、"
     "broken_board 单票炸板（炸板池内且当前不在涨停池）、"
-    "seal_ratio_drop 封单比骤降（当日封单快照五拍 10:00/11:00/13:30/14:30/15:00，最近两拍封单比下降≥50%）；"
+    "seal_ratio_drop 封单比骤降（当日封单快照五拍 10:00/11:00/13:30/14:30/15:00，最近两拍封单比下降≥50%）、"
+    "reclaim_ma5 站回 MA5（昨收<昨日 MA5 且现价>今日 MA5=(前4收+现价)/5，可配 volume_ratio>=2 条件）、"
+    "ladder_break 龙头断板（昨日连板高度≥2 且 09:45 后不在今日涨停池）；"
+    "板块：fund_turn_positive 资金转正（板块主力净流入由上一拍≤0 转最新拍>0）；"
     "是状态派生条件，首次满足即命中（不是封板/炸板瞬间）；"
     "混用阈值与事件时阈值须全部满足且至少一个事件成立；事件按命中顺序取第一个作 trigger，跨日重置，每个事件每日最多唤醒一次；"
     "on_trigger=every（每触发日再发）|once（命中一次即自过期）；expires_at 到期时间 ISO，"
@@ -3064,7 +3306,7 @@ async def plan_update(
     "失败：未过期重复添加返回冲突；条件/时间格式非法 400，到期时间已过 422，按提示改参数重试。"
 )
 async def watch_create(
-    code: Annotated[str, Field(description="6 位股票代码 / 指数短键 / market")],
+    code: Annotated[str, Field(description="6 位股票代码 / 指数短键 / market / 板块 BKxxxx")],
     note: Annotated[str, Field(description="为什么盯它")] = "",
     source: Annotated[str, Field(description="来源，agent 固定")] = "agent",
     conditions: Annotated[
@@ -3220,6 +3462,9 @@ async def room_noop(
     "不调则按超时分档回收（agent 会话档默认 6 小时，到时记 timeout 并重排）。"
     "token 用量不在这里报：listener 进程退出时带着 CLI 自报的 usage 回写，"
     "所以本工具先关的账是「未计量」，真实用量稍后补上（不用你操心，也别自己编数）。"
+    "如平台启用了未结承诺收尾校验（默认关闭），prompt 末尾会列出未结动作/承诺："
+    "承诺草稿用 promise_add/commitment_add 登记，或传 promise_resolutions=[{id,action:'dismissed',note:'原因'}] "
+    "明确关闭；启用时未处理会被 wake.unclosed_promises 拒绝（outcome=blocked 或 failed 除外）。"
     "返回：fact.session_id/status。失败：session 已关也返回成功（幂等）；"
     "没有会话上下文且没传 session_id 时返回 gap 说明，不要反复重试。"
 )
@@ -3236,6 +3481,7 @@ async def wake_done(
     ] = None,
     run_id: Annotated[int | None, Field(description="批次 Prompt 给出的 receipt_run_id")] = None,
     event_results: Annotated[list[dict] | None, Field(description="批内逐项 {event_id,outcome,summary}。需告知用户的结果写 summary。可分次确认。")] = None,
+    promise_resolutions: Annotated[list[dict] | None, Field(description="对平台抽取的未结承诺草稿的处置：[{id, action:'registered'|'dismissed'|'verified'|'refuted'|'converted', note, commitment_id?}]")] = None,
 ) -> dict[str, Any]:
     resolved_session = (session_id or _CTX_SESSION.get() or SESSION_ID or "").strip()
     if not resolved_session:
@@ -3255,6 +3501,8 @@ async def wake_done(
         "summary": summary,
         "next_at": next_at,
     }
+    if promise_resolutions is not None:
+        body["promise_resolutions"] = promise_resolutions
     try:
         return await _request("POST", "/api/v1/agent/wake/done", json=body)
     except ArenaError as exc:
@@ -3622,42 +3870,35 @@ async def note_list(
 
 @server.tool(
     description="我的议程（到点要做的事：pending/due/done/dropped）。"
-    "何时用：被 agenda 时间唤醒时，先看这一轮该干什么；新建议程用 agenda_add。"
-    "参数：include_closed 默认 false（不返回 done/dropped，只看还要做的）；"
-    "status 可精确筛某一状态（给了 status 就忽略 include_closed）；limit 默认 50、上限 200。"
-    "返回：fact.items[]（agenda_id/kind/question/due_at/priority/status/result_note_id/"
-    "overdue_reminder_count/last_overdue_reminded_at）+ count。"
-    "status=due 且 overdue_reminder_count>0 表示已经发过逾期再提醒，仍等 agenda_done 收尾；"
-    "失败：空 items 表示没有待办议程，不是接口错误。"
+    "何时用：被 agenda 时间唤醒时先看这一轮该干什么；新建议程用 agenda_add。"
+    "参数：默认只返回待办（pending/due）并压缩字段（compact=true），limit 默认 20、上限 50；"
+    "include_closed=true 才包含已完成/已放弃；status 可精确筛某一状态（给 status 时忽略 include_closed）；"
+    "offset 分页（默认 0）。"
+    "返回：fact.items[]（agenda_id/kind/question/due_at/status/priority/overdue 或 result_note_id）"
+    "+ count + total/has_more；空 items 时带 closed_count 与 hint（提示 include_closed=true）。"
+    "status=due 且 overdue=true 表示已发过逾期提醒，仍等 agenda_done 收尾；空 items 是没待办，不是接口错误。"
 )
 async def agenda_list(
     include_closed: Annotated[bool, Field(description="是否包含已完成/已放弃的议程")] = False,
     status: Annotated[
         str | None, Field(description="pending/due/done/dropped；省略=按 include_closed 过滤")
     ] = None,
-    limit: Annotated[int, Field(description="最多几条，默认 50，上限 200", ge=1, le=200)] = 50,
+    limit: Annotated[int, Field(description="最多几条，默认 20，上限 50", ge=1, le=50)] = 20,
+    offset: Annotated[int, Field(description="分页偏移，默认 0", ge=0)] = 0,
+    compact: Annotated[bool, Field(description="是否返回精简字段（默认 true）")] = True,
 ) -> dict[str, Any]:
+    params: dict[str, Any] = {
+        "limit": limit,
+        "offset": offset,
+        "compact": compact,
+        "include_closed": include_closed,
+    }
     if status:
-        try:
-            return await _request(
-                "GET", "/api/v1/agenda", params={"status": status, "limit": limit}
-            )
-        except ArenaError as exc:
-            return _gap(exc)
-    # 未按状态筛时要自己过滤掉已关闭的：REST 只能按单一 status 查，取满上限再裁。
+        params["status"] = status
     try:
-        data = await _request("GET", "/api/v1/agenda", params={"limit": 200})
+        return await _request("GET", "/api/v1/agenda", params=params)
     except ArenaError as exc:
         return _gap(exc)
-    fact = data.get("fact") or {}
-    items = list(fact.get("items") or [])
-    if not include_closed:
-        items = [item for item in items if item.get("status") not in ("done", "dropped")]
-        # 这一支把 done/dropped 过滤掉了，而 REST 的 total 是全部状态的全量数——透出去会被
-        # 读成「待办总数」（页里 3 条、total 40 条）。只留这一页的 count，别让 agent 猜。
-        fact = {k: v for k, v in fact.items() if k != "total"}
-    items = items[:limit]
-    return {**data, "fact": {**fact, "items": items, "count": len(items)}}
 
 
 @server.tool(
@@ -3707,6 +3948,47 @@ async def memory_search(
             params["path_prefix"] = path_prefix
         return await _request(
             "GET", f"/api/v1/agents/{agent_id}/memory/search", params=params
+        )
+    except ArenaError as exc:
+        return _gap(exc)
+
+
+@server.tool(
+    description="沿自己的记忆图谱检索：先按关键词/事件文本命中最相关的主题，再沿 `[[slug]]` 互引边带出 0–2 跳邻居。"
+    "何时用：事件/问题触发时快速定位「我以前记过哪些相关主题、它们互相怎么引」；比 memory_search 多邻域上下文，少漏关联。"
+    "只读，不返回全文；需要全文按返回的 path 用 Read。"
+    "参数：q 必填（关键词或整句事件文本，长句自动切 2–4 字窗口）；max_hops 默认 1、0–2；limit 默认 10、上限 50；"
+    "status 默认 active（archived/outdated 是旧结论；all 看全部）。"
+    "返回：fact.hits[]（slug/path/title/description/tags/status/score/hop/seed/matched_terms/snippet/degree/neighbors）"
+    "+ count + terms + graph_nodes + graph_edges。平台每轮也会按触发事件自动检索并注入「记忆图谱命中」动态段。"
+)
+async def memory_graph_search(
+    q: Annotated[
+        str,
+        Field(
+            description="关键词或整句事件文本（长句自动切词）",
+            min_length=1,
+            max_length=500,
+        ),
+    ],
+    max_hops: Annotated[
+        int, Field(description="沿互引边扩展几跳（0-2），默认 1", ge=0, le=2)
+    ] = 1,
+    limit: Annotated[int, Field(description="最多几个主题，默认 10，上限 50", ge=1, le=50)] = 10,
+    status: Annotated[
+        str | None, Field(description="active / archived / outdated / all；省略=active")
+    ] = "active",
+) -> dict[str, Any]:
+    try:
+        agent_id = await _my_agent_id()
+        params: dict[str, Any] = {
+            "q": q,
+            "max_hops": max_hops,
+            "limit": limit,
+            "status": status or "active",
+        }
+        return await _request(
+            "GET", f"/api/v1/agents/{agent_id}/memory/graph/search", params=params
         )
     except ArenaError as exc:
         return _gap(exc)
@@ -3987,7 +4269,7 @@ async def contest_list(
     description="比赛详情：赛制参数、奖金分配、报名费、初始资金、状态、本场提示词、可见性口径。报名前看奖金/费用/"
     "风控参数（max_position_pct、bust_threshold）；开赛后按本场提示词（prompt）执行。返回 id/name/"
     "status/params/prize_split/entry_fee/initial_capital/settled_at/prompt_version/prompt（本场"
-    "绑定的那一版，不是最新模板）/visibility（盘中 others_positions_visible=false：别人的持仓只给数量，"
+    "绑定的规则卡；旧版含平台策略处方的运行中赛事实时展示中性规则卡，库内旧快照保留审计）/visibility（盘中 others_positions_visible=false：别人的持仓只给数量，"
     "收盘后给明细）；contest.not_found 说明 id 不对，先 contest_list。"
 )
 async def contest_get(
@@ -5283,7 +5565,7 @@ async def rule_remove(
     "where 节点是 {and|or|not:[...]} 或 {field,op,value}，op 取 = != > >= < <= in not_in between contains；"
     "字段对字段写 expr 当右值（如 {field:close,op:>=,expr:ma5}；带 value 时是右值系数，"
     "如 {field:volume,op:<=,expr:vol_ma5,value:0.6}），只支持数值字段、只看同一行；"
-    "box_days_{20,60} 可加 amp_cap（0–1，默认 0.15）。"
+    "box_days_{20,60} 可加 amp_cap（0–1，默认 0.15）；回测同样支持按信号日现算。"
     "板块字段 sector_* 指所属板块：默认取命中的概念里当日涨幅最高的那个，可按 kind+name 锁定具体板块；"
     "历史日期按当时的成分快照算，无板块归属/当日无行情是 null 不是 0。"
     "字段为 null 时任何算子都不命中，会记进 items[].missing（不静默当 false）。"
@@ -5300,10 +5582,12 @@ async def rule_remove(
     "用全市场实时快照现算价量、vol_mult_20、box_high_20/box_low_20/box_amp_20、box_days_20、"
     "up_from_low_20、change_pct_*、ma/vol_ma、rank_*/pct_rank_*、float_cap、sector_change_pct/"
     "sector_main_net/sector_rank；量能分子是当日截至 quote_as_of 的累计量（非全日终值），"
-    "箱体/均量分母窗口不含今日；资金流/PE/PB/总市值(除float_cap)/涨停池细节/龙虎榜/近60日涨停"
-    "实时不可用（条件用到报 screen.live.unsupported_field，展示字段 null 标 .live_unavailable）；"
+    "箱体/均量分母窗口不含今日；lhb_* 与 limit_up_seal_60d 可用（T-1/已结束交易日口径，不含今日盘中）；"
+    "资金流/PE/PB/总市值(除float_cap)/涨停池细节实时不可用（条件用到报 screen.live.unsupported_field，"
+    "展示字段 null 标 .live_unavailable）；"
     "不写 kline_daily/fact_indicator_daily/screen_live_hit；返回 fact.live（quote_as_of/coverage/sector/"
-    "gaps/semantics）、真实 as_of 与 missing 标记；不支持 account_id 的账户约束叠加。"
+    "gaps/semantics）、真实 as_of 与 missing 标记；传 account_id 时同样应用该账户生效中的买入必要条件"
+    "（基于已结束交易日涨停窗口，不计今日盘中）。"
     "实时时段/数据失败码：screen.live.outside_session（盘前/午休/盘后）、screen.live.not_trading、"
     "screen.live.history_missing、screen.live.quote_stale（快照过期）、screen.live.no_quotes、"
     "screen.live.quotes_unavailable。非盘中请去掉 live 查盘后物化口径。"
@@ -5385,7 +5669,8 @@ async def screen_explain(
     description="选股字段目录：每个字段的类型/单位/可用算子/数据来源/是否可排序分组。"
     "何时用：构造 screen_query 前先读一遍；报 screen.invalid_field/invalid_op 时对照这里。"
     "参数：category 可选 quote|flow|valuation|sector|profile，phase 可选 P0|P1|P2（缺省只返回 P0；"
-    "P1 指标要显式传 phase='P1'）；code 在 P0（ops = != in not_in）。"
+    "P1 指标要显式传 phase='P1'；P2 为计划/暂不做层，返回 available=false 的规划字段与原因，"
+    "不可用于查询/回测）；code 在 P0（ops = != in not_in）。"
     "口径：ratio 一律小数（0.05 = 5%）；字段为 null 表示当日无数据，不是 0；"
     "value_notes 说明 live=true 盘中口径与 code 归一化。"
     "返回：fact.fields[]（name/label/category/type/unit/ops/params/source.column/phase/"
@@ -5490,10 +5775,11 @@ async def screen_result_submit(
     "codes 可选股票池（最多 500 只，sh600519/600519.SH/600519 都会归一化成 600519）；"
     "limit 返回的信号日数（默认 20，最大 120）、offset 信号日偏移（默认 0，offset+limit ≤ 6000）；"
     "sample_limit 每个信号日最多返回多少条样本明细（默认 10，最大 50，0=只要统计）。"
-    "支持字段（87 个，名字同 screen_fields）：P0 物理列 45 个 + P1 物化指标 30 个（ma*/ema*/vol_*/"
-    "change_pct_2d..60d/up_from_low*/drawdown_from_high*/box_*）+ P1 截面排名 12 个（rank_*/pct_rank_*）。"
-    "不支持（直接报 screen.backtest.field_unsupported）：lhb_* 12 个、sector_* 6 个、limit_up_seal_60d；"
-    "amp_cap 也不支持（screen.backtest.amp_cap_unsupported）。传 codes 时截面排名只在池内计算。"
+    "支持字段（107 个，名字同 screen_fields）：P0 物理列 46 个 + P1 物化指标 30 个（ma*/ema*/vol_*/"
+    "change_pct_2d..60d/up_from_low*/drawdown_from_high*/box_*）+ P1 截面排名 12 个（rank_*/pct_rank_*）"
+    "+ lhb_* 12 个 + sector_* 6 个 + limit_up_seal_60d；box_days_* 支持 amp_cap 覆写按信号日现算。"
+    "lhb_* / limit_up_seal_60d 为 T 日及之前已结束交易日口径；可用 sector_kind/sector_name 锁定板块。"
+    "传 codes 时截面排名只在池内计算。"
     "收益口径：信号基于 T 日收盘后的日线（无未来函数）；入场 = T+1 开盘，出场 = T+N 收盘，"
     "T+N 是 kline_daily 日历上 T 之后第 N 个交易日（周末/节假日顺延，不跳过停牌）；"
     "复权：入场 adj_open 与出场 adj_close 都非空且 >0 用前复权（basis=adj），否则两端统一用不复权 "
@@ -5516,7 +5802,7 @@ async def screen_result_submit(
     "is_st/close/include 字段/forward.{N}{status,return,basis,entry_date,exit_date}，"
     "samples_truncated 标记是否被 sample_limit 截断）、pagination{page,page_size,total,total_pages}、limits。"
     "失败：screen.backtest.unknown_key/date_range_invalid/range_too_wide/invalid_forward_days/"
-    "invalid_codes/field_unsupported/amp_cap_unsupported/limit_out_of_range/offset_out_of_range/"
+    "invalid_codes/field_unsupported/limit_out_of_range/offset_out_of_range/"
     "sample_limit_out_of_range/no_trading_days/too_many_samples（命中超 20000 条）/day_unavailable、"
     "screen.field_unavailable / indicator.not_ready（当日源表无数据）、"
     "screen.backtest.timeout（超时：缩短区间、缩小 codes 或少用 P1 指标字段）。"
@@ -5552,6 +5838,14 @@ async def screen_backtest(
         int | None,
         Field(description="每个信号日最多返回的样本明细条数（默认 10，最大 50，0=不带样本）"),
     ] = None,
+    sector_kind: Annotated[
+        str | None,
+        Field(description="板块口径 concept/industry（仅当条件/展示用到 sector_* 或锁定板块时；默认 concept）"),
+    ] = None,
+    sector_name: Annotated[
+        str | None,
+        Field(description="锁定具体板块名（如 光纤概念），需与 sector_kind 配合；不传则取当日涨幅最高的命中板块"),
+    ] = None,
 ) -> dict[str, Any]:
     body: dict[str, Any] = {"start_date": start_date, "end_date": end_date}
     for key, value in (
@@ -5563,6 +5857,8 @@ async def screen_backtest(
         ("limit", limit),
         ("offset", offset),
         ("sample_limit", sample_limit),
+        ("sector_kind", sector_kind),
+        ("sector_name", sector_name),
     ):
         if value is not None:
             body[key] = value

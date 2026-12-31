@@ -26,7 +26,6 @@ import pytest
 
 from app.agent.listener.prompt import (
     CAPITAL_DELTA_TITLE,
-    CONFIG_DELTA_TITLE,
     WakeContext,
     build_prompt_sections,
     build_resume_sections,
@@ -478,8 +477,8 @@ async def test_capital_p1_event_still_coalesces_pending_wake() -> None:
 # ------------------------------------------------------------------ listener 增量块渲染
 
 
-def test_resume_round_renders_config_delta() -> None:
-    """续用轮的 system 是旧快照：必须逐项说清旧值 → 新值，并声明「以本条为准」。"""
+def test_config_change_uses_current_config_not_config_delta() -> None:
+    """listener 2.3.0 单轨：配置变更不再渲染 config_delta，统一以每轮「本轮生效配置」为准。"""
     event = config_changed_event(
         agent_id=AGENT_ID,
         before=BASELINE,
@@ -488,35 +487,11 @@ def test_resume_round_renders_config_delta() -> None:
         at=NOW,
     )
     assert event is not None
-
-    sections = build_resume_sections(_ctx(event.type, event.payload))
-    keys = [section.key for section in sections]
-    text = "\n".join(section.text for section in sections)
-
-    assert "config_delta" in keys
-    assert CONFIG_DELTA_TITLE in text
-    assert "mandate.max_position_pct" in text
-    assert "0.30" in text and "0.50" in text
-    assert "旧快照作废" in text
-
-
-def test_rebuild_round_skips_config_delta() -> None:
-    """重建轮 = 新 session：system 已是最新配置，再叠一份增量会自相矛盾（§5.5）。"""
-    event = config_changed_event(
-        agent_id=AGENT_ID,
-        before=BASELINE,
-        after={**BASELINE, "role": "价值持有"},
-        by="user:1",
-        at=NOW,
-    )
-    assert event is not None
     ctx = _ctx(event.type, event.payload)
-
-    full_text = "\n".join(section.text for section in build_prompt_sections(ctx))
-    resume_text = "\n".join(section.text for section in build_resume_sections(ctx))
-
-    assert CONFIG_DELTA_TITLE not in full_text
-    assert CONFIG_DELTA_TITLE in resume_text
+    for sections in (build_prompt_sections(ctx), build_resume_sections(ctx)):
+        text = "\n".join(section.text for section in sections)
+        assert "## 配置变更（增量）" not in text
+        assert "本轮生效配置" in text
 
 
 def test_capital_delta_block_renders_money_and_archive_warning() -> None:

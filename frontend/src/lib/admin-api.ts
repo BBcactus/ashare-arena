@@ -2456,6 +2456,12 @@ export interface StrategyRole {
   source: StrategySource;
   agent_id: AgentId | null;
   status: StrategyStatus;
+  seed_files?: Record<string, string>;
+  seed_version?: number;
+  mentor_benchmark?: Record<string, unknown>;
+  evaluation_contract?: Record<string, unknown>;
+  template_key?: string | null;
+  evaluation_status?: "incubating" | "evaluable";
   created_at: string | null;
   updated_at: string | null;
 }
@@ -2489,6 +2495,8 @@ export interface StrategyRoleCreateInput {
   brief?: StrategyBrief | null;
   source?: StrategySource;
   status?: StrategyStatus;
+  template_key?: string | null;
+  evaluation_contract?: Record<string, unknown>;
 }
 
 export type StrategyRoleUpdateInput = Partial<
@@ -3344,6 +3352,11 @@ export interface AdminContextVariantBrief {
 }
 
 /** 会话详情里的一轮（最近一轮在前）。 */
+export interface AdminRepeatedTool {
+  name: string;
+  count: number;
+}
+
 export interface AdminContextTurn {
   run_id: number | null;
   session_id: string;
@@ -3375,6 +3388,8 @@ export interface AdminContextTurn {
   resume_supported?: boolean | null;
   resume_method?: string | null;
   tool_calls: number | null;
+  /** 同轮同名工具调用 > 1 次的项（按次数降序）。 */
+  repeated_tools?: AdminRepeatedTool[];
 }
 
 export interface AdminContextSessionDetail {
@@ -3401,6 +3416,8 @@ export interface AdminContextSection {
   truncated: boolean;
   /** 静态段（你是谁 / 工具 / 收尾）还是动态段。 */
   segment: "static" | "dynamic";
+  /** 去重后的短锚点段（配置未变/清单未变），不是完整内容。 */
+  anchor?: boolean;
   text?: string;
 }
 
@@ -3496,6 +3513,8 @@ export interface AdminContextRunContext {
     page_note: string;
   };
   events: { count: number; by_kind: Record<string, number> };
+  /** 同轮同名工具调用 > 1 次的项（按次数降序）。 */
+  repeated_tools?: AdminRepeatedTool[];
   include_content: boolean;
   /** 「这轮为什么没东西看」的后端原文（无 used / 无分段 / 无 user 消息）。 */
   gap: string | null;
@@ -4157,4 +4176,126 @@ export function listAdminPromptSessions(
     listener: AdminPromptListener;
     pagination: PaginationMeta;
   }>("GET", `/admin/agents/${agentId}/prompt-sessions?${search.toString()}`);
+}
+
+// ---------------------------------------------------------------------------
+// 风格评估（自主成长 Phase 3，只读；不指导下单）
+// ---------------------------------------------------------------------------
+
+export interface AdminStyleDeclared {
+  declared?: boolean;
+  labels?: string[];
+  keywords?: string[];
+  raw_labels?: string[];
+  source?: string | null;
+}
+
+export interface AdminStyleMentorProfile {
+  id: number;
+  seat_code: string | null;
+  seat_name: string | null;
+  mentor_alias: string | null;
+  style_tags: string[];
+  source: string;
+  confidence: number;
+  coverage_start: string | null;
+  coverage_end: string | null;
+  version: number;
+  notes: string | null;
+}
+
+export interface AdminStyleMentor {
+  alias: string | null;
+  similarity: number | null;
+  status: string;
+  note: string | null;
+  profile: AdminStyleMentorProfile | null;
+  identifiers?: unknown;
+}
+
+export interface AdminStyleHistoryRow {
+  trade_date: string;
+  window_days: number;
+  sample_size: number;
+  confidence: number;
+  evaluation_status: string;
+  self_consistency: number | null;
+  stability: number | null;
+  differentiation: number | null;
+  mentor_similarity: number | null;
+  similarity_status: string;
+  computed_at: string | null;
+}
+
+export interface AdminAgentStyleReport {
+  id?: number;
+  agent_id: string;
+  agent_name?: string;
+  role?: string;
+  mode: string;
+  mode_source?: string | null;
+  declared_style: AdminStyleDeclared;
+  evaluation_status: string;
+  sample_size: number;
+  confidence: number;
+  window_days: number | null;
+  trade_date: string | null;
+  window_start: string | null;
+  window_end: string | null;
+  metrics: Record<string, unknown>;
+  self_consistency: number | null;
+  stability: number | null;
+  differentiation: number | null;
+  mentor: AdminStyleMentor;
+  mentor_benchmark?: Record<string, unknown>;
+  notes: string[];
+  computed_at: string | null;
+  history: AdminStyleHistoryRow[];
+}
+
+export interface AdminStyleOverview {
+  trade_date: string | null;
+  total: number;
+  items: {
+    agent_id: string;
+    agent_name: string | null;
+    mode: string;
+    evaluation_status: string;
+    sample_size: number;
+    confidence: number;
+    similarity_status: string;
+    mentor_similarity: number | null;
+    mentor_alias: string | null;
+  }[];
+  distributions: Record<string, unknown>;
+}
+
+export function getAdminAgentStyleReport(agentId: AgentId, historyLimit = 10) {
+  return adminRequest<AdminAgentStyleReport>(
+    "GET",
+    `/admin/agents/${agentId}/style-report?history_limit=${historyLimit}`
+  );
+}
+
+export function getAdminStyleEvaluationOverview(tradeDate?: string) {
+  const query = tradeDate ? `?trade_date=${encodeURIComponent(tradeDate)}` : "";
+  return adminRequest<AdminStyleOverview>(
+    "GET",
+    `/admin/style/evaluation-overview${query}`
+  );
+}
+
+export function runAdminStyleEvaluation(body: {
+  trade_date?: string | null;
+  agent_id?: string | null;
+  window_days?: number;
+}) {
+  return adminRequest<{
+    trade_date: string;
+    window_start: string;
+    window_end: string;
+    window_days: number;
+    computed: number;
+    agents: Record<string, unknown>[];
+  }>("POST", "/admin/style-evaluation/run", body);
 }

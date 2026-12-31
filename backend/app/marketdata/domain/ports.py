@@ -451,6 +451,8 @@ class PoolBackfillRepository(Protocol):
 
     async def earliest_kline_dates(self, codes: Sequence[str]) -> dict[str, date]: ...
 
+    async def delete_pools(self, kind: str, trade_date: date) -> int: ...
+
     async def upsert_pools(
         self,
         kind: str,

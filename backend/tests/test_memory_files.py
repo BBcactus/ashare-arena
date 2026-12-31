@@ -194,6 +194,8 @@ def _repo_file(path: str, content: str, version: int = 1) -> MemoryFile:
         "memory/.hidden/a.md",
         "memory/a.server.md",
         "memory\\a.md",
+        "role.md",
+        "ROLE.txt",
         "C:/MEMORY.md",
         "x" * 201,
     ],
@@ -204,7 +206,7 @@ def test_normalize_rejects_bad_paths(bad: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "good", ["AGENTS.md", "SOUL.md", "MEMORY.md", "memory/notes/a.md", "memory/2026/q4.md"]
+    "good", ["AGENTS.md", "SOUL.md", "ROLE.md", "MEMORY.md", "memory/notes/a.md", "memory/2026/q4.md"]
 )
 def test_normalize_accepts_memory_paths(good: str) -> None:
     assert normalize_memory_path(good) == good
@@ -284,11 +286,15 @@ async def test_workspace_survives_reconnect_and_restores_snapshot(tmp_path: Path
     soul = tmp_path / "SOUL.md"
     assert "阿武" in soul.read_text(encoding="utf-8")
     soul.write_text("我负责收盘复核。", encoding="utf-8")
+    role = tmp_path / "ROLE.md"
+    assert "阿武" in role.read_text(encoding="utf-8")
+    role.write_text("我是学徒模式，学章盟主。", encoding="utf-8")
     (tmp_path / "AGENTS.md").write_text("owner约定", encoding="utf-8")
     snapshot = _server_item("MEMORY.md", "# 复盘\n每周五汇总。", 3)
     await sync_from_server(FakeClient([snapshot]), AGENT_ID, tmp_path)
     initialize_workspace_files(tmp_path, cli, "新显示名")
     assert soul.read_text(encoding="utf-8") == "我负责收盘复核。"
+    assert role.read_text(encoding="utf-8") == "我是学徒模式，学章盟主。"
     assert (tmp_path / "AGENTS.md").read_text(encoding="utf-8") == "owner约定"
     assert (tmp_path / "MEMORY.md").read_text(encoding="utf-8") == snapshot["content"]
     assert load_meta(tmp_path)["files"]["MEMORY.md"]["version"] == 3
@@ -302,7 +308,7 @@ async def test_workspace_moves_between_machines(tmp_path: Path) -> None:
     (old / "memory/watch.md").write_text("跟踪成交量。", encoding="utf-8")
     client = FakeClient([])
     await upload_to_server(client, AGENT_ID, old)
-    paths = {"AGENTS.md", "SOUL.md", "MEMORY.md", "memory/watch.md"}
+    paths = {"AGENTS.md", "SOUL.md", "ROLE.md", "MEMORY.md", "memory/watch.md"}
     assert {item["path"] for item in client.uploaded} == paths
     repo = FakeRepo()
     for item in client.uploaded:
@@ -317,7 +323,7 @@ async def test_workspace_moves_between_machines(tmp_path: Path) -> None:
     assert (await upload_to_server(client, AGENT_ID, new)).uploaded == []
     index = build_memory_index(new)
     assert "memory/watch.md" in index
-    assert "AGENTS.md" not in index and "SOUL.md" not in index
+    assert "AGENTS.md" not in index and "SOUL.md" not in index and "ROLE.md" not in index
 
 
 async def test_first_dispatch_writes_missing_files(tmp_path: Path) -> None:
@@ -835,12 +841,15 @@ def test_agents_template_refresh_leaves_soul_and_memory_alone(
     memory = "# 长期记忆\n\n- [[risk-rules|风控规则]] 2026-12-05 — 单票不超两成\n"
     (tmp_path / "SOUL.md").write_text(soul, encoding="utf-8")
     (tmp_path / "MEMORY.md").write_text(memory, encoding="utf-8")
+    role_original = (tmp_path / "ROLE.md").read_text(encoding="utf-8") + "\n只做学徒\n"
+    (tmp_path / "ROLE.md").write_text(role_original, encoding="utf-8")
     (tmp_path / "AGENTS.md").write_text("手改模板\n", encoding="utf-8")
 
     _bump_template_version(monkeypatch)
     initialize_workspace_files(tmp_path, "claude", "grunt")
 
     assert (tmp_path / "SOUL.md").read_text(encoding="utf-8") == soul
+    assert (tmp_path / "ROLE.md").read_text(encoding="utf-8") == role_original
     assert (tmp_path / "MEMORY.md").read_text(encoding="utf-8") == memory
     assert "## 记忆整理" in (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
 
@@ -1282,3 +1291,23 @@ async def test_write_and_delete_reject_server_generated_digest_paths() -> None:
         await DeleteMemoryFile(repo).execute(agent_id=AGENT_ID, path="memory/session/x.md")
     assert raised.value.code == "memory.server_generated"
     assert repo.files == {}
+
+def test_index_lists_all_bullets_under_resident_and_topic_sections(tmp_path: Path) -> None:
+    """常驻小节用 `- ` 列表（标题可带后缀）且普通小节一行一条时，所有条目都要进索引。"""
+    (tmp_path / "MEMORY.md").write_text(
+        "# MEMORY 索引\n一行一主题。\n\n"
+        "## 常驻（先看这几条）\n"
+        "- 每日流程：先跑 wake_brief\n"
+        "- 现行口径总闸：收益率第一\n\n"
+        "## 现行主题\n"
+        "- [[playbook|次日剧本]] — 剧本六步\n"
+        "- [[lessons|教训台账]] — 已验证七条\n",
+        encoding="utf-8",
+    )
+    index = build_memory_index(tmp_path)
+    assert "常驻：每日流程：先跑 wake_brief" in index
+    assert "常驻：现行口径总闸：收益率第一" in index
+    assert "现行主题：[[playbook|次日剧本]] — 剧本六步" in index
+    assert "现行主题：[[lessons|教训台账]] — 已验证七条" in index
+    assert index.index("常驻：每日流程") < index.index("现行主题：[[playbook")
+    assert "小节太多" not in index

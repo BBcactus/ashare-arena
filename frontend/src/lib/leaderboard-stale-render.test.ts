@@ -123,14 +123,16 @@ test("SSR：完整榜自带 Provider，降级行显示徽标、正常行不显�
   assert.equal((html.match(/role="tooltip"/g) ?? []).length, 0, "关闭态不渲染浮层");
 });
 
-test("SSR：盘中简化榜自带 Provider，同样显示徽标", () => {
+test("SSR：用户端榜单盘中同样展示收益与持仓列", () => {
   const html = renderToStaticMarkup(
     createElement(ContestLeaderboard, {
       rows: [staleRow],
       myAgentIds: [],
-      detailsVisible: false,
     }),
   );
   assert.ok(html.includes("估值降级"));
   assert.match(html, /tabindex="0"/);
+  assert.ok(html.includes("收益率"));
+  assert.ok(html.includes("净值"));
+  assert.ok(html.includes("持仓"));
 });

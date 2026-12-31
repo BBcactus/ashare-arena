@@ -37,6 +37,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from app.competition.domain.ecosystem import (
+    default_ecosystem_config,
+    normalize_ecosystem_config,
+)
 from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.trading_rules import MARKET_LABELS, Board
 from app.trading.domain.account_rules import (
@@ -88,6 +92,8 @@ DEFAULT_PARAMS: dict = {
     # 赛事事件源（item 377）
     "rank_move_threshold": 3,
     "rival_trade_ratio_threshold": 0.20,
+    # 养蛊生态（Phase 4）：pool/tier/探索配额/建议资源倍率；只出建议不动真实资金
+    "ecosystem": default_ecosystem_config(),
 }
 
 
@@ -195,6 +201,8 @@ def normalize_contest_params(params: Mapping[str, Any] | None) -> dict:
         }
     )
 
+    merged["ecosystem"] = normalize_ecosystem_config(data.get("ecosystem"))
+
     merged[ACCOUNT_RULES_KEY] = rules.to_payload()
     mandate = rules.mandate
     merged.update(
@@ -289,5 +297,12 @@ def apply_contest_params(
             if key not in (*RULE_FLAT_KEYS, ACCOUNT_RULES_KEY)
         }
     )
+    if isinstance(patch.get("ecosystem"), Mapping):
+        base_eco = base.get("ecosystem")
+        merged["ecosystem"] = {
+            **(dict(base_eco) if isinstance(base_eco, Mapping) else {}),
+            **dict(patch["ecosystem"]),
+        }
+
     merged[ACCOUNT_RULES_KEY] = rules.to_payload()
     return merged

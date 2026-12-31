@@ -133,6 +133,8 @@ EVENT_SEVERITY: dict[str, int] = {
     "contest.session_open": int(Severity.P1),
     "contest.session_close": int(Severity.P1),
     "contest.rival_action": int(Severity.P2),
+    # 盘中追赶提醒（m02728）：落后选手的差距/剩余交易日/策略处方。
+    "contest.catchup": int(Severity.P1),
     # human（人）
     "human.directive": int(Severity.P0),
     # 选股请求（design/stock-screener-design.md §6.2）：用户在前端点「生成」后必须
@@ -316,6 +318,9 @@ EVENT_LABELS: dict[str, EventLabel] = {
     "contest.rival_action": EventLabel(
         "对手调仓", "收盘后主要对手当日成交额占其净值超过阈值时唤醒（阈值可配）"
     ),
+    "contest.catchup": EventLabel(
+        "盘中追赶", "盘中 10:30/13:45 给落后选手发差距、剩余交易日与追赶处方"
+    ),
     # human（人）
     "human.directive": EventLabel("人工指令", "人在前端对话里给 agent 发指令"),
     "human.screen_request": EventLabel(
@@ -422,6 +427,7 @@ EVENT_ORIGINS: dict[str, str] = {
     "contest.session_open": "scheduler",
     "contest.session_close": "scheduler",
     "contest.rival_action": "scheduler",
+    "contest.catchup": "scheduler",
     # human（人）——人在前端发指令
     "human.directive": "human",
     "human.screen_request": "human",

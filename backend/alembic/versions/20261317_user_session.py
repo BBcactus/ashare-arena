@@ -22,7 +22,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "20261317_user_session"
-down_revision = "20261318_role_seed_contract"
+down_revision = "20261323_retire_role_brief"
 branch_labels = None
 depends_on = None
 

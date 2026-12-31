@@ -18,12 +18,12 @@ from __future__ import annotations
 import asyncio
 import math
 from bisect import bisect_left, bisect_right
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date, time
+from datetime import date, datetime, time
 from typing import Any, Protocol
 
-from app.analysis.application.screen_query import ScreenUniverse
+from app.analysis.application.screen_query import ScreenUniverse, _evaluate_batched, _item_evidence
 from app.analysis.domain.indicators import MATERIALIZED_TYPES
 from app.analysis.domain.screen_backtest import (
     DEFAULT_TIMEOUT_SECONDS,
@@ -55,6 +55,7 @@ from app.analysis.domain.screen_backtest import (
     classify_sentiment,
     forward_outcome,
     indicator_columns,
+    needed_source_kinds,
     needed_tables,
     needs_cross_ranks,
     needs_indicators,
@@ -62,15 +63,21 @@ from app.analysis.domain.screen_backtest import (
     summarize_returns,
 )
 from app.analysis.domain.screen_dsl import Values, evaluate, match_condition, sort_items
-from app.analysis.domain.screen_fields import FIELD_BY_NAME
+from app.analysis.domain.screen_fields import (
+    FIELD_BY_NAME,
+    LIMIT_UP_HISTORY_FIELD_NAME,
+    LIMIT_UP_HISTORY_WINDOW_DAYS,
+)
 from app.shared.kernel.errors import InvalidArgument
 from app.shared.kernel.result import ToolResult, ok
-from app.shared.kernel.time import KLINE_READY, combine_cn
+from app.shared.kernel.time import KLINE_READY, combine_cn, now_cn
 
 EVIDENCE = (
     "选股回测 analysis/screen/backtest（只读，不写库不下单）：信号基于 T 日收盘后 "
     "kline_daily（不复权原价）+ stock_flow + fact_valuation + fact_indicator_daily（按需）"
-    " + zt/zb/dt_pool；前向收益 = T+1 开盘入场 / T+N 收盘出场（两端都有复权价才用 "
+    " + zt/zb/dt_pool + lhb_record/lhb_seat（按需，T 日及之前已收盘口径）"
+    " + sector_flow_daily/sector_daily（按需） + limit_up_seal_60d（按需，T 日之前 "
+    "60 个已结束交易日）；箱体 amp_cap 覆写按信号日现算；前向收益 = T+1 开盘入场 / T+N 收盘出场（两端都有复权价才用 "
     "adj_open/adj_close，否则两端统一用不复权 open/close）；情绪分层 = 当日 zt_pool/zb_pool "
     "distinct code 计数按固定阈值分桶，池数据未覆盖记 unknown；缺数据/停牌/涨跌停无法成交"
     "显式计入 excluded 不当 0"
@@ -98,6 +105,12 @@ class BacktestChunkRequest:
     #: 需要从 fact_indicator_daily 读取的最小指标列（只取用到的，避免整表 select *）。
     indicator_columns: frozenset[str]
     codes: tuple[str, ...] | None
+    #: 字段来源类型（lhb_agg / sector_agg / limit_up_history 等），供装载器按需加载。
+    source_kinds: frozenset[str] = frozenset()
+    #: 条件里的 amp_cap 覆写（按信号日现算 box_days_*）。
+    box_days_caps: Mapping[str, float] | None = None
+    sector_kind: str = "concept"
+    sector_name: str | None = None
 
 
 @dataclass(slots=True)
@@ -194,6 +207,8 @@ class RunScreenBacktest:
         *,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         max_matched_samples: int = MAX_MATCHED_SAMPLES,
+        limit_up_history: Any | None = None,
+        now: Callable[[], datetime] = now_cn,
     ) -> None:
         if timeout_seconds <= 0:
             raise InvalidArgument(
@@ -210,6 +225,8 @@ class RunScreenBacktest:
         self._market = market
         self._timeout_seconds = float(timeout_seconds)
         self._max_matched_samples = max_matched_samples
+        self._limit_up_history = limit_up_history
+        self._now = now
 
     async def execute(self, payload: Any) -> ToolResult:
         request = parse_backtest_request(payload)
@@ -277,6 +294,8 @@ class RunScreenBacktest:
         want_indicators = needs_indicators(query_fields)
         want_cross_ranks = needs_cross_ranks(query_fields)
         want_indicator_columns = indicator_columns(query_fields)
+        source_kinds = needed_source_kinds(query_fields)
+        box_caps = request.box_days_caps or None
         collector = _Collector(
             forward_days=request.forward_days,
             missing_by_field={name: 0 for name in sorted(request.used_fields)},
@@ -293,6 +312,10 @@ class RunScreenBacktest:
                 needs_cross_ranks=want_cross_ranks,
                 indicator_columns=want_indicator_columns,
                 codes=request.codes,
+                source_kinds=source_kinds,
+                box_days_caps=box_caps,
+                sector_kind=request.sector_kind,
+                sector_name=request.sector_name,
             )
             loaded = await self._market.load_chunk(chunk)
             if len(loaded) != len(chunk_dates):
@@ -311,10 +334,54 @@ class RunScreenBacktest:
                         code="screen.backtest.day_unavailable",
                         detail={"trade_date": day_date.isoformat()},
                     )
-                days.append(self._process_day(request, calendar, day_date, day, collector))
+                need_limit_up = LIMIT_UP_HISTORY_FIELD_NAME in request.query_fields
+                limit_up_meta = (
+                    await self._fill_limit_up_history(day) if need_limit_up else None
+                )
+                day_info = self._process_day(request, calendar, day_date, day, collector)
+                if limit_up_meta is not None:
+                    day_info["limit_up_history"] = limit_up_meta
+                days.append(day_info)
         last_signal_idx = bisect_left(calendar, signal_dates[-1])
         last_used_idx = min(last_signal_idx + max(request.forward_days), len(calendar) - 1)
         return collector, days, calendar[last_used_idx]
+
+    async def _fill_limit_up_history(self, day: ScreenBacktestDay) -> dict[str, Any]:
+        """按信号日装入历史涨停三态值（与单日选股同一评估器/窗口口径）。"""
+        if self._limit_up_history is None:
+            raise InvalidArgument(
+                f"字段 {LIMIT_UP_HISTORY_FIELD_NAME} 需要历史涨停事实端口（limit_up_history）",
+                code="screen.field_unavailable",
+                detail={"field": LIMIT_UP_HISTORY_FIELD_NAME, "table": "zt_pool"},
+            )
+        codes = [str(row.get("code")) for row in day.universe.rows if row.get("code")]
+        evaluated = await _evaluate_batched(
+            self._limit_up_history,
+            now=self._now,
+            codes=codes,
+            as_of=day.universe.trade_date,
+            days=LIMIT_UP_HISTORY_WINDOW_DAYS,
+            min_times=1,
+        )
+        by_code = evaluated["by_code"]
+        for row in day.universe.rows:
+            item = by_code.get(str(row.get("code")))
+            if item is None:
+                row[LIMIT_UP_HISTORY_FIELD_NAME] = None
+                row["_limit_up_history"] = None
+                continue
+            row[LIMIT_UP_HISTORY_FIELD_NAME] = item.get("status")
+            row["_limit_up_history"] = _item_evidence(item)
+        return {
+            "field": LIMIT_UP_HISTORY_FIELD_NAME,
+            "as_of": evaluated["as_of"],
+            "window": evaluated["window"],
+            "counts": evaluated["counts"],
+            "gap": evaluated["gap"],
+            "evidence": evaluated["evidence"],
+            "scanned": len(codes),
+            "batches": evaluated["batches"],
+        }
 
     # -- 单信号日 ------------------------------------------------------------
 
@@ -476,6 +543,9 @@ class RunScreenBacktest:
                 "order_by": [[name, direction] for name, direction in request.order_by],
                 "used_fields": sorted(request.used_fields),
                 "query_fields": sorted(request.query_fields),
+                "sector_kind": request.sector_kind,
+                "sector_name": request.sector_name,
+                "box_days_caps": dict(request.box_days_caps) if request.box_days_caps else {},
             },
             "forward": {
                 "periods": list(request.forward_days),
@@ -551,12 +621,9 @@ class RunScreenBacktest:
 def _ensure_backtest_fields_available(request: BacktestRequest, universe: ScreenUniverse) -> None:
     for name in sorted(request.query_fields):
         spec = FIELD_BY_NAME[name]
-        if spec.source_kind == "cross_section":
-            tables: tuple[str, ...] = tuple(
-                spec.source_tables or ((spec.source_table,) if spec.source_table else ())
-            )
-        else:
-            tables = (spec.source_table,) if spec.source_table else ()
+        tables: tuple[str, ...] = tuple(
+            spec.source_tables or ((spec.source_table,) if spec.source_table else ())
+        )
         for source_table in tables:
             if universe.availability.get(source_table, True):
                 continue

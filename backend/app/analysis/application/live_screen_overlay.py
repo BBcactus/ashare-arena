@@ -78,9 +78,9 @@ _LIVE_UNSUPPORTED_NAMES: Final[frozenset[str]] = frozenset(
         "sector_water_30",
     }
 )
-_LIVE_UNSUPPORTED_SOURCE_KINDS: Final[frozenset[str]] = frozenset(
-    {"lhb_agg", "limit_up_history"}
-)
+_LIVE_UNSUPPORTED_SOURCE_KINDS: Final[frozenset[str]] = frozenset()
+# 龙虎榜聚合与 limit_up_seal_60d 都是 T-1/已结束交易日口径，盘中可直接沿用
+#  装载的历史底座（不是今天的盘中值）。
 
 #: 查询用到即拒绝的实时字段集合（含龙虎榜/近 60 日涨停）。
 UNSUPPORTED_LIVE_FIELDS: Final[frozenset[str]] = frozenset(
@@ -105,12 +105,12 @@ def ensure_live_fields_supported(fields: Iterable[str]) -> None:
         return
     raise InvalidArgument(
         "盘中实时选股不支持这些字段：" + ", ".join(unsupported)
-        + "（实时快照只有价量/箱体/排名/板块涨幅口径；资金、估值、涨停池细节、龙虎榜等"
-        "请去掉 live 查盘后，或改用支持字段）",
+        + "（实时快照只有价量/箱体/排名/板块涨幅口径；资金、估值、涨停池细节等"
+        "请去掉 live 查盘后，或改用支持字段；龙虎榜与 limit_up_seal_60d 按 T-1/已结束交易日口径支持）",
         code="screen.live.unsupported_field",
         detail={
             "fields": unsupported,
-            "live_supported_hint": "行情价量、materialized P1、cross rank P1、sector_change_pct/sector_main_net/sector_rank、float_cap",
+            "live_supported_hint": "行情价量、materialized P1、cross rank P1、sector_change_pct/sector_main_net/sector_rank、float_cap、lhb_*（T-1 口径）、limit_up_seal_60d（已结束交易日窗口）",
         },
     )
 

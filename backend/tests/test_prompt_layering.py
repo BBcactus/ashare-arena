@@ -19,6 +19,10 @@ from dataclasses import replace
 
 import pytest
 
+from app.agent.listener.config_snapshot import (
+    config_fingerprint,
+    current_config_unchanged_text,
+)
 from app.agent.listener.prompt import (
     PROMPT_SECTION_KEYS,
     STATIC_SECTION_KEYS,
@@ -145,12 +149,14 @@ def test_brief_and_playbook_text_change_does_not_force_rebuild() -> None:
         horizon="3-5 天",
         allowed_playbooks=[],
         forbidden=[],
-        prompt_profile={"playbooks": {"market.limit_up_pool": "## 这一轮怎么打\n\n新文案"}},
+        prompt_profile={"playbooks": {"default": "## 这一轮怎么打\n\n新文案"}},
     )
 
     assert _key(before) == _key(after)
-    # 新文案真的进了（下次新建会话会用到），不是被悄悄丢掉。
-    assert "低吸反转" in split_prompt(after).full
+    # 旧 brief 文案不再进 prompt；可编辑的打法模板新文案仍然生效。
+    rendered = split_prompt(after).full
+    assert "低吸反转" not in rendered
+    assert "新文案" in rendered
 
 
 def test_mandate_and_capabilities_change_forces_rebuild() -> None:
@@ -247,9 +253,14 @@ def test_static_text_has_no_access_text() -> None:
     static = _static(_ctx())
     for leak in ("risk.autoexec_disabled", "本次 held", "当次授权来源"):
         assert leak not in static, leak
-    # 反过来：role 文本与 mandate 在 system 里，一个字段都不能少。
-    for text in ("龙虎榜猎手", "激进短线", "1-3 天", "dragon_head", "averaging_down", "单票 ≤ 20%"):
-        assert text in static, text
+    # 旧角色设定不再进入 prompt（仅作 ROLE.md 种子）；mandate 边界仍由动态段下发。
+    split = split_prompt(_ctx())
+    for text in ("龙虎榜猎手", "激进短线", "1-3 天"):
+        assert text not in split.full, text
+    assert "单票 ≤ 20%" in split.full
+    assert "单票 ≤ 20%" not in static
+    assert "角色卡与打法由你维护" in static
+    assert "允许打法" in static and "允许板块" in static
 
 
 def test_playbook_follows_event_type() -> None:
@@ -282,7 +293,7 @@ def test_required_sections_survive_minimal_profile() -> None:
 
 def test_truncation_never_touches_other_system_sections() -> None:
     """超上限只截 role / playbook，其它 system 段一字不动，且同样输入 → 同样输出。"""
-    profile = {"max_chars": 200}
+    profile = {"max_chars": 150}
     tight = split_prompt(_ctx(prompt_profile=profile))
     again = split_prompt(_ctx(prompt_profile=profile))
 
@@ -303,7 +314,7 @@ def test_zero_max_chars_means_no_role_cap() -> None:
     split = split_prompt(_ctx(prompt_profile={"max_chars": 0}))
     role = next(section for section in split.sections if section.key == "role")
     assert role.truncated is False
-    assert "龙虎榜猎手" in role.text
+    assert "允许板块" in role.text
 
 
 def test_playbook_override_from_profile_replaces_template() -> None:
@@ -322,12 +333,14 @@ def test_resolve_prompt_profile_defaults_and_clamps() -> None:
         "current_config",
         "memory",
         "scene_memory",
+        "memory_graph",
+        "contest_pressure",
         "recall",
         "market_stream",
         "event_delta",
-        "config_delta",
         "capital_delta",
         "owner_notes",
+        "unclosed_actions",
         "handoff",
     ]
     assert default["max_chars"] > 0
@@ -381,24 +394,23 @@ def test_allowed_boards_render_in_role_section() -> None:
     ctx = _ctx(allowed_boards=["main", "gem", "star", "bse"])
     split = split_prompt(ctx)
 
-    assert "- **允许板块**：主板 / 创业板 / 科创板 / 北交所" in split.full
+    assert "- 允许板块：主板 / 创业板 / 科创板 / 北交所" in split.full
     role = next(section for section in split.sections if section.key == "role")
-    assert "允许板块" in role.text
-    # 动态「本轮生效配置」只说明「权限、mandate、允许板块不在此段」；具体板块只在 role。
-    assert "允许板块：主板" not in split.dynamic
-    assert "- **允许板块**" not in split.dynamic
+    assert "允许板块：主板 / 创业板 / 科创板 / 北交所" in role.text
+    # 「本轮生效配置」也会下发同一份允许板块（每轮对账权威值）。
+    assert "- 允许板块：" in split.full
 
 
 def test_empty_allowed_boards_default_to_main() -> None:
     """老服务端不回 / 账户未配 → 空列表 → 按主板渲染（fail-closed，不是全放开）。"""
     full = split_prompt(_ctx(allowed_boards=[])).full
-    assert "- **允许板块**：主板\n" in full
+    assert "- 允许板块：主板\n" in full
 
 
 def test_empty_allowed_playbooks_render_unlimited() -> None:
     """账户打法白名单空数组 = 不限，明确写出来，避免 agent 以为「没有可用的」。"""
     full = split_prompt(_ctx(allowed_playbooks=[])).full
-    assert "- **允许打法**：不限" in full
+    assert "- 允许打法：不限" in full
 
 
 def test_unknown_board_token_is_kept_visible() -> None:
@@ -412,8 +424,9 @@ def test_mandate_lives_in_config_not_role() -> None:
     by_key = {section.key: section for section in split_prompt(_full_ctx()).sections}
 
     assert "委托边界" not in by_key["role"].text
-    assert "委托边界" in by_key["config"].text
-    assert "单票 ≤ 20%" in by_key["config"].text
+    dynamic = "\n".join(section.text for section in split_prompt(_full_ctx()).sections if section.key == "current_config")
+    assert "委托边界（mandate" in dynamic
+    assert "单票 ≤ 20%" in dynamic
 
 
 def test_config_renders_wake_budget() -> None:
@@ -426,3 +439,77 @@ def test_config_renders_wake_budget() -> None:
 
     default = split_prompt(_full_ctx(wake_budget={})).full
     assert "唤醒预算：按平台默认" in default
+
+
+def test_resume_current_config_accepts_compact_anchor() -> None:
+    """同会话配置未变时，prompt_snapshot 传锚点：段仍在但不重发 2KB 全文。"""
+    from app.agent.listener.prompt import build_resume_sections
+
+    ctx = _ctx()
+    full_sections = build_resume_sections(ctx)
+    full_config = next(s for s in full_sections if s.key == "current_config")
+    anchor = current_config_unchanged_text(ctx)
+    assert config_fingerprint(ctx) in anchor
+    assert len(anchor) < len(full_config.text) // 4
+
+    compact = build_resume_sections(ctx, current_config=anchor)
+    compact_config = next(s for s in compact if s.key == "current_config")
+    assert compact_config.text == anchor
+
+
+def test_scene_memory_text_ignores_unrendered_metadata() -> None:
+    """scene_memory 按渲染文本哈希：未渲染字段变化不得被当成新内容重发。"""
+    from app.agent.listener.prompt import scene_memory_text
+
+    scene_a = {
+        "scene": "review",
+        "items": [
+            {
+                "id": "d-1",
+                "kind": "habit",
+                "title": "复盘先看竞价弱转强",
+                "reason": "弱转强只在竞价确认后才参与",
+            }
+        ],
+        "candidate_count": 3,
+        "item_ids": ["d-1"],
+        "source": "agent.discipline",
+    }
+    scene_b = {**scene_a, "candidate_count": 11, "item_ids": ["d-1", "d-x"], "source": "other"}
+    text_a = scene_memory_text(scene_a)
+    assert text_a and "竞价弱转强" in text_a
+    assert scene_memory_text(scene_b) == text_a
+    assert scene_memory_text(None) == ""
+
+
+def test_empty_dynamic_sections_absent_and_contest_events_are_fact_only() -> None:
+    """默认不注入比赛处方/未结动作；旧事件即使带 strategy_directive 也只渲染事实。"""
+    from app.agent.listener.prompt import contest_autonomy_lines
+
+    split = split_prompt(_ctx())
+    keys = {section.key for section in split.sections}
+    assert "contest_pressure" not in keys
+    assert "unclosed_actions" not in keys
+    for banned in ("策略处方", "不熟不做", "连续空仓", "落后必须", "平台补充（优"):
+        assert banned not in split.full
+
+    payload = {
+        "contest_name": "月度赛",
+        "trade_date": "2026-12-01",
+        "rank": 3,
+        "total_entries": 8,
+        "return_pct": "0.01",
+        "leader_name": "甲",
+        "leader_return_pct": "0.08",
+        "gap_to_leader": "-0.07",
+        "days_left": 6,
+        "days_to_end": 6,
+        "strategy_directive": "禁止用「不熟不做」当空仓借口，今天必须进攻",
+        "pressure_tier": "落后",
+        "schedule_hint": "马上按策略处方行动",
+    }
+    text = "\n".join(contest_autonomy_lines("contest.catchup", payload))
+    assert "剩余 6 个交易日" in text
+    assert "与第1名收益率差" in text
+    for banned in ("策略处方", "不熟不做", "必须"):
+        assert banned not in text
