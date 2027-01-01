@@ -578,6 +578,26 @@ def target_day_details(details: Sequence[LhbDetail], trade_date: date) -> list[L
 
 
 @dataclass(frozen=True, slots=True)
+class LhbBatch:
+    """一次龙虎榜批量取数：明细列表 + 三报表完整性元数据。
+
+    `partial_reports` 收录**未取尽**的报表名（页拉取失败、或达到翻页上限仍有剩余行）；
+    空元组 = 三报表都翻到上游 total 的末尾、可按「完整落库」处理。为什么必须带这份
+    元数据：`SyncLhb` 的窗口轮询用 `lhb_landed` 决定「当天已落库就不再爬」，若把
+    只取到部分页的批次也当成完整，缺的行会永久静默缺失（评分侧再把缺失股票当
+    「已发布未上榜」真 0）。消费方不允许把 partial 当成功——见
+    `docs/collection-schedule.md` 龙虎榜窗口轮询一节。
+    """
+
+    details: tuple[LhbDetail, ...]
+    partial_reports: tuple[str, ...] = ()
+
+    @property
+    def complete(self) -> bool:
+        return not self.partial_reports
+
+
+@dataclass(frozen=True, slots=True)
 class SectorFlow:
     """板块资金流 + 水位。
 
@@ -768,6 +788,26 @@ class AuctionTick:
     match_ratio: RATIO | None = None
     # 名称只用于 ST 判定（主板 ST 与普通股同为 10%），不落 auction_daily，由采集用例随行携带
     name: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AuctionFetch:
+    """一次竞价全市场翻页的结果 + 完整性元数据（与 `LhbBatch` 同一规矩）。
+
+    `failed_pages`：重试后仍失败的页数（首页失败会直接抛 `DataUnavailable`，不计入）；
+    `truncated`：上游 `total` 要求的页数超过翻页上限（`MAX_PAGES`），或中途出现
+    「未满页但 total 说还有行」的静默少给。任一非零/为真 = 本批**不完整**：
+    采集用例不得据此声明当天已采齐（`stored` 语义），必须落 partial 缺口让窗口内
+    继续补采，见 `docs/collection-schedule.md` 竞价一节。
+    """
+
+    ticks: tuple[AuctionTick, ...]
+    failed_pages: int = 0
+    truncated: bool = False
+
+    @property
+    def complete(self) -> bool:
+        return self.failed_pages == 0 and not self.truncated
 
 
 @dataclass(frozen=True, slots=True)

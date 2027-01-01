@@ -296,7 +296,9 @@ async def run_sync(
         if "lhb" in what:
             tasks.append((
                 "lhb",
-                await SyncLhb(lhb_port, repo).execute(
+                await SyncLhb(
+                    lhb_port, repo, getattr(container, "gap_recorder", None)
+                ).execute(
                     trade_date=trade_date, skip_if_landed="lhb" in skip_if_landed
                 ),
             ))

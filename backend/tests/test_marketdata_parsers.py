@@ -330,6 +330,76 @@ def test_parse_lhb_detail_marks_institution_and_north():
     assert len(detail.to_payload()["seats_sell"]) == 1
 
 
+def test_parse_lhb_detail_falls_back_to_buy_minus_sell_when_net_column_absent():
+    """上游不返回 `BILLBOARD_NET_AMT` 时，净额必须由买额减卖额得出，不能当 0（第 20 轮 K20-4 补的牙齿）。
+
+    锁的是 `parse_lhb_detail` 里的回退分支 `net_buy=net if net is not None else buy_amount -
+    sell_amount`：`net` 为 None 时 `net_buy` 必须等于两个局部量之差。把回退改成 `Decimal(0)`
+    （「缺列当 0」）本用例必红——那既违「缺数据写 gap 不当 0」的铁律，也正是 docstring 曾误写
+    `buy-sell` 所指向的那条无覆盖分支。
+    """
+    buy_amt = 70000000      # 报文联额与断言共用同一处字面量，改数只需改这里（第 22 轮 I-4）
+    sell_amt = 10000000
+    detail = EastmoneyAdapter.parse_lhb_detail(
+        {
+            "SECURITY_CODE": "600000",
+            "SECURITY_NAME_ABBR": "浦发银行",
+            "CLOSE_PRICE": 10.7,
+            "CHANGE_RATE": 9.98,
+            "TURNOVERRATE": 5.12,
+            "ACCUM_AMOUNT": 1300000000.0,
+            "BILLBOARD_BUY_AMT": buy_amt,
+            "BILLBOARD_SELL_AMT": sell_amt,
+            "EXPLANATION": "日涨幅偏离值达7%",
+        },
+        trade_date=date(2026, 11, 18),
+        as_of=INGESTED,
+        ingested_at=INGESTED,
+    )
+    assert detail.buy_amt == Decimal(buy_amt)
+    assert detail.sell_amt == Decimal(sell_amt)
+    assert detail.net_buy != Decimal(0), "净额缺列被当成 0，违「缺数据不当 0」"
+    assert detail.net_buy == Decimal(buy_amt) - Decimal(sell_amt)
+
+
+def test_parse_lhb_detail_converts_string_net_column_to_decimal():
+    """上游把净额列回成字符串时，`net_buy` 必须归一为 Decimal，不能让字符串原样穿透（第 22 轮 I-1）。
+
+    锁的是 `parse_lhb_detail` 里 `net = _dec(row.get("BILLBOARD_NET_AMT"))` 的类型归一：`_dec`
+    经 `_num` 对字符串走 `float(text)`，故 `"630000000.0"` 变 `Decimal`。把该行改成
+    `net = row.get("BILLBOARD_NET_AMT")`（去掉 `_dec`）本用例必红——`LhbDetail` 是
+    `@dataclass(frozen=True, slots=True)` 且无 `__post_init__`，字符串会一路穿透到 `net_buy`。
+    净额串刻意取 `"630000000.0"`：既 ≠ 买额 − 卖额（60000000），也 ≠ `ACCUM_AMOUNT`
+    （1300000000.0），故「取 `BILLBOARD_NET_AMT` 列」「换取累计成交列」「走回退分支」三态
+    互斥、任一被写入都必红（第 24 轮 C24-6 乙案；改前净额串与 `ACCUM_AMOUNT` 同值，
+    换列变异测不出，「用净额列」这层含义当时不在判据内）。
+    它与 `test_parse_lhb_detail_falls_back_to_buy_minus_sell_when_net_column_absent` 各锁一条分支。
+    """
+    buy_amt = 70000000
+    sell_amt = 10000000
+    detail = EastmoneyAdapter.parse_lhb_detail(
+        {
+            "SECURITY_CODE": "600000",
+            "SECURITY_NAME_ABBR": "浦发银行",
+            "CLOSE_PRICE": 10.7,
+            "CHANGE_RATE": 9.98,
+            "TURNOVERRATE": 5.12,
+            "ACCUM_AMOUNT": 1300000000.0,
+            "BILLBOARD_BUY_AMT": buy_amt,
+            "BILLBOARD_SELL_AMT": sell_amt,
+            "BILLBOARD_NET_AMT": "630000000.0",
+            "EXPLANATION": "日涨幅偏离值达7%",
+        },
+        trade_date=date(2026, 11, 18),
+        as_of=INGESTED,
+        ingested_at=INGESTED,
+    )
+    got = type(detail.net_buy).__name__
+    assert isinstance(detail.net_buy, Decimal), f"净额字符串未归一，net_buy 实际类型 {got}"
+    assert detail.net_buy == Decimal("630000000.0"), "净额未取 BILLBOARD_NET_AMT 列值"
+    assert detail.net_buy != Decimal(buy_amt) - Decimal(sell_amt), "净额列被回退分支覆盖"
+
+
 def test_parse_zt_reason_splits_tags_and_keeps_reason():
     from app.marketdata.infrastructure.ths import parse_zt_reason
 

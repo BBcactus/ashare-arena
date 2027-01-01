@@ -885,8 +885,14 @@ async def test_admin_disabled_response_does_not_leak_admin_user_id(
         )
 
     resp = await _admin_login(api_client, username, ADMIN_PASSWORD, _ip())
-    assert resp.status_code == 403
-    assert resp.json()["data"]["code"] == "forbidden"
+    # 反枚举口径（BF2，与用户登录侧同口径）：已停用账号口令正确也按「用户名或密码错误」
+    # 返回 401 + data.code="unauthorized"，对外与错口令/不存在账号不可区分——同 401
+    # 同文案，防管理员账号枚举（见 app/identity/application/admin_auth.py:262-268 的
+    # 停用分支：`if not user.active:` raise Unauthorized(ADMIN_BAD_CREDENTIALS_MESSAGE)）；
+    # 停用原因只以 audit_reason 落 admin.login.failed 审计 detail，不进 HTTP body。
+    assert resp.status_code == 401
+    assert resp.json()["data"]["code"] == "unauthorized"
+    assert resp.json()["data"]["message"] == "用户名或密码错误"
     assert "admin_user_id" not in resp.text
     assert "detail" not in resp.json()["data"]
 
