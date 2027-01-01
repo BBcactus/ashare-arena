@@ -17,6 +17,7 @@ from decimal import Decimal
 
 from sqlalchemy import func, select
 
+from app.marketdata.domain.lhb_primary import select_primary_trade_id
 from app.marketdata.domain.models import (
     DragonTiger,
     DtStock,
@@ -73,6 +74,23 @@ def _cn_at(day: date, at: time) -> datetime:
     return combine_cn(day, at)
 
 
+def _norm_code(code: str | None) -> str:
+    """席位挂接/机构名归组的读侧 code 归一（C 路线评审 F2）。
+
+    `lhb_record.code` / `lhb_seat.code` 都是 raw 写入口（不做归一，保持 append 语义），
+    非东财导入 / 回放 / 未来适配器可能混写 `sh600000` / `600000` 两形态。读库挂接两侧
+    都过 `normalize_code` 才不会因形态差静默丢席位；非法值按原样回退（读侧不因脏行抛）。
+    """
+    from app.shared.kernel.errors import InvalidArgument
+    from app.shared.kernel.trading_rules import normalize_code
+
+    raw = str(code or "")
+    try:
+        return normalize_code(raw)
+    except InvalidArgument:
+        return raw
+
+
 def _seal_time(day: date, value) -> datetime | None:
     """库里首封/末封时间存的是 timestamptz（也兼容 time），统一还原成带时区 datetime。"""
     if value is None:
@@ -93,7 +111,7 @@ def _inst_seat_names(seats) -> dict[tuple[str, str, str], tuple[str, ...]]:
     for seat in seats:
         if seat.seat_type != "inst":
             continue
-        names = grouped.setdefault((seat.code, seat.trade_id or "", seat.side), [])
+        names = grouped.setdefault((_norm_code(seat.code), seat.trade_id or "", seat.side), [])
         if seat.seat_name and seat.seat_name not in names:
             names.append(seat.seat_name)
     return {key: tuple(names) for key, names in grouped.items()}
@@ -256,7 +274,9 @@ class DbSnapshotAdapter:
         # 否则「买一/卖一」与机构/北向合计会把另一条榜单的席位混进来。
         by_trade: dict[tuple[str, str], dict[str, list[LhbSeat]]] = {}
         for seat in seats:
-            bucket = by_trade.setdefault((seat.code, seat.trade_id or ""), {"buy": [], "sell": []})
+            bucket = by_trade.setdefault(
+                (_norm_code(seat.code), seat.trade_id or ""), {"buy": [], "sell": []}
+            )
             bucket.setdefault(seat.side, []).append(
                 LhbSeat(
                     name=seat.seat_name,
@@ -291,8 +311,12 @@ class DbSnapshotAdapter:
                 buy_amt=record.buy_amt or 0,
                 sell_amt=record.sell_amt or 0,
                 is_primary=bool(record.is_primary),
-                seats_buy=tuple(by_trade.get((record.code, record.trade_id), {}).get("buy", [])),
-                seats_sell=tuple(by_trade.get((record.code, record.trade_id), {}).get("sell", [])),
+                seats_buy=tuple(
+                    by_trade.get((_norm_code(record.code), record.trade_id), {}).get("buy", [])
+                ),
+                seats_sell=tuple(
+                    by_trade.get((_norm_code(record.code), record.trade_id), {}).get("sell", [])
+                ),
             )
             for record in records
         ]
@@ -331,25 +355,36 @@ class DbSnapshotAdapter:
                 "20:00 仍没有才算缺失）"
             )
         inst_names = _inst_seat_names(seats)
-        merged: dict[str, DragonTiger] = {}
+        # 补单#4（P2）：同票多榜记录折叠走共享选择器（|净额| 降序 + trade_id 升序），
+        # 合并键过 `_norm_code`——旧写法用 raw `item.code` 建键 + 严格 `abs >`，
+        # 混写日拆双行、等绝对净额时结果取决于 DB 返回序，与派生/评分/画像不同条。
+        grouped: dict[str, list] = {}
         for record in records:
-            key = (record.code, record.trade_id or "")
-            item = DragonTiger(
-                code=record.code,
-                name=record.name or record.code,
-                trade_date=trade_date,
-                net_buy=record.net_buy or Decimal(0),
-                buy_inst=inst_names.get((*key, "buy"), ()),
-                sell_inst=inst_names.get((*key, "sell"), ()),
-                reason=record.reason or "",
-                as_of=_cn_at(trade_date, time(16, 0)),
-                ingested_at=record.ingested_at,
-                source="db",
+            grouped.setdefault(_norm_code(record.code), []).append(record)
+        out: list[DragonTiger] = []
+        for rows_in_group in grouped.values():
+            chosen_id = select_primary_trade_id(
+                (record.trade_id or "", record.net_buy) for record in rows_in_group
             )
-            prev = merged.get(item.code)
-            if prev is None or abs(item.net_buy) > abs(prev.net_buy):
-                merged[item.code] = item
-        return list(merged.values())
+            record = next(
+                r for r in rows_in_group if (r.trade_id or "") == chosen_id
+            )
+            key = (_norm_code(record.code), record.trade_id or "")
+            out.append(
+                DragonTiger(
+                    code=record.code,
+                    name=record.name or record.code,
+                    trade_date=trade_date,
+                    net_buy=record.net_buy or Decimal(0),
+                    buy_inst=inst_names.get((*key, "buy"), ()),
+                    sell_inst=inst_names.get((*key, "sell"), ()),
+                    reason=record.reason or "",
+                    as_of=_cn_at(trade_date, time(16, 0)),
+                    ingested_at=record.ingested_at,
+                    source="db",
+                )
+            )
+        return out
 
     async def get_sector_flow(self, kind: str = "industry") -> list[SectorFlow]:
         """板块资金流 + 水位：两张表可能停在不同的交易日。
