@@ -568,6 +568,28 @@ def _resolve_pct(
     return resolved, False
 
 
+#: `reconcile_position` 的取数窗口上限（id 降序，跨代码共享，A1 第 13 轮 A13-1）。
+_RECONCILE_WINDOW_LIMIT = 200
+
+#: `reconcile_position` 的重算状态口径：窗口取数与定向补取必须用同一集合，否则
+#: 「补取到的腿」和「窗口里的腿」不是同一批东西（A1 第 15 轮 A15-1）。
+_RECONCILE_ACTIVE_STATUSES = (
+    TriggerStatus.ARMED,
+    TriggerStatus.PAUSED,
+    TriggerStatus.CHILD_LIVE,
+)
+
+
+def _reconcilable_leg(leg: OrderTrigger | None, code: str) -> bool:
+    """这条腿是否属于本码本次重算的集合（同码、卖向、状态在口径内）。"""
+    return (
+        leg is not None
+        and leg.code == code
+        and leg.side is Side.SELL
+        and leg.status in _RECONCILE_ACTIVE_STATUSES
+    )
+
+
 async def reconcile_position(
     repo: TradingRepository,
     account_id: UUID,
@@ -575,20 +597,76 @@ async def reconcile_position(
     position: Position | None,
     *,
     now: datetime,
-) -> None:
+    focus_trigger_id: int | None = None,
+) -> bool:
     """持仓变化后按剩余持仓重算组预留（§5.6）。
 
     不关心是人工卖还是保护子单成交：组预留总量不得超过 `position.qty_total`，
     从最新组往后（id 小的先保留）缩减；某组降到 0 则整组 `cancelled`。
+    「重算」不止改数字：本轮重算集合内（含整组并入补取的腿）`armed`/`paused` 的
+    同组或后组腿 `keep == 0` 时会随本函数落 `cancelled`（`expires_reason=
+    position_closed`），被改状态的是候选腿之外的腿（A1 第 13 轮 A13-2 口径订正、
+    第 17 轮 Q9 措辞订正：整组并入后重算集合已不等于取数窗口的截断集，旧枚举把
+    `keep == 0` 落 `cancelled` 的覆盖面写窄了，见 `trigger_engine` 侧）。
+
+    返回值为取数覆盖判定（A1 第 13 轮 A13-1）：取数窗口是账户全部活跃腿的
+    id 降序前 200 条（跨代码共享），同账户活跃腿超过 200 时待收口的旧腿会被
+    挤出窗口、整条路径对它零写入。传 `focus_trigger_id` 时，True 表示该腿确已
+    进入本轮重算集合，**且连同它所在的整个 OCO 组一起进入**（A1 第 15 轮 A15-1）：
+    补取不止焦点单行，还按 `list_triggers_by_oco_group` 把同组的活跃兄弟腿并入——
+    只补焦点一行时，被窗口挤出的兄弟带着旧 `reserved_qty` 留在库里，本函数按残缺
+    集合算出的组预留（`_group_reserved` 取组内 max）会小于库内真实组预留，可以
+    超过 `position.qty_total`，违反本 docstring 上面那条不变式。True 的口径到此
+    为止是「焦点所在组进了集合」，**不是**「同账户同代码全部腿进了集合」：被窗口
+    挤出的其它组的腿本轮仍零写入（形态与留痕见 `trigger_engine` 侧注释与
+    `docs/changelog.md` 第 15 轮段）。
+    补取到的本腿通常排 `_ordered_group` 升序的最前，但这是**窗口形态推出来的
+    条件性结论**而非固有属性（A1 第 15 轮 A15-8 措辞订正）：窗口保留的是 id 降序
+    前 200 条，所以被挤出的腿 id 必小于窗口内全部腿；整组并入后本组的排序键取到
+    组内**可重算**成员的最早 id——只有过 `_reconcilable_leg` 的组员才进 `active`，
+    `firing`/`filled`/`pending_fill` 与异码组员被过滤、不参与排序键（它可能仍是
+    某条同样被挤出的兄弟腿，未必是本腿；A1 第 17 轮 Q7 措辞订正：原文写「组内
+    **真实**最早 id」，越过了过滤口径）；本组在 `_ordered_group` 升序里因此排在
+    **本轮重算集合内**最前、其 keep 只从 remaining 扣，不受窗口漏掉的后组影响——
+    被 200 取数窗口挤出的其它组根本不进本轮集合，故「最前」只在本轮重算集合内
+    可比，前提未变时才对库内全体组的次序有代表性（A1 第 17 轮 Q8 措辞订正：原文
+    写「位次与库内一致」，超出可证范围）；前提一旦改变（窗口上限调大、或改按其它
+    键下推分页使被补取腿的 id 不再小于窗口内腿），该排序结论就不成立。该腿已不在库或不再符合取数
+    口径（code/side/状态不匹配）时返回 False，调用方不得据此计数。未传
+    `focus_trigger_id` 时返回「窗口未被证实截断」（取回条数不足上限），撮合清算等
+    无焦点路径沿用原行为、忽略该返回值。
     """
     triggers = await repo.list_triggers_by_account(
         account_id,
-        statuses=[TriggerStatus.ARMED, TriggerStatus.PAUSED, TriggerStatus.CHILD_LIVE],
-        limit=200,
+        statuses=list(_RECONCILE_ACTIVE_STATUSES),
+        limit=_RECONCILE_WINDOW_LIMIT,
     )
     active = [t for t in triggers if t.code == code and t.side is Side.SELL]
+    if focus_trigger_id is None:
+        covered = len(triggers) < _RECONCILE_WINDOW_LIMIT
+    else:
+        focus = next((t for t in active if t.id == focus_trigger_id), None)
+        if focus is None:
+            # 定向补取本腿（A1 第 13 轮 A13-1）：把「计数=真实回写」从汇总侧
+            # （G11-3）推进到取数侧——本腿不进集合就绝不落写、也绝不计数。
+            leg = await repo.get_trigger(focus_trigger_id)
+            if _reconcilable_leg(leg, code):
+                active.append(leg)
+                focus = leg
+        covered = focus is not None
+        if focus is not None and focus.oco_group is not None:
+            # 整组并入（A1 第 15 轮 A15-1）：焦点与同组兄弟可以一起被挤出窗口，
+            # 只补焦点会让 `_group_reserved` 在残缺集合上取 max，兄弟的旧超发值
+            # 既不参与重算、也不被写回，之后随 `resume_siblings` 原样回到 armed
+            # 继续参与触发。该查询按 `oco_group` 全取、无 limit，组不会被再次截断。
+            seen = {t.id for t in active}
+            for leg in await repo.list_triggers_by_oco_group(focus.oco_group):
+                if leg.id in seen or not _reconcilable_leg(leg, code):
+                    continue
+                active.append(leg)
+                seen.add(leg.id)
     if not active:
-        return
+        return covered
     remaining = position.qty_total if position is not None else 0
     for legs in _ordered_group(active):
         reserved = _group_reserved(legs)
@@ -620,6 +698,7 @@ async def reconcile_position(
                 await repo.save_trigger(
                     replace(leg, reserved_qty=keep, updated_at=now)
                 )
+    return covered
 
 
 async def on_parent_terminal(
@@ -655,11 +734,30 @@ async def on_child_rejected(
     """
     retryable = reason not in TERMINAL_REJECTIONS
     if retryable and trigger.retry_count < MAX_PROTECTION_RETRY:
+        # A1 第 17 轮 Q1：与 `on_child_terminal` 撤/废分支同一口径（第 11 轮 G11-2）
+        # ——回 armed 前按余仓夹预留。本分支此前不动 `reserved_qty`：`firing` 腿不在
+        # `reconcile_position` 的重算状态集合里，认领窗口内的部分成交/人工卖出从不
+        # 缩本腿预留；不夹就带着「预留 > 余仓」回 armed，下一轮 `_evaluate_one` 取
+        # `qty = reserved_qty or qty` 恒被 `t1.unsellable` 拦住，保护静默不出单且无
+        # 状态变化可查。取数与调用方同事务：唯一生产调用方 `_fire` 的拒单回写分支
+        # 已先拿到账户 advisory 并重读本腿（状态+令牌守卫），此处只读持仓行，不再
+        # 取新锁。持仓行不存在时保持原样不夹（与本头 child_live 扫描「持仓行不存在
+        # 的腿不在此判据」同口径）。
+        position = await repo.get_position(trigger.account_id, trigger.code)
         await repo.save_trigger(
             replace(
                 trigger,
                 status=TriggerStatus.ARMED,
+                reserved_qty=(
+                    min(trigger.reserved_qty or trigger.qty, position.qty_total)
+                    if position is not None
+                    else trigger.reserved_qty
+                ),
                 child_order_id=None,
+                # 业务拒单是「这一轮尝试已结束」：清键让下一轮 `_claim` 递增
+                # `fire_seq` 换新键（事件 dedupe 按 fire_seq，复用会把新一轮的
+                # triggered/rejected 吞掉）。
+                child_idempotency_key=None,
                 firing_since=None,
                 triggered_at=None,
                 retry_count=trigger.retry_count + 1,
@@ -687,15 +785,30 @@ async def release_claim(
     """把已认领但没下出去的腿退回 `armed`：不动 `retry_count`、不投事件。
 
     只给「子单撞上账户锁竞争（`account.busy`）」用（评审 324F-2R6X）：内部锁竞争
-    不是业务拒单。下一轮 `_claim` 重新认领会把 `fire_seq` 再 +1、生成新的幂等键；
-    本轮没有下出子单，旧键不会再被使用，所以直接退回 `armed` 是安全的。调用方需
-    已持账户 advisory，并在同一事务里 `resume_siblings`——否则 OCO 兄弟腿会停在
-    `paused`。
+    不是业务拒单。`place_order` 在拿账户 advisory 失败时**还没有任何订单写入**，
+    本轮不可能有子单，所以保留 `child_idempotency_key`、下一轮 `_claim` 复用同键
+    与同 `fire_seq` 是安全的；调用方需已持账户 advisory，并在同一事务里
+    `resume_siblings`——否则 OCO 兄弟腿会停在 `paused`。
+
+    A1 第 19 轮 P1-1：回 `armed` 前按余仓夹预留（与 `on_child_terminal` /
+    `on_child_rejected` 同一口径）——本腿在 `firing` 期间不在
+    `reconcile_position` 的重算状态集合里，认领窗口内的部分成交/人工卖出从不缩
+    本腿预留；不夹就带着「预留 > 余仓」回 `armed`，下一轮 `_evaluate_one` 取
+    `qty = reserved_qty or qty` 恒被 `t1.unsellable` 拦住。调用方已持账户
+    advisory 并重读了本腿行锁（`trigger_engine._release_claim` 的令牌守卫），
+    此处只读持仓行、不再取新锁；持仓行不存在时保持原样不夹（同
+    `on_child_rejected` 口径）。
     """
+    position = await repo.get_position(trigger.account_id, trigger.code)
     await repo.save_trigger(
         replace(
             trigger,
             status=TriggerStatus.ARMED,
+            reserved_qty=(
+                min(trigger.reserved_qty or trigger.qty, position.qty_total)
+                if position is not None
+                else trigger.reserved_qty
+            ),
             firing_since=None,
             triggered_at=None,
             updated_at=now,
@@ -710,7 +823,13 @@ async def on_child_fill(
     *,
     now: datetime,
 ) -> None:
-    """保护子单成交：全成 → `filled`；部分成交保持 `child_live`（预留由 reconcile 缩）。"""
+    """保护子单成交：全成 → `filled`；部分成交保持 `child_live`。
+
+    部分成交的预留靠 `settle_fills` 同事务随后调的 `reconcile_position` 按余仓缩——
+    该重算只看 `[armed, paused, child_live]`，腿仍停在 `firing` 的窗口里取不到它。
+    这类残留的「预留 > 余仓」由 `_recover` 末尾的 child_live 对账扫描兜底收口
+    （A1 第 11 轮 G11-2），否则下一轮评估恒被 `t1.unsellable` 拦住。
+    """
     if trigger.status is not TriggerStatus.CHILD_LIVE:
         return
     if order.status is OrderStatus.FILLED:
@@ -751,11 +870,23 @@ async def on_child_terminal(
     position = await repo.get_position(trigger.account_id, trigger.code)
     has_position = position is not None and position.qty_total > 0
     if has_position and trigger.retry_count < MAX_PROTECTION_RETRY:
+        # 回 armed 前按余仓校正预留（A1 第 11 轮 G11-2）：部分成交落在腿仍 `firing`
+        # 的窗口时，`reconcile_position` 的状态集合取不到本腿，预留从没被缩过；
+        # 带着「预留 > 余仓」回 armed，下一轮 `_evaluate_one` 取 `qty = reserved_qty
+        # or qty` 与 `position.sellable_qty` 比，恒被 `t1.unsellable`
+        # （`domain/trigger.py:269-271`）拦住——腿永久不出单，保护静默失效且无状态
+        # 变化可查。本路径不经 `reconcile_position`，故在此就地校正整条腿的预留。
+        reserved = trigger.reserved_qty or trigger.qty
         await repo.save_trigger(
             replace(
                 trigger,
                 status=TriggerStatus.ARMED,
+                reserved_qty=min(reserved, position.qty_total),
                 child_order_id=None,
+                # 该键对应的子单已撤/废且留在 `oms_order`：不清键的话下一轮
+                # place_order 幂等回放会命中这张死子单，腿永远出不去新单。
+                # 清键让下一轮 `_claim` 递增 `fire_seq` 换新键。
+                child_idempotency_key=None,
                 firing_since=None,
                 triggered_at=None,
                 retry_count=trigger.retry_count + 1,

@@ -2,7 +2,7 @@
 title: 策略试验预算与打法晋级/退役
 aliases: [Trial Budget, 策略试验预算, 试验预算, 打法晋级, 打法退役]
 status: living
-updated: 2026-12-25
+updated: 2026-12-26
 tags: [doc/spec, domain/strategy, domain/trading]
 code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/domain/trial_evaluation.py, backend/app/strategy/application/trial_budgets.py, backend/app/strategy/infrastructure/trial_budget_guard.py, backend/alembic/versions/20261312_trial_budget.py, backend/alembic/versions/20261313_trial_fills.py]
 ---
@@ -83,6 +83,8 @@ code_anchor: [backend/app/strategy/domain/trial_budget.py, backend/app/strategy/
 - **幂等**：指标完全由不可变成交分片 `trial_budget_trade` 重算，不维护可漂移的计数余额；部分成交/手续费/撤单/重复事件/重启/重放不会重复扣预算或重复停用（`(trade_id,budget_id)` 唯一、条件更新 + 终态事件部分唯一索引）。缺价/缺数据进 `metrics.gaps`，不伪造 0。
 - **期限**：`deadline_at` 到期在下单/结算校验及查询/评价/更新/状态迁移入口惰性生效（GET/List/Evaluate/Pause/Resume/Retire/Update 均先过期再读写并提交事件）；到期后不可再改预算或复活，仍可卖出。
 - **人工暂停/退役/恢复**：`pause`/`retire` 必填原因（空白返回 `strategy.trial_budget.reason_required`），同一事务撤销该试验未成交买单并释放冻结；`resume` 不重置已消耗亏损/次数（仍受原上限约束）。重复同状态幂等不重复追加事件。
+- **被拒请求不产生跨单撤单（A1 第 4 轮 P2-A）**：`authorize_order` 的状态非 active 分支只撤「本次请求对应的那条在途买单」——改单经 `current_order` 传入被改的原单（该单被撤、冻结释放），下单路径尚无订单故一条都不撤；**不再按 `trial_budget_id` 批量撤同预算其它在途买单**（此前一次被拒的改单会把兄弟单一起撤掉，并随 `replace_order rejected` 审计提交）。预算整体撤单的责任始终在状态迁移入口：手动 `pause`/`retire`、自动停用 `_stop_budget`、到期 `expire_if_due`、成交前 fail-closed `allow_buy_settlement`。另：改量到已成交量的**零剩余收口**（`new_remaining=0`，只取消剩余敞口、零新增买入）不进本闸的暂停/耗尽/限额判定，试验归属随单透传（口径与策略闸一致，见 `docs/trading-engine.md` §9.4）。用例 `backend/tests/test_trading_replace_trial_close_db.py`。
+- **归属的来源分两路（A1 第 6 轮 P3-3）**：新单与 `new_remaining > 0` 的改单按预算行**现值**取试验归属——`SqlTrialBudgetGuard.authorize_order` 组装 `attribution`（非买单在校验归属后也从同一处返回，`trial_budget_guard.py:540-547`）；改量的**零剩余收口**（`new_remaining == 0`）不调守卫，透传**挂单时的订单快照**（`orders.py` `replace_order` 零剩余分支）。差异是有意的：收口不涉及资金与敞口，成交归属应锚定下单那一刻所属的试验轮次，若回填预算行现值、而预算在挂单后已暂停/耗尽/停用，反而篡改历史归属。代价：挂单后预算行的打法版本若推进，收口新单的 `playbook_version` 会滞后于预算行现值——评价聚合仍以订单快照为准，两种来源都可经审计与 `trial_budget_trade` 分片回查。
 - **创建幂等优先**：权限通过后先按 `(account_id, idempotency_key)` 查重放（原 key 重试不因环境变化失败），再做动态校验；并发同 key 触发唯一约束冲突时回滚重查返回同一预算（`replayed=true`，`baseline.source="account_snapshot"`）。
 
 ## 4. 评价、晋级/退役（只给建议）
@@ -130,7 +132,7 @@ MCP：`trial_budget_create / list / get / update / pause / resume / retire / eva
 
 - **卖出归属为什么允许普通无归属卖单 FIFO 分给试验，而不是拒单或只认显式归属**：试验中的仓位可能被用户/agent 的普通卖出（或保护止损）卖掉；若只认显式归属，试验会留幽灵持仓、漏记已实现亏损直到 +∞ 崩掉。选择「显式归属优先；无归属卖单按账户+代码跨预算最早买入 FIFO 分配、不超过各预算未平仓数量」，既记账不漏，也不阻止风控平仓（fail-safe）。代价：同一代码多预算并存时，单笔卖出的归属由 FIFO 决定而非用户直觉；文档与 `trial_budget_trade` 分片可审计追溯。
 - **成本为什么记在试验分片而不是用账户 `position.cost_price`**：账户全仓均价混入非试验老仓成本会严重错报试验盈亏（混合持仓测试里会把 −16 元亏报成 +2400 元）。代价：多一张分片表、需比例成本扣减（部分卖出按剩余数量比例，清仓才移除）与买入费进成本；但 `oms_trade`/账户账务完全不变，兼容既有对账。
-- **停用为什么撤在途买单而不只是拒新单**：若不撤，停用前挂出的买单随后仍能成交、突破上限造成失控（且冻结资金被占）。在同事务调用既有 `cancel_order_locked` 释放冻结，成交结算前再以 `allow_buy_settlement` fail-closed。代价：手动 pause/retire 与自动停用都会触发订单状态变更/保护联动/事件，需要锁序与幂等测试；卖出与保护止损不受影响。
+- **停用为什么撤在途买单而不只是拒新单**：若不撤，停用前挂出的买单随后仍能成交、突破上限造成失控（且冻结资金被占）。在同事务调用既有 `cancel_order_locked` 释放冻结，成交结算前再以 `allow_buy_settlement` fail-closed。代价：手动 pause/retire 与自动停用都会触发订单状态变更/保护联动/事件，需要锁序与幂等测试；卖出与保护止损不受影响。**边界（A1 第 4 轮 P2-A）**：这条「撤全部」只挂在状态迁移入口；一次被拒的新单/改单请求不做预算级批量撤单（改单只撤本次那张、下单一条都不撤），否则客户端重试或收口请求会造成用户没要求的跨单撤销。
 - **峰值/回撤为什么用「已实现权益路径 + 当前估值（含未实现）」且缺价 fail-closed**：只用已实现会漏掉浮亏拖累；只用当前会丢历史峰值。代价：缺 mark 时无法求值，明确拒单 `metrics_unavailable` 而不是按 0 放行（可能暂时阻塞新试验买单，但不会伪造风控通过）。
 - **创建幂等为什么先查 key 再动态校验**：同一 key 首次成功后环境（账户缺价、版本、期限）可能变化；先重放保证客户端重试稳定拿到同一预算。并发同 key 唯一约束冲突时回滚重查返回 replay，避免 500。
 - **评价为什么只给建议、不自动改预算/不强制交易**：试验预算的目的是让「不博弈」的代价可见而不是惩罚；放大仓位（suggested_adjustment）需显式人工/agent 操作，避免单笔波动或评价噪声直接放大风险。

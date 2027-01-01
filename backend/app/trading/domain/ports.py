@@ -442,6 +442,20 @@ class TradingRepository(Protocol):
     ) -> list[OrderTrigger]:
         """引擎扫描：按状态取（armed 评估 + firing 崩溃恢复）。"""
 
+    async def list_child_live_legs_to_reconcile(
+        self, *, after_id: int | None = None, limit: int = 50
+    ) -> list[OrderTrigger]:
+        """引擎扫描（A1 第 11 轮 G11-1）：`child_live` 且**确实需要收口**的腿。
+
+        谓词下推到 SQL，只返回「子单已到终态」或「持仓行存在且本腿预留大于该
+        (账户, 代码) 持仓余量」的行——即第 9 轮的终态错配与第 11 轮的超发预留两类；
+        「child_live + 子单在途 + 预留未超余仓」的正常稳态腿不进候选集，
+        `LIMIT` 因此作用在真正待处理的集合上，不会被定长 id 前缀饿死。
+        无持仓行的腿不按预留判据入选（扫描不猜持仓，避免每轮占位却零写入）。
+        `after_id` 是 id 游标：调用方在本批取满上限后把游标推到批尾、下轮续扫，
+        扫到尾（不足上限）由调用方复位回绕。
+        """
+
     async def list_triggers_by_account(
         self,
         account_id: UUID,

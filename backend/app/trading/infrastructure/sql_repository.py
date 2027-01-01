@@ -14,7 +14,7 @@ from decimal import Decimal
 from typing import cast
 from uuid import UUID
 
-from sqlalchemy import column, delete, func, or_, select, table, text, update
+from sqlalchemy import and_, column, delete, func, or_, select, table, text, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
@@ -1736,6 +1736,49 @@ class SqlTradingRepository:
                 .limit(limit)
             )
         ).scalars().all()
+        return [_trigger(row) for row in rows]
+
+    async def list_child_live_legs_to_reconcile(
+        self, *, after_id: int | None = None, limit: int = 50
+    ) -> list[OrderTrigger]:
+        # 谓词下推（A1 第 11 轮 G11-1）：只有「子单已终态」或「预留 > 该 (账户, 代码)
+        # 持仓余量」的 child_live 腿才是待收口候选。正常稳态腿（子单在途、预留未超
+        # 余仓）根本不进结果集，`LIMIT` 因此不会被 id 小的在途前缀整窗占满——第 9 轮
+        # 的扫描用 `list_triggers_by_status([CHILD_LIVE], limit=50)` 再在 Python 侧
+        # 过滤，窗口被在途腿占满时终态错配腿永远排不进来。
+        # 第二判据要求 `oms_position` 行**存在**（LEFT JOIN 后用主键非空判定），与
+        # `_reconcile_live_leg` 锁内的复核同口径：持仓行缺失（如管理员清账）时扫描
+        # 不猜、也不该每轮占一个候选位却零写入——那种腿由评估侧 `t1.unsellable` 与
+        # matcher 的 `reconcile_position` 负责。
+        terminal = [
+            str(OrderStatus.FILLED),
+            str(OrderStatus.CANCELLED),
+            str(OrderStatus.EXPIRED),
+        ]
+        stmt = (
+            select(OmsOrderTrigger)
+            .join(OmsOrder, OmsOrder.id == OmsOrderTrigger.child_order_id)
+            .outerjoin(
+                OmsPosition,
+                (OmsPosition.account_id == OmsOrderTrigger.account_id)
+                & (OmsPosition.code == OmsOrderTrigger.code),
+            )
+            .where(
+                OmsOrderTrigger.status == str(TriggerStatus.CHILD_LIVE),
+                or_(
+                    OmsOrder.status.in_(terminal),
+                    and_(
+                        OmsPosition.id.is_not(None),
+                        OmsOrderTrigger.reserved_qty > OmsPosition.qty_total,
+                    ),
+                ),
+            )
+            .order_by(OmsOrderTrigger.id.asc())
+            .limit(limit)
+        )
+        if after_id is not None:
+            stmt = stmt.where(OmsOrderTrigger.id > after_id)
+        rows = (await self.session.execute(stmt)).scalars().all()
         return [_trigger(row) for row in rows]
 
     async def list_triggers_by_account(

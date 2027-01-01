@@ -565,15 +565,18 @@ class AuctionSnapshot:
 class AuctionSettlement:
     """开盘集合竞价结算台账：`(trade_date, code)` 一条，保幂等与可追溯。
 
-    `status="settled"` 表示该票当日已按开盘价结算过；`status="gap"` 表示拿不到
-    开盘价（auction_daily 与实时行情都缺），本片按 D3=A 跳过不猜——09:30 的
-    matcher 兜底会把 `auction_pending` 清掉、让这些单转连续竞价。
+    `status="settled"` 表示该票当日已按开盘价结算且无未收口缺口；
+    `status="partial"` 表示本轮存在未收口缺口（账户忙 / 结算失败 / 零成交），
+    成交与台账同事务落库、计数跨轮累计，重跑（补跑任务或后台触发）会继续结
+    该 code 的剩余委托；`status="gap"` 表示拿不到开盘价（auction_daily 与实时
+    行情都缺），本片按 D3=A 跳过不猜——09:30 的 matcher 兜底会把
+    `auction_pending` 清掉、让这些单转连续竞价。
     """
 
     trade_date: date
     code: str
     auction_price: Decimal | None
-    status: str  # settled | gap
+    status: str  # settled | partial | gap
     source: str = ""  # auction_daily | quote
     filled_orders: int = 0
     filled_qty: int = 0

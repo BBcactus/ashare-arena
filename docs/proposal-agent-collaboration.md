@@ -110,8 +110,8 @@ Windows 的 `run_listener.py` 命令与 Linux 的 systemd `exec` 都只传 base-
 | 2（engine 空） | 18 | 74s | 354s | 4 |
 
 - timeout 最短 97s，最长 1859s；97s 与“90s 心跳宽限 + tick”吻合，1859s 与旧版 1800s 收尸吻合。
-- `docs/changelog.md:1490` 记录 2026-11-23 实测 `run_record.token_used` 全表为 0；本次仍是 0。
-- `docs/changelog.md:1498` 明确写“token 预算仍无执行点（listener 不上报 `token_used`），100M 只是护栏口径”；item 132 之后 `docs/changelog.md:1845` 又写“超时收尸的 run `token_used` 记 0，额度是下界”。
+- `docs/changelog.md`「已落地：唤醒分布诊断 + token 日预算提到 100M（item 110）（2026-11-23）」段“诊断工具”条记录 2026-11-23 实测 `run_record.token_used` 全表为 0；本次仍是 0。（段题形引用，不随行位漂移）
+- `docs/changelog.md`「已落地：唤醒分布诊断 + token 日预算提到 100M（item 110）（2026-11-23）」段“剩余风险”条明确写“token 预算仍无执行点（listener 不上报 `token_used`），100M 只是护栏口径”；item 132 之后「已落地：接入文档承诺了、代码做不到的五处（item 132，2026-11-24）」段“剩余风险”第①项又写“超时收尸的 `run_record.token_used` 记 0，额度是**下界**”。（两处均段题形引用，不随行位漂移）
 
 **结论：平台侧 6h 分档不是当前的主要瓶颈；本机 900s 才是。** 但这批 timeout 里 97s 的那部分说明心跳能力在真实链路上并不稳定（老 listener / 进程没报活），不能只看代码默认值推断“一定能跑 6h”。
 
@@ -185,7 +185,7 @@ agent 回复路径（`AppendRoomAgentReply`）：只写 `chat_room_message` + `t
 - 投递时非 P0 依次检查静默、唤醒数、token 数、同类型合并（`backend/app/shared/events/application/publish.py:281-321`）。
 - token 数来自 `SUM(run_record.token_used)`，没有 run 记 0（`backend/app/shared/events/infrastructure/sql_store.py:509-515`）。
 - listener 收尾上报 `input_tokens + output_tokens`（`backend/app/agent/listener/daemon.py:680-696`）。
-- **P0 绕过全部预算**（`publish.py:281`）；超时/失败的 run `token_used` 记 0（`docs/changelog.md:1845`）。
+- **P0 绕过全部预算**（`publish.py:281`）；超时/失败的 run `token_used` 记 0（依据 `docs/changelog.md`「已落地：接入文档承诺了、代码做不到的五处（item 132，2026-11-24）」段“剩余风险”第①项；段题形引用，不随行位漂移）。
 - **只有 claude 解析器采 usage**：codex 用 `PARSER_RAW`，只把 stdout 当 delta（`backend/app/agent/listener/runner.py:77-79,430-434`）；usage 只在 claude 的 `result` 事件里收（`backend/app/agent/listener/runner.py:480-493`）。
 - 采到的 `cache_read_input_tokens` 没有进 `token_used`（`backend/app/agent/listener/runner.py:489-491` vs `backend/app/agent/listener/daemon.py:680-696`）。
 
@@ -200,7 +200,7 @@ agent 回复路径（`AppendRoomAgentReply`）：只写 `chat_room_message` + `t
 | `wake_policy` agent 3 的 token 上限 | `NULL`（没有 cap） |
 | 群聊消息 | 6 条（4 user / 2 agent） |
 
-`docs/changelog.md:1490` 的 2026-11-23 诊断也记录“`run_record.token_used` 全表为 0”。item 132 之后代码路径已经接上（`daemon.py:680-696`），但开发库仍是 0；是 listener 未升级、还是 claude 的 result 事件没有 `usage`、还是 codex 路径根本没解析，**查不到，需要一次带 usage 的 run 验证**。
+`docs/changelog.md`「已落地：唤醒分布诊断 + token 日预算提到 100M（item 110）（2026-11-23）」段“诊断工具”条的 2026-11-23 诊断也记录“`run_record.token_used` 全表为 0”（段题形引用，不随行位漂移）。item 132 之后代码路径已经接上（`daemon.py:680-696`），但开发库仍是 0；是 listener 未升级、还是 claude 的 result 事件没有 `usage`、还是 codex 路径根本没解析，**查不到，需要一次带 usage 的 run 验证**。
 
 #### 100M / agent / 日的量级
 
@@ -227,11 +227,11 @@ agent 回复路径（`AppendRoomAgentReply`）：只写 `chat_room_message` + `t
 按优先级：
 
 1. **单次 run 硬上限**：现在没有任何“跑到 N token 就停”的机制；listener 只在结束时知道 usage，平台只在下次投递时看历史总和。一个跑飞的 6h run 可以在预算检查之外烧掉几千万 token。
-2. **计量先修**：codex/dsh 的 `PARSER_RAW` 永远记 0；超时 run 记 0；cache token 不计。计量不准，限额就是摆设。参考 `docs/changelog.md:1845` 的“额度是下界”。
+2. **计量先修**：codex/dsh 的 `PARSER_RAW` 永远记 0；超时 run 记 0；cache token 不计。计量不准，限额就是摆设。参考 `docs/changelog.md`「已落地：接入文档承诺了、代码做不到的五处（item 132，2026-11-24）」段“剩余风险”第①项的“额度是**下界**”表述（段题形引用，不随行位漂移）。
 3. **P0 的豁免范围**：P0 应只豁免“单条 owner 指令 / 风控熔断”，不应豁免 `@all`、agent 自发事件、群聊广播。现在 `publish.py:281` 是一刀切。
 4. **每角色默认预算**：交易角色可以 500k–2M/日；研究/复盘角色 5M–20M/日；深度任务单列。现在所有角色共用 100M，等于没有角色级成本设计。
 5. **房间/线程预算**：群聊免 @ 后，每个 digest 都是一次完整会话；必须按 room × agent 设“每小时/每天最多几次”。
-6. **重试放大**：失败重试最多 4 次（`docs/changelog.md:195`），P2 事件应只重试 1 次；否则一次故障烧 4 倍。
+6. **重试放大**：失败重试最多 4 次（依据 `docs/changelog.md`「已落地：DSH 默认走官方 ACP（无聊天 CLI 降级）与运行用量/终态批次如实呈现（Item #533）（2026-12-18）」段“wake 四次重试后 `dead`”条；段题形引用，不随行位漂移），P2 事件应只重试 1 次；否则一次故障烧 4 倍。
 7. **成本归属与告警**：按 agent / role / room / task 聚合，50%/80%/100% 三档告警；现在没有按角色或房间的账单视图。
 8. **模型路由**：群聊 triage、标题、摘要用便宜模型；主 agent 只在“需要回答”时启动。现在所有唤醒都是同一个 CLI/模型。
 9. **并发**：同 agent 现在严格串行（`backend/app/agent/listener/daemon.py:301-347`），这是好事，应保持；不要为了“深度运行”放开 2 并发而不加预算。
