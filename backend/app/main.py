@@ -274,7 +274,7 @@ from app.system.application.scheduler import DataScheduler
 from app.system.application.tasks import TaskSwitch
 from app.system.domain.datasource import CONFIG_GROUP
 from app.system.domain.task import CONFIG_GROUP as TASK_CONFIG_GROUP
-from app.system.domain.task import MATCHER_TASK_NAME
+from app.system.domain.task import DAILY_RETRY_BACKOFF_SECONDS, MATCHER_TASK_NAME
 from app.system.infrastructure.config_repository import SqlConfigRepository
 from app.system.infrastructure.data_health_repository import SqlDataHealthRepository
 from app.system.infrastructure.ops_probe import SqlOpsProbe
@@ -388,6 +388,64 @@ def register_auction_process_job(scheduler: DataScheduler, marketdata, settings)
         _collect_auction_process,
         due=lambda moment: is_open_auction(moment) and is_trading_day(moment.date()),
     )
+
+
+def register_contest_session_jobs(scheduler: DataScheduler, trading, settings) -> None:
+    """注册赛事事件源（item 377）：09:15 盘前喂昨日名次+日程，15:10 收盘喂今日名次/名次变化/对手调仓。
+
+    抽成模块级函数是为了装配测试能直接断言「jobs 含 contest-session-close@15:10，
+    且注册进去的 callable 就是走 `ContestSessionClose` 收盘闸门的那份实现」（沿用
+    `register_t1_roll_job` 的写法）。七轮评审 P2（F-A5 接线守卫）要钉的正是这一层：
+    快照落库是「首写即定格」，盘中净值一旦写进 `leaderboard_snapshot` 就永久失真，
+    闸门写在用例里还不够——注册链必须把**带闸门的用例**接进调度器。若有人日后把这里
+    换成不判 `before_reflect_window` 的包装、或绕过 `ContestSessionClose` 直调落库，
+    `tests/test_contest_a2_mech_db.py` 的接线用例会红（它调用的是注册进 `scheduler._jobs`
+    的同一 callable，不在测试里复制等价实现）。
+
+    盘中追赶扫描（item m02728，旧行为的开关回滚路径）也在本函数内注册：与盘前/
+    收盘两条共用同一份 `_contest_autonomy_repos` 装配；开关
+    （`autonomy_contest_prescriptions_enabled`，默认 false）门控在
+    `register_contest_catchup_jobs` 内部，关着就不挂作业。
+    """
+
+    def _contest_autonomy_repos(session):
+        return (
+            SqlContestRepository(session),
+            SqlAgentDirectory(),
+            TradingAccountAdapter(settings, trading.market),
+        )
+
+    async def _contest_session_open() -> dict:
+        async with session_scope() as session:
+            repo, directory, accounts = _contest_autonomy_repos(session)
+            return await ContestSessionOpen(repo, directory, accounts).execute()
+
+    async def _contest_session_close() -> dict:
+        async with session_scope() as session:
+            repo, directory, accounts = _contest_autonomy_repos(session)
+            return await ContestSessionClose(repo, directory, accounts).execute()
+
+    async def _contest_catchup(slot: str) -> dict:
+        async with session_scope() as session:
+            repo, directory, accounts = _contest_autonomy_repos(session)
+            return await ContestCatchupScan(repo, directory, accounts).execute(slot=slot)
+
+    # 同爆仓巡检（A2 三轮评审 P3-i）：两条事件源的续排也走当日重试预算。
+    scheduler.add_daily_job(
+        "contest-session-open",
+        time(9, 15),
+        _contest_session_open,
+        daily_retry_backoff=DAILY_RETRY_BACKOFF_SECONDS,
+    )
+    scheduler.add_daily_job(
+        "contest-session-close",
+        time(15, 10),
+        _contest_session_close,
+        daily_retry_backoff=DAILY_RETRY_BACKOFF_SECONDS,
+    )
+    # 盘中追赶扫描默认关闭（autonomy_contest_prescriptions_enabled=false）；
+    # 打开开关才注册作业，作为旧行为的回滚路径。
+    register_contest_catchup_jobs(scheduler, _contest_catchup)
 
 
 async def purge_auth_throttle_expired() -> dict:
@@ -1469,34 +1527,20 @@ async def lifespan(app: FastAPI):
                 TradingAccountAdapter(settings, trading.market),
             ).execute()
 
-    scheduler.add_daily_job("contest-bust-scan", time(15, 35), _scan_contest_busts)
+    # 当日重试预算（A2 三轮评审 P3-i）：失败场吞进回执后当天续排，但按阶梯退避、
+    # 每天至多 `DAILY_RETRY_MAX_ATTEMPTS_PER_DAY` 次——毒场不再每 tick 放大全量行情批次。
+    scheduler.add_daily_job(
+        "contest-bust-scan",
+        time(15, 35),
+        _scan_contest_busts,
+        daily_retry_backoff=DAILY_RETRY_BACKOFF_SECONDS,
+    )
 
     # 赛事事件源（item 377）：比赛不靠背规则、靠「给输入 + 逼自驱」。
     # 盘前给参赛 agent 昨日名次 + 今日日程，收盘后给今日名次 + 名次变化 + 对手调仓。
-    def _contest_autonomy_repos(session):
-        return (
-            SqlContestRepository(session),
-            SqlAgentDirectory(),
-            TradingAccountAdapter(settings, trading.market),
-        )
-
-    async def _contest_session_open() -> dict:
-        async with session_scope() as session:
-            repo, directory, accounts = _contest_autonomy_repos(session)
-            return await ContestSessionOpen(repo, directory, accounts).execute()
-
-    async def _contest_session_close() -> dict:
-        async with session_scope() as session:
-            repo, directory, accounts = _contest_autonomy_repos(session)
-            return await ContestSessionClose(repo, directory, accounts).execute()
-
-    async def _contest_catchup(slot: str) -> dict:
-        async with session_scope() as session:
-            repo, directory, accounts = _contest_autonomy_repos(session)
-            return await ContestCatchupScan(repo, directory, accounts).execute(slot=slot)
-
-    scheduler.add_daily_job("contest-session-open", time(9, 15), _contest_session_open)
-    scheduler.add_daily_job("contest-session-close", time(15, 10), _contest_session_close)
+    # 注册细节与收盘闸门的接线守卫见 `register_contest_session_jobs`；
+    # 盘中追赶扫描（开关门控、默认关闭的回滚路径）也在该 helper 内随事件源一并注册。
+    register_contest_session_jobs(scheduler, trading, settings)
     # 养蛊生态（Phase 4）：收盘后对 running 赛事评估相对排名 / 孵化池 / 探索配额 /
     # 建议资源倍率，写 ；只出建议，不修改真实资金账户。
     async def _contest_ecosystem_scan() -> dict:
@@ -1532,9 +1576,6 @@ async def lifespan(app: FastAPI):
             }
 
     scheduler.add_daily_job("style-snapshot-scan", time(15, 48), _style_snapshot_scan)
-    # 盘中追赶扫描默认关闭（autonomy_contest_prescriptions_enabled=false）；
-    # 打开开关才注册作业，作为旧行为的回滚路径。
-    register_contest_catchup_jobs(scheduler, _contest_catchup)
 
     # 赛期推进（审计 P2-06）：库内 status 跟日期走（applying→running、running→settling），
     # 发 contest.status_changed 并给已报名者下发 contest.announced——复用管理员手动开赛

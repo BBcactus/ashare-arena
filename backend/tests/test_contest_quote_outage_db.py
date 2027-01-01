@@ -42,7 +42,7 @@ from app.trading.infrastructure.quote_identity import (
     QuoteIdentityGuard,
     QuoteIdentityPolicy,
 )
-from tests.calendar_fixtures import FakeCalendarPort
+from tests.calendar_fixtures import FakeCalendarPort, close_round_gate
 from tests.test_competition_audit_p2b2_db import (
     _cleanup,
     _create_contest,
@@ -197,7 +197,7 @@ async def test_close_job_does_not_persist_outage_as_suspension() -> None:
                 SqlContestRepository(session),
                 SqlAgentDirectory(),
                 _trading(_AlwaysFail()),
-            ).execute()
+            ).execute(**close_round_gate())
         assert "quote.unavailable" in summary["gaps"]
         assert not any(":quote.missing" in gap for gap in summary["gaps"])
         stored = dict(await _snapshot_stale_codes(contest_id))
@@ -541,7 +541,7 @@ async def test_close_job_does_not_persist_nonthrow_empty_as_suspension() -> None
                 SqlContestRepository(session),
                 SqlAgentDirectory(),
                 _trading(_guard_rejected_market()),
-            ).execute()
+            ).execute(**close_round_gate())
         assert "quote.unavailable" in summary["gaps"]
         assert not any(":quote.missing" in gap for gap in summary["gaps"])
         for row in seeded:

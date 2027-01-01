@@ -7,6 +7,7 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
+from enum import StrEnum
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -17,7 +18,9 @@ from app.competition.domain.models import (
     ContestEntry,
     ContestRankRecord,
     ContestStatus,
+    EntryStatus,
 )
+from app.shared.audit.records import AuditRecord
 from app.shared.events.domain.models import NewEvent
 
 
@@ -135,6 +138,16 @@ class ContestRepositoryPort(Protocol):
     async def create_contest(self, contest: Contest) -> Contest: ...
     async def get_contest(self, contest_id: int) -> Contest | None: ...
 
+    async def get_contest_refreshed(self, contest_id: int) -> Contest | None:
+        """绕过身份映射重读赛事行（新查询 + `populate_existing`，不加行锁）。
+
+        `get_contest` 走 `session.get`：同会话内该行对象还存活（含被别处强引用）
+        就直接命中、不发 SQL，`expire_on_commit=False` 下拿到的是内存副本而不是
+        库值。回执类「读回持久化行」的用途必须走本方法（评审 P3-2，与
+        `get_entry_refreshed`（F-A4）同口径）。
+        """
+        ...
+
     async def get_contest_for_update(self, contest_id: int) -> Contest | None:
         """锁读赛事行（`SELECT ... FOR UPDATE`），锁持有到事务提交。
 
@@ -164,12 +177,53 @@ class ContestRepositoryPort(Protocol):
     async def create_entry(self, entry: ContestEntry) -> ContestEntry: ...
     async def get_entry(self, contest_id: int, agent_id: UUID) -> ContestEntry | None: ...
     async def get_entry_by_id(self, entry_id: int) -> ContestEntry | None: ...
+    async def get_entry_refreshed(self, entry_id: int) -> ContestEntry | None:
+        """绕过身份映射重读报名行（新查询 + `populate_existing`，不加行锁）。
+
+        用于持有赛事行锁之后要看真值的场景（`ReleaseContestAccountsOnAgentExit`，
+        评审 F-A4）：`get_entry_by_id` 走 `session.get`，同会话早先加载过就返回
+        陈旧对象——并发结算提交过的终态（finished/cancelled）它看不见，退场收口会
+        把陈旧 ACTIVE 副本写回去顶掉结算事实。串行化由赛事行锁负责，这里只保证
+        读到「锁到手时」的已提交值。
+        """
+        ...
     async def list_entries(self, contest_id: int) -> list[ContestEntry]: ...
     async def count_entries(self, contest_id: int) -> int: ...
     async def list_entries_by_agent(self, agent_id: UUID) -> list[ContestEntry]:
         """该 agent 的全部报名（含历史状态）：退赛 / 删除时按它清点比赛账户。"""
         ...
     async def save_entry(self, entry: ContestEntry) -> None: ...
+
+    async def save_entry_status_if(
+        self,
+        entry_id: int | None,
+        *,
+        expected: EntryStatus,
+        status: EntryStatus,
+        eliminated_at: datetime | None = None,
+        reason: str | None = None,
+    ) -> int:
+        """条件更新报名行的状态三列（`UPDATE ... WHERE id = ? AND status = ?`），返回受影响行数。
+
+        爆仓巡检读到的报名副本可能已被结算/取消收口（finished / cancelled）：整行
+        无条件写回会把终态覆盖回 eliminated 并多发一条 `contest.eliminated` 幽灵事件
+        （评审 F2）。判据与写入是同一条 SQL 的原子动作——0 行即视为被并发收口，
+        调用方跳过事件投递。实现按 SQL 行数返回，不受会话身份映射影响。
+
+        目标值显式入参而不是「先改实体再存」：改过的 ORM 实体在下次 flush 时无条件
+        整行写回（autoflush 会抢在条件更新之前把旧判定刷掉），那样条件形同不存在。
+        `status` / `eliminated_at` / `reason` 三列总是一起写，调用方给全。
+        """
+        ...
+
+    async def is_contest_settled(self, contest_id: int) -> bool:
+        """该赛事是否已结算收口（`settled_at` 非空）。走原生 SQL 标量读，不经 ORM 身份映射。
+
+        候选集是一次性批量读的（`list_unsettled_contests`），读到与处理之间结算可能已
+        提交（评审 F2）：ORM 再查同一行时，未过期的内存属性不会被新值覆盖，重读形同无效。
+        巡检在动每场报名前用它复核，已收口就整场跳过。
+        """
+        ...
 
     async def list_announcements(self, contest_id: int) -> list[ContestAnnouncement]:
         """本场已下发的通知（`contest.announced` 事件），按下发先后；同人可有多个主动推送批次。"""
@@ -202,6 +256,15 @@ class ContestRepositoryPort(Protocol):
         不隔离的脏写会被下一场的 autoflush/commit 带进库——库内已开赛、
         `status_changed` 已投、`announce` 却没有，回执还报「跳过」。实现用
         SAVEPOINT（`session.begin_nested()`）即可，提交语义不变。
+        """
+        ...
+
+    async def record_audit(self, record: AuditRecord) -> None:
+        """在调用方事务内追加一条审计（不提交，评审 F1）。
+
+        结算 / 取消的审计必须与业务状态同事务：旧形态「用例提交 → 路由写审计再提交」
+        留了一个崩溃窗口，业务已落库而操作者身份永久丢失。把落库动作收到 port 上，
+        用例在 `commit()` 之前调用，审计写失败就整笔回滚，不允许事后补偿。
         """
         ...
 
@@ -249,6 +312,14 @@ class AgentDirectoryPort(Protocol):
         两条每日作业（`ContestSessionClose` 每场一次、Orca 跟踪项 111）。
         """
         ...
+
+
+class PoolFeeRefund(StrEnum):
+    """报名费退款的三态结果（四轮评审 F-A10）。"""
+
+    MOVED = "moved"  # 本次真写了一条退款流水
+    NOOP = "noop"  # 业务键净额已为零（先前已退/从未扣过）：幂等空操作
+    FAILED = "failed"  # 钱动不了（本金池取不到）
 
 
 class TradingAccountPort(Protocol):
@@ -352,10 +423,12 @@ class TradingAccountPort(Protocol):
         *,
         note: str = "",
         dedupe_key: str | None = None,
-    ) -> bool:
+    ) -> PoolFeeRefund:
         """开赛前取消报名：把报名费原路退回**用户本金池**（item 371）。
 
-        本金池取不到返回 False。`dedupe_key` 非空时与扣费共用业务键按净额幂等；
+        返回三态（四轮评审 F-A10）：旧 bool 把「净额已零的幂等空操作」与「本次真的
+        退了钱」混在 True 里，取消补偿回执/审计会把没发生的退款重复计数。
+        本金池取不到返回 FAILED。`dedupe_key` 非空时与扣费共用业务键按净额幂等；
         为空时按 `amount` 直接退回（不再静默空操作），幂等由调用方保证。
         """
         ...

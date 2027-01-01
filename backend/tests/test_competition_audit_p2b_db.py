@@ -346,8 +346,11 @@ async def test_list_contests_status_filter_survives_200_plus_rows_db() -> None:
     形态取自对抗性评审：10 running + 10 archived（id 小）+ 220 finished（id 小），
     再垫 210 draft（id 大）。旧实现先取「最新 200 行」再按相位过滤，
     三种 status 都返回 0 行；基线（全表按 status 取最新一页）返回非空。
+
+    前缀带本次运行随机段（六轮 P2-1）：别的轮次崩在半路留下的同旧前缀行，既不再
+    参与这里的断言（按 id 圈范围），也不会被这里的清理误删（LIKE 只按本次前缀）。
     """
-    name_prefix = "p2b-window-"
+    name_prefix = f"p2b-window-{uuid.uuid4().hex[:8]}-"
     created: dict[str, list[int]] = {"running": [], "archived": [], "finished": []}
     try:
         for status in ("running", "archived", "finished"):
@@ -387,11 +390,17 @@ async def test_list_contests_status_filter_survives_200_plus_rows_db() -> None:
             running = await ListContests(repo).execute(status="running", limit=200)
             archived = await ListContests(repo).execute(status="archived", limit=200)
             finished = await ListContests(repo).execute(status="finished", limit=50)
-        assert {item["id"] for item in running} == set(created["running"])
-        assert {item["id"] for item in archived} == set(created["archived"])
+        # 六轮 P2-1：断言只圈「本次创建的 id」。共享测试库会被其它流的残留行污染，
+        # 对 running/archived 返回集做精确相等会把别人的行算成这里的失败（四轮全量
+        # 首轮 30 红即此因）。窗口 bug 要钉的不变量本来就是「我们垫的小 id 行必须
+        # 全在页内」——旧实现先取最新 200 行再按相位过滤，210 条后插的 draft 占满窗口、
+        # 这些一律返回 0 行，超集断言照样红；「返回集没有别人」不是本用例的契约。
+        assert set(created["running"]) <= {item["id"] for item in running}
+        assert set(created["archived"]) <= {item["id"] for item in archived}
         # 终态按 status 全表取最新一页：limit=50 必须返回满 50 行（基线口径）。
+        # 原先「这一页全部是本次行」的子集断言已撤——残留流若有更新的 finished 行会
+        # 合法占页，判它红是误报；截窗形态由 len==50 与上面两条超集共同兜住。
         assert len(finished) == 50
-        assert {item["id"] for item in finished} <= set(created["finished"])
     finally:
         async with session_scope() as session:
             await session.execute(
@@ -399,6 +408,19 @@ async def test_list_contests_status_filter_survives_200_plus_rows_db() -> None:
                 {"prefix": f"{name_prefix}%"},
             )
             await session.commit()
+        # 残留不变量：断言已改为按 id 圈范围，库脏不再红——清库责任回落到本用例：
+        # 本次前缀的行删完必须归零，否则下一轮/别的用例拿到的是被污染的数据面。
+        # 注入反证（六轮）：摘掉上面的 DELETE 或只删一半，这条断言必须红。
+        async with session_scope() as session:
+            left = int(
+                (
+                    await session.execute(
+                        text("SELECT count(*) FROM contest WHERE name LIKE :prefix"),
+                        {"prefix": f"{name_prefix}%"},
+                    )
+                ).scalar_one()
+            )
+        assert left == 0, f"本次前缀 {name_prefix!r} 残留 {left} 行未清"
 
 
 # ---------------------------------------------------------------- 评审收口 P2-1：快照精度 round-trip
