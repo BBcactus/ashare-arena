@@ -73,10 +73,17 @@ class SqlAuthThrottle:
         cleanup_interval_seconds: float = 600.0,
         cleanup_batch_size: int = DEFAULT_CLEANUP_BATCH_SIZE,
         cleanup_max_batches: int = DEFAULT_CLEANUP_MAX_BATCHES,
+        defer_cleanup: bool = False,
     ) -> None:
         self.session = session
         self.retention_hours = retention_hours
         self.cleanup_interval_seconds = cleanup_interval_seconds
+        # 调用点进入本对象时**已有业务写入**（如 refresh 重用路径先撤销+审计再计数）：
+        # 置 True 关掉 `record_failure`/`consume` 里的机会式清扫，否则 `cleanup_expired`
+        # 的 `commit()` 会把半截业务事务提前提交——计数写入随后失败就留下「撤销与审计已
+        # 落库、计数没落」的分裂态。清扫让给 login/register 这类「进路由尚无业务写入」
+        # 的调用点；节流表因此可能晚几个请求才被清，保留期 24h 下无正确性影响。
+        self.defer_cleanup = defer_cleanup
         # 0/负数退回默认：配置写错不该让清扫变成无界 DELETE 或除零。
         self.cleanup_batch_size = (
             cleanup_batch_size if cleanup_batch_size > 0 else DEFAULT_CLEANUP_BATCH_SIZE
@@ -138,7 +145,8 @@ class SqlAuthThrottle:
 
         调用方约定：本方法**会提交事务**，因此只应在 `record_failure` / `consume`
         开头（该 session 尚未有业务写入）被调用——见 `_maybe_cleanup`。若把它挪到
-        业务写入之后，会把半截业务事务一起提交，那是 bug。
+        业务写入之后，会把半截业务事务一起提交，那是 bug。调用点进入本对象时已有
+        业务写入的（refresh 重用路径），构造时传 `defer_cleanup=True` 关掉机会式清扫。
 
         保留期必须大于最长窗口/锁定时间；默认 24h 远大于 15m 默认值。
         """
@@ -167,6 +175,8 @@ class SqlAuthThrottle:
         return CleanupResult(deleted=deleted, batches=batches)
 
     async def _maybe_cleanup(self, *, now: datetime) -> None:
+        if self.defer_cleanup:
+            return
         if self.cleanup_interval_seconds <= 0:
             await self.cleanup_expired(now=now)
             return

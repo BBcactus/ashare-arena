@@ -14,7 +14,10 @@ const AUTH_KEY = "ashare.user.auth";
 interface AuthState {
   token: string | null;
   setToken: (token: string | null) => void;
-  logout: () => void;
+  /** 真登出：服务端撤销会话 + 清本地（用户点「退出登录」走这里）。 */
+  logout: () => Promise<void>;
+  /** 仅清本地（api.ts 判定会话不可救回时用；不发请求，避免和刷新链路互踩）。 */
+  clearLocal: () => void;
 }
 
 function readStored(): string | null {
@@ -42,14 +45,55 @@ function writeStored(token: string | null) {
 
 const initial = readStored();
 
-export const useAuthStore = create<AuthState>((set) => ({
+/**
+ * 登出走服务端（item 224）：`POST /auth/logout` 撤销当前刷新族（Cookie 里的 refresh
+ * 一并作废），再清本地。`credentials:"include"` 保证 refresh Cookie 随请求上行——
+ * access 已过期/已撤销时后端退到 Cookie 支路，登出仍能幂等完成。
+ * 这里直接 `fetch` 而不是 import `api.ts`：api.ts 反向依赖本模块，绕开循环；
+ * 且登出是「尽力而为」——服务端失败也必须清本地，不能把用户困在假登录态里。
+ */
+async function callServerLogout(token: string | null): Promise<void> {
+  try {
+    // 3s 上限：服务端再慢也不把用户按在「退出中」——超时后照常清本地，
+    // 未撤销的族由短 access 自然过期 + 下次登录覆盖兜底。
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    try {
+      await fetch("/api/v1/auth/logout", {
+        method: "POST",
+        credentials: "include",
+        signal: controller.signal,
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: "{}",
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    /* 断网/超时也要登得掉：本地清理照常，服务端留给过期兜底 */
+  }
+}
+
+export const useAuthStore = create<AuthState>((set, get) => ({
   token: initial,
   setToken: (token) =>
     set(() => {
       writeStored(token);
       return { token };
     }),
-  logout: () => {
+  /** 只清本地（api.ts 在「刷新也救不回来」时用；服务端票已失效，无需再调）。 */
+  clearLocal: () => {
+    writeStored(null);
+    set({ token: null });
+  },
+  /** 用户主动登出：先撤销服务端会话，再清本地。 */
+  logout: async () => {
+    const token = get().token;
+    await callServerLogout(token);
     writeStored(null);
     set({ token: null });
   },

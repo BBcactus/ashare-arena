@@ -72,6 +72,7 @@ class _RequiredNameBody(BaseModel):
 #: 带 body 但没有鉴权依赖（完全公开）的路由：精确 (方法, 路径) -> 理由。
 PUBLIC_BODY_ROUTES: dict[tuple[str, str], str] = {
     ("POST", "/api/v1/auth/login"): "用户登录入口（凭证在 body 里，必须读 body）",
+    ("POST", "/api/v1/auth/logout"): "登出（item 224）：凭证是 HttpOnly refresh Cookie / Bearer，body 仅 {all}；Cookie 凭证无法挂 JWT 鉴权依赖，handler 内两条支路校验，缺凭证 401",
     ("POST", "/api/v1/pairing/exchange"): "一次性配对码兑换（码本身即凭证，在 body 里）",
     ("POST", "/api/v1/analysis/screen/query"): "公开选股查询（只读行情横截面，无私有数据）",
     ("POST", "/api/v1/analysis/screen/explain"): "公开选股解释（只读行情横截面，无私有数据）",

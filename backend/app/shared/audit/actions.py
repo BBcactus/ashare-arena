@@ -58,6 +58,9 @@ AUDIT_ACTION_LABELS: dict[str, str] = {
     "admin.login.failed": "管理员登录失败",
     "admin.logout": "管理员登出",
     "admin.password.change": "管理员改密码",
+    # ---- 用户会话撤销（item 224）----
+    "auth.session.logout": "用户登出撤销会话",
+    "auth.session.reuse_detected": "刷新凭证重用（疑似盗用），整族撤销",
     "admin.session.revoke": "吊销会话",
     # ---- 管理端：用户 ----
     "admin.user.create": "新建用户",
@@ -333,6 +336,7 @@ AUDIT_SUBJECT_TYPE_LABELS: dict[str, str] = {
     "trade_journal": "交易日志",
     "user": "用户",
     "user_account": "用户账号",
+    "user_session": "用户会话",
     "wake_queue": "唤醒队列",
     "watch_item": "自选",
 }

@@ -102,6 +102,15 @@ def admin_cookie_secure_effective(settings: Settings) -> bool:
     return _public_base_is_https(settings)
 
 
+def user_refresh_cookie_secure_effective(settings: Settings) -> bool:
+    """用户 refresh Cookie 的 Secure 生效值（item 224，与 `ADMIN_COOKIE_SECURE` 同口径）。"""
+    if settings.user_refresh_cookie_secure is not None:
+        return settings.user_refresh_cookie_secure
+    if insecure_dev_defaults_allowed(settings):
+        return False
+    return _public_base_is_https(settings)
+
+
 def cors_allow_credentials(origins: list[str]) -> bool:
     """CORS 是否允许浏览器携带凭据：`*` / `null` 与 `allow_credentials=True` 互斥。
 
@@ -278,6 +287,21 @@ def _transport_problems(settings: Settings, env: str) -> list[str]:
             "无法推导 Secure Cookie；请显式设 ADMIN_COOKIE_SECURE=true，或配置 https:// 的 "
             "PUBLIC_BASE_URL"
         )
+    # 用户 refresh Cookie 与管理员 Cookie 同口径（item 224）：它是 30 天长效凭证，
+    # 明文过网等于把「重新登录之前一直有效」的票交给链路上任何观察者。运行期组 Cookie
+    # 属性用的是 `user_refresh_cookie_secure_effective`，同一套判据必须在这里也拦住。
+    user_cookie = settings.user_refresh_cookie_secure
+    if user_cookie is False:
+        problems.append(
+            f"APP_ENV={env} 但 USER_REFRESH_COOKIE_SECURE 显式 false：用户 refresh Cookie（30 天"
+            "长效凭证）在 HTTPS 下也允许明文传输；改为 true，或留空由 PUBLIC_BASE_URL=https:// 推导"
+        )
+    elif user_cookie is None and not _public_base_is_https(settings):
+        problems.append(
+            f"APP_ENV={env} 且 USER_REFRESH_COOKIE_SECURE 未设置、PUBLIC_BASE_URL 不是 https://："
+            "无法推导 Secure Cookie；请显式设 USER_REFRESH_COOKIE_SECURE=true，或配置 https:// 的 "
+            "PUBLIC_BASE_URL"
+        )
     raw_token = settings.arena_service_token or ""
     if raw_token:
         token = raw_token.strip()
@@ -345,6 +369,11 @@ def dev_config_warnings(settings: Settings) -> list[str]:
         )
     if settings.admin_cookie_secure is False:
         warnings.append("ADMIN_COOKIE_SECURE=false：仅限本地 http 开发；HTTPS 部署必须为 Secure")
+    if settings.user_refresh_cookie_secure is False:
+        warnings.append(
+            "USER_REFRESH_COOKIE_SECURE=false：仅限本地 http 开发；HTTPS 部署必须为 Secure"
+            "（非 dev 环境拒绝启动）"
+        )
     return warnings
 
 

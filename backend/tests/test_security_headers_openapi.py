@@ -130,6 +130,8 @@ PUBLIC_OPERATIONS: set[tuple[str, str]] = {
     ("POST", "/api/v1/analysis/screen/explain"),
     ("POST", "/api/v1/analysis/screen/query"),
     ("POST", "/api/v1/auth/login"),
+    ("POST", "/api/v1/auth/refresh"),
+    ("POST", "/api/v1/auth/logout"),
     ("POST", "/api/v1/channels/feishu/events"),
     ("POST", "/api/v1/pairing/exchange"),
 }

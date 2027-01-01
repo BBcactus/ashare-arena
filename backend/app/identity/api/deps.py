@@ -15,6 +15,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import Depends, Request
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth_config import dev_anonymous_fallback_enabled
 from app.core.config import settings
@@ -25,6 +26,7 @@ from app.identity.application.agents import (
     apikey_identity_block,
     raise_agent_access_blocked,
 )
+from app.identity.application.user_sessions import access_row_usable
 from app.identity.application.users import (
     UserContext,
     load_user,
@@ -32,6 +34,7 @@ from app.identity.application.users import (
     token_version_matches,
 )
 from app.identity.domain.models import AgentIdentity
+from app.identity.infrastructure.session_repository import SqlUserSession
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.shared.infra.db import session_scope
 from app.shared.kernel.errors import Forbidden, NotFound, Unauthorized
@@ -44,6 +47,33 @@ from app.shared.security.auth_dependency import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _jti_of(payload: dict) -> str | None:
+    """access JWT 的 `jti`（item 224 撤销锚点）；旧形态 token 没有它。"""
+    raw = payload.get("jti")
+    return raw if isinstance(raw, str) and raw else None
+
+
+async def _ensure_access_session_live(
+    session: AsyncSession, payload: dict, *, uid: UUID
+) -> None:
+    """带 `jti` 的 access 必须回 `user_session` 确认「存在、未撤销、未过期、归属对得上」。
+
+    **兼容分支**：升级前签发的旧 token 没有 `jti`，直接放行给 `token_version` 水位
+    兜底（`docs/security.md` §一「兼容窗口」）——不许把老用户大爆炸式踢下线。
+    判定与 `user_from_token` / `user_identity` / SSE 复查共用这一个函数，口径不分叉。
+    """
+    jti = _jti_of(payload)
+    if jti is None:
+        return
+    try:
+        jti_uuid = UUID(jti)
+    except ValueError as exc:
+        raise TokenError("登录已失效，请重新登录") from exc
+    row = await access_row_usable(SqlUserSession(session), jti=jti_uuid, now=now_utc())
+    if row is None or row.user_id != uid:
+        raise TokenError("登录已失效，请重新登录")
 
 
 def _token_matches(provided: str, expected: str) -> bool:
@@ -153,6 +183,7 @@ async def user_identity(
         if not token_version_matches(payload, user.user):
             # 改口令 / 管理员重置后旧 token 一律作废；不区分「版本不对」还是「凭证坏」。
             raise TokenError("登录已失效，请重新登录")
+        await _ensure_access_session_live(session, payload, uid=user.user.id)
         agent = pick_owned_agent(
             await repo.list_agents_by_owner(
                 user.user.id, include_deleted=include_deleted
@@ -173,6 +204,7 @@ async def user_identity(
             user_id=user.user.id,
             auth_user_id=user.user.id,
             auth_version=int(payload.get("ver", 0)),
+            auth_jti=_jti_of(payload),
         )
 
 
@@ -449,7 +481,11 @@ async def require_user(request: Request) -> UserContext:
 
 
 async def user_from_token(token: str) -> UserContext:
-    """JWT → 当前用户（回库确认状态，权限每次从库读）。"""
+    """JWT → 当前用户（回库确认状态，权限每次从库读）。
+
+    会话撤销片（item 224）：带 `jti` 的 access 还要过撤销表（登出/重用/改口令后
+    立即失效）；升级前签发的无 `jti` 旧 token 走兼容分支，仅按水位判。
+    """
     payload = decode_token(token, secret=settings.user_jwt_secret)
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
@@ -458,6 +494,7 @@ async def user_from_token(token: str) -> UserContext:
             raise Unauthorized("登录凭证与账号不匹配")
         if not token_version_matches(payload, user.user):
             raise TokenError("登录已失效，请重新登录")
+        await _ensure_access_session_live(session, payload, uid=user.user.id)
         return user
 
 
@@ -475,7 +512,9 @@ async def identity_credentials_current(identity: AgentIdentity) -> str | None:
     """SSE 长连接复查：返回失效原因码（`None` = 仍有效）。
 
     - 用户 JWT：`token_version` + 账号 active（与 `load_user` 同口径），失效 `auth.token_invalid`；
-      **并复查 agent 终态**（#344 同判据 `agent_access_block_reason`，deleted 优先，
+      **带 `jti` 的 access 一并复查 `user_session` 撤销表**（item 224：登出、刷新重用、
+      改口令整族撤销后，已建立的流在下一次复查内收流）；缺 `jti` 的旧 token 走兼容分支
+      仅按水位判。**并复查 agent 终态**（#344 同判据 `agent_access_block_reason`，deleted 优先，
       `paused` 不拦）——管理员停用/软删 agent 后，已建立的用户侧流也必须收流，
       不能只拦新建请求。只读历史入口（`ReadAgentIdentityDep`）不在此列，仍可读。
     - agent apikey：与 `Authenticate` 同一判据（共用 `apikey_identity_block`）——key 仍
@@ -499,6 +538,17 @@ async def identity_credentials_current(identity: AgentIdentity) -> str | None:
         user = await repo.get_user_by_id(identity.auth_user_id)
         if user is None or not user.active or user.token_version != identity.auth_version:
             return "auth.token_invalid"
+        if identity.auth_jti is not None:
+            # 会话撤销复查（item 224）：登出/重用/改口令撤掉的 jti，下一次复查收流。
+            try:
+                jti = UUID(identity.auth_jti)
+            except ValueError:
+                return "auth.token_invalid"
+            row = await access_row_usable(
+                SqlUserSession(session), jti=jti, now=now_utc()
+            )
+            if row is None or row.user_id != identity.auth_user_id:
+                return "auth.token_invalid"
         # agent 终态复查与准入闸（`pick_owned_agent`→`raise_agent_access_blocked`）同判据：
         # 建流时 agent 可用、流中被管理员停用/软删 → 下一次复查即收流（BF3）。
         agent = await repo.get_agent(identity.agent.id)

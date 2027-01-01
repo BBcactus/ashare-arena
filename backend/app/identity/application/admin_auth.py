@@ -321,17 +321,23 @@ class LoginAdmin:
                 ),
                 user.id if user is not None else None,
             )
-        if user is not None:
-            # 镜像给后台账号列表；权威判定仍是 auth_throttle
-            await self.repo.mark_login_failure(
-                user.id,
-                failed_attempts=account_outcome.failures,
-                locked_until=account_outcome.locked_until,
-            )
         ip_outcome = None
         if ip_key is not None:
             ip_outcome = await self.throttle.record_failure(
                 ip_key, policy=ip_policy, now=now
+            )
+        if user is not None:
+            # 镜像给后台账号列表；权威判定仍是 auth_throttle。
+            # 必须排在**两次** `record_failure` 之后（第 5 轮评审 P3-3）：`record_failure`
+            # 开头的机会式清扫一到点就 `session.commit()`——与 refresh 侧 `defer_cleanup`
+            # 同一形态。业务写若夹在两次计数中间，会被第二笔清扫的提交提前卷走：随后
+            # 写入再失败（500 回滚）时镜像已落库、ip 计数丢失，正是本方法结尾显式
+            # `commit()` 想避免的分裂态。挪到这里后，清扫的提交点只可能带走节流行本身
+            # （计数落库本就是设计），业务写仍由这唯一的显式提交决定命运。
+            await self.repo.mark_login_failure(
+                user.id,
+                failed_attempts=account_outcome.failures,
+                locked_until=account_outcome.locked_until,
             )
         await self.repo.commit()
         if (
