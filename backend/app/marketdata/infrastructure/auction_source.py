@@ -16,7 +16,7 @@ from typing import Any
 
 import httpx
 
-from app.marketdata.domain.models import AuctionTick
+from app.marketdata.domain.models import AuctionFetch, AuctionTick
 from app.marketdata.infrastructure.circuit import UpstreamBlocked
 from app.shared.kernel.errors import DataUnavailable
 from app.shared.kernel.trading_rules import limit_prices
@@ -96,19 +96,38 @@ class EastmoneyAuctionAdapter:
         self._retries = retries
 
     async def fetch_auction(self) -> list[AuctionTick]:
+        """竞价快照的列表形态入口（探活/对拍用）。采集链路请用 `fetch_auction_batch`。"""
+        return list((await self.fetch_auction_batch()).ticks)
+
+    async def fetch_auction_batch(self) -> AuctionFetch:
+        """翻页取全市场竞价快照，带完整性元数据（C 路线评审 F3）。
+
+        旧语义「宁可少几只」把单页失败静默吞掉、残欠缺列照样按成功落库，窗口一关
+        当天就再也无人补。现在失败页与触顶截断都装进 `AuctionFetch` 返回给
+        `CollectAuction`：partial 不满足 stored 语义，窗口内继续补、窗口关后写
+        gap/failure。首页失败仍抛 `DataUnavailable`（整轮没数据，按旧口径降级）。
+        """
         total, rows = await self._fetch_page(1)
         collected = list(rows)
-        pages = min(MAX_PAGES, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+        required_pages = (total + PAGE_SIZE - 1) // PAGE_SIZE if total else 1
+        pages = min(MAX_PAGES, required_pages)
+        failed_pages = 0
+        truncated = required_pages > MAX_PAGES
         for page in range(2, pages + 1):
             try:
                 _, page_rows = await self._fetch_page(page)
             except DataUnavailable:
-                # 单页失败不放弃整轮：宁可少几只，也不要把整天的竞价丢掉
+                # 单页失败不放弃整轮，但必须留痕：这一页的标的当天还没有。
+                failed_pages += 1
                 continue
             if not page_rows:
+                # 上游 total 说有剩余却给了空页：静默少给，按截断处理。
+                truncated = truncated or (total > 0 and len(collected) < total)
                 break
             collected.extend(page_rows)
             await asyncio.sleep(_SLEEP)
+        if total > 0 and failed_pages == 0 and not truncated:
+            truncated = len(collected) < total
 
         parsed: list[AuctionTick] = []
         seen: set[str] = set()
@@ -120,7 +139,9 @@ class EastmoneyAuctionAdapter:
             parsed.append(tick)
         if not parsed:
             raise DataUnavailable("东财集合竞价无有效数据")
-        return parsed
+        return AuctionFetch(
+            ticks=tuple(parsed), failed_pages=failed_pages, truncated=truncated
+        )
 
     async def _fetch_page(self, page: int) -> tuple[int, list[dict]]:
         params = {

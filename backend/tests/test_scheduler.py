@@ -309,6 +309,176 @@ def test_lhb_job_is_configured_as_a_publish_window():
     assert lhb.until == time(20, 0)
 
 
+def test_sector_flow_job_is_configured_as_a_retry_window():
+    """补单#2：sector-flow 配成 15:40–17:00 每 5 分钟的续跑窗口。
+
+    全失败轮（skipped=fetch_failed）与部分未齐轮（budget+inserted>0）都靠这个
+    时窗收敛：窗口关（`_window_closed`）当天不再排——不是 20 秒一轮的死循环。
+    """
+    scheduler = DataScheduler(settings, _Market())  # type: ignore[arg-type]
+    flow = next(job for job in scheduler._jobs if job.name == "sector-flow")
+
+    assert flow.at == time(15, 40)
+    assert flow.every == 300.0
+    assert flow.until == time(17, 0)
+
+
+def test_all_fail_round_retries_in_window_and_closes():
+    """补单#2 机制证明：全失败续跑态在窗口内按 5 分钟节奏重试、窗口关即收敛。"""
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("flow")
+        return {"sector-flow": {"fact": {"skipped": "fetch_failed", "inserted": 0, "gap_count": 3}}}
+
+    scheduler = _scheduler()
+    scheduler._jobs = [
+        Job("sector-flow", time(15, 40), _run, every=300.0, until=time(17, 0))
+    ]
+
+    async def scenario() -> None:
+        assert await scheduler.tick(now=_at(15, 40)) == ["sector-flow"]
+        await asyncio.sleep(0.01)
+        assert scheduler._done.get("sector-flow") is None
+        # 20 秒一轮的普通 tick 被 5 分钟冷却挡住（不是整天每 20 秒重排）
+        assert await scheduler.tick(now=_at(15, 41)) == []
+        scheduler._last_run.pop("sector-flow", None)  # 模拟过了 5 分钟
+        assert await scheduler.tick(now=_at(15, 46)) == ["sector-flow"]
+        await asyncio.sleep(0.01)
+        # 窗口收尾轮跑完即封闭，当天不再排——有界收敛
+        scheduler._last_run.pop("sector-flow", None)
+        assert await scheduler.tick(now=_at(17, 0)) == ["sector-flow"]
+        await asyncio.sleep(0.01)
+        assert scheduler._window_closed.get("sector-flow") == date(2026, 11, 20)
+        scheduler._last_run.pop("sector-flow", None)
+        assert await scheduler.tick(now=_at(17, 30)) == []
+
+    asyncio.run(scenario())
+    assert calls == ["flow", "flow", "flow"]
+
+
+def test_window_closing_round_incomplete_records_error_terminal():
+    """第 3 轮评审 P2：窗口收尾轮仍未完成，最后一条 task_run 不许记 ok=True。
+
+    旧行为 `_terminal_failure` 只认 `fact["failure"]`，`fetch_failed` 属可续跑态，
+    整窗全失败时健康页/任务历史最后一条是「成功」，运维自动判据假绿。修法只动
+    收尾轮：窗口内中间轮仍按原样记成功（续跑靠下一轮，不是靠 error）。
+    """
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("flow")
+        return {
+            "sector-flow": {
+                "fact": {"skipped": "fetch_failed", "inserted": 0, "gap_count": 3}
+            }
+        }
+
+    scheduler = _scheduler()
+    scheduler._jobs = [
+        Job("sector-flow", time(15, 40), _run, every=300.0, until=time(17, 0))
+    ]
+
+    async def scenario() -> None:
+        assert await scheduler.tick(now=_at(15, 40)) == ["sector-flow"]
+        await asyncio.sleep(0.01)
+        # 窗口内中间轮：未完成不算失败（续跑语义），维持原样。
+        assert scheduler._health["sector-flow"]["state"] == "ok"
+        scheduler._last_run.pop("sector-flow", None)
+        # 17:00 收尾轮：仍未完成 → 显式终态。
+        assert await scheduler.tick(now=_at(17, 0)) == ["sector-flow"]
+        await asyncio.sleep(0.01)
+        health = scheduler._health["sector-flow"]
+        assert health["state"] == "error", (
+            "收尾轮全失败仍记 ok（注入回旧 _run 时此断言红）"
+        )
+        assert "fetch_failed" in (health["error"] or ""), "error 没带上可定位的续跑态"
+        assert scheduler._done.get("sector-flow") is None, "收尾失败不该记 done"
+        scheduler._last_run.pop("sector-flow", None)
+        assert await scheduler.tick(now=_at(17, 30)) == []  # 过窗仍不重排（不许回退）
+
+    asyncio.run(scenario())
+    assert calls == ["flow", "flow"]  # 恰两轮：窗口一次 + 收尾一次
+
+
+def test_window_job_midway_success_keeps_ok_and_stops_polling():
+    """第 3 轮评审 P2 对照：中途补齐的轮次按原样记成功，且当天不再重复爬上游。"""
+    facts = [
+        {"skipped": "fetch_failed", "inserted": 0},
+        {"skipped": None, "inserted": 12},
+    ]
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("flow")
+        return {"sector-flow": {"fact": facts[min(len(calls) - 1, 1)]}}
+
+    scheduler = _scheduler()
+    scheduler._jobs = [
+        Job("sector-flow", time(15, 40), _run, every=300.0, until=time(17, 0))
+    ]
+
+    async def scenario() -> None:
+        assert await scheduler.tick(now=_at(15, 40)) == ["sector-flow"]
+        await asyncio.sleep(0.01)
+        scheduler._last_run.pop("sector-flow", None)
+        assert await scheduler.tick(now=_at(16, 30)) == ["sector-flow"]
+        await asyncio.sleep(0.01)
+        health = scheduler._health["sector-flow"]
+        assert health["state"] == "ok" and health["result"] is not None
+        assert scheduler._done.get("sector-flow") == date(2026, 11, 20)
+        scheduler._last_run.pop("sector-flow", None)
+        # 已 done：17:00 的收尾轮不再触发，上游不会被重复爬。
+        assert await scheduler.tick(now=_at(17, 0)) == []
+        assert await scheduler.tick(now=_at(17, 30)) == []
+
+    asyncio.run(scenario())
+    assert calls == ["flow", "flow"]
+
+
+def test_run_now_bypasses_closed_window_after_hours():
+    """第 3 轮评审 R5：窗口 job 关窗后自动 tick 不再重排，但手动「立即采集」必须真跑。
+
+    发作场景：上游 18 点才恢复（当天），运维手动补跑 sector-flow（17:00 关窗）/
+    lhb（20:00 关窗）——若 `run_now` 被 `_window_closed` 拦住，就是「以为跑了其实
+    被静默跳过」。实测语义（回归钉，非本轮改出的行为）：`_window_closed`/冷却只在
+    `tick` 的 `_window_due` 一处消费，`run_now` 无窗口闸；注入「run_now 过窗返回
+    skipped」时本用例红（①）。手动跑也不得反向放宽窗口——关窗状态保留、续跑态
+    轮不记 done，当天自动 tick 依旧不触发（②）。
+    """
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("manual")
+        return {"sector-flow": {"fact": {"skipped": "fetch_failed", "inserted": 0}}}
+
+    scheduler = _scheduler()
+    scheduler._jobs = [
+        Job("sector-flow", time(15, 40), _run, every=300.0, until=time(17, 0))
+    ]
+    # run_now 用真实 `now_cn()` 取当天，这里同口径（生产即「当天 17:00 关窗、18:00 手动」）。
+    today = now_cn().date()
+    scheduler._window_closed["sector-flow"] = today
+
+    async def scenario() -> None:
+        # ① 过窗手动：真跑、返回可判定结果（ok/result），不是静默 skip。
+        outcome = await scheduler.run_now("sector-flow")
+        assert outcome["ok"] is True, f"手动触发未走真跑：{outcome}"
+        assert outcome["result"] == {
+            "sector-flow": {"fact": {"skipped": "fetch_failed", "inserted": 0}}
+        }, "run_now 没有把作业结果原样带回，运维无从判定"
+        assert calls == ["manual"], "关窗后 run_now 被静默跳过（R5 发作形态）"
+        # ② 关窗状态不因手动而放宽：续跑态轮不记 done，当天自动 tick 仍被窗口挡住。
+        assert scheduler._window_closed.get("sector-flow") == today
+        assert scheduler._done.get("sector-flow") is None
+        scheduler._last_run.pop("sector-flow", None)  # 抹掉冷却，只留窗口判据
+        evening = datetime.combine(today, time(18, 0), tzinfo=CN_TZ)
+        assert await scheduler.tick(now=evening) == []
+
+    asyncio.run(scenario())
+    assert calls == ["manual"]  # tick 没有第二下
+
+
 def test_window_job_polls_every_interval_until_close():
     """窗口内按间隔重试，20:00 收尾那一次跑过就不再触发。
 
@@ -368,6 +538,79 @@ def test_window_job_stops_once_data_landed():
 
     asyncio.run(scenario())
     assert calls == ["lhb"]
+
+
+def test_wrapped_lhb_partial_round_keeps_polling_window_open():
+    """G-0（C 片第 2 轮，P1）：`run_sync` 包装返回必须解包后再喂续跑判据。
+
+    `_lhb`（scheduler.py :1111-1114）在 fact 为真时原样返回
+    `{"lhb": ToolResult.to_dict()}`；`_needs_another_round` 只读顶层
+    `stopped`/`skipped`，包装层的 `fetch_failed` 不可见 → 首轮就记 `_done`，
+    17:00–20:00 窗口轮询名存实亡（C 片 F1 的 partial 续跑正靠它）。启动恢复
+    `_completed_in_history` 早已用 `_fact_of` 解包，`_run` 实时链路要同口径。
+    """
+    calls: list[str] = []
+
+    async def _run() -> dict:
+        calls.append("lhb")
+        return {
+            "lhb": {
+                "fact": {
+                    "skipped": "fetch_failed",
+                    "partial_reports": ["detail"],
+                    "trade_date": "2026-11-20",
+                },
+                "gap": "三报表未全部翻页取尽",
+                "evidence": "东财 datacenter",
+                "as_of": None,
+            }
+        }
+
+    scheduler = _scheduler()
+    scheduler._jobs = [Job("lhb", time(17, 0), _run, every=300.0, until=time(20, 0))]
+
+    async def scenario() -> None:
+        assert await scheduler.tick(now=_at(17, 0)) == ["lhb"]
+        await asyncio.sleep(0.01)
+        assert scheduler._done.get("lhb") is None
+        scheduler._last_run.pop("lhb", None)
+        assert await scheduler.tick(now=_at(17, 5)) == ["lhb"]
+        await asyncio.sleep(0.01)
+
+    asyncio.run(scenario())
+    assert calls == ["lhb", "lhb"]
+
+
+def test_wrapped_sector_flow_budget_round_resumes_next_tick():
+    """G-0 同一条路：`{"sector-flow": {"fact": {"stopped": "budget", "inserted": 3}}}`。
+
+    C 片 F7 让 `SyncSectorFlowHistory` 部分失败回 budget 形态，`_sync` 原样返回
+    `run_sync` 的 `{label: to_dict()}` 包装；解包前首轮就记 done、当天不再补，
+    解包后：budget+进展 → 下一 tick 续跑，取尽（stopped=None）→ 当天记 done。
+    """
+    phases = [
+        {"sector-flow": {"fact": {"stopped": "budget", "inserted": 3, "gap_count": 2}}},
+        {"sector-flow": {"fact": {"stopped": None, "inserted": 1, "gap_count": 0}}},
+    ]
+    calls: list[int] = []
+
+    async def _run() -> dict:
+        calls.append(len(calls))
+        return phases[min(len(calls) - 1, len(phases) - 1)]
+
+    scheduler = _scheduler()
+    scheduler._jobs = [Job("sector-flow", time(15, 40), _run)]
+
+    async def scenario() -> None:
+        assert await scheduler.tick(now=_at(15, 40)) == ["sector-flow"]
+        await asyncio.sleep(0.01)
+        assert scheduler._done.get("sector-flow") is None
+        assert await scheduler.tick(now=_at(15, 41)) == ["sector-flow"]
+        await asyncio.sleep(0.01)
+        assert await scheduler.tick(now=_at(15, 42)) == []
+
+    asyncio.run(scenario())
+    assert calls == [0, 1]
 
 
 def test_window_job_skipped_on_non_trading_day():

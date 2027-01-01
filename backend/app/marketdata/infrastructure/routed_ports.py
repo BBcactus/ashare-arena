@@ -201,6 +201,13 @@ class RoutedAuctionPort:
     async def fetch_auction(self) -> list[Any]:
         return await self._router.call(DataCapability.AUCTION, "fetch_auction")
 
+    async def fetch_auction_batch(self) -> Any:
+        """带完整性元数据的竞价批次（`AuctionFetch`，见 domain models）。
+
+        采集链路走这条；路由换源时元数据跟着所选源走，不在端口层丢失。
+        """
+        return await self._router.call(DataCapability.AUCTION, "fetch_auction_batch")
+
 
 class RoutedAuctionProcessPort:
     """竞价过程帧：`AUCTION_PROCESS` 能力（新浪主源 → 腾讯备源）。

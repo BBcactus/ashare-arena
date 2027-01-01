@@ -20,12 +20,13 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import date, datetime
 from typing import Any
 
-from sqlalchemy import Boolean, Date, Integer, column, func, select, table
+from sqlalchemy import Boolean, Date, Integer, column, func, select, table, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.analysis.application.screen_query import ScreenUniverse, SectorScope
@@ -45,12 +46,17 @@ from app.analysis.domain.screen_fields import (
     LHB_WINDOWS,
 )
 from app.analysis.infrastructure.indicator_table import FACT_INDICATOR as _FACT_INDICATOR
+from app.analysis.infrastructure.repository import lhb_partial_open_exists
 from app.marketdata.application.sector_flow_local import (
     WATER_HISTORY_DAYS,
     aggregate_sector_flow,
     live_capture_usable,
     share_ratio,
 )
+
+# 选主判据取 domain 纯函数（第 3 轮评审 P2：infra 读侧 import 另一域的
+# application 转口是反向依赖，转口只留给 application 调用方）。
+from app.marketdata.domain.lhb_primary import select_primary_trade_id
 from app.marketdata.domain.models import FlowTick
 from app.shared.infra.columns import AMOUNT, ID, PRICE, RATIO, TEXT, TZ
 from app.shared.kernel.errors import InvalidArgument
@@ -142,6 +148,8 @@ _DT_POOL = table(
     column("code", TEXT),
     column("trade_date", Date),
 )
+logger = logging.getLogger(__name__)
+
 _LHB_RECORD = table(
     "lhb_record",
     column("trade_date", Date),
@@ -1254,6 +1262,22 @@ def _sector_blanks(kind: str) -> dict[str, Any]:
         "_sector_dynamic": False,
         "_sector_source": None,
     }
+def _lhb_primary_conditions(first: date, last: date) -> list:
+    """「primary + 日期窗」过滤条件只写一遍（C 路线评审 F6）。
+
+    collected 判定与净额/席位查询必须共用同一套 primary 过滤：collected 旧口径不带
+    `is_primary`，某日只剩非 primary 或部分 raw 行时会被记成「已采集」、缺口窗口不
+    触发，筛选字段落 0/计数，而评分侧按未发布给 null——同一事实两套口径。统一后
+    「缺失/未发布/真 0」三态只在 `_LhbAggregate` 一处实现。collected 另排除有未收口
+    lhb partial 缺口行的日子（G-1，与评分侧 `lhb_published` 同读缺口行）。
+    """
+    return [
+        _LHB_RECORD.c.is_primary.is_(True),
+        _LHB_RECORD.c.trade_date >= first,
+        _LHB_RECORD.c.trade_date <= last,
+    ]
+
+
 class _LhbAggregate:
     """近 N 日龙虎榜的按票聚合（构造一次，`values(code)` 取该票所有窗口字段）。
 
@@ -1360,11 +1384,15 @@ async def _load_lhb(
     first, last = lhb_dates[-1], lhb_dates[0]
 
     collected: set[date] = set()
+    # collected 判定只看 primary 行（F6）：只有非 primary / 部分 raw 行的日子不算已采集。
     collected_days: list[date] = []
     board_net: dict[str, dict[date, float | None]] = {}
     inst_net: dict[str, dict[date, float | None]] = {}
     active_net: dict[str, dict[date, float | None]] = {}
-    primary_ids: dict[str, tuple[str, date]] = {}
+    # 挂接键是复合 (trade_date, trade_id)（C 路线评审 F5）：`lhb_record` 主键就是这两列，
+    # 东财 TRADE_ID 不保证跨日不复用——只按 trade_id 做键时，另一天的同名 ID 会把
+    # 席位/净额串到错误的日期上（净额互染、席位串日）。
+    primary_ids: dict[tuple[date, str], str] = {}
 
     if "lhb_record" in existing:
         collected_days = list(
@@ -1373,8 +1401,12 @@ async def _load_lhb(
                     select(_LHB_RECORD.c.trade_date)
                     .distinct()
                     .where(
-                        _LHB_RECORD.c.trade_date >= first,
-                        _LHB_RECORD.c.trade_date <= last,
+                        *_lhb_primary_conditions(first, last),
+                        # G-1（C 片第 2 轮）：当日存在未收口的 lhb partial 缺口行就不算
+                        # 「已采集」——三报表没翻页取尽的日子里，缺的票既可能没落库也可能
+                        # 只剩半张，按已采集会给窗口字段真 0/错净额。与评分侧 `lhb_published`、
+                        # 重评 `recent_lhb_dates` 读同一批缺口行，一套事实一个口径。
+                        ~lhb_partial_open_exists(_LHB_RECORD),
                     )
                 )
             )
@@ -1390,24 +1422,40 @@ async def _load_lhb(
                     _LHB_RECORD.c.code,
                     _LHB_RECORD.c.net_buy,
                 )
-                .where(
-                    _LHB_RECORD.c.is_primary.is_(True),
-                    _LHB_RECORD.c.trade_date >= first,
-                    _LHB_RECORD.c.trade_date <= last,
-                )
+                .where(*_lhb_primary_conditions(first, last))
                 .order_by(_LHB_RECORD.c.trade_date, _LHB_RECORD.c.trade_id)
             )
         ).all()
+        # 同票同日 ≥2 条 primary（数据异常）与派生/评分/展示同一判据折叠
+        # （`select_primary_trade_id`：|净额| 降序 + trade_id 升序，C 路线评审 F4），
+        # 不再「批内留第一条」。补单#1（P1）口径：择一虽确定，冲突仍必须点名——
+        # 混写/重复 primary 日的净额取值差异要能在日志里查到，不静默合并。
+        grouped: dict[tuple[str, date], list] = {}
         for record in records:
-            code = normalize_code(record.code)
-            per_day = board_net.setdefault(code, {})
-            # 同票同日理论上只有一条 primary；数据异常时与 `lhb_stats` 一致取第一条。
-            if record.trade_date in per_day:
-                continue
-            per_day[record.trade_date] = (
-                None if record.net_buy is None else float(record.net_buy)
+            grouped.setdefault((normalize_code(record.code), record.trade_date), []).append(
+                record
             )
-            primary_ids[record.trade_id] = (code, record.trade_date)
+        conflicts = [
+            (code, day) for (code, day), rows in grouped.items() if len(rows) > 1
+        ]
+        if conflicts:
+            logger.warning(
+                "lhb 筛选侧同归一键多条 primary %s..%s：%d 个（|净额| 降序 + trade_id "
+                "升序取一，其余被折叠）：%s",
+                first,
+                last,
+                len(conflicts),
+                "、".join(f"{code}@{day}" for code, day in conflicts[:10]),
+            )
+        for (code, day), rows in grouped.items():
+            chosen_id = select_primary_trade_id(
+                (row.trade_id, row.net_buy) for row in rows
+            )
+            chosen = next(r for r in rows if str(r.trade_id) == chosen_id)
+            board_net.setdefault(code, {})[day] = (
+                None if chosen.net_buy is None else float(chosen.net_buy)
+            )
+            primary_ids[(day, chosen.trade_id)] = code
 
     active_codes: set[str] = set()
     if {"lhb_seat", "lhb_seat_stats"} <= existing:
@@ -1431,6 +1479,7 @@ async def _load_lhb(
         seats = (
             await session.execute(
                 select(
+                    _LHB_SEAT.c.trade_date,
                     _LHB_SEAT.c.trade_id,
                     _LHB_SEAT.c.seat_name,
                     _LHB_SEAT.c.seat_code,
@@ -1441,45 +1490,53 @@ async def _load_lhb(
                 ).where(
                     _LHB_SEAT.c.trade_date >= first,
                     _LHB_SEAT.c.trade_date <= last,
-                    _LHB_SEAT.c.trade_id.in_(tuple(primary_ids)),
+                    # 席位挂接必须同时约束两列（C 路线评审 F5）：`lhb_seat` 主键含
+                    # trade_date，只 `in_(trade_id)` 在跨日复用 TRADE_ID 时会把别的
+                    # 日期的席位串进本记录（净额互染）。
+                    tuple_(_LHB_SEAT.c.trade_date, _LHB_SEAT.c.trade_id).in_(
+                        tuple(primary_ids)
+                    ),
                 )
             )
         ).all()
-        seen: dict[str, set[tuple[Any, ...]]] = {}
-        inst_totals: dict[str, float] = {}
-        active_totals: dict[str, float] = {}
-        with_seats: set[str] = set()
+        # 席位挂接键 = (trade_date, trade_id) 复合（F5）；`in_(tuple(primary_ids))`
+        # 已保证返回的每行都能落进主键集。
+        seen: dict[tuple[date, str], set[tuple[Any, ...]]] = {}
+        inst_totals: dict[tuple[date, str], float] = {}
+        active_totals: dict[tuple[date, str], float] = {}
+        with_seats: set[tuple[date, str]] = set()
         for seat in seats:
-            trade_id = seat.trade_id
-            with_seats.add(trade_id)
+            rid: tuple[date, str] = (seat.trade_date, seat.trade_id)
+            with_seats.add(rid)
             # 买榜/卖榜同一席位会各出现一次：按整行去重，不重复计净额。
-            key = (
+            dedupe = (
                 seat.seat_name,
                 seat.seat_code,
                 seat.buy,
                 seat.sell,
                 seat.net,
             )
-            bucket = seen.setdefault(trade_id, set())
-            if key in bucket:
+            bucket = seen.setdefault(rid, set())
+            if dedupe in bucket:
                 continue
-            bucket.add(key)
+            bucket.add(dedupe)
             if seat.seat_code in INVESTOR_CATEGORY_SEAT_CODES:
                 continue
             net_value = float(seat.net) if seat.net is not None else 0.0
             # 历史行 seat_type 存大写（INST/NORTH），按小写判定，与 lhb_stats 同口径。
             if (seat.seat_type or "").lower() == "inst":
-                inst_totals[trade_id] = inst_totals.get(trade_id, 0.0) + net_value
+                inst_totals[rid] = inst_totals.get(rid, 0.0) + net_value
             if seat.seat_code in active_codes:
-                active_totals[trade_id] = active_totals.get(trade_id, 0.0) + net_value
-        for trade_id, (code, day) in primary_ids.items():
-            has_seats = trade_id in with_seats
+                active_totals[rid] = active_totals.get(rid, 0.0) + net_value
+        for (day, trade_id), code in primary_ids.items():
+            rid = (day, trade_id)
+            has_seats = rid in with_seats
             inst_net.setdefault(code, {})[day] = (
-                inst_totals.get(trade_id, 0.0) if has_seats else None
+                inst_totals.get(rid, 0.0) if has_seats else None
             )
             if active_ready:
                 active_net.setdefault(code, {})[day] = (
-                    active_totals.get(trade_id, 0.0) if has_seats else None
+                    active_totals.get(rid, 0.0) if has_seats else None
                 )
     availability["lhb_seat"] = "lhb_seat" in existing
 

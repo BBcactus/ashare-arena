@@ -22,6 +22,8 @@ from urllib.parse import urlsplit
 import httpx
 
 from app.marketdata.domain import index_catalog
+from app.marketdata.domain.gap import LHB_DATA_POINT, PARTIAL_GAP_CODE
+from app.marketdata.domain.lhb_primary import select_primary_trade_id
 from app.marketdata.domain.models import (
     DailyBar,
     Depth,
@@ -30,6 +32,7 @@ from app.marketdata.domain.models import (
     FlowTick,
     IndexQuote,
     Kline,
+    LhbBatch,
     LhbDetail,
     LhbSeat,
     LiveScreenQuote,
@@ -110,6 +113,11 @@ _POOL_LABELS = {"zt": "涨停池", "zb": "炸板池", "dt": "跌停池"}
 POOL_PAGE_SIZE = 500
 # 兜底上限：单日 A 股全部标的也不过 5000 出头，20 页足够；只防上游 `tc` 乱跳导致死循环。
 POOL_MAX_PAGES = 20
+# 龙虎榜 datacenter 报表分页（C 路线评审 F1）：明细单日可 >500 行、席位报表每条记录
+# 最多 10 行，写死第一页会静默截断。上限取 40 页 = 2 万行/报表，远超单日实际量，
+# 只防上游 `count` 乱跳；触顶仍未取尽由 `_lhb_rows` 显式记 partial，不当完整。
+LHB_PAGE_SIZE = 500
+LHB_MAX_PAGES = 40
 
 QUOTE_FIELDS = "f43,f44,f45,f46,f47,f48,f57,f58,f59,f60,f86,f169,f170"
 # ulist.np/get 的字段编号与 stock/get 不同：f2 现价 / f3 涨跌幅% / f12 代码 /
@@ -390,6 +398,118 @@ def _host_of(url: str) -> str:
         return ""
 
 
+def _lhb_fingerprint(row: dict[str, Any]) -> str:
+    """`get_dragon_tiger` 缺 TRADE_ID 时的兜底候选键：8 业务列的行内容指纹（进程内折叠用，不落库）。
+
+    历史（逐轮修出来的单射性，原注释随第 11 轮抽函数搬来并订正）：
+    - 第 4 轮评审 P2：兜底键必须是**行内容指纹**。第 3 轮版只用 `code:reason:net_buy`，
+      但 reason 缺→空串、净额缺→Decimal(0)，两条同票行都缺 TRADE_ID 且 reason/净额同缺
+      时键完全相同，tie 又退回输入序。指纹纳入本入口 columns 的全部业务列（缺失统一空串
+      占位、全 str 无 None 混排）：当时宣称「指纹相同 = 这些列全部字段等价、选中哪条在
+      DragonTiger 上不可分辨」——该断言当时对空白别名行已不严谨（当时段内 strip），
+      对跨类型同 `str()` 别名不成立——bool 由第 9 轮、非 bool falsy 由第 11 轮收键；非有限值
+      那一类同形别名（`float("nan")`↔`"nan"`）至今不收键，只是第 13 轮把它剔出成立域（见末条）。
+    - 第 6 轮评审 P2：段间**裸冒号拼接**不满足「行内容不同键必不同」——`("A:", "B")` 与
+      `("A", ":B")` 都拼成 `A::B`，值自带冒号即挪段边界。改长度前缀编码 `len:值`：逐段先读
+      数字再按长度取串，段边界由长度自描述，值内容无法伪造边界。
+    - 第 7 轮评审 P2：段内旧写法还 `.strip()`，把 `"A"` 与 `" A "` 折叠成同段——而
+      `parse_dragon_tiger` 对 name/reason 用 `str(... or "")`、**不**去空白，两条输出行并
+      不等价，「指纹相同=输出不可分辨」被打破。段值自此**不去空白**参与指纹（仅 `str()` 化；
+      非 bool falsy 自第 11 轮起先按解析端归一成空段，故也非「原样」）。
+      当时那句「任一业务列的字符串形态不同（含首尾空白）→ 键不同」是绝对句，第 13 轮
+      评审 P3 收口为**有域限定**：该命题只在「同 kind、且不属于下列有意折叠」的别名对上成立，
+      有意折叠的例外集是——`None`↔`""`（第 7 轮起保留，11⑤(b) 口径）、非 bool falsy
+      （`0`/`0.0`/`[]`/`{}` 归空段，第 11 轮）、数值/容器↔同形字符串（`1`↔`"1"`、`[1]`↔`"[1]"`
+      等真值同形 `str()` 一致者，第 11 轮明确保留）、
+      以及非有限值的同形 `str()`（`float("nan")`↔`"nan"`，第 13 轮点名）。首尾空白别名
+      （`"A"`↔`" A "`）不在例外集内，仍必不同键——那正是本条要堵的 case。
+    - 第 9 轮评审 P2：仅 `str()` 化仍不满足该不变量——bool 与其字符串形态 `str()` 相同而
+      解析不同：`_num` 视 bool 为 int（`True`→净额 1.0），字符串 `"True"` 解析失败归 0；
+      `str(False or "")==""` 而 `"False"` 保留原形。同键下 `next(cid == chosen)` 取组内首
+      行，选择随输入序翻转。每段加类型标签：`b`=bool、`s`=其余；当时宣称「恢复单向不变量：
+      上游 JSON 值域内指纹相同 ⇒ 这 8 列解析输出全等」——该断言当时仍假：非 bool 的 falsy
+      值（`0`/`0.0`/`[]`/`{}`）与同形字符串同键，而解析侧 `str(v or "")` 把 falsy 折成
+      空串、字符串保留原形（第 11 轮补）。
+    - 第 11 轮评审 P2：对非 bool 的 falsy 值先按解析端折叠规则归一再编码——None 与 falsy
+      值（`""`/`0`/`0.0`/`[]`/`{}`）统一落 `s` 空段（解析侧 `str(v or "")` 恰得 `""`；
+      `net_buy` 经 `or Decimal(0)` 归一，出值同为 `Decimal(0)`）；bool 仍走 `b` 标签；
+      其余真值原样 `s`+`str()`。由此不变量在**数值出值 `net_buy` 为有限值**的行上成立
+      （第 13 轮评审 P3 把域从「实际达成的域」收窄、第 14 轮评审 P3 改成按出值表述——按输入
+      类型枚举会漏：`"nan"` 属 str 却解析出 NaN，仍在域外；第 15 轮评审 C15-7 再把这条出值
+      收到唯一的数值项——四项出值里 `code`/`name`/`reason` 是字符串，「有限」只对 `net_buy`
+      有意义，写「四项出值均为有限值」是把字符串也算进了判据；非有限值另见末条）：指纹相同 ⇒ 每列同 kind
+      同段值 ⇒ `parse_dragon_tiger` 出值全等（该入口由行内容决定的出值只有 code/name/
+      net_buy/reason 四项，BUY/SELL/CLOSE/CHANGE 纳入指纹只为行内容稳定、不参与出值），
+      选中在折叠与择一侧不可分辨；反向「解析可分辨 ⇒ 键必不同」同域成立。一致折叠保留：
+      `1` vs `"1"`（同段同值）、`None` vs `""`（有意口径，见 docs/roadmap.md 三·六 11⑤(b)）；
+      falsy 与同形字符串（`0` vs `"0"`、`[]` vs `"[]"` 等）同标签 `s` 而段值不同，故键不同。
+      实测（29 值 × 8 列，值域含 null/str/num/bool/空容器、同形字符串与 `-`/`--`/`"null"`
+      占位；**不含非有限值**）：本编码 0 组「同键不同出值」；第 9 轮编码在 name、reason
+      各 4 组、code 1 组。
+    - 第 13 轮评审 P3（非有限值不在 `==` 全等域内）：`_num` 对 `float("nan")` 与字符串
+      `"nan"`/`"NaN"` 都返回 NaN（非 int/float 时走 `float(text)`，`"nan"` 恰好能解析），
+      `_dec` 因而给 `Decimal("NaN")`；它是**真值**，所以 `net_buy=_dec(...) or Decimal(0)`
+      不折掉，`str()` 同为 `nan` 的两行编进**同一个键**，而 `Decimal("NaN") == Decimal("NaN")`
+      为 False——「同键 ⇒ 四项出值按 `==` 全等」在这一类上不成立，故本函数声明的成立域
+      限定为有限值。`Infinity`/`-Infinity` 不在此列（自反相等，实测 `==` True）。
+      判为口径订正、不改编码的理由：① 两行的其余出值逐项同值（name/reason/code 实测全等），
+      差别只在 NaN 的 `==` 不自反，消费方按 `str()`/`repr()` 或 `abs_net` 都分不开它们；
+      ② **选主**环节（`select_primary_trade_id` 的元组排序）已按 `lhb_primary.py` 的
+      `is_finite()` 归 0（第 6 轮评审 P1 收口，实测两输入序结果一致），不改 `_dec` 不影响
+      **选主**确定性——但第 14 轮评审 P2 证明「它是唯一敞口」是假的：非有限净额在派生统计面
+      会把 `lhb_stats.market_stat` 炸掉。要说清这是**兄弟入口**的事，不是本函数所在入口的
+      流水（第 15 轮评审 C15-4 订正上一轮把两条入口串成一句的写法）：`market_stat` /
+      `derive_lhb` 只吃 `LhbDetail`，来自 `parse_lhb_detail`（同一上游列 `BILLBOARD_NET_AMT`、
+      同一个 `_dec`，但那里是 `net_buy=net if net is not None else buy_amount - sell_amount`（两个局部量 `buy_amount` / `sell_amount`；构造 `LhbDetail` 时写的
+      `buy_amt` / `sell_amt` 只是它们的别名，故此处不写成 `buy_amt - sell_amt`），连 `or Decimal(0)` 都不折）；本入口的 `DragonTiger` 只出给 `GetDragonTiger` 快照与
+      `get_dragon_tiger` 调用方，不进派生统计。炸的机理：净额为 NaN 时 `_ratio` 静默返回 NaN
+      （实测 `Decimal('NaN').quantize(Decimal('0.0001'))` 不抛，且 `NaN == 0` 为 False，零分母
+      守卫也挡不住），要到**有序比较**才抛 `decimal.InvalidOperation`；实测两处抛点（夹具是
+      `LhbDetail(net_buy=Decimal("NaN"), is_primary=True)` 配 `LhbSeat(seat_type="inst")`，
+      即入口 B 的产物）：有 `inst` 席位时在 `if score >= Decimal("0.1")` 的资金状态分类，
+      无 `inst` 席位但 primary ≥2 条时在 `top = sorted(key=lambda detail: detail.net_buy or
+      Decimal(0))` 的取净买入前十——异常经 `sync.SyncLhb` 调的 `derive_lhb` 抛穿即中断整批
+      同步。所以本条「不改编码」只说明**指纹键**不因非有限值分叉，不代表非有限净额在下游
+      安全；那属存量 `lhb_stats` 行为，第 14 轮未加有限值闸门，已按现状登记 roadmap 三·六 11⑥；③ `_dec` 是全适配器共用的
+      数值入口（K 线/涨停池/席位金额都经它），在这里为 NaN 改归 0 属跨面行为改动，超出本片
+      「零行为改动」范围——真要收口应连同写侧入库拦截一起立项（同一登记）。可达性：`resp.json()`
+      就是 `json.loads(content)`（httpx `_models.py`），默认 `parse_constant` 接受 `NaN`/
+      `Infinity` 字面量，加上字符串形态本就能解析，所以**不能写成「现实中不会到达」**，
+      只能写成「成立域不含非有限值」。非有限值的路径按入口分两条写（C15-4）：
+      **入口 A**（本函数所在的 `_fetch_dragon_tiger` / `parse_dragon_tiger`）——指纹照编
+      （同 `str()` 同键）→ `DragonTiger.net_buy` 原样带 `Decimal("NaN")` 返回给
+      `GetDragonTiger` 等调用方 → 折叠选主按 `abs_net` 归 0 参与排序（确定性保住），
+      该入口不把数据送进 `market_stat` / `derive_lhb`；**入口 B**（同列同 `_dec` 的
+      `parse_lhb_detail` → `LhbDetail.net_buy`）——NaN 随 `SyncLhb` 进 `replace_lhb` 落
+      `lhb_record.net_buy`，并进 `derive_lhb` 的 `market_stat`：两处有序比较抛
+      `InvalidOperation`（见②，实测夹具即此类对象），单条 primary 且无 `inst` 席位时不抛、
+      把 `NaN` 原样带进 `LhbMarketStatRow.net_amt`（实测）。要判两个净额是否同一值，
+      消费方须先 `is_finite()` 再比，别用裸 `==`。
+    """
+    parts: list[str] = []
+    for key in (
+        "SECURITY_CODE",
+        "SECURITY_NAME_ABBR",
+        "EXPLANATION",
+        "BILLBOARD_NET_AMT",
+        "BILLBOARD_BUY_AMT",
+        "BILLBOARD_SELL_AMT",
+        "CLOSE_PRICE",
+        "CHANGE_RATE",
+    ):
+        val = row.get(key)
+        if isinstance(val, bool):
+            # 必须先判 bool：它是 int 子类，`True` 与 `1`/`"True"` 的解析出值各不相同
+            kind, seg = "b", str(val)
+        elif not val:
+            # None / "" / 0 / 0.0 / [] / {}：解析侧 `str(v or "")` 恰得空串，_dec 出值同为 0
+            kind, seg = "s", ""
+        else:
+            kind, seg = "s", str(val)
+        parts.append(f"{kind}{len(seg)}:{seg}")
+    return "#dt:" + "".join(parts)
+
+
 class EastmoneyAdapter:
     """行情 / 日线 / 涨停池 / 龙虎榜 / 板块资金流 的东财实现。
 
@@ -418,6 +538,7 @@ class EastmoneyAdapter:
         install_edge: bool = True,
         edge_pins: str | dict | None = None,
         edge_probe_ttl: float = 600.0,
+        lhb_gap_recorder: Any | None = None,
     ) -> None:
         self._client = client
         self._base = base_url.rstrip("/")
@@ -426,6 +547,11 @@ class EastmoneyAdapter:
         self._datacenter = datacenter_url.rstrip("/")
         self._raw = raw_store
         self._cache = cache if cache is not None else TTLCache()
+        # 第 6 轮评审 P3：dragon-tiger 列表读侧未取尽时写 `(lhb, partial)` 缺口行
+        # 用的记录器（`GapRecorderPort`）。默认 None：**不经 container 装配的直建
+        # 实例**（bootstrap/脚本/测试自建）保持旧「仅日志」形态；生产装配（含两条
+        # 探活路径——它们取的是 container 里已 attach 的实例）由 container 注入。
+        self._lhb_gap_recorder = lhb_gap_recorder
         self._quote_ttl = quote_ttl
         self._kline_ttl = kline_ttl
         self._snapshot_ttl = snapshot_ttl
@@ -1667,76 +1793,208 @@ class EastmoneyAdapter:
 
     # --------------------------------------------------------------- 龙虎榜
     async def get_dragon_tiger(self, trade_date: date) -> list[DragonTiger]:
+        # 第 7 轮评审 P3d（有意口径）：TTL 内命中缓存直接返回上次结果（含截断态），
+        # 不重发 warning、不重写缺口行——未取尽可见性由**首次 fetch 落下的 open
+        # 缺口行**持续承载（行保持未收口直到 SyncLhb 完整批次 resolve），命中路径
+        # 不存在让缺口「彻底不可见」的窗口。用例钉在
+        # test_lhb_pagination::test_dragon_tiger_cache_hit_does_not_relabel_or_rerecord。
         return await self._cache.get_or_set(
             f"lhb:{trade_date.isoformat()}",
             self._snapshot_ttl,
             lambda: self._fetch_dragon_tiger(trade_date),
         )
 
+    def attach_lhb_gap_recorder(self, recorder: Any) -> None:
+        """装配期注入缺口记录器（`GapRecorderPort`）；未注入时读侧保持仅日志。"""
+        self._lhb_gap_recorder = recorder
+
+    async def _record_dragon_tiger_partial_gap(self, trade_date: date, *, served_rows: int) -> None:
+        """dragon-tiger 列表读侧未取尽 → 写 `(lhb, partial)` 缺口行。
+
+        与 `SyncLhb._settle_partial_gap` 命中**同一行**（第 7 轮评审 P3a：不再传
+        `source`——设计口径里 `source=''` 表示日级/全源事实（docs/design/
+        marketdata-multisource-architecture.md §6.2），本条记录的是「当日 lhb
+        未取尽」而非某个源的独立缺口；写入方已由 `detail.served_from` 区分），
+        attempts 累加同一笔、`system.data_gap` 事件 subject_id 稳定。
+
+        `reopen=False`（第 7 轮评审 §3 判定）：读侧一次未取尽只说明**上游此刻**
+        没读全，不构成「已收口日期的本地数据又不完整」的证据——采集窗口已完整落库
+        并 resolve 后，手动探活/偶发读失败不得把缺口翻回未收口（否则 `lhb_landed`
+        与评分「已发布」被一条与本地数据无关的读失败永久翻转，且该日窗口已关、
+        无人再 resolve）。已收口行仅更新 `last_seen_at`/`detail` 留痕；无行或行仍
+        open 时照常新建/累加。记录失败不拦读主流程（`domain/gap.py` 口径）。
+        """
+        recorder = self._lhb_gap_recorder
+        if recorder is None:
+            return
+        try:
+            await recorder.record(
+                trade_date=trade_date,
+                data_point=LHB_DATA_POINT,
+                error_type="insufficient_rows",
+                code=PARTIAL_GAP_CODE,
+                detail={
+                    "partial_reports": ["RPT_DAILYBILLBOARD_DETAILSNEW"],
+                    "served_from": "dragon_tiger_read",
+                    "served_rows": served_rows,
+                    "note": "列表读侧未取尽（后续页失败或触翻页上限）；采集侧收口仍由 SyncLhb 窗口负责",
+                },
+                reopen=False,
+                now=now_utc(),
+            )
+        except Exception:
+            logger.warning("dragon-tiger 读侧 %s partial 缺口行写入失败", trade_date, exc_info=True)
+
     async def _fetch_dragon_tiger(self, trade_date: date) -> list[DragonTiger]:
-        payload = await self._get_json(
-            f"{self._datacenter}/api/data/v1/get",
-            {
-                "reportName": "RPT_DAILYBILLBOARD_DETAILSNEW",
-                "columns": (
-                    "SECURITY_CODE,SECURITY_NAME_ABBR,TRADE_DATE,"
-                    "BILLBOARD_NET_AMT,BILLBOARD_BUY_AMT,BILLBOARD_SELL_AMT,"
-                    "EXPLANATION,CLOSE_PRICE,CHANGE_RATE"
-                ),
-                "filter": f"(TRADE_DATE='{trade_date.isoformat()}')",
-                "pageNumber": "1",
-                "pageSize": "500",
-                "sortColumns": "BILLBOARD_NET_AMT",
-                "sortTypes": "-1",
-                "source": "WEB",
-                "client": "WEB",
-            },
-            endpoint="datacenter/RPT_DAILYBILLBOARD_DETAILSNEW",
+        # 第 4 轮评审 P2：旧实现写死 `pageNumber="1"`、`pageSize="500"`，首屏之后
+        # 的行被静默当不存在——与 F1 同一条「把部分当全部」缺陷（东财对该榜没有
+        # ≤500 行的上限承诺），不是分页参数增强。改为复用 `_lhb_rows` 的
+        # 「count + 短页」翻页取尽；首页异常仍保持「未公布」语义抛穿，第 2 页起
+        # 异常/触顶 = 未取尽，除该函数自身 warning 外本入口再点名一次——
+        # `DragonTiger` 列表出口带不了元数据，至少要日志可查，别让调用方拿到
+        # 「看起来完整」的列表。旧请求的 sortColumns=BILLBOARD_NET_AMT 去掉：
+        # 折叠判据已是共享选择器（|净额| 降序 + 候选键升序），与服务端排序无关。
+        rows, exhausted = await self._lhb_rows(
+            "RPT_DAILYBILLBOARD_DETAILSNEW",
+            trade_date,
+            (
+                "TRADE_ID,SECURITY_CODE,SECURITY_NAME_ABBR,TRADE_DATE,"
+                "BILLBOARD_NET_AMT,BILLBOARD_BUY_AMT,BILLBOARD_SELL_AMT,"
+                "EXPLANATION,CLOSE_PRICE,CHANGE_RATE"
+            ),
         )
-        result = (payload or {}).get("result")
-        if result is None:
-            # success=false 或当日未公布
+        if not rows:
+            # success=false / 当日未公布（`_lhb_rows` 首页空 result 返回 ([], True)）。
             raise DataUnavailable(f"{trade_date} 龙虎榜尚未公布或无数据")
-        rows = result.get("data") or []
+        if not exhausted:
+            logger.warning(
+                "dragon-tiger 读侧 %s 未取尽（后续页失败或触翻页上限），"
+                "以下仅为首屏 %s 行折叠结果，不能当完整榜单使用",
+                trade_date,
+                len(rows),
+            )
+            # 第 6 轮评审 P3：warning 只进日志，调用方（REST/MCP/用例）拿到的
+            # 仍是裸 list——补写既有缺口机制的 `(lhb, partial)` 行做跨进程可见性：
+            # `lhb_landed` 与评分侧「已发布」判据按未收口 partial 行判未发布，管理端
+            # 缺口列表点名，不改端口签名、不动 REST 契约。收口仍归采集侧
+            # （SyncLhb 窗口轮询完整批次后 resolve），读侧只记不解，避免
+            # 「一次侥幸取尽」把采集未收口的缺口提前合上。
+            await self._record_dragon_tiger_partial_gap(trade_date, served_rows=len(rows))
         as_of = snapshot_as_of(trade_date, dt_time(16, 0))
         ingested = now_utc()
-        merged: dict[str, DragonTiger] = {}
+        merged: dict[str, list[tuple[str, DragonTiger]]] = {}
         for row in rows:
             item = self.parse_dragon_tiger(row, trade_date=trade_date, as_of=as_of, ingested_at=ingested)
-            prev = merged.get(item.code)
-            if prev is None or abs(item.net_buy) > abs(prev.net_buy):
-                merged[item.code] = item
-        return list(merged.values())
+            tid = str(row.get("TRADE_ID") or "").strip()
+            # 兜底候选键 = 8 业务列行内容指纹（缺 TRADE_ID 时用；逐轮编码/标签史与不变量
+            # 见 `_lhb_fingerprint` docstring）。
+            candidate_id = tid or _lhb_fingerprint(row)
+            merged.setdefault(item.code, []).append((candidate_id, item))
+        # 补单#4：同票多榜记录折叠走共享选择器（|净额| 降序 + 候选键升序），
+        # 不再「严格 abs > 后到者赢」——等绝对净额时旧写法取决于上游返回序。
+        out: list[DragonTiger] = []
+        for group in merged.values():
+            chosen = select_primary_trade_id((cid, it.net_buy) for cid, it in group)
+            out.append(next(it for cid, it in group if cid == chosen))
+        return out
 
     async def get_lhb_detail(self, trade_date: date) -> list[LhbDetail]:
-        """龙虎榜明细 + 买卖前五席位（3 张报表：明细 / 买入席位 / 卖出席位）。"""
+        """龙虎榜明细 + 买卖前五席位（3 张报表：明细 / 买入席位 / 卖出席位）。
+
+        读侧兼容入口：只返回明细列表，**不带完整性元数据**。需要判定「本批是否
+        三报表取尽」的采集链路（`SyncLhb`）必须用 `get_lhb_batch`。
+        第 3 轮评审 R2：本入口遇 partial 返回的是**少行结果**，必须 warning 点名
+        未取尽报表——`GetLhbDetail` 用例与回填脚本都从这条出口消费，不能让它成为
+        补单#3 防的「少行无提示」在另一条出口的复发点。
+        """
+        batch = await self.get_lhb_batch(trade_date)
+        if not batch.complete:
+            logger.warning(
+                "lhb 列表入口 %s 未取尽（partial_reports=%s），返回少行结果；"
+                "采集链路请走 get_lhb_batch 记 partial 缺口，别把本入口当完整批次",
+                trade_date,
+                "、".join(batch.partial_reports) or "（未点名）",
+            )
+        return list(batch.details)
+
+    async def get_lhb_batch(self, trade_date: date) -> LhbBatch:
         return await self._cache.get_or_set(
             f"lhb_detail:{trade_date.isoformat()}",
             self._snapshot_ttl,
-            lambda: self._fetch_lhb_detail(trade_date),
+            lambda: self._fetch_lhb_batch(trade_date),
         )
 
-    async def _lhb_rows(self, report: str, trade_date: date, columns: str) -> list[dict]:
-        payload = await self._get_json(
-            f"{self._datacenter}/api/data/v1/get",
-            {
-                "reportName": report,
-                "columns": columns,
-                "filter": f"(TRADE_DATE='{trade_date.isoformat()}')",
-                "pageNumber": "1",
-                "pageSize": "500",
-                "source": "WEB",
-                "client": "WEB",
-            },
-            endpoint=f"datacenter/{report}",
-        )
-        result = (payload or {}).get("result")
-        if result is None:
-            return []
-        return result.get("data") or []
+    async def _lhb_rows(self, report: str, trade_date: date, columns: str) -> tuple[list[dict], bool]:
+        """按上游 `result.count` 翻页取尽一张报表，返回 `(rows, exhausted)`。
 
-    async def _fetch_lhb_detail(self, trade_date: date) -> list[LhbDetail]:
-        detail_rows = await self._lhb_rows(
+        为什么必须翻页（C 路线评审 F1）：单日明细或席位报表行数可以超过一页 500
+        （席位报表每条榜单记录最多 10 行，100+ 条记录就会越界）。旧实现写死
+        `pageNumber="1"`，首轮只落第一页，配合「当天已有任一行即 landed」的窗口
+        轮询，后续页永久缺失。口径对齐 `_fetch_pool_items`（item 265）：用上游
+        返回的总数自校验，安静少给也算不完整。`exhausted=False` 表示未取尽
+        （后续页拉取失败、或达到 `LHB_MAX_PAGES` 上限仍有剩余），调用方必须按
+        partial 处理，不得把已取到的行当完整批次落库。
+        """
+        rows: list[dict] = []
+        total: int | None = None
+        for page in range(1, LHB_MAX_PAGES + 1):
+            try:
+                payload = await self._get_json(
+                    f"{self._datacenter}/api/data/v1/get",
+                    {
+                        "reportName": report,
+                        "columns": columns,
+                        "filter": f"(TRADE_DATE='{trade_date.isoformat()}')",
+                        "pageNumber": str(page),
+                        "pageSize": str(LHB_PAGE_SIZE),
+                        "source": "WEB",
+                        "client": "WEB",
+                    },
+                    endpoint=f"datacenter/{report}",
+                )
+            except DataUnavailable:
+                # 补单#3（P2）：第 2 页起请求异常同样是「没取尽」——旧实现只在
+                # result=null / 触顶时判 partial，第 1 页成功、第 2 页网络异常时
+                # 异常穿到 SyncLhb 之外：本批一行不落、partial 缺口不记，旧轮
+                # 留下的「完整」状态无人收口。首页异常保持「未公布/源不可用」
+                # 语义抛穿（调用方据此记 empty，不是 partial）。
+                if page == 1:
+                    raise
+                logger.warning(
+                    "lhb 报表 %s %s 第 %s 页请求异常，按未取尽处理（已取 %s 行）",
+                    report, trade_date, page, len(rows),
+                )
+                return rows, False
+            result = (payload or {}).get("result")
+            if result is None:
+                if page == 1:
+                    return [], True  # 未公布/无数据：空且「取尽」，由调用方判语义
+                # 后续页返回空 result：上游分页状态异常，剩余行数不明——按未取尽。
+                logger.warning(
+                    "lhb 报表 %s %s 第 %s 页返回 result=null，按未取尽处理",
+                    report, trade_date, page,
+                )
+                return rows, False
+            data = list(result.get("data") or [])
+            rows.extend(data)
+            if total is None:
+                total = _int(result.get("count"))
+            if total is not None:
+                if len(rows) >= total:
+                    return rows, True
+            elif not data or len(data) < LHB_PAGE_SIZE:
+                # 上游没给 count：短页即视为末页（与 `_fetch_pool_items` 同兜底）。
+                return rows, True
+            await asyncio.sleep(0.2)
+        # 翻页上限仍有剩余：显式 partial（不静默当完整）。
+        logger.warning(
+            "lhb 报表 %s %s 触到翻页上限 %s（已取 %s 行，total=%s），按未取尽处理",
+            report, trade_date, LHB_MAX_PAGES, len(rows), total,
+        )
+        return rows, False
+
+    async def _fetch_lhb_batch(self, trade_date: date) -> LhbBatch:
+        detail_rows, detail_ok = await self._lhb_rows(
             "RPT_DAILYBILLBOARD_DETAILSNEW",
             trade_date,
             (
@@ -1751,11 +2009,28 @@ class EastmoneyAdapter:
             "TRADE_ID,SECURITY_CODE,OPERATEDEPT_CODE,OPERATEDEPT_NAME,BUY,SELL,NET,"
             "TOTAL_BUYRIO,RISE_PROBABILITY_3DAY"
         )
-        buy_rows = await self._lhb_rows(
-            "RPT_BILLBOARD_DAILYDETAILSBUY", trade_date, seat_columns
-        )
-        sell_rows = await self._lhb_rows(
-            "RPT_BILLBOARD_DAILYDETAILSSELL", trade_date, seat_columns
+        # 席位报表取失败不再连坐整批（旧语义抛穿 `SyncLhb`、明细一行不落）：
+        # 已取到的明细照写，该报表记入 `partial_reports`——窗口轮询必须继续补。
+        try:
+            buy_rows, buy_ok = await self._lhb_rows(
+                "RPT_BILLBOARD_DAILYDETAILSBUY", trade_date, seat_columns
+            )
+        except DataUnavailable:
+            buy_rows, buy_ok = [], False
+        try:
+            sell_rows, sell_ok = await self._lhb_rows(
+                "RPT_BILLBOARD_DAILYDETAILSSELL", trade_date, seat_columns
+            )
+        except DataUnavailable:
+            sell_rows, sell_ok = [], False
+        partial_reports = tuple(
+            name
+            for name, ok in (
+                ("RPT_DAILYBILLBOARD_DETAILSNEW", detail_ok),
+                ("RPT_BILLBOARD_DAILYDETAILSBUY", buy_ok),
+                ("RPT_BILLBOARD_DAILYDETAILSSELL", sell_ok),
+            )
+            if not ok
         )
         # 前提（P8 复审登记，P9 加可见性）：席位行缺失（席位报表为空 / 未发布、席位
         # 缺名被丢弃、TRADE_ID 归属不上）时按「这些记录没有席位」处理，明细照写、不记
@@ -1792,14 +2067,30 @@ class EastmoneyAdapter:
                     ingested_at=ingested,
                 )
             )
-        # 一只股票可能因多个原因各上一条榜，标出 |净额| 最大的那条作 primary
-        best: dict[str, LhbDetail] = {}
+        # 一只股票可能因多个原因各上一条榜，标主记录走共享确定性选择器
+        # （|净额| 降序 + trade_id 升序，补单#4）——旧 `abs >` 后到者赢，等绝对
+        # 净额时结果取决于批内顺序，与派生/评分/画像可能选不同一条。
+        # 分组键用 `item.code`（上游原码，本适配器 parse 后已归一）——不变量（第 3
+        # 轮评审 R3 成文）：适配器出口的 code 必须已是 `_norm_code` 幂等的归一分区
+        # 形态，混码只可能来自导入/回放；roadmap 三·六 11③ 配了只读查询复核该假设，
+        # 若出现未归一分区，这里会退化成同票双组、primary 各标一条。
+        grouped_items: dict[str, list[LhbDetail]] = {}
         for item in items:
-            prev = best.get(item.code)
-            if prev is None or abs(item.net_buy) > abs(prev.net_buy):
-                best[item.code] = item
-        primary_ids = {item.trade_id for item in best.values()}
-        return [replace(item, is_primary=item.trade_id in primary_ids) for item in items]
+            grouped_items.setdefault(item.code, []).append(item)
+        primary_ids = {
+            select_primary_trade_id((i.trade_id, i.net_buy) for i in group)
+            for group in grouped_items.values()
+        }
+        return LhbBatch(
+            details=tuple(
+                replace(item, is_primary=item.trade_id in primary_ids) for item in items
+            ),
+            partial_reports=partial_reports,
+        )
+
+    async def _fetch_lhb_detail(self, trade_date: date) -> list[LhbDetail]:
+        batch = await self._fetch_lhb_batch(trade_date)
+        return list(batch.details)
 
     @staticmethod
     def _parse_lhb_seat(row: dict[str, Any], *, side: str) -> LhbSeat:

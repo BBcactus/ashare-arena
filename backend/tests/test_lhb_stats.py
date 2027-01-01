@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 import pytest
 from sqlalchemy import delete, func, select
@@ -247,6 +247,62 @@ class TestDerivedStatsNormalizedCode:
         assert north_org.buy_amt == D(0)
         assert north_org.buy_times == 0
         assert north_org.sell_times == 1
+
+
+# --------------------------------------------------------------------------- #
+# 派生统计面的非有限净额（第 15 轮评审 P3-2 / C15-6）：钉现状，不加守卫
+# --------------------------------------------------------------------------- #
+
+
+class TestMarketStatNonFiniteNet:
+    """`market_stat` 遇上非有限 `net_buy` 的**现状**回归牙齿（只断言今天会怎样）。
+
+    背景（口径按协调端订正后的 C15-6）：`lhb_stats.py` 内没有任何显式的非有限值守卫
+    （现跑 grep `is_finite|InvalidOperation|NaN|isnan` 0 命中），`Decimal("NaN")` 参与
+    `>=` / `<=` 时由标准库抛 `decimal.InvalidOperation`——「抛」与「不抛」都是隐式行为，
+    而此前没有任何用例拿非有限值打这些路径（本文件与 `test_lhb_key_unify_db.py` /
+    `test_lhb_derived_guard.py` / `test_backfill_lhb_derived.py` 的 NaN 命中都是 0）。
+    是否加有限值闸门属另一片、等主人拍板；本组只把现状钉住，让「顺手加了守卫」或
+    「把抛改成静默」这类改动必须显式过测试。夹具是 `LhbDetail`（`parse_lhb_detail` 那类
+    对象，派生统计的真实入参），不是 `_fetch_dragon_tiger` 的 `DragonTiger`。
+    """
+
+    def test_nonfinite_net_with_inst_seat_raises_on_capital_state_compare(self) -> None:
+        """有 `inst` 席位 → `score` 为 NaN → 在资金状态分类的 `>=` 处抛。
+
+        归因用排除法钉死：只有 1 条 primary，`top = sorted(...)` 不发生元素间比较，故这里的
+        异常只可能来自 `if score >= Decimal("0.1")` / `elif score <= Decimal("-0.1")`。
+        """
+        details = [_detail("600000", "T1", net_buy="NaN", seats_buy=(_inst_seat("6000000"),))]
+        with pytest.raises(InvalidOperation):
+            market_stat(details, DERIVE_DAY)
+
+    def test_nonfinite_net_two_primaries_raises_on_top_net_sort(self) -> None:
+        """无 `inst` 席位（`score is None`、状态分类不执行）但两条 primary → 在排序处抛。
+
+        `Decimal("NaN")` 是真值，`detail.net_buy or Decimal(0)` 折不掉它。这条同时钉住一个
+        此前被写错的前提：第二处炸点不要求「存在机构席位」。
+        """
+        details = [
+            _detail("600000", "T1", net_buy="NaN"),
+            _detail("600001", "T2", net_buy="100"),
+        ]
+        with pytest.raises(InvalidOperation):
+            market_stat(details, DERIVE_DAY)
+
+    def test_single_primary_without_inst_seat_writes_nan_into_row(self) -> None:
+        """静默形态：单条 primary 且无 `inst` 席位 → 两处有序比较都不成立，NaN 原样进 `net_amt`。
+
+        这是「非有限值被写进 `lhb_market_stat`」的路径（与 roadmap 三·六 11⑥ 的写侧拦截待定项
+        同族）；`inst_total` 缺 → `capital_score` / `capital_state` 为 None。
+        """
+        row = market_stat([_detail("600000", "T1", net_buy="NaN")], DERIVE_DAY)
+        assert row is not None
+        assert str(row.net_amt) == "NaN", f"现状是 NaN 原样进派生行：{row.net_amt!r}"
+        assert (row.inst_net_amt, row.capital_score, row.capital_state) == (None, None, None), (
+            f"无机构席位时三项应为 None：{row.inst_net_amt!r} / {row.capital_score!r} / "
+            f"{row.capital_state!r}"
+        )
 
 
 class TestSeatNetCrossListDedupe:

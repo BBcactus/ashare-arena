@@ -47,7 +47,7 @@ from decimal import ROUND_HALF_UP, Decimal
 
 import httpx
 
-from app.marketdata.domain.models import AuctionTick
+from app.marketdata.domain.models import AuctionFetch, AuctionTick
 from app.marketdata.infrastructure.sina_minute import sina_symbol
 from app.shared.infra.cache import TTLCache
 from app.shared.infra.raw_store import RawStore
@@ -221,10 +221,18 @@ class SinaAuctionAdapter:
         return parse_auction_text(response.content.decode("gbk", "replace"))
 
     async def fetch_auction(self, codes: Sequence[str] | None = None) -> list[AuctionTick]:
-        """集合竞价快照。
+        """集合竞价快照的列表形态入口（探活窄接口用）。采集链路请用 `fetch_auction_batch`。"""
+        return list((await self.fetch_auction_batch(codes)).ticks)
+
+    async def fetch_auction_batch(
+        self, codes: Sequence[str] | None = None
+    ) -> AuctionFetch:
+        """集合竞价快照 + 完整性元数据（C 路线评审 F3 同口径）。
 
         `codes` 为 None 时拉全市场（约 45 个请求，并发 ≤ 6）；传了只拉这几只
         （探活用的窄接口，避免休市日或每次探活都全市场白拉）。
+        批级失败记进 `failed_pages`（一批 = 一「页」）——旧实现把失败批次静默
+        吞成 warning、残缺列照当完整快照，与东财源同一问题。
         """
         if codes is None:
             resolved = await self._resolve_codes()
@@ -256,7 +264,11 @@ class SinaAuctionAdapter:
                 f"新浪集合竞价无有效数据（{len(batches)} 批全部失败或全为停牌，"
                 f"started={started.isoformat()}）"
             )
-        return [ticks[code] for code in sorted(ticks)]
+        return AuctionFetch(
+            ticks=tuple(ticks[code] for code in sorted(ticks)),
+            failed_pages=failures,
+            truncated=False,
+        )
 
 
 __all__ = [

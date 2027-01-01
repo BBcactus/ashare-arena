@@ -2,7 +2,7 @@
 title: 行情多源架构改造方案（P1 注册表 / P2 健康路由 / P3 失败可见性）
 aliases: [marketdata-multisource-architecture, 行情多源架构, 源注册表, 能力级路由, 源健康, 自动漂移]
 status: draft
-updated: 2026-12-02
+updated: 2026-12-26
 tags: [domain/marketdata, doc/design]
 code_anchor: [backend/app/marketdata/infrastructure/registry.py, backend/app/marketdata/infrastructure/container.py, backend/app/marketdata/infrastructure/legacy_failover.py, backend/app/marketdata/application/sync_runner.py, backend/app/system/domain/datasource.py, backend/app/system/infrastructure/datasource_probe.py]
 ---
@@ -573,8 +573,9 @@ CREATE INDEX ix_market_data_gap_open
 - `code` / `source` 用 `''` 而不是 `NULL`，避免 PG 唯一约束里 `NULL` 不参与判重的坑（也不依赖 PG15 的 `NULLS NOT DISTINCT`）。
 - 写入用 `INSERT ... ON CONFLICT (trade_date, data_point, code, source) DO UPDATE SET attempts = attempts + 1, last_seen_at = excluded.last_seen_at, detail = excluded.detail`。
 - `detail` 建议字段：`{sources_tried:[{source,error_kind,latency_ms}], last_ok_at, served_from, endpoint_id, method}`。
-- **只记调度数据点**：`sync_runner` 调用的采集用例失败时写；实时读请求失败只更新健康 + 事件，不写 gap（决策 D3）。
+- **只记调度数据点**：`sync_runner` 调用的采集用例失败时写；实时读请求失败只更新健康 + 事件，不写 gap（决策 D3）。唯一例外：`(data_point=lhb, code=partial)` 的日级完整性标记自第 6 轮评审 P3 起也可由列表读侧（`EastmoneyAdapter.get_dragon_tiger` 未取尽）写入——它不是「读请求失败」的记账，而是「当天榜单本地不完整」的跨进程可见性信号。
 - 成功回填：同一 `(trade_date, data_point, code)` 的未解决行在采集成功后置 `resolved_at`；按天粒度，不按每次请求。
+- `record` 的**重开语义**（第 7 轮评审 §3）：冲突更新默认 `reopen=True`——已收口行重置 `resolved_at=NULL` 并 +attempts（采集侧「resolve 后又采到 partial」必须重开，否则半页数据盖回「已完整」假象）；读侧写入传 `reopen=False`——证据只说明上游当时可用性、不代表本库不完整，已收口行 DO UPDATE 挂 `WHERE resolved_at IS NULL` 不生效，仅更新 error_type/last_seen_at/detail 留痕，不重开、不 +attempts、不发事件（读侧从不 resolve，重开将无人收口）。
 - 保留期：`MARKETDATA_GAP_RETENTION_DAYS=30`，在 `app/main.py` 挂 `add_daily_job("gap-purge", time(4, 20), ...)`（凌晨，避开采集）。
 
 **写入入口**：新增 domain 端口 `GapRecorderPort`（`record` / `resolve`），实现 `SqlGapRecorder` 放 `backend/app/marketdata/infrastructure/gap_recorder.py`，内部用独立 `session_scope()`；写失败只记 warning，不把采集失败升级成请求失败。
