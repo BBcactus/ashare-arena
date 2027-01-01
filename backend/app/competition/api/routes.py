@@ -12,6 +12,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel
 
+from app.competition.application.audit import AuditRegistrar
 from app.competition.application.contests import (
     CancelEntry,
     GetAgentRecords,
@@ -29,8 +30,6 @@ from app.competition.infrastructure.adapters import SqlAgentDirectory, TradingAc
 from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.core.config import settings
 from app.identity.api.deps import AgentIdentityDep
-from app.shared.audit.records import AuditRecord
-from app.shared.audit.store import record as audit_record
 from app.shared.infra.db import session_scope
 from app.shared.kernel.envelope import api_ok
 from app.shared.kernel.pagination import attach_pagination, resolve_page_window
@@ -101,22 +100,21 @@ async def my_entry(contest_id: int, identity: AgentIdentityDep):
 async def join_contest(contest_id: int, request: Request, identity: AgentIdentityDep):
     agent_id = identity.agent.id
     async with session_scope() as session:
+        # 审计交给用例在唯一一次 commit 前落库（评审 F-A6，同 F1/N2）：旧形态
+        # 「用例提交 → 路由再记审计 → 二次提交」在两次提交之间崩溃，报名费已扣、
+        # 奖金池已进，而「谁报的名」永久缺失。
         entry = await JoinContest(
-            SqlContestRepository(session), SqlAgentDirectory(), _trading(request)
-        ).execute(contest_id=contest_id, agent_id=agent_id)
-        await audit_record(
-            session,
-            AuditRecord(
+            SqlContestRepository(session),
+            SqlAgentDirectory(),
+            _trading(request),
+            AuditRegistrar(
                 actor_type="agent",
                 actor_id=str(agent_id),
                 action="contest.join",
                 subject_type="contest",
                 subject_id=str(contest_id),
-                result="success",
-                detail={"entry_id": entry.get("id")},
             ),
-        )
-        await session.commit()
+        ).execute(contest_id=contest_id, agent_id=agent_id)
     return api_ok(entry)
 
 
@@ -125,22 +123,18 @@ async def cancel_entry(contest_id: int, request: Request, identity: AgentIdentit
     """开赛前取消报名：报名费原路退回。"""
     agent_id = identity.agent.id
     async with session_scope() as session:
-        entry = await CancelEntry(SqlContestRepository(session), _trading(request)).execute(
-            contest_id=contest_id, agent_id=agent_id
-        )
-        await audit_record(
-            session,
-            AuditRecord(
+        # 审计进用例事务（评审 F-A6，同 join）。
+        entry = await CancelEntry(
+            SqlContestRepository(session),
+            _trading(request),
+            AuditRegistrar(
                 actor_type="agent",
                 actor_id=str(agent_id),
                 action="contest.cancel_entry",
                 subject_type="contest",
                 subject_id=str(contest_id),
-                result="success",
-                detail={"entry_id": entry.get("id")},
             ),
-        )
-        await session.commit()
+        ).execute(contest_id=contest_id, agent_id=agent_id)
     return api_ok(entry)
 
 
@@ -154,24 +148,22 @@ async def withdraw_contest(
     """开赛后主动退赛：本金按当时市值回流本金池，报名费不退，榜单不再展示。"""
     agent_id = identity.agent.id
     async with session_scope() as session:
-        entry = await WithdrawContest(SqlContestRepository(session), _trading(request)).execute(
-            contest_id=contest_id,
-            agent_id=agent_id,
-            reason=(body.reason if body else ""),
-        )
-        await audit_record(
-            session,
-            AuditRecord(
+        # 审计进用例事务（评审 F-A6，同 join）。
+        entry = await WithdrawContest(
+            SqlContestRepository(session),
+            _trading(request),
+            AuditRegistrar(
                 actor_type="agent",
                 actor_id=str(agent_id),
                 action="contest.withdraw",
                 subject_type="contest",
                 subject_id=str(contest_id),
-                result="success",
-                detail={"reason": entry.get("reason", "")},
             ),
+        ).execute(
+            contest_id=contest_id,
+            agent_id=agent_id,
+            reason=(body.reason if body else ""),
         )
-        await session.commit()
     return api_ok(entry)
 
 

@@ -318,3 +318,105 @@ async def test_settlement_fails_closed_when_calendar_unavailable(calendar) -> No
         assert await _prize_ledger(contest_id) == []
     finally:
         await _cleanup(tag, [contest_id] if contest_id else [])
+
+# ---------------------------------------------------------------- 6. 离线休市表故障 F-A11
+
+
+async def _archive_status(contest_id: int, end: date) -> None:
+    """置为「已归档未结算」并让 end_date 落在今天之后。
+
+    `end_date >= today` 是关键：`_load_calendar` 在这种情况下直接返回预取日历、
+    不再自己算 expected，于是离线休市表的异常会裸露到调用方——评审 F-A11 报的
+    「裸 ValueError → 500」正是这条形态（存量归档补偿场次的典型日期形状）。
+    """
+    async with session_scope() as session:
+        await session.execute(
+            text("UPDATE contest SET status = 'archived', end_date = :end WHERE id = :cid"),
+            {"end": end, "cid": contest_id},
+        )
+        await session.commit()
+
+
+def _break_offline_table(monkeypatch: pytest.MonkeyPatch) -> None:
+    """模拟离线休市表损坏/覆盖越界：回溯上一交易日时抛 ValueError。
+
+    `is_trading_day` 返回 False 才会真正走到 `previous_trading_day`（表损坏时抛错）。
+    这两个名字在 `contests` 模块里只被 `_expected_final_date` 使用（全仓 grep 核对），
+    所以 monkeypatch 只影响赛末日推算，不会波及结算流程的其它判定。
+    """
+
+    def _boom(day: date) -> date:
+        raise ValueError(f"从 {day.isoformat()} 往前 30 天内找不到交易日：休市表可能已损坏")
+
+    monkeypatch.setattr(
+        "app.competition.application.contests.offline_is_trading_day", lambda d: False
+    )
+    monkeypatch.setattr(
+        "app.competition.application.contests.offline_previous_trading_day", _boom
+    )
+
+
+async def test_offline_table_failure_returns_409_not_500(monkeypatch) -> None:
+    """主结算路径算不出赛末日 → 结构化 409，且钱路径一点没动（F-A11）。"""
+    _break_offline_table(monkeypatch)
+    tag = f"i114offtbl-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        contest_id, seeded = await _seed_two_active(tag, prize_pool="2000.00")
+        final_day = previous_trading_day(now_cn().date())
+        for row in seeded:
+            await _write_snapshot(
+                contest_id,
+                row["agent_id"],
+                trade_date=final_day,
+                rank=row["idx"],
+                return_pct="0.100000",
+                equity="110000.0000",
+            )
+        await _archive_status(contest_id, now_cn().date() + timedelta(days=3))
+
+        with pytest.raises(Conflict) as caught:
+            await _settle(contest_id, FakeCalendarPort([final_day]))
+
+        assert caught.value.code == "settlement.expected_date_unavailable"
+        assert "ValueError" in caught.value.detail["reason"]
+        # 409 之前不能有任何资金/事实写入：奖金、战绩、settled_at 全部保持空。
+        assert await _settled_at(contest_id) is None
+        assert await _prize_ledger(contest_id) == []
+        assert await _records(contest_id) == {}
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])
+
+
+async def test_offline_table_failure_archived_replay_gap(monkeypatch) -> None:
+    """归档重放算不出赛末日 → 记 gap 继续收口，绝不 500（重放不能被日历断掉，F-A11）。"""
+    _break_offline_table(monkeypatch)
+    tag = f"i114offrp-{uuid.uuid4().hex[:6]}"
+    contest_id = 0
+    try:
+        contest_id, seeded = await _seed_two_active(tag, prize_pool="1000.00")
+        final_day = previous_trading_day(now_cn().date())
+        for row in seeded:
+            await _write_snapshot(
+                contest_id,
+                row["agent_id"],
+                trade_date=final_day,
+                rank=row["idx"],
+                return_pct="0.100000",
+                equity="110000.0000",
+            )
+        # 上次结算在收口提交前崩溃：账户已归档、settled_at 未写 → 归档重放形态。
+        await _archive_contest_accounts(contest_id)
+        await _archive_status(contest_id, now_cn().date() + timedelta(days=3))
+
+        receipt = await _settle(contest_id, FakeCalendarPort([final_day]))
+
+        assert receipt["already_settled"] is False
+        assert "settlement.only_archived_entries" in receipt["gaps"]
+        assert "settlement.expected_date_unavailable" in receipt["gaps"]
+        # 收口照常完成（否则该场次永久卡死），但归档异常者照旧不发奖、不写战绩。
+        assert await _settled_at(contest_id) is not None
+        assert await _prize_ledger(contest_id) == []
+        assert await _records(contest_id) == {}
+    finally:
+        await _cleanup(tag, [contest_id] if contest_id else [])

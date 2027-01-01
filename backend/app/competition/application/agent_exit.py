@@ -39,42 +39,65 @@ class ReleaseContestAccountsOnAgentExit:
     async def execute(self, *, agent_id: UUID, reason: str = "agent 已删除") -> dict:
         entries = await self.repo.list_entries_by_agent(agent_id)
         released: list[dict] = []
+        # 按赛事分组、逐场「持赛行锁 → 绕身份映射重读 → 本场独立提交」（评审 F-A4，
+        # `WithdrawContest` 的 PR #312 P3-5 同判据）：旧形态全程无锁、最后一次提交——
+        # 名单读到之后、写回之前并发结算整段落库（entry→finished、写战绩、置 settled_at），
+        # 这里会拿陈旧的 ACTIVE 副本把终态静默改回 withdrawn，与刚落的结算事实互相矛盾。
+        # 钱本来就是安全的（release 幂等、结算不给非 ACTIVE 发奖），坏的是状态机一致性。
+        # 锁内必须用 `get_entry_refreshed` 重读：`get_entry_by_id` 命中的是同一会话
+        # 早前 `list_entries_by_agent` 放进身份映射的陈旧对象，看不到并发提交的终态。
+        # 逐场提交：中途抛错只留下未处理的赛事，重试按状态过滤空操作。
+        targets: dict[int, list[int]] = {}
         for entry in entries:
-            if entry.status is EntryStatus.ACTIVE:
-                release: ContestAccountRelease | None = None
-                if entry.account_id is not None:
-                    release = await self.trading.release_contest_account(
-                        entry.account_id,
-                        note=f"contest:{entry.contest_id}:agent_deleted",
-                        dedupe_prefix=f"contest:{entry.contest_id}:agent_deleted:{agent_id}",
+            if entry.status in (EntryStatus.ACTIVE, EntryStatus.PENDING_APPROVAL):
+                targets.setdefault(entry.contest_id, []).append(entry.id or 0)
+        for contest_id in sorted(targets):
+            if await self.repo.get_contest_for_update(contest_id) is None:
+                continue  # 赛事行已不存在（极端删除竞态）：没有可对账的归属，跳过
+            changed = False
+            for entry_id in targets[contest_id]:
+                entry = await self.repo.get_entry_refreshed(entry_id)
+                if entry is None:
+                    continue
+                if entry.status is EntryStatus.ACTIVE:
+                    release: ContestAccountRelease | None = None
+                    if entry.account_id is not None:
+                        release = await self.trading.release_contest_account(
+                            entry.account_id,
+                            note=f"contest:{entry.contest_id}:agent_deleted",
+                            dedupe_prefix=f"contest:{entry.contest_id}:agent_deleted:{agent_id}",
+                        )
+                    entry.status = EntryStatus.WITHDRAWN
+                    entry.reason = reason
+                    await self.repo.save_entry(entry)
+                    released.append(
+                        {
+                            "contest_id": entry.contest_id,
+                            "entry_id": entry.id,
+                            "account_id": entry.account_id,
+                            "status": entry.status.value,
+                            "capital_returned": (
+                                str(release.refunded) if release is not None else "0"
+                            ),
+                        }
                     )
-                entry.status = EntryStatus.WITHDRAWN
-                entry.reason = reason
-                await self.repo.save_entry(entry)
-                released.append(
-                    {
-                        "contest_id": entry.contest_id,
-                        "entry_id": entry.id,
-                        "account_id": entry.account_id,
-                        "status": entry.status.value,
-                        "capital_returned": (
-                            str(release.refunded) if release is not None else "0"
-                        ),
-                    }
-                )
-            elif entry.status is EntryStatus.PENDING_APPROVAL:
-                entry.status = EntryStatus.CANCELLED
-                entry.reason = reason
-                await self.repo.save_entry(entry)
-                released.append(
-                    {
-                        "contest_id": entry.contest_id,
-                        "entry_id": entry.id,
-                        "account_id": None,
-                        "status": entry.status.value,
-                        "capital_returned": "0",
-                    }
-                )
-        if released:
-            await self.repo.commit()
+                    changed = True
+                elif entry.status is EntryStatus.PENDING_APPROVAL:
+                    entry.status = EntryStatus.CANCELLED
+                    entry.reason = reason
+                    await self.repo.save_entry(entry)
+                    released.append(
+                        {
+                            "contest_id": entry.contest_id,
+                            "entry_id": entry.id,
+                            "account_id": None,
+                            "status": entry.status.value,
+                            "capital_returned": "0",
+                        }
+                    )
+                    changed = True
+                # 其余状态（finished/cancelled/withdrawn/eliminated）：并发收口已落定，
+                # 以库内终态为准，跳过。
+            if changed:
+                await self.repo.commit()
         return {"items": released, "count": len(released)}

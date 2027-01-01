@@ -1035,3 +1035,234 @@ def test_list_tasks_weekly_not_ready_has_null_next_run() -> None:
     )
     ready_fact = ListTasks(ready, FakeMatcher()).execute(now=_at(16, 10))
     assert _view(ready_fact, "members")["next_run"] is not None
+
+
+# -- 七轮 P3：「正在运行中」409 进 data.code 信封（HTTP 级） --------------------
+
+
+def test_admin_run_task_running_conflict_exposes_code_in_409_envelope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HTTP 级钉住 `system.task_running` 出现在 409 信封 `data.code`。
+
+    前两条只钉异常 `to_payload()`；本条走真路由 `POST /api/v1/admin/tasks/{name}/run`
+    → `RunTask` → 真 `DataScheduler.run_now`（拒绝来自同一条 raise）→ DomainError
+    处理器（与 `main.py` 同款 `api_error` 信封）。断言对象是响应体——信封若丢
+    code，前端按码分流的口径就落空。运行位用注入构造（本条只证明信封形态；
+    「运行中被拒」的真并发红绿在 test_scheduler 的 `test_run_now_running_conflict_carries_stable_code`）。
+    """
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.responses import JSONResponse
+    from fastapi.testclient import TestClient
+
+    from app.identity.api import admin_deps
+    from app.identity.domain.admin import (
+        AdminPrincipal,
+        AdminRole,
+        AdminStatus,
+        AdminUser,
+    )
+    from app.shared.infra.db import get_session
+    from app.shared.kernel.envelope import api_error
+    from app.shared.kernel.errors import DomainError
+    from app.system.api import admin_tasks_routes
+    from app.system.domain.task import RUN_PERMISSION
+    from tests.test_scheduler import _Market
+
+    async def _noop() -> dict:
+        return {}
+
+    principal = AdminPrincipal(
+        user=AdminUser(
+            id=ACTOR_ID,
+            username="alice",
+            display_name=None,
+            role="alice",
+            status=AdminStatus.ACTIVE,
+            failed_attempts=0,
+            locked_until=None,
+            must_change_password=False,
+            last_login_at=None,
+            password_hash="x",
+        ),
+        role=AdminRole("alice", None, (RUN_PERMISSION,)),
+        session_id="s-1",
+        permissions=(RUN_PERMISSION,),
+    )
+
+    class _Auth:
+        def __init__(self, repo) -> None:
+            pass
+
+        async def execute(self, token, *, policy=None, slide=None):
+            return principal
+
+    monkeypatch.setattr(admin_deps, "SqlAdminRepository", lambda session: object())
+    monkeypatch.setattr(admin_deps, "AuthenticateAdminSession", _Auth)
+
+    scheduler = DataScheduler(settings, _Market())  # type: ignore[arg-type]
+    scheduler._jobs = [Job("members", time(16, 0), _noop)]
+    scheduler._running.add("members")
+
+    app = FastAPI()
+    app.include_router(admin_tasks_routes.router)
+    app.state.scheduler = scheduler
+    app.state.trading = SimpleNamespace(matcher=object())
+
+    @app.exception_handler(DomainError)
+    async def _domain_error(request, exc: DomainError) -> JSONResponse:
+        return JSONResponse(status_code=exc.http_status, content=api_error(exc))
+
+    app.dependency_overrides[get_session] = lambda: object()
+
+    response = TestClient(app).post(
+        "/api/v1/admin/tasks/members/run",
+        headers={
+            "cookie": f"{settings.admin_cookie_name}=tok",
+            "X-Admin-Request": "1",
+        },
+    )
+
+    assert response.status_code == 409
+    body = response.json()
+    assert body["code"] == 409
+    assert body["data"]["code"] == "system.task_running"
+    assert body["data"]["detail"]["name"] == "members"
+    assert "正在运行中" in body["data"]["message"]
+    # 被拒的手动触发不能把「第一条」的运行位清掉（run_now 在 add 之前抛）。
+    assert scheduler._running == {"members"}
+
+
+# -- 八轮 P3-2：matcher 在跑手动执行 409 进 data.code 信封（HTTP 级） ----------
+
+LOOP_SCOPE = "session"  # 与 tests/conftest.py 的会话级环路口径一致
+
+
+@pytest.mark.asyncio(loop_scope=LOOP_SCOPE)
+async def test_admin_run_matcher_running_conflict_exposes_code_in_409_envelope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HTTP 级钉住撮合在跑时手动执行 → 409 信封 `data.code == "system.matcher_running"`。
+
+    与七轮那条的实质差别在拒绝态的来历：这里**不注入** `_running`——真
+    `OrderMatcher.run_once` 先跑起来，挂在 `_roll_t1` 进仓储这一真 await 点上
+    （运行位由 run_once 自己置真、`finally` 自己清），随后并发走真路由
+    `POST /api/v1/admin/tasks/matcher/run` → `RunTask` → `trigger()` → 同一条
+    `matching.py` 的 raise。信封与稳定码只在真路由上才算数（前端按 `data.code`
+    分流）；撮合逻辑本身不跑，也不碰 trading 域其它文件。
+    鉴权沿用七轮口径：只替换凭据查询层，`require_admin`/`require_csrf`/权限判定走真。
+    """
+    import contextlib
+    from types import SimpleNamespace
+
+    import httpx
+    from fastapi import FastAPI
+    from fastapi.responses import JSONResponse
+
+    from app.identity.api import admin_deps
+    from app.identity.domain.admin import (
+        AdminPrincipal,
+        AdminRole,
+        AdminStatus,
+        AdminUser,
+    )
+    from app.shared.infra.db import get_session
+    from app.shared.kernel.envelope import api_error
+    from app.shared.kernel.errors import DomainError
+    from app.shared.kernel.task_run import MATCHER_TASK_NAME, TRIGGER_SCHEDULE
+    from app.system.api import admin_tasks_routes
+    from app.system.domain.task import RUN_PERMISSION
+    from tests.test_scheduler import _Market
+
+    principal = AdminPrincipal(
+        user=AdminUser(
+            id=ACTOR_ID,
+            username="alice",
+            display_name=None,
+            role="alice",
+            status=AdminStatus.ACTIVE,
+            failed_attempts=0,
+            locked_until=None,
+            must_change_password=False,
+            last_login_at=None,
+            password_hash="x",
+        ),
+        role=AdminRole("alice", None, (RUN_PERMISSION,)),
+        session_id="s-1",
+        permissions=(RUN_PERMISSION,),
+    )
+
+    class _Auth:
+        def __init__(self, repo) -> None:
+            pass
+
+        async def execute(self, token, *, policy=None, slide=None):
+            return principal
+
+    monkeypatch.setattr(admin_deps, "SqlAdminRepository", lambda session: object())
+    monkeypatch.setattr(admin_deps, "AuthenticateAdminSession", _Auth)
+
+    # 把第一路挂在 `_roll_t1` 进仓储这一真 await 点上（慢上游的真实形态）。
+    # 挂点必须在 run_once 的 try/finally 之内：`history.started()` 早于 try，
+    # 挂在那里被 cancel 会漏掉 finally 的清位。
+    entered = asyncio.Event()
+
+    @asynccontextmanager
+    async def _hanging_repo_scope():
+        entered.set()
+        await asyncio.Event().wait()  # 永不返回，由测试收尾 cancel；yield 到不了
+        yield _EmptyRepo()
+
+    history = FakeHistory()
+    matcher = OrderMatcher(
+        repo_scope=_hanging_repo_scope,  # 类型替身即可：断在仓储进入点，不碰行情
+        market=None,  # type: ignore[arg-type]
+        settings=settings,
+        history=history,
+    )
+    app = FastAPI()
+    app.include_router(admin_tasks_routes.router)
+    app.state.scheduler = DataScheduler(settings, _Market())  # type: ignore[arg-type]
+    app.state.trading = SimpleNamespace(matcher=matcher)
+
+    @app.exception_handler(DomainError)
+    async def _domain_error(request, exc: DomainError) -> JSONResponse:
+        return JSONResponse(status_code=exc.http_status, content=api_error(exc))
+
+    app.dependency_overrides[get_session] = lambda: object()
+
+    async def _post_while_first_round_runs():
+        in_flight = asyncio.create_task(matcher.run_once(trigger=TRIGGER_SCHEDULE))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            assert matcher._running is True  # 真在跑：运行位由 run_once 自己置真
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                return await client.post(
+                    f"/api/v1/admin/tasks/{MATCHER_TASK_NAME}/run",
+                    headers={
+                        "cookie": f"{settings.admin_cookie_name}=tok",
+                        "X-Admin-Request": "1",
+                    },
+                )
+        finally:
+            in_flight.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await in_flight
+
+    response = await _post_while_first_round_runs()
+
+    # 第一路收尾：cancel 走 finally，运行位被 run_once 自己清干净（不是被拒绝的第二路清的）。
+    assert matcher._running is False
+
+    assert response.status_code == 409
+    body = response.json()
+    assert body["code"] == 409
+    assert body["data"]["code"] == "system.matcher_running"
+    assert body["data"]["detail"]["name"] == MATCHER_TASK_NAME
+    assert "正在运行中" in body["data"]["message"]
+    # 被拒的第二路不得在 task_run 上留下第二行 started（manual 触发在置运行位前就抛）。
+    assert history.started_calls == [(MATCHER_TASK_NAME, TRIGGER_SCHEDULE)]

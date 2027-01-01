@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, Path, Query, Request
 from pydantic import BaseModel, Field
 
+from app.competition.application.audit import AuditRegistrar
 from app.competition.application.contests import (
     ApproveEntry,
     CancelContest,
@@ -364,21 +365,18 @@ async def admin_cancel_contest(
     reason = body.reason if body else ""
     async with session_scope() as session:
         result = await CancelContest(
-            SqlContestRepository(session), _trading(request)
-        ).execute(contest_id=contest_id, reason=reason)
-        await audit_record(
-            session,
-            AuditRecord(
+            SqlContestRepository(session),
+            _trading(request),
+            # 审计交给用例在终态提交前落库（评审 F1）：路由不再自己二次提交，
+            # 否则崩溃窗口里赛事已取消成终态、操作者身份却没留下。
+            AuditRegistrar(
                 actor_type="admin",
                 actor_id=admin.user.id,
                 action="admin.contest.cancel",
                 subject_type="contest",
                 subject_id=str(contest_id),
-                result="success",
-                detail={"reason": reason, "refunded": result.get("refunded")},
             ),
-        )
-        await session.commit()
+        ).execute(contest_id=contest_id, reason=reason)
     return api_ok(result)
 
 
@@ -399,45 +397,20 @@ async def admin_settle_contest(
             # 赛末最后一个交易日校验：结算必须确认 end_date 前最后一个交易日已有冻结
             # 快照（fail closed），日历来自 marketdata 只读 port。
             request.app.state.marketdata.calendar,
-        ).execute(
-            contest_id=contest_id,
-            accept_final_day_anomaly=accept_anomaly,
-            reason=waiver_reason,
-        )
-        audit_detail: dict[str, object] = {
-            "paid": result["paid"],
-            "eliminated": result["eliminated"],
-        }
-        # 人工豁免必须可审计（F8/G8/N1）：reason 与 expected/final/entries 与 409 detail
-        # 同口径；日历类另带机器判定码 calendar_code（P3-4），expected 不可算时带
-        # expected_unavailable_reason。正常结算不写这些键，避免审计行多出恒为 null 的字段。
-        for key in (
-            "waiver_reason",
-            "end_date",
-            "expected_trade_date",
-            "expected_unavailable_reason",
-            "final_date",
-            "entries",
-            "calendar_code",
-            "final_day_waived",
-            "calendar_unknown_waived",
-            "active_snapshot_waived",
-        ):
-            if key in result:
-                audit_detail[key] = result[key]
-        await audit_record(
-            session,
-            AuditRecord(
+            # 审计交给用例在 `repo.commit()` 前落库（评审 F1）：审计写不进去，结算整体
+            # 回滚，不留「settled_at 已提交、操作者身份永久丢失」的崩溃窗口。
+            AuditRegistrar(
                 actor_type="admin",
                 actor_id=admin.user.id,
                 action="admin.contest.settle",
                 subject_type="contest",
                 subject_id=str(contest_id),
-                result="success",
-                detail=audit_detail,
             ),
+        ).execute(
+            contest_id=contest_id,
+            accept_final_day_anomaly=accept_anomaly,
+            reason=waiver_reason,
         )
-        await session.commit()
     return api_ok(result)
 
 
@@ -446,22 +419,19 @@ async def admin_transition_contest(
     contest_id: int, body: TransitionBody, request: Request, admin: AdminWriteDep
 ):
     async with session_scope() as session:
+        # 审计交给用例在同一事务落库（评审返工 N2）：取消分支委托 `CancelContest`，
+        # 那条路径连 `admin.contest.cancel` 一并同事务，路由不再二次提交。
         result = await TransitionContest(
-            SqlContestRepository(session), _trading(request)
-        ).execute(contest_id=contest_id, target=body.status, reason=body.reason)
-        await audit_record(
-            session,
-            AuditRecord(
+            SqlContestRepository(session),
+            _trading(request),
+            AuditRegistrar(
                 actor_type="admin",
                 actor_id=admin.user.id,
                 action="admin.contest.transition",
                 subject_type="contest",
                 subject_id=str(contest_id),
-                result="success",
-                detail={"to": body.status.value, "reason": body.reason},
             ),
-        )
-        await session.commit()
+        ).execute(contest_id=contest_id, target=body.status, reason=body.reason)
     return api_ok(result)
 
 
@@ -470,22 +440,19 @@ async def admin_approve_entry(
     contest_id: int, entry_id: int, request: Request, admin: AdminWriteDep
 ):
     async with session_scope() as session:
+        # 审计与「entry=active + 奖金池累加」同事务（评审返工 N2）。
         result = await ApproveEntry(
-            SqlContestRepository(session), SqlAgentDirectory(), _trading(request)
-        ).execute(contest_id=contest_id, entry_id=entry_id)
-        await audit_record(
-            session,
-            AuditRecord(
+            SqlContestRepository(session),
+            SqlAgentDirectory(),
+            _trading(request),
+            AuditRegistrar(
                 actor_type="admin",
                 actor_id=admin.user.id,
                 action="admin.contest.entry_approve",
                 subject_type="contest_entry",
                 subject_id=str(entry_id),
-                result="success",
-                detail={"contest_id": contest_id, "agent_id": result.get("agent_id")},
             ),
-        )
-        await session.commit()
+        ).execute(contest_id=contest_id, entry_id=entry_id)
     return api_ok(result)
 
 
@@ -499,20 +466,16 @@ async def admin_reject_entry(
 ):
     reason = body.reason if body else ""
     async with session_scope() as session:
-        result = await RejectEntry(SqlContestRepository(session)).execute(
-            contest_id=contest_id, entry_id=entry_id, reason=reason
-        )
-        await audit_record(
-            session,
-            AuditRecord(
+        # 审计与「entry=rejected」同事务（评审返工 N2）：拒绝理由只有管理员知道，
+        # 旧形态审计二次提交，崩溃窗口里状态已拒绝、理由查无来源。
+        result = await RejectEntry(
+            SqlContestRepository(session),
+            AuditRegistrar(
                 actor_type="admin",
                 actor_id=admin.user.id,
                 action="admin.contest.entry_reject",
                 subject_type="contest_entry",
                 subject_id=str(entry_id),
-                result="success",
-                detail={"contest_id": contest_id, "reason": reason},
             ),
-        )
-        await session.commit()
+        ).execute(contest_id=contest_id, entry_id=entry_id, reason=reason)
     return api_ok(result)

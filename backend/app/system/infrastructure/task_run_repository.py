@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Callable, Sequence
@@ -19,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.shared.events.domain.timeouts import TaskKind, TimeoutPolicy
 from app.shared.infra.db import session_scope
 from app.shared.kernel.pagination import clamp, page_meta
+from app.shared.kernel.time import now_cn
 from app.system.domain.task import (
     RUN_ERROR,
     RUN_OK,
@@ -98,6 +100,12 @@ class SqlTaskRunRecorder:
     async def started(
         self, task_name: str, *, trigger: str, started_at: datetime
     ) -> int | None:
+        # A10-P2：显式 commit 成功后，`return` 仍要穿过 `session_scope.__aexit__` 的
+        # 收尾 await（db.py:84 `await session.commit()`）——取消/异常落在那里时行已
+        # 提交、id 却交不出调用方；不收口就挂 running 等启动/周期 `abandon_running`
+        # （进程存活时最长 2h 阈值 + 30min 扫描间隔，管理台一直显示「正在跑」）。
+        # 口径：行已落 → 当场 best-effort 收口；CancelledError 不吞，收口后继续传播。
+        run_id: int | None = None
         try:
             async with self._scope() as session:
                 row = TaskRunRow(
@@ -108,10 +116,50 @@ class SqlTaskRunRecorder:
                 )
                 session.add(row)
                 await session.commit()
-                return int(row.id)
+                run_id = int(row.id)
+        except asyncio.CancelledError:
+            await self._close_started_orphan(
+                run_id, error="CancelledError: started() 提交后收尾被取消，recorder 就地收口"
+            )
+            raise
         except Exception:
             logger.exception("task_run 落库失败（任务照跑）：%s", task_name)
+            await self._close_started_orphan(
+                run_id, error="started() 提交后收尾报错，recorder 就地收口"
+            )
             return None
+        return run_id
+
+    async def _close_started_orphan(self, run_id: int | None, *, error: str) -> None:
+        """收口「行已提交但调用方拿不到句柄」的 running 行（best-effort，A10-P2）。
+
+        `run_id is None` 时显式 commit 未成功、本就无行可收。收口写自身失败分两条路
+        （十二轮 G12-2 按代码实况改准）：普通异常（连接已断等）被 `except Exception`
+        接住 → 记日志，转交 `abandon_running`（启动 `older_than=0` / 周期默认阈值）兜底；
+        二次取消**不被接住**——`CancelledError` 是 `BaseException` 子类，`except Exception`
+        拦不住它，本条日志不会打出、取消直接继续向上传播，行同样由 `abandon_running` 收。
+        两条路都不改变调用方的取消/异常语义。
+        """
+        if run_id is None:
+            return
+        try:
+            async with self._scope() as session:
+                await session.execute(
+                    update(TaskRunRow)
+                    .where(TaskRunRow.id == run_id, TaskRunRow.status == RUN_RUNNING)
+                    .values(
+                        status=RUN_ERROR,
+                        finished_at=now_cn(),
+                        duration_ms=None,
+                        error=_short_error(error),
+                    )
+                )
+                await session.commit()
+        except Exception:
+            logger.exception(
+                "task_run started 收口失败（转交启动/周期 abandon_running 兜底）：run_id=%s",
+                run_id,
+            )
 
     async def finished(
         self,
