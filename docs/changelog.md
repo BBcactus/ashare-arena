@@ -2,7 +2,7 @@
 title: 落地日志
 aliases: [Changelog, 变更日志]
 status: living
-updated: 2026-12-31
+updated: 2027-01-01
 tags: [doc/log, domain/planning]
 code_anchor: []
 ---
@@ -14390,3 +14390,18 @@ agent 与证券账户解耦成授权关系，为「多 agent 共用账户 / 一�
 - `security.md` §一「已建立的 SSE 长连接」对三条流不再一刀切：30s 复查（凭证 + agent 终态）失效推 `auth_revoked` 的口径保留；明确 `/agent/events/stream` 另有 #344 的 10s agent 状态复查——状态类失效（软删/停用/状态变化）通常先命中该路径、直接断流不推事件（listener 重连后由认证层 401 拿原因，有意设计，不改代码迁就文档），只有凭证类失效走 30s 并推 `auth_revoked`；另两条流对全部失效都推事件。`api-reference.md` 同承诺行同步。
 - `tests/test_login_disabled_uniform_db.py`（第二评审路 P3-2）：`_cleanup` 增加按**精确 key** 清 `auth_throttle`（账号维度 `user_login_username_key`；IP 维度按 httpx 0.29 `ASGITransport` 默认 client `127.0.0.1` 推导 `user_login_ip_key(opaque_ip(...))`，不全表删、不动别人的行），`_assert_rows_gone` 同步断言本用例 throttle 残留为 0。红→绿：注入「不清 throttle」→ 守卫抓出 3 条 key（`user-login:username:bf2…`、`user-login:username:ghost-…`、`user-login:ip:2722e6e2…`，rc=1）；还原后同一库连续两遍 2 passed（rc=0/0），第二遍不因第一遍脏数据变红。
 - `frontend/src/lib/admin-errors.ts` 注释（P3-1）：示例文案「管理员账号已停用」在 BF2 后已无后端生产点（全仓仅命中注释本身），换成仍存在的「管理员用户名已存在」「管理员角色不存在」；仅注释订正，函数逻辑未动。
+
+## 2026-01-01 五片合并收口：已知限制与成因复盘
+
+### 一、已知限制
+
+1. **#477（JWT 会话撤销）起点头迁移断链**：起点头 `413c1966adf0e51a5cb3cbffa621ca49de87ce46` 自身迁移断链——`20261317_user_session` 的 `down_revision` 指向该提交树中不存在的 `20261318_role_seed_contract`，合并头改挂 `20261323_retire_role_brief` 才闭合单头；这条属于历史协调账，已随 #477 合并解决，登记备查。
+2. **严格全量 pytest 的收集期阻断（已修待验）**：后端 scripts 目录下的 `dev_smoke_trading.py` 从 `app.trading.infrastructure.container` 导入已迁走的 `trading_repo_scope`（develop 存量）。#465 随片带入的两行 import 修复（`dev_smoke_trading.py` 与后端 scripts 目录下的 `expire_open_orders.py` 改从 `sql_repository` 导入）已于 #465 合并进入 develop，须在新 develop 尖上复验一次才能把这条标为关闭，复验前保持「已修待验」。
+3. **五片各自存活的 P3**：文档措辞、锚点行号、引述形态、changelog 段落与报告内相对定指等 P3 统一收口为已知限制，不修、不另开轮，负责人为协调端。合并前各片的机器验证证据见 `/Volumes/GLOWAY/code/ashare-arena/coord-128/` 下的 `loc2-ci-local-report.md`、`471v`/`477v` 与 `472`/`465`/`478` 各回归报告。
+4. **GitHub Actions 只排队不产出运行**：自 2026-12-25 起，Actions 对 develop 与本批 PR 只排队不产出运行（最近一次 pull_request 运行停在 2026-11-27）。故 CI 级绿由本地全量复刻 `ci.yml` / `docs.yml` 验证替代；本条仍列为环境已知限制，待仓库所有者排查。
+
+### 二、成因复盘
+
+1. **问题出在哪一层**：主要不是功能代码层，而是协调端台账与基线管理层——五片都改 `docs/changelog.md` 顶段导致 serial merge 每合一片余下必冲突；工单里复用十几分钟前的主干基线号；带库回归要求与「不装依赖」口径互斥；以及把未跑成的读数写成「现跑」的记账失实。
+2. **上一批为什么没拦住**：派工前自扫只查工单形制、不核对当刻主干尖；合体笔验收完没在动作前一秒重读 develop；一次并派三片重基线，只有一片用上、另两片白做一轮；把「转 ready 触发 CI」当可用前置，而 Actions 已停摆多日。
+3. **下一批用什么尺或硬格**：主干尖一律在派工与合并前一秒现取并写满 40 位；serial merge 只派下一片、合完立刻现查余下片 mergeable；工单禁止同时出现「带库回归」与「不装依赖」，统一写「只用既有解释器与已装依赖，缺就 deferred」；任何写进工单/台账的「现跑读数」必须同回合落命令与输出，否则标「路方自述、待核」。
