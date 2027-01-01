@@ -16,6 +16,7 @@ from collections.abc import Iterable
 from datetime import date
 
 from app.shared.infra.calendar import TradingCalendar
+from app.shared.kernel.time import REFLECT_AT, combine_cn, now_cn, trade_date_of
 
 
 class FakeCalendarPort:
@@ -66,3 +67,17 @@ class BlockingCalendarPort:
 
     async def refresh(self) -> TradingCalendar:
         return self._calendar
+
+
+def close_round_gate() -> dict:
+    """收盘作业闸门（评审 F-A5）的测试放行 kwargs：假装「今天是交易日且墙钟已到收盘口径」。
+
+    闸门默认按真实墙钟与离线休市表生效：DB 测试的 CI 任何时刻（凌晨/周末）都可能跑，
+    而这些用例锚定 `trade_date_of(now_cn())` 造数、考察的是名次/快照/事件逻辑而非日历。
+    不注入放行参数它们会随星期与时刻随机变红。闸门自身行为在
+    test_contest_a2_mech_db.py（休市日/盘中/调度续跑三例）单独钉死。
+    """
+    return {
+        "moment": combine_cn(trade_date_of(now_cn()), REFLECT_AT),
+        "is_trading_day": lambda day: True,
+    }

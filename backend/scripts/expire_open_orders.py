@@ -22,7 +22,7 @@ if str(ROOT) not in sys.path:
 from app.core.config import get_settings
 from app.shared.kernel.time import now_cn
 from app.trading.application.orders import expire_open_orders, is_expiry_due
-from app.trading.infrastructure.container import trading_repo_scope
+from app.trading.infrastructure.sql_repository import trading_repo_scope
 
 
 async def main(dry_run: bool) -> int:

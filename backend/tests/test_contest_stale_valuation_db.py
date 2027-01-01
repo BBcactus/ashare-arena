@@ -37,7 +37,7 @@ from app.competition.infrastructure.sql_repository import SqlContestRepository
 from app.marketdata.domain.trading_days import previous_trading_day
 from app.shared.infra.db import session_scope
 from app.shared.kernel.time import CN_TZ, now_cn
-from tests.calendar_fixtures import FakeCalendarPort
+from tests.calendar_fixtures import FakeCalendarPort, close_round_gate
 from tests.test_competition_audit_p2b2_db import (
     _cleanup,
     _create_contest,
@@ -374,7 +374,7 @@ async def test_session_close_persists_stale_codes() -> None:
                 SqlContestRepository(session),
                 SqlAgentDirectory(),
                 _trading(_SparseQuotes({missing})),
-            ).execute()
+            ).execute(**close_round_gate())
         assert f"{missing}:quote.missing" in summary["gaps"], "收盘作业 gaps 应含该代码"
         stored = await _snapshot_stale_codes(contest_id)
         by_agent = {row["agent_id"]: row["stale_codes"] for row in stored}

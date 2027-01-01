@@ -279,10 +279,19 @@ async def _prize_ledger(contest_id: int) -> list[tuple[uuid.UUID, Decimal]]:
 
 
 async def _cleanup(tag: str, contest_ids: list[int]) -> None:
-    """按 tag / contest_id 反向清库：战绩 → 快照 → 报名 → 事件 → 账户/流水/持仓 → agent → principal。"""
+    """按 contest_id 精确删、tag 兜底反查清库：战绩 → 快照 → 报名 → 事件 → 账户/流水/持仓 → agent → principal。
+
+    删除口径（评审 P3-3）：所有 DELETE 都按 id 集合 `= ANY(:ids)` 精确指定，
+    没有 LIKE 删除、更没有无 `WHERE` 的裸删；`LIKE` 只承担**查找兜底**——调用方
+    没追踪到的赛事/principal（造数中途异常、误创建）先按前缀匹配查出 id，并入
+    精确删除的 id 列表，优先信调用方给的 `contest_ids`。
+
+    约束：`tag` **必须含随机段**（本仓惯例是固定前缀 + `uuid4().hex[:6]`）。兜底
+    查找是前缀匹配 `LIKE tag%` / `LIKE tag.p.%`，纯固定前缀会同时命中其它用例
+    的同族行——精确删除就会删到不该删的行。
+    """
     async with session_scope() as session:
-        # 兜底：本 tag 命名的赛事即使没被 id 追踪（造数中途异常、误创建）也一并收掉，
-        # 否则会污染 list_contests 之类对「running 集合」做精确断言的既有用例。
+        # 兜底查找（口径见 docstring）：本 tag 命名、没被 id 追踪的赛事并入精确删除。
         named_ids = list(
             (
                 await session.execute(
