@@ -35,6 +35,7 @@ from app.identity.application.admin_users import (
 from app.identity.domain.admin import AdminPrincipal
 from app.identity.domain.models import UserAccount
 from app.identity.infrastructure.models import Agent as AgentRow
+from app.identity.infrastructure.session_repository import SqlUserSession
 from app.identity.infrastructure.sql_repository import SqlIdentityRepository
 from app.identity.infrastructure.throttle import SqlAuthThrottle
 from app.identity.infrastructure.user_purge import SqlUserPurge
@@ -230,7 +231,9 @@ async def admin_reset_user_password(
 ):
     async with session_scope() as session:
         repo = SqlIdentityRepository(session)
-        result = await ResetUserPassword(repo).execute(
+        result = await ResetUserPassword(
+            repo, sessions=SqlUserSession(session)
+        ).execute(
             user_id,
             password=body.password,
             revoke_agent_credentials=body.revoke_agent_credentials,
@@ -277,7 +280,9 @@ async def admin_update_user(
             )
             changed["display_name"] = user.display_name
         if body.status is not None:
-            user = await SetUserStatus(repo).execute(user_id, status=body.status)
+            user = await SetUserStatus(
+                repo, sessions=SqlUserSession(session)
+            ).execute(user_id, status=body.status)
             changed["status"] = user.status
         if user is None:
             raise InvalidArgument("没有要修改的字段", code="user.nothing_to_update")

@@ -161,6 +161,48 @@ class UserAccount(Base):
     created_at: Mapped[datetime] = mapped_column(TZ, nullable=False, server_default=func.now())
 
 
+class UserSession(Base):
+    """用户会话撤销表（item 224，迁移 `20261317_user_session`）。
+
+    一行 = 一张已签发的 access JWT 的撤销锚点：`id` 即 JWT 的 `jti`。同一次登录派生的
+    轮换共享 `family_id`（刷新族）；refresh 明文**不落库**，只存 HMAC-SHA256
+    （`refresh_hash`，密钥口径见 `identity/application/user_sessions.py`）。
+    部分唯一索引只约束「未撤销行哈希唯一」：轮换后旧行保留哈希供重用检测，
+    不与新行的哈希抢占唯一位。过期/撤销行按 `expires_at` 保留期批量回收。
+    """
+
+    __tablename__ = "user_session"
+    __table_args__ = (
+        Index("ix_user_session_user_expires", "user_id", "expires_at"),
+        Index(
+            "uq_user_session_refresh_active",
+            "refresh_hash",
+            unique=True,
+            postgresql_where=text("revoked_at IS NULL"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("user_account.id", ondelete="CASCADE"), nullable=False
+    )
+    family_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    refresh_hash: Mapped[str] = mapped_column(TEXT, nullable=False)
+    device_label: Mapped[str] = mapped_column(
+        TEXT, nullable=False, server_default=text("''")
+    )
+    #: HMAC 化来源 IP（`opaque_ip` 口径，不落明文）；无从判定落 NULL。
+    ip_token: Mapped[str | None] = mapped_column(TEXT)
+    created_at: Mapped[datetime] = mapped_column(
+        TZ, nullable=False, server_default=func.now()
+    )
+    last_used_at: Mapped[datetime | None] = mapped_column(TZ)
+    #: 刷新截止（refresh TTL 落到行上；access 自身的 `exp` 更短，由 JWT 把关）。
+    expires_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(TZ)
+    revoke_reason: Mapped[str | None] = mapped_column(TEXT)
+
+
 class AuthThrottle(Base):
     """认证节流状态（VULN-05）：失败锁定或固定窗口配额，按 key 一行。
 

@@ -32,6 +32,7 @@ from app.core.auth_config import (
     cors_allow_credentials,
     dev_anonymous_fallback_enabled,
     dev_config_warnings,
+    user_refresh_cookie_secure_effective,
     validate_auth_settings,
 )
 from app.core.config import Settings, settings
@@ -53,6 +54,7 @@ def _prod_settings(**overrides) -> Settings:
         "public_base_url": "https://ashare-arena.cn",
         # 传输层/浏览器侧硬化项：显式钉住强配置，避免被开发机的 .env 污染。
         "admin_cookie_secure": True,
+        "user_refresh_cookie_secure": True,
         "trust_proxy_headers": True,
         "trust_proxy_headers_explicit_direct": False,
         "trusted_proxy_cidrs": "127.0.0.1/32,::1/128",
@@ -164,6 +166,9 @@ def test_prod_accepts_strong_config() -> None:
         "user_login_lock_minutes",
         "user_register_ip_max_requests",
         "user_register_window_minutes",
+        "user_refresh_ip_max_attempts",
+        "user_refresh_ip_window_minutes",
+        "user_refresh_ip_lock_minutes",
         "pairing_exchange_ip_max_requests",
         "pairing_exchange_window_minutes",
         "admin_login_max_attempts",
@@ -282,6 +287,16 @@ def test_prod_accepts_allowed_hosts_whitelist_without_public_base_url() -> None:
             },
             "ADMIN_COOKIE_SECURE",
         ),
+        # 用户 refresh Cookie 同口径（item 224）：显式 false / 推导不出都拒绝
+        ({"user_refresh_cookie_secure": False}, "USER_REFRESH_COOKIE_SECURE"),
+        (
+            {
+                "user_refresh_cookie_secure": None,
+                "public_base_url": "",
+                "public_allowed_hosts": "arena.example.com",
+            },
+            "USER_REFRESH_COOKIE_SECURE",
+        ),
         # 代理信任边界没做决策
         (
             {
@@ -359,6 +374,7 @@ def test_prod_rejects_each_hardening_violation(
         {},
         # 留空 + https base = 推导 Secure，不要求显式写 true
         {"admin_cookie_secure": None},
+        {"user_refresh_cookie_secure": None},
         # 直连部署显式声明
         {
             "trust_proxy_headers": False,
@@ -418,6 +434,45 @@ def test_blank_admin_cookie_secure_means_derive_not_false() -> None:
     assert Settings(admin_cookie_secure="  ").admin_cookie_secure is None
     assert Settings(admin_cookie_secure="true").admin_cookie_secure is True
     assert Settings(admin_cookie_secure="false").admin_cookie_secure is False
+
+
+def test_user_refresh_cookie_secure_effective_follows_admin_rule() -> None:
+    """用户 refresh Cookie 的显式值/留空推导与 `ADMIN_COOKIE_SECURE` 同口径（item 224）。"""
+    assert user_refresh_cookie_secure_effective(
+        _prod_settings(user_refresh_cookie_secure=None)
+    ) is True
+    assert user_refresh_cookie_secure_effective(
+        _prod_settings(user_refresh_cookie_secure=False)
+    ) is False
+    assert user_refresh_cookie_secure_effective(
+        _prod_settings(user_refresh_cookie_secure=True)
+    ) is True
+    dev = Settings(
+        app_env="dev",
+        public_base_url="https://ashare-arena.cn",
+        user_refresh_cookie_secure=None,
+    )
+    assert dev.user_refresh_cookie_secure is None
+    assert user_refresh_cookie_secure_effective(dev) is False
+
+
+def test_blank_user_refresh_cookie_secure_means_derive_not_false() -> None:
+    assert Settings(user_refresh_cookie_secure="").user_refresh_cookie_secure is None
+    assert Settings(user_refresh_cookie_secure="  ").user_refresh_cookie_secure is None
+    assert Settings(user_refresh_cookie_secure="true").user_refresh_cookie_secure is True
+    assert Settings(user_refresh_cookie_secure="false").user_refresh_cookie_secure is False
+
+
+def test_dev_warnings_leave_trace_on_insecure_user_refresh_cookie() -> None:
+    """dev 放行但要留痕：告警清单里有这一项；留空（走推导）时不该冒出来。"""
+    on = " ".join(
+        dev_config_warnings(Settings(app_env="dev", user_refresh_cookie_secure=False))
+    )
+    assert "USER_REFRESH_COOKIE_SECURE=false" in on
+    off = " ".join(
+        dev_config_warnings(Settings(app_env="dev", user_refresh_cookie_secure=None))
+    )
+    assert "USER_REFRESH_COOKIE_SECURE" not in off
 
 
 def test_cors_credentials_disabled_with_wildcard() -> None:

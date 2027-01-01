@@ -112,6 +112,8 @@ PUBLIC_ROUTES: dict[tuple[str, str], str] = {
     ("GET", "/"): "根路径存活探针",
     ("GET", "/health"): "健康检查探针",
     ("POST", "/api/v1/auth/login"): "用户登录入口",
+    ("POST", "/api/v1/auth/refresh"): "refresh 轮换（item 224，凭证是 HttpOnly refresh Cookie，handler 内校验、无 Bearer 依赖可挂；缺 Cookie 401）",
+    ("POST", "/api/v1/auth/logout"): "用户登出（item 224，JWT/Cookie 双支路 handler 内校验，两条都缺 401）",
     ("POST", "/api/v1/auth/register"): "用户自助注册入口（关闭注册时路由内部改走 owner 通道）",
     ("POST", "/api/v1/admin/auth/login"): "管理后台登录入口",
     ("POST", "/api/v1/admin/auth/logout"): "管理后台登出（幂等；仅撤销当前 Cookie 会话并清 Cookie）",
